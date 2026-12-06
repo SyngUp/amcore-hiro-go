@@ -720,15 +720,18 @@ func TestUploadRangeAndCoverDownscale(t *testing.T) {
 }
 
 func TestCLIBinaryStdinHandshakeAndCleanExit(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
+	buildCtx, buildCancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer buildCancel()
 
 	bin := filepath.Join(t.TempDir(), "amhelper")
-	build := exec.CommandContext(ctx, "go", "build", "-o", bin, "../cmd/amhelper")
+	build := exec.CommandContext(buildCtx, "go", "build", "-o", bin, "../cmd/amhelper")
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("go build cmd/amhelper: %v\n%s", err, out)
 	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
 
 	cmd := exec.CommandContext(ctx, bin)
 	stdin, err := cmd.StdinPipe()
