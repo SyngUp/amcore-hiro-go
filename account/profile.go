@@ -322,15 +322,15 @@ func ProvisionStore(ctx context.Context, hc *http.Client, id fairplay.DeviceIden
 		"Accept-Language": "en-US",
 	}
 	controlHeaders := map[string]string{
-		"User-Agent":               controlAgent,
-		"Content-Type":             "application/x-www-form-urlencoded",
-		"X-Mme-Device-Id":          deviceID,
-		"X-Apple-I-MD-LU":          base64.StdEncoding.EncodeToString([]byte(deviceID)),
-		"X-Apple-Client-App-Name":  "akd",
-		"X-Apple-I-Client-Time":    now.Format("2006-01-02T15:04:05Z"),
-		"X-Apple-I-TimeZone":       "UTC",
-		"X-Apple-Locale":           "en_US",
-		"X-MMe-Client-Info":        macClientInfo,
+		"User-Agent":              controlAgent,
+		"Content-Type":            "application/x-www-form-urlencoded",
+		"X-Mme-Device-Id":         deviceID,
+		"X-Apple-I-MD-LU":         base64.StdEncoding.EncodeToString([]byte(deviceID)),
+		"X-Apple-Client-App-Name": "akd",
+		"X-Apple-I-Client-Time":   now.Format("2006-01-02T15:04:05Z"),
+		"X-Apple-I-TimeZone":      "UTC",
+		"X-Apple-Locale":          "en_US",
+		"X-MMe-Client-Info":       macClientInfo,
 	}
 
 	status, _, body, err := doHTTP(ctx, hc, http.MethodGet, StoreBagURL, adiHeaders, nil)

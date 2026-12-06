@@ -30,8 +30,8 @@ func TestClassifySessionFailure(t *testing.T) {
 
 func TestEvaluateSubscriptionStatus(t *testing.T) {
 	now := time.Unix(1700000000, 0).UTC()
-	futureMS := float64(now.Add(24*time.Hour).UnixMilli())
-	pastMS := float64(now.Add(-24*time.Hour).UnixMilli())
+	futureMS := float64(now.Add(24 * time.Hour).UnixMilli())
+	pastMS := float64(now.Add(-24 * time.Hour).UnixMilli())
 
 	active := EvaluateSubscriptionStatus(map[string]any{
 		"music": map[string]any{"status": "Enabled", "expirationDate": futureMS},

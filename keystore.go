@@ -20,12 +20,12 @@ const (
 // KeyStore caches 32-byte FairPlay AES-128-CBC keys in an in-memory LRU and
 // optionally persists them to disk as 32-byte binary files.
 type KeyStore struct {
-	mu       sync.Mutex
-	maxMem   int
-	ll       *list.List
-	items    map[string]*list.Element
-	diskDir  string
-	maxDisk  int
+	mu      sync.Mutex
+	maxMem  int
+	ll      *list.List
+	items   map[string]*list.Element
+	diskDir string
+	maxDisk int
 }
 
 type keyCacheItem struct {

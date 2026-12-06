@@ -11,10 +11,10 @@ import (
 )
 
 const (
-	provStateSize     = 384
-	provStorePktLen   = 260
-	provChallengeMin  = 324
-	provPTMMarker     = uint32(0xED9281D8)
+	provStateSize    = 384
+	provStorePktLen  = 260
+	provChallengeMin = 324
+	provPTMMarker    = uint32(0xED9281D8)
 )
 
 // BodyEntropy carries the 84 random bytes embedded in a provisioning start body.

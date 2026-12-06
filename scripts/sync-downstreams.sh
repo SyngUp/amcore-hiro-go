@@ -49,14 +49,12 @@ ROOT_VER=$(latest_tag 'v[0-9]*')
 ACTIVITY_VER=$(latest_tag 'activity/v[0-9]*' | sed 's|^activity/||')
 PLAYBACK_VER=$(latest_tag 'playback/v[0-9]*' | sed 's|^playback/||')
 PLAYER_VER=$(latest_tag 'player/v[0-9]*' | sed 's|^player/||')
-WRAPPERHOST_VER=$(latest_tag 'wrapperhost/v[0-9]*' | sed 's|^wrapperhost/||')
 
 echo "Latest amcore-go tags:"
 echo "  amcore-go:             ${ROOT_VER:-none}"
 echo "  amcore-go/activity:    ${ACTIVITY_VER:-none}"
 echo "  amcore-go/playback:    ${PLAYBACK_VER:-none}"
 echo "  amcore-go/player:      ${PLAYER_VER:-none}"
-echo "  amcore-go/wrapperhost: ${WRAPPERHOST_VER:-none}"
 
 check_or_bump_mod() {
   local repo_name="$1"
@@ -74,8 +72,7 @@ check_or_bump_mod() {
     "github.com/AMDL-Web/amcore-go:$ROOT_VER" \
     "github.com/AMDL-Web/amcore-go/activity:$ACTIVITY_VER" \
     "github.com/AMDL-Web/amcore-go/playback:$PLAYBACK_VER" \
-    "github.com/AMDL-Web/amcore-go/player:$PLAYER_VER" \
-    "github.com/AMDL-Web/amcore-go/wrapperhost:$WRAPPERHOST_VER"; do
+    "github.com/AMDL-Web/amcore-go/player:$PLAYER_VER"; do
     local mod_path="${spec%%:*}"
     local want="${spec#*:}"
     [ -z "$want" ] && continue

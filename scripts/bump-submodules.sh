@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sync nested amcore-go submodules (playback, player, wrapperhost) onto a
+# Sync nested amcore-go submodules (playback, player) onto a
 # released root amcore-go tag (e.g. ./scripts/bump-submodules.sh v0.2.1) and
 # verify vet + tests across all modules.
 set -euo pipefail
@@ -19,7 +19,7 @@ case "$ROOT_TAG" in
 esac
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
-SUBMODULES=(playback player wrapperhost)
+SUBMODULES=(playback player)
 
 for mod in "${SUBMODULES[@]}"; do
   echo "=== bumping $mod -> github.com/AMDL-Web/amcore-go@$ROOT_TAG ==="
