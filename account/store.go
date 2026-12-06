@@ -175,14 +175,18 @@ func (j *CookieJar) CDNHeader() string {
 // StoreSession holds authenticated Apple Store session credentials compatible
 // with both Hiro's flat session.json and nested store.json formats.
 type StoreSession struct {
-	GUID          string
-	UserAgent     string
-	MachineID     string
-	Storefront    string
-	DSID          string
-	PasswordToken string
-	Cookies       *CookieJar
-	Account       map[string]any
+	GUID                     string
+	UserAgent                string
+	MachineID                string
+	Storefront               string
+	DSID                     string
+	PasswordToken            string
+	Cookies                  *CookieJar
+	Account                  map[string]any
+	MediaUserToken           string
+	APIToken                 string
+	APITokenExpiresAt        float64
+	MediaUserTokenAcquiredAt float64
 }
 
 // LoadStoreSession loads either Hiro's flat session.json or nested store.json.
@@ -218,6 +222,16 @@ func UnmarshalStoreSession(raw []byte) (*StoreSession, error) {
 		stringField(s.Account, "passwordToken"),
 	)
 	s.Cookies.cookies = parseCookiesAny(doc["cookies"])
+	s.MediaUserToken = strings.TrimSpace(firstNonEmpty(
+		stringField(doc, "mediaUserToken"),
+		stringField(doc, "media_user_token"),
+	))
+	s.APIToken = strings.TrimSpace(firstNonEmpty(
+		stringField(doc, "apiToken"),
+		stringField(doc, "api_token"),
+	))
+	s.APITokenExpiresAt = positiveFloatField(doc, "apiTokenExpiresAt", "api_token_expires_at")
+	s.MediaUserTokenAcquiredAt = positiveFloatField(doc, "mediaUserTokenAcquiredAt", "media_user_token_acquired_at")
 	if s.DSID == "" || s.PasswordToken == "" {
 		return nil, errors.New("auth: store session missing dsid or passwordToken")
 	}
@@ -239,11 +253,80 @@ func SaveRunSession(path string, s *StoreSession) error {
 	if s.MachineID != "" {
 		payload["machine_id"] = s.MachineID
 	}
+	if tok := strings.TrimSpace(s.MediaUserToken); tok != "" {
+		payload["mediaUserToken"] = tok
+	}
+	if tok := strings.TrimSpace(s.APIToken); tok != "" {
+		payload["apiToken"] = tok
+	}
+	if s.APITokenExpiresAt > 0 {
+		payload["apiTokenExpiresAt"] = s.APITokenExpiresAt
+	}
+	if s.MediaUserTokenAcquiredAt > 0 {
+		payload["mediaUserTokenAcquiredAt"] = s.MediaUserTokenAcquiredAt
+	}
 	raw, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		return err
 	}
 	return writeFileAtomic(path, raw, 0o600)
+}
+
+// UpdateSessionAMPTokens atomically caches AMP token fields into an existing
+// session JSON file while preserving all other fields. Returns nil without
+// creating a file if path does not exist.
+func UpdateSessionAMPTokens(path string, tokens AMPTokens) error {
+	if path == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
+		return err
+	}
+	if mut := strings.TrimSpace(tokens.MediaUserToken); mut != "" {
+		doc["mediaUserToken"] = mut
+	}
+	if apiTok := strings.TrimSpace(tokens.APIToken); apiTok != "" {
+		doc["apiToken"] = apiTok
+	}
+	if tokens.APITokenExpiresAt > 0 {
+		doc["apiTokenExpiresAt"] = tokens.APITokenExpiresAt
+	}
+	if tokens.AcquiredAt > 0 {
+		doc["mediaUserTokenAcquiredAt"] = tokens.AcquiredAt
+	}
+	out, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, out, 0o600)
+}
+
+func positiveFloatField(m map[string]any, keys ...string) float64 {
+	for _, key := range keys {
+		switch v := m[key].(type) {
+		case float64:
+			if v > 0 {
+				return v
+			}
+		case int64:
+			if v > 0 {
+				return float64(v)
+			}
+		case int:
+			if v > 0 {
+				return float64(v)
+			}
+		}
+	}
+	return 0
 }
 
 func stringField(m map[string]any, key string) string {
@@ -614,9 +697,26 @@ func (c *StoreClient) Login(ctx context.Context, email, password, twoFactorCode 
 	}
 }
 
+// RequestOptions customizes SAP action-signature behavior for StoreClient.RequestWithOptions.
+type RequestOptions struct {
+	// SignData, when HasSignData is true, overrides body as the payload signed
+	// by SAP for X-Apple-ActionSignature (used by signed-actions endpoints like /apiToken).
+	SignData    []byte
+	HasSignData bool
+	// NoSign omits X-Apple-ActionSignature even when a SAPSession is attached
+	// (required by endpoints like createMusicToken).
+	NoSign bool
+}
+
 // Request performs an authenticated Store request with X-Dsid, X-Token,
 // X-Apple-AMD/M, CookieJar, and optional SAP X-Apple-ActionSignature.
 func (c *StoreClient) Request(ctx context.Context, session *StoreSession, method, rawURL string, extraHeaders map[string]string, body []byte) (int, http.Header, []byte, error) {
+	return c.RequestWithOptions(ctx, session, method, rawURL, extraHeaders, body, RequestOptions{})
+}
+
+// RequestWithOptions performs an authenticated Store request with customizable
+// SAP signing behavior.
+func (c *StoreClient) RequestWithOptions(ctx context.Context, session *StoreSession, method, rawURL string, extraHeaders map[string]string, body []byte, opts RequestOptions) (int, http.Header, []byte, error) {
 	if !strings.Contains(rawURL, "://") {
 		bag, err := c.LoadBag(ctx)
 		if err != nil {
@@ -632,11 +732,26 @@ func (c *StoreClient) Request(ctx context.Context, session *StoreSession, method
 	if err != nil {
 		return 0, nil, nil, err
 	}
+	hasExplicitCT := false
+	for k := range extraHeaders {
+		if strings.EqualFold(k, "content-type") {
+			hasExplicitCT = true
+			break
+		}
+	}
+	if strings.EqualFold(method, http.MethodGet) && !hasExplicitCT {
+		delete(hdrs, "Content-Type")
+	}
 	for k, v := range extraHeaders {
 		low := strings.ToLower(k)
 		switch low {
 		case "x-token", "x-dsid", "cookie", "x-apple-actionsignature", "x-apple-amd", "x-apple-amd-m":
 			continue
+		}
+		for existing := range hdrs {
+			if strings.EqualFold(existing, k) {
+				delete(hdrs, existing)
+			}
 		}
 		hdrs[k] = v
 	}
@@ -653,8 +768,12 @@ func (c *StoreClient) Request(ctx context.Context, session *StoreSession, method
 	c.mu.Lock()
 	sap := c.sap
 	c.mu.Unlock()
-	if sap != nil && sap.Ready() {
-		sig, err := sap.Base64Sign(body)
+	if !opts.NoSign && sap != nil && sap.Ready() {
+		signInput := body
+		if opts.HasSignData {
+			signInput = opts.SignData
+		}
+		sig, err := sap.Base64Sign(signInput)
 		if err != nil {
 			return 0, nil, nil, err
 		}

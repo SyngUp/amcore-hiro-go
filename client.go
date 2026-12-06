@@ -27,11 +27,8 @@ const (
 	FPSURL        = PlayHost + "/WebObjects/MZPlay.woa/music/fps"
 	FPSCertURL    = "https://s.mzstatic.com/skdtool_2021_certbundle.bin"
 	DispatchURL   = PlayHost + "/WebObjects/MZPlay.woa/wa/subPlaybackDispatch"
-	AMPTokenURL   = PlayHost + "/WebObjects/MZPlay.woa/wa/createMusicToken"
-	SFAPITokenURL = "https://sf-api-token-service.itunes.apple.com/apiToken?clientId=musicAndroid&version=1"
-
-	bundleID      = "com.apple.android.music"
-	bundleVersion = account.DefaultAgent
+	AMPTokenURL   = account.AMPTokenURL
+	SFAPITokenURL = account.SFAPITokenBaseURL + "?clientId=" + account.DefaultClientID + "&version=1"
 
 	mediaTokenTTL = 12 * time.Hour
 )
@@ -62,18 +59,21 @@ type ClientOptions struct {
 // Client is a pure-Go Apple Music protocol client backed by a provisioned
 // Store DeviceProfile and authenticated StoreSession. Safe for concurrent use.
 type Client struct {
-	store    *account.StoreClient
-	session  *account.StoreSession
-	http     *http.Client
-	amp      *ampapi.Client
-	stateDir string
-	certPath string
+	store       *account.StoreClient
+	session     *account.StoreSession
+	http        *http.Client
+	amp         *ampapi.Client
+	stateDir    string
+	sessionPath string
+	certPath    string
 
 	certMu  sync.Mutex
 	certDER []byte
 
 	tokMu       sync.Mutex
 	mediaToken  string
+	apiToken    string
+	apiTokenExp float64
 	tokFetched  time.Time
 	tokExpires  time.Time
 	regionCache string
@@ -101,14 +101,31 @@ func NewClient(profile *account.DeviceProfile, session *account.StoreSession, op
 	if session.GUID == "" && profile.GUID != "" {
 		session.GUID = profile.GUID
 	}
-	return &Client{
+	cl := &Client{
 		store:    storeClient,
 		session:  session,
 		http:     hc,
 		amp:      amp,
 		stateDir: opts.StateDir,
 		certPath: opts.CertPath,
-	}, nil
+	}
+	if opts.StateDir != "" {
+		cand := filepath.Join(opts.StateDir, "session.json")
+		if _, err := os.Stat(cand); err == nil {
+			cl.sessionPath = cand
+		}
+	}
+	if mut := strings.TrimSpace(session.MediaUserToken); mut != "" {
+		cl.mediaToken = mut
+		if session.MediaUserTokenAcquiredAt > 0 {
+			cl.tokFetched = time.UnixMilli(int64(session.MediaUserTokenAcquiredAt * 1000))
+		}
+		if account.IsAPITokenFresh(session.APIToken, session.APITokenExpiresAt, time.Now(), account.DefaultTokenExpirySkew) {
+			cl.apiToken = strings.TrimSpace(session.APIToken)
+			cl.apiTokenExp = session.APITokenExpiresAt
+		}
+	}
+	return cl, nil
 }
 
 // OpenStateDir loads device.json and session.json (falling back to store.json)
@@ -129,7 +146,12 @@ func OpenStateDir(stateDir string, opts ClientOptions) (*Client, error) {
 	if opts.StateDir == "" {
 		opts.StateDir = stateDir
 	}
-	return NewClient(profile, session, opts)
+	cl, err := NewClient(profile, session, opts)
+	if err != nil {
+		return nil, err
+	}
+	cl.sessionPath = sessPath
+	return cl, nil
 }
 
 // Profile returns the underlying DeviceProfile.
@@ -414,129 +436,131 @@ func (c *Client) FetchKey(ctx context.Context, adamID, keyURI string) (*KeyMater
 	}, nil
 }
 
-// DeveloperToken fetches a developer bearer JWT via sf-api-token-service,
-// falling back to ampapi's web-player scraper.
+// DeveloperToken fetches a signed Android API developer JWT via
+// sf-api-token-service (SAP signed-actions), falling back to ampapi's
+// web-player scraper.
 func (c *Client) DeveloperToken(ctx context.Context) (string, error) {
-	status, _, respBody, err := c.store.Request(ctx, c.session, http.MethodGet, SFAPITokenURL, map[string]string{
-		"Accept": "*/*",
-	}, nil)
-	if err == nil && status == http.StatusOK {
-		var doc struct {
-			Token string `json:"token"`
-		}
-		if json.Unmarshal(respBody, &doc) == nil && doc.Token != "" {
-			return doc.Token, nil
+	c.tokMu.Lock()
+	cached := c.apiToken
+	cachedExp := c.apiTokenExp
+	c.tokMu.Unlock()
+	if account.IsAPITokenFresh(cached, cachedExp, time.Now(), account.DefaultTokenExpirySkew) {
+		return cached, nil
+	}
+	if _, err := c.store.EnsureSAP(ctx); err == nil {
+		if tok, err := c.store.ExchangeAPIToken(ctx, c.session, account.DefaultClientID, 1); err == nil && tok != "" {
+			exp, _ := account.ParseJWTExp(tok)
+			c.tokMu.Lock()
+			c.apiToken = tok
+			c.apiTokenExp = exp
+			c.tokMu.Unlock()
+			return tok, nil
 		}
 	}
 	return c.amp.DeveloperToken(ctx)
 }
 
 // MediaUserToken returns a cached or freshly minted Apple Music media-user-token
-// along with its fetched and next-refresh timestamps.
+// along with its fetched and next-refresh timestamps. Fresh tokens acquired via
+// the Android apiToken (signed-actions) -> createMusicToken chain are cached in
+// memory and persisted atomically to session.json when available.
 func (c *Client) MediaUserToken(ctx context.Context, forceRefresh bool) (token string, refreshedAt, nextRefreshAt time.Time, err error) {
 	if !forceRefresh {
 		c.tokMu.Lock()
-		if c.mediaToken != "" && time.Now().Before(c.tokExpires) {
+		if c.mediaToken != "" && (c.tokExpires.IsZero() || time.Now().Before(c.tokExpires)) {
 			tok, ref, exp := c.mediaToken, c.tokFetched, c.tokExpires
 			c.tokMu.Unlock()
+			if exp.IsZero() {
+				exp = time.Now().Add(mediaTokenTTL)
+			}
 			return tok, ref, exp, nil
 		}
 		c.tokMu.Unlock()
 	}
 
-	if _, err := c.store.EnsureSAP(ctx); err != nil {
-		return "", time.Time{}, time.Time{}, fmt.Errorf("amcore: open SAP for createMusicToken: %w", err)
-	}
-	devTok, err := c.DeveloperToken(ctx)
-	if err != nil {
-		return "", time.Time{}, time.Time{}, fmt.Errorf("amcore: developer token: %w", err)
-	}
-	now := time.Now()
-	body, err := json.Marshal(map[string]string{
-		"guid":                c.EffectiveGUID(),
-		"assertion":           devTok,
-		"tcc-acceptance-date": strconv.FormatInt(now.UnixMilli(), 10),
-	})
+	tokens, err := c.store.AcquireAMPTokens(ctx, c.session)
 	if err != nil {
 		return "", time.Time{}, time.Time{}, err
 	}
-	status, _, respBody, err := c.store.Request(ctx, c.session, http.MethodPost, AMPTokenURL, map[string]string{
-		"Content-Type":                      "application/json; charset=UTF-8",
-		"X-Apple-Requesting-Bundle-Id":      bundleID,
-		"X-Apple-Requesting-Bundle-Version": bundleVersion,
-		"Accept":                            "application/json",
-	}, body)
-	if err != nil {
-		return "", time.Time{}, time.Time{}, fmt.Errorf("amcore: createMusicToken request: %w", err)
-	}
-	if status != http.StatusOK {
-		if sf := account.ClassifySessionFailure(status, nil); sf != nil {
-			return "", time.Time{}, time.Time{}, fmt.Errorf("%w: createMusicToken %s", ErrSessionExpired, sf.Reason)
-		}
-		return "", time.Time{}, time.Time{}, fmt.Errorf("amcore: createMusicToken HTTP %d", status)
-	}
 
-	var doc map[string]any
-	if err := json.Unmarshal(respBody, &doc); err != nil {
-		doc, err = plist.UnmarshalXMLDict(respBody)
-		if err != nil {
-			return "", time.Time{}, time.Time{}, fmt.Errorf("amcore: decode createMusicToken reply: %w", err)
-		}
+	now := time.Now()
+	if tokens.AcquiredAt > 0 {
+		now = time.UnixMilli(int64(tokens.AcquiredAt * 1000))
 	}
-	tok := ""
-	if v, ok := doc["token"].(string); ok && v != "" {
-		tok = v
-	} else {
-		for k, v := range doc {
-			if strings.HasSuffix(k, "_token") {
-				if s, ok := v.(string); ok && s != "" {
-					tok = s
-					break
-				}
-			}
-		}
-	}
-	if tok == "" {
-		return "", time.Time{}, time.Time{}, errors.New("amcore: createMusicToken returned no token")
-	}
-
 	exp := now.Add(mediaTokenTTL)
 	c.tokMu.Lock()
-	c.mediaToken = tok
+	c.mediaToken = tokens.MediaUserToken
+	c.apiToken = tokens.APIToken
+	c.apiTokenExp = tokens.APITokenExpiresAt
 	c.tokFetched = now
 	c.tokExpires = exp
+	sessPath := c.sessionPath
 	c.tokMu.Unlock()
-	return tok, now, exp, nil
+
+	c.session.MediaUserToken = tokens.MediaUserToken
+	c.session.APIToken = tokens.APIToken
+	c.session.APITokenExpiresAt = tokens.APITokenExpiresAt
+	c.session.MediaUserTokenAcquiredAt = tokens.AcquiredAt
+	if sessPath != "" {
+		_ = account.UpdateSessionAMPTokens(sessPath, tokens)
+	}
+	return tokens.MediaUserToken, now, exp, nil
 }
 
-// WebPlaybackURL returns the AAC-LC web-player HLS URL for adamID.
+// WebPlaybackURL returns the AAC-LC web-player HLS URL for adamID, retrying once
+// with a freshly minted Media-User-Token if Apple rejects a cached token.
 func (c *Client) WebPlaybackURL(ctx context.Context, adamID string) (string, error) {
 	mut, _, _, err := c.MediaUserToken(ctx, false)
 	if err != nil {
 		return "", err
 	}
-	return c.amp.WebPlayback(ctx, mut, adamID)
+	out, err := c.amp.WebPlayback(ctx, mut, adamID)
+	if err != nil && ampapi.IsUserTokenRejected(err) {
+		mut2, _, _, rerr := c.MediaUserToken(ctx, true)
+		if rerr == nil && mut2 != "" && mut2 != mut {
+			return c.amp.WebPlayback(ctx, mut2, adamID)
+		}
+	}
+	return out, err
 }
 
-// SongLyrics fetches TTML lyrics for adamID via AMP API using this account's token.
+// SongLyrics fetches TTML lyrics for adamID via AMP API using this account's token,
+// retrying once with a freshly minted Media-User-Token if Apple rejects a cached token.
 func (c *Client) SongLyrics(ctx context.Context, adamID string, opts LyricsOptions) (string, error) {
 	mut, _, _, err := c.MediaUserToken(ctx, false)
 	if err != nil {
 		return "", err
 	}
-	return c.amp.SongLyrics(ctx, mut, c.Region(ctx), adamID, ampapi.LyricsOptions{
+	region := c.Region(ctx)
+	ampOpts := ampapi.LyricsOptions{
 		Language: opts.Language,
 		Script:   opts.Script,
-	})
+	}
+	out, err := c.amp.SongLyrics(ctx, mut, region, adamID, ampOpts)
+	if err != nil && ampapi.IsUserTokenRejected(err) {
+		mut2, _, _, rerr := c.MediaUserToken(ctx, true)
+		if rerr == nil && mut2 != "" && mut2 != mut {
+			return c.amp.SongLyrics(ctx, mut2, region, adamID, ampOpts)
+		}
+	}
+	return out, err
 }
 
-// License acquires a Widevine license response for adamID via AMP API.
+// License acquires a Widevine license response for adamID via AMP API, retrying
+// once with a freshly minted Media-User-Token if Apple rejects a cached token.
 func (c *Client) License(ctx context.Context, adamID, challengeB64, uri string) (string, error) {
 	mut, _, _, err := c.MediaUserToken(ctx, false)
 	if err != nil {
 		return "", err
 	}
-	return c.amp.License(ctx, mut, adamID, challengeB64, uri)
+	out, err := c.amp.License(ctx, mut, adamID, challengeB64, uri)
+	if err != nil && ampapi.IsUserTokenRejected(err) {
+		mut2, _, _, rerr := c.MediaUserToken(ctx, true)
+		if rerr == nil && mut2 != "" && mut2 != mut {
+			return c.amp.License(ctx, mut2, adamID, challengeB64, uri)
+		}
+	}
+	return out, err
 }
 
 // SubscriptionStatus checks the account's Apple Music subscription status.
