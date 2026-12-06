@@ -33,8 +33,8 @@ type LeafCertInfo struct {
 	PublicKey *rsa.PublicKey
 }
 
-// SplitDERCerts splits one or more concatenated X.509 DER certificates.
-func SplitDERCerts(bundle []byte) ([][]byte, []int, error) {
+// splitDERCerts splits one or more concatenated X.509 DER certificates.
+func splitDERCerts(bundle []byte) ([][]byte, []int, error) {
 	if len(bundle) == 0 {
 		return nil, nil, errors.New("kotone: empty certificate buffer")
 	}
@@ -73,7 +73,7 @@ func SplitDERCerts(bundle []byte) ([][]byte, []int, error) {
 
 // SelectLeafCert selects the RSA-2048 leaf certificate from a single DER or concatenated bundle.
 func SelectLeafCert(bundle []byte) (*LeafCertInfo, error) {
-	raws, offsets, err := SplitDERCerts(bundle)
+	raws, offsets, err := splitDERCerts(bundle)
 	if err != nil {
 		return nil, err
 	}
@@ -102,8 +102,8 @@ func SelectLeafCert(bundle []byte) (*LeafCertInfo, error) {
 	return chosen, nil
 }
 
-// BuildSPCContainer wraps a 16-byte-aligned plaintext TLLV stream into an SPC v2 message.
-func BuildSPCContainer(tllvBytes, certDER, spck, dataIV []byte) ([]byte, error) {
+// buildSPCContainer wraps a 16-byte-aligned plaintext TLLV stream into an SPC v2 message.
+func buildSPCContainer(tllvBytes, certDER, spck, dataIV []byte) ([]byte, error) {
 	if len(tllvBytes) == 0 || len(tllvBytes)%16 != 0 {
 		return nil, fmt.Errorf("kotone: tllv length %d must be positive multiple of 16", len(tllvBytes))
 	}
@@ -149,8 +149,8 @@ func BuildSPCContainer(tllvBytes, certDER, spck, dataIV []byte) ([]byte, error) 
 	return out, nil
 }
 
-// ParsedSPCContainer holds the validated fields of a parsed SPC v2 message.
-type ParsedSPCContainer struct {
+// parsedSPCContainer holds the validated fields of a parsed SPC v2 message.
+type parsedSPCContainer struct {
 	Version       uint32
 	Reserved      uint32
 	DataIV        []byte
@@ -162,8 +162,8 @@ type ParsedSPCContainer struct {
 	PlaintextTLLV []byte
 }
 
-// ParseSPCContainer parses and validates an SPC v2 container.
-func ParseSPCContainer(data, expectedCertDER, spck []byte, privKey *rsa.PrivateKey) (*ParsedSPCContainer, error) {
+// parseSPCContainer parses and validates an SPC v2 container.
+func parseSPCContainer(data, expectedCertDER, spck []byte, privKey *rsa.PrivateKey) (*parsedSPCContainer, error) {
 	if len(data) < SPCv2HeaderLen {
 		return nil, fmt.Errorf("kotone: SPC buffer too short (%d < %d)", len(data), SPCv2HeaderLen)
 	}
@@ -225,7 +225,7 @@ func ParseSPCContainer(data, expectedCertDER, spck []byte, privKey *rsa.PrivateK
 		}
 	}
 
-	return &ParsedSPCContainer{
+	return &parsedSPCContainer{
 		Version:       version,
 		Reserved:      reserved,
 		DataIV:        dataIV,

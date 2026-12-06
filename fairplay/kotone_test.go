@@ -25,12 +25,12 @@ func TestGUIDAndF1Parity(t *testing.T) {
 		{"deadbeefcafebabe", "1b3ab6cab41bc775742b2b664a973067b53062f9", "1b3ab6cab41bc775742b2b664a973067b530.00000000000000.00000000000000.27116ee176270d.00000000000000.00000000000000"},
 	}
 	for _, v := range vectors {
-		d, err := F1Digest20(v.aid)
+		d, err := f1Digest20(v.aid)
 		if err != nil {
-			t.Fatalf("F1Digest20(%q): %v", v.aid, err)
+			t.Fatalf("f1Digest20(%q): %v", v.aid, err)
 		}
 		if got := hex.EncodeToString(d); got != v.digest20 {
-			t.Fatalf("F1Digest20(%q) = %s, want %s", v.aid, got, v.digest20)
+			t.Fatalf("f1Digest20(%q) = %s, want %s", v.aid, got, v.digest20)
 		}
 		g, err := BuildGUID(v.aid, "", "")
 		if err != nil {
@@ -83,11 +83,11 @@ func TestMovieIDParity(t *testing.T) {
 		{305419896, 0x9e4f05e381d0d404},
 	}
 	for _, v := range vectors {
-		got := GenerateMovieIDSeeded(v.seed)
+		got := generateMovieIDSeeded(v.seed)
 		if got != v.want {
-			t.Fatalf("GenerateMovieIDSeeded(%d) = 0x%016x, want 0x%016x", v.seed, got, v.want)
+			t.Fatalf("generateMovieIDSeeded(%d) = 0x%016x, want 0x%016x", v.seed, got, v.want)
 		}
-		if !IsValidMovieID(got) {
+		if !isValidMovieID(got) {
 			t.Fatalf("movieID 0x%016x invalid", got)
 		}
 	}
@@ -104,12 +104,12 @@ func TestDFuncParity(t *testing.T) {
 	}
 	for _, v := range vectors {
 		r2, _ := hex.DecodeString(v.r2Hex)
-		got, err := DFunc(r2)
+		got, err := dFunc(r2)
 		if err != nil {
-			t.Fatalf("DFunc: %v", err)
+			t.Fatalf("dFunc: %v", err)
 		}
 		if hex.EncodeToString(got) != v.daskHex {
-			t.Fatalf("DFunc(%s) = %x, want %s", v.r2Hex, got, v.daskHex)
+			t.Fatalf("dFunc(%s) = %x, want %s", v.r2Hex, got, v.daskHex)
 		}
 	}
 }
@@ -131,17 +131,17 @@ func TestCKCParity(t *testing.T) {
 	}
 	ivSeed := []byte("0123456789abcdef")
 
-	wrapKey, err := CKCWrapKey(r1, ar)
+	wrapKey, err := ckcWrapKey(r1, ar)
 	if err != nil {
-		t.Fatalf("CKCWrapKey: %v", err)
+		t.Fatalf("ckcWrapKey: %v", err)
 	}
 	if hex.EncodeToString(wrapKey) != "d0d67b09f340d52579b79da5c2ac031b" {
-		t.Fatalf("CKCWrapKey = %x", wrapKey)
+		t.Fatalf("ckcWrapKey = %x", wrapKey)
 	}
 
-	blob, err := BuildCKCForTest(r1, ar, sk, ck, civ, ivSeed)
+	blob, err := buildCKCForTest(r1, ar, sk, ck, civ, ivSeed)
 	if err != nil {
-		t.Fatalf("BuildCKCForTest: %v", err)
+		t.Fatalf("buildCKCForTest: %v", err)
 	}
 	wantBlob := "00000001000000003031323334353637383961626364656600000080edba85abac85ee8bb191d9a0e9eb0538f218430324e19fcae041884ba806e9b15e568cbda0e4e754fc1ca87236751b774dcb793766f7a7159cb7b9bc01d16e71109ea784e296a6074e32cf869c88504f5f1511ee6b5fad73eb65456d6b3b22a8ed2713871cd2a623b34dd1f916c5d2fe94bb680574a399f300bacb32f18ea664"
 	if hex.EncodeToString(blob) != wantBlob {
@@ -194,9 +194,9 @@ func TestSPCEndToEndWithCKC(t *testing.T) {
 		t.Fatalf("BuildSPC: %v", err)
 	}
 
-	parsed, err := ParseSPCContainer(art.Data, certDER, art.Materials.SPCK, priv)
+	parsed, err := parseSPCContainer(art.Data, certDER, art.Materials.SPCK, priv)
 	if err != nil {
-		t.Fatalf("ParseSPCContainer with privKey: %v", err)
+		t.Fatalf("parseSPCContainer with privKey: %v", err)
 	}
 	if !bytes.Equal(parsed.UnwrappedSPCK, art.Materials.SPCK) {
 		t.Fatalf("unwrapped SPCK mismatch")
@@ -211,7 +211,7 @@ func TestSPCEndToEndWithCKC(t *testing.T) {
 	// Simulate server wrapping a content key into a CKC using the SPC materials.
 	wantKey := []byte("0123456789abcdef")
 	wantIV := []byte("fedcba9876543210")
-	ckcBytes, err := BuildCKCForTest(
+	ckcBytes, err := buildCKCForTest(
 		art.Materials.R1,
 		art.Materials.AntiReplaySeed,
 		art.Materials.SK,
@@ -220,7 +220,7 @@ func TestSPCEndToEndWithCKC(t *testing.T) {
 		[]byte("1122334455667788"),
 	)
 	if err != nil {
-		t.Fatalf("BuildCKCForTest: %v", err)
+		t.Fatalf("buildCKCForTest: %v", err)
 	}
 	msg, err := ParseCKC(ckcBytes)
 	if err != nil {

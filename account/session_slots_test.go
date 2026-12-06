@@ -56,7 +56,7 @@ func TestEvaluateSubscriptionStatus(t *testing.T) {
 }
 
 func TestResolveDeviceSlotURLsAndParse(t *testing.T) {
-	listURL, remTpl, err := ResolveDeviceSlotURLs("42", map[string]any{
+	listURL, remTpl, err := resolveDeviceSlotURLs("42", map[string]any{
 		"manageDevicesSlotInfo": "https://buy.itunes.apple.com/account/v1/devices/manageDevicesSlotInfo",
 		"removeDeviceSlot":      "https://buy.itunes.apple.com/account/v1/devices/removeDeviceSlot/{guid}",
 	})
@@ -66,11 +66,11 @@ func TestResolveDeviceSlotURLsAndParse(t *testing.T) {
 	if listURL != "https://p42-buy.itunes.apple.com/account/v1/devices/manageDevicesSlotInfo" {
 		t.Fatalf("listURL = %s", listURL)
 	}
-	remURL, err := FormatRemoveSlotURL(remTpl, "ABC.123")
+	remURL, err := formatRemoveSlotURL(remTpl, "ABC.123")
 	if err != nil || remURL != "https://p42-buy.itunes.apple.com/account/v1/devices/removeDeviceSlot/ABC.123" {
 		t.Fatalf("remURL = %s, err = %v", remURL, err)
 	}
-	if _, err := FormatRemoveSlotURL(remTpl, "../bad"); err == nil {
+	if _, err := formatRemoveSlotURL(remTpl, "../bad"); err == nil {
 		t.Fatal("expected error for unsafe guid")
 	}
 
@@ -78,7 +78,7 @@ func TestResolveDeviceSlotURLsAndParse(t *testing.T) {
 		{"guid":"older-guid","deviceName":"Old","productName":"Pixel","registerDate":"2025-01-01","isUnlinkDisabled":true,"daysRemaining":30},
 		{"guid":"newer-guid","deviceName":"New","productName":"Pixel 8","registerDate":"2026-06-01","isUnlinkDisabled":false}
 	]}`)
-	slots, err := ParseDeviceSlotsResponse(200, body, map[string]bool{"newer-guid": true})
+	slots, err := parseDeviceSlotsResponse(200, body, map[string]bool{"newer-guid": true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +86,7 @@ func TestResolveDeviceSlotURLsAndParse(t *testing.T) {
 		t.Fatalf("unexpected parsed slots: %+v", slots)
 	}
 
-	if _, err := ParseDeviceSlotsResponse(200, []byte(`{"failureType":"5008"}`), nil); !errors.Is(err, ErrReauthRequired) {
+	if _, err := parseDeviceSlotsResponse(200, []byte(`{"failureType":"5008"}`), nil); !errors.Is(err, ErrReauthRequired) {
 		t.Fatalf("expected ErrReauthRequired for 5008, got %v", err)
 	}
 }

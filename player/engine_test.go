@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	ammp4 "github.com/AMDL-Web/amcore-go/mp4"
-	"github.com/AMDL-Web/amcore-go/player/audio"
+	ammp4 "github.com/SyngUp/amcore-hiro-go/mp4"
+	"github.com/SyngUp/amcore-hiro-go/player/audio"
 )
 
 func TestNormalizeGain(t *testing.T) {

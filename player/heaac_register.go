@@ -2,4 +2,4 @@
 
 package player
 
-import _ "github.com/AMDL-Web/amcore-go/player/heaac" // HE-AAC in MP4
+import _ "github.com/SyngUp/amcore-hiro-go/player/heaac" // HE-AAC in MP4

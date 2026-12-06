@@ -1,4 +1,4 @@
-package amcore
+package main
 
 import (
 	"context"
@@ -12,8 +12,9 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/AMDL-Web/amcore-go/hls"
-	"github.com/AMDL-Web/amcore-go/mp4"
+	amcore "github.com/SyngUp/amcore-hiro-go"
+	"github.com/SyngUp/amcore-hiro-go/hls"
+	"github.com/SyngUp/amcore-hiro-go/mp4"
 )
 
 var (
@@ -21,9 +22,7 @@ var (
 	pathIDRe = regexp.MustCompile(`/(\d+)(?:$|[/?#])`)
 )
 
-// ParseAdamID extracts a numeric Apple Music track adamId from either a bare
-// numeric ID or an Apple Music URL.
-func ParseAdamID(input string) (string, error) {
+func parseAdamID(input string) (string, error) {
 	s := strings.TrimSpace(input)
 	if s == "" {
 		return "", errors.New("amcore: empty track URL or adamId")
@@ -45,8 +44,7 @@ func ParseAdamID(input string) (string, error) {
 	return "", fmt.Errorf("amcore: cannot extract numeric adamId from %q", input)
 }
 
-// DownloadResult summarizes a completed DownloadAndDecrypt call.
-type DownloadResult struct {
+type downloadResult struct {
 	AdamID     string
 	Title      string
 	Quality    string
@@ -56,12 +54,7 @@ type DownloadResult struct {
 	Bytes      int64
 }
 
-// DownloadAndDecrypt resolves adamID via subPlaybackDispatch, selects the
-// requested audio quality ("alac", "hires", "lossless", "aac", "he", "atmos",
-// "aac-binaural", "aac-downmix"), acquires FairPlay keys via SPC/CKC, and
-// streams decrypted fragmented MP4 to outPath using hardware-accelerated
-// fairplay + mp4 decryption.
-func (c *Client) DownloadAndDecrypt(ctx context.Context, adamID, quality, outPath string) (*DownloadResult, error) {
+func downloadAndDecrypt(ctx context.Context, c *amcore.Client, adamID, quality, outPath string) (*downloadResult, error) {
 	if quality == "" {
 		quality = "alac"
 	}
@@ -72,8 +65,9 @@ func (c *Client) DownloadAndDecrypt(ctx context.Context, adamID, quality, outPat
 		return nil, err
 	}
 	cdnHdrs := c.CDNHeaders()
+	hc := c.HTTPClient()
 
-	masterBody, err := c.fetchText(ctx, disp.MasterURL, cdnHdrs)
+	masterBody, err := fetchText(ctx, hc, disp.MasterURL, cdnHdrs)
 	if err != nil {
 		return nil, fmt.Errorf("amcore: fetch master playlist: %w", err)
 	}
@@ -83,7 +77,7 @@ func (c *Client) DownloadAndDecrypt(ctx context.Context, adamID, quality, outPat
 		return nil, fmt.Errorf("amcore: select %s variant: %w", quality, err)
 	}
 
-	mediaBody, err := c.fetchText(ctx, variant.URI, cdnHdrs)
+	mediaBody, err := fetchText(ctx, hc, variant.URI, cdnHdrs)
 	if err != nil {
 		return nil, fmt.Errorf("amcore: fetch media playlist: %w", err)
 	}
@@ -116,10 +110,10 @@ func (c *Client) DownloadAndDecrypt(ctx context.Context, adamID, quality, outPat
 	for _, uri := range uniqueURIs {
 		reqAdam := adamID
 		if uri == hls.PrefetchKey {
-			reqAdam = PrefetchAdamID
+			reqAdam = amcore.PrefetchAdamID
 		}
 		km, err := c.FetchKey(ctx, reqAdam, uri)
-		if err != nil && reqAdam == PrefetchAdamID {
+		if err != nil && reqAdam == amcore.PrefetchAdamID {
 			km, err = c.FetchKey(ctx, adamID, uri)
 		}
 		if err != nil {
@@ -155,7 +149,7 @@ func (c *Client) DownloadAndDecrypt(ctx context.Context, adamID, quality, outPat
 		return nil, err
 	}
 
-	streamReader := c.openHLSByteStream(ctx, media, cdnHdrs)
+	streamReader := openHLSByteStream(ctx, hc, media, cdnHdrs)
 	defer streamReader.Close()
 
 	decErr := mp4.DecryptStream(ctx, streamReader, outFile, keySource, mp4.StreamOptions{
@@ -180,7 +174,7 @@ func (c *Client) DownloadAndDecrypt(ctx context.Context, adamID, quality, outPat
 	if err != nil {
 		return nil, err
 	}
-	return &DownloadResult{
+	return &downloadResult{
 		AdamID:     adamID,
 		Title:      disp.Title,
 		Quality:    quality,
@@ -205,7 +199,7 @@ func resolveQuality(quality string) (string, hls.SelectOptions) {
 	}
 }
 
-func (c *Client) fetchText(ctx context.Context, rawURL string, headers map[string]string) (string, error) {
+func fetchText(ctx context.Context, hc *http.Client, rawURL string, headers map[string]string) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return "", err
@@ -213,7 +207,7 @@ func (c *Client) fetchText(ctx context.Context, rawURL string, headers map[strin
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	resp, err := c.http.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -228,26 +222,26 @@ func (c *Client) fetchText(ctx context.Context, rawURL string, headers map[strin
 	return string(raw), nil
 }
 
-func (c *Client) openHLSByteStream(ctx context.Context, media hls.MediaPlaylist, headers map[string]string) io.ReadCloser {
+func openHLSByteStream(ctx context.Context, hc *http.Client, media hls.MediaPlaylist, headers map[string]string) io.ReadCloser {
 	pr, pw := io.Pipe()
 	go func() {
-		err := c.streamHLS(ctx, media, headers, pw)
+		err := streamHLS(ctx, hc, media, headers, pw)
 		_ = pw.CloseWithError(err)
 	}()
 	return pr
 }
 
-func (c *Client) streamHLS(ctx context.Context, media hls.MediaPlaylist, headers map[string]string, w io.Writer) error {
+func streamHLS(ctx context.Context, hc *http.Client, media hls.MediaPlaylist, headers map[string]string, w io.Writer) error {
 	if isContiguousSingleFile(media) {
-		return c.fetchInto(ctx, media.MediaURI, headers, nil, w)
+		return fetchInto(ctx, hc, media.MediaURI, headers, nil, w)
 	}
 	if media.MediaURI != "" {
-		if err := c.fetchInto(ctx, media.MediaURI, headers, media.MapRange, w); err != nil {
+		if err := fetchInto(ctx, hc, media.MediaURI, headers, media.MapRange, w); err != nil {
 			return fmt.Errorf("init segment: %w", err)
 		}
 	}
 	for i, seg := range media.Segments {
-		if err := c.fetchInto(ctx, seg.URI, headers, seg.ByteRange, w); err != nil {
+		if err := fetchInto(ctx, hc, seg.URI, headers, seg.ByteRange, w); err != nil {
 			return fmt.Errorf("segment %d: %w", i, err)
 		}
 	}
@@ -274,7 +268,7 @@ func isContiguousSingleFile(media hls.MediaPlaylist) bool {
 	return true
 }
 
-func (c *Client) fetchInto(ctx context.Context, rawURL string, headers map[string]string, br *hls.ByteRange, w io.Writer) error {
+func fetchInto(ctx context.Context, hc *http.Client, rawURL string, headers map[string]string, br *hls.ByteRange, w io.Writer) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
@@ -285,7 +279,7 @@ func (c *Client) fetchInto(ctx context.Context, rawURL string, headers map[strin
 	if br != nil && br.Length > 0 {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", br.Offset, br.Offset+br.Length-1))
 	}
-	resp, err := c.http.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return err
 	}

@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/AMDL-Web/amcore-go/internal/plist"
+	"github.com/SyngUp/amcore-hiro-go/internal/plist"
 )
 
 // ErrTwoFactorRequired is returned by StoreClient.Login when Apple challenges
@@ -545,7 +545,7 @@ func (c *StoreClient) EnsureSAP(ctx context.Context) (*SAPSession, error) {
 	delete(base, "X-Apple-AMD-M")
 	delete(base, "X-Apple-Store-Front")
 
-	sap, err := OpenSAPSession(ctx, c.http, bag, base, "android")
+	sap, err := openSAPSession(ctx, c.http, bag, base, "android")
 	if err != nil {
 		return nil, err
 	}

@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/AMDL-Web/amcore-go/amhelper"
-	"github.com/AMDL-Web/amcore-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/amhelper"
+	"github.com/SyngUp/amcore-hiro-go/ampapi"
 )
 
 // Kind is how a song is identified to Apple Music.
@@ -36,7 +36,7 @@ const (
 // level ("efficient", "high", "lossless", "hires"), one of the plugin's
 // combined Dolby Atmos qualities ("atmos-headphones", "atmos-speakers"), or
 // Ringo's level+atmos form ("hires+headphones"). Ahead marks speculative work
-// so wrapper-backed preparation may yield to playback the listener started.
+// so speculative preparation may yield to playback the listener started.
 type Request struct {
 	ID      string
 	Kind    Kind

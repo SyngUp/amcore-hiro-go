@@ -118,9 +118,9 @@ func f1Diffuse256Stage2(out []byte) []byte {
 	return out
 }
 
-// F1Digest20 computes the full 20-byte digest produced by the key engine routine
+// f1Digest20 computes the full 20-byte digest produced by the key engine routine
 // for a 16-hex ASCII android_id.
-func F1Digest20(androidID string) ([]byte, error) {
+func f1Digest20(androidID string) ([]byte, error) {
 	if len(androidID) == 0 {
 		return nil, errors.New("kotone: android_id must be a non-empty ASCII string")
 	}
@@ -154,9 +154,9 @@ func F1Digest20(androidID string) ([]byte, error) {
 	return f1Diffuse256Stage2(out), nil
 }
 
-// F1 returns the 18-byte F1 (GUID segment 1) for a 16-hex ASCII android_id.
-func F1(androidID string) ([]byte, error) {
-	d, err := F1Digest20(androidID)
+// f1 returns the 18-byte f1 (GUID segment 1) for a 16-hex ASCII android_id.
+func f1(androidID string) ([]byte, error) {
+	d, err := f1Digest20(androidID)
 	if err != nil {
 		return nil, err
 	}

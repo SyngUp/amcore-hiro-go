@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/AMDL-Web/amcore-go/player/audio"
+	"github.com/SyngUp/amcore-hiro-go/player/audio"
 )
 
 // How long pausing and resuming fade music out and in where the pause is heard

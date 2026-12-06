@@ -221,8 +221,8 @@ func (d *CENCDecrypter) DecryptSample(sample []byte, enc SampleEncryption) error
 	return nil
 }
 
-// FairPlayDecrypter adapts a FairPlay sample decrypter (such as
-// *fairplay.Template or wrapper.SampleDecrypter) to [SampleDecrypter].
+// FairPlayDecrypter adapts a FairPlay sample decrypter (such as *fairplay.Key)
+// to [SampleDecrypter].
 type FairPlayDecrypter struct {
 	dec      interface{ DecryptSample([]byte) }
 	fastPath bool

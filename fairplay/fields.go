@@ -17,8 +17,8 @@ var (
 	extAuthConst8 = [8]byte{0x0a, 0x0e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06}
 )
 
-// BuildExtDeviceAuthBody builds the 80-byte encrypted ExtDeviceAuthBlock[8:88] body.
-func BuildExtDeviceAuthBody(certDER []byte, nonce16, tail32 []byte, rng io.Reader) ([]byte, error) {
+// buildExtDeviceAuthBody builds the 80-byte encrypted ExtDeviceAuthBlock[8:88] body.
+func buildExtDeviceAuthBody(certDER []byte, nonce16, tail32 []byte, rng io.Reader) ([]byte, error) {
 	leaf, err := SelectLeafCert(certDER)
 	if err != nil {
 		return nil, err
@@ -49,8 +49,8 @@ func BuildExtDeviceAuthBody(certDER []byte, nonce16, tail32 []byte, rng io.Reade
 	return aesCBCEncrypt(extAuthKey[:], extAuthIV[:], pt80[:])
 }
 
-// VerifyExtDeviceAuthBody decrypts and validates an 80-byte ExtDeviceAuthBlock body.
-func VerifyExtDeviceAuthBody(body80 []byte, expectedCertDER []byte) error {
+// verifyExtDeviceAuthBody decrypts and validates an 80-byte ExtDeviceAuthBlock body.
+func verifyExtDeviceAuthBody(body80 []byte, expectedCertDER []byte) error {
 	if len(body80) != 80 {
 		return fmt.Errorf("kotone: ExtDeviceAuthBlock body must be 80 bytes, got %d", len(body80))
 	}
@@ -94,7 +94,7 @@ func sampleSemanticPadLen(vlen int, r io.Reader) (int, error) {
 	return basePad + 16*extraBlocks, nil
 }
 
-func sampleGapDecoys(r io.Reader) ([]PaddingBlockSpec, error) {
+func sampleGapDecoys(r io.Reader) ([]paddingBlockSpec, error) {
 	b, err := randByte(r)
 	if err != nil {
 		return nil, err
@@ -109,7 +109,7 @@ func sampleGapDecoys(r io.Reader) ([]PaddingBlockSpec, error) {
 	}
 	rem := int(remByte % 16)
 	remBlocks := budgetBlocks
-	var out []PaddingBlockSpec
+	var out []paddingBlockSpec
 	for remBlocks >= 2 {
 		maxBody := remBlocks - 1
 		var totalBlocks int
@@ -131,7 +131,7 @@ func sampleGapDecoys(r io.Reader) ([]PaddingBlockSpec, error) {
 			return nil, err
 		}
 		vlenBlocks := int(vb) % totalBlocks
-		out = append(out, PaddingBlockSpec{
+		out = append(out, paddingBlockSpec{
 			Total: totalBlocks * 16,
 			VLen:  vlenBlocks*16 + rem,
 		})
@@ -140,8 +140,8 @@ func sampleGapDecoys(r io.Reader) ([]PaddingBlockSpec, error) {
 	return out, nil
 }
 
-// SampleDefaultLayout builds a realistic StreamLayout for all 19 semantic TLLVs + 20 gaps.
-func SampleDefaultLayout(keyURILen int, r io.Reader) (*StreamLayout, error) {
+// sampleDefaultLayout builds a realistic streamLayout for all 19 semantic TLLVs + 20 gaps.
+func sampleDefaultLayout(keyURILen int, r io.Reader) (*streamLayout, error) {
 	semVLens := [19]int{
 		20, keyURILen, 0, // overwritten below
 	}
@@ -167,11 +167,11 @@ func SampleDefaultLayout(keyURILen int, r io.Reader) (*StreamLayout, error) {
 		21,        // 18 R2
 	}
 	semanticTotals := make(map[uint64]int, 19)
-	gapsBefore := make([][]PaddingBlockSpec, 19)
-	var tailGap []PaddingBlockSpec
+	gapsBefore := make([][]paddingBlockSpec, 19)
+	var tailGap []paddingBlockSpec
 	padsBeforeRR := 0
 
-	for idx, tag := range AllSemanticTags {
+	for idx, tag := range allSemanticTags {
 		vl := semVLens[idx]
 		padLen, err := sampleSemanticPadLen(vl, r)
 		if err != nil {
@@ -193,7 +193,7 @@ func SampleDefaultLayout(keyURILen int, r io.Reader) (*StreamLayout, error) {
 					if err != nil {
 						return nil, err
 					}
-					more = []PaddingBlockSpec{{Total: 32, VLen: int(rb % 16)}}
+					more = []paddingBlockSpec{{Total: 32, VLen: int(rb % 16)}}
 				}
 				gapPads = append(gapPads, more...)
 			}
@@ -207,7 +207,7 @@ func SampleDefaultLayout(keyURILen int, r io.Reader) (*StreamLayout, error) {
 			padsBeforeRR += len(gapPads)
 		}
 	}
-	return &StreamLayout{
+	return &streamLayout{
 		SemanticTotals:          semanticTotals,
 		GapsBefore:              gapsBefore,
 		TailGap:                 tailGap,

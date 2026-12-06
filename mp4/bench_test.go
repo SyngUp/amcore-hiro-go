@@ -6,8 +6,8 @@ import (
 	"io"
 	"testing"
 
-	"github.com/AMDL-Web/amcore-go/fairplay"
 	mp4ff "github.com/Eyevinn/mp4ff/mp4"
+	"github.com/SyngUp/amcore-hiro-go/fairplay"
 )
 
 func buildBenchFairPlayMP4(b *testing.B, ct []byte, frags, samplesPerFrag int) []byte {

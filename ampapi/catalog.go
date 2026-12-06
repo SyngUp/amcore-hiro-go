@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/AMDL-Web/amcore-go/hls"
+	"github.com/SyngUp/amcore-hiro-go/hls"
 )
 
 const (
@@ -847,7 +847,7 @@ func coverSizeFallbacks(preferred string) []string {
 // EnhancedHLSSatisfiesMaxRate reports whether a catalog enhancedHls master
 // playlist already contains an ALAC variant that meets the caller's requested
 // ALAC ceiling (maxSampleRate / maxBitDepth, 0 = uncapped), allowing callers
-// to skip a serialized wrapper /m3u8 round-trip.
+// to skip an extra device subPlaybackDispatch round-trip.
 //
 // Specifically:
 //   - If maxSampleRate is within the web catalog's standard Lossless tier

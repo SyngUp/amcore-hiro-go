@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/AMDL-Web/amcore-go/fairplay"
-	"github.com/AMDL-Web/amcore-go/internal/plist"
+	"github.com/SyngUp/amcore-hiro-go/fairplay"
+	"github.com/SyngUp/amcore-hiro-go/internal/plist"
 )
 
 const (
@@ -49,7 +49,7 @@ type deviceProfileJSON struct {
 	LocalUserHash string        `json:"local_user_hash"`
 	RoutingInfo   string        `json:"routing_info"`
 	PlatformName  string        `json:"platform_name"`
-	State         StateBodyJSON `json:"state"`
+	State         stateBodyJSON `json:"state"`
 }
 
 // StoreID returns the 12-char uppercase hex Android store GUID.
@@ -81,17 +81,17 @@ func (p *DeviceProfile) StoreDeviceID() (string, error) {
 // DeviceKey extracts the 16-byte AES device key from p.State.
 func (p *DeviceProfile) DeviceKey() ([]byte, error) {
 	if p.State.Profile == ProfileStore {
-		dec, err := DecodeStoreSecondary(p.State.Secondary)
+		dec, err := decodeStoreSecondary(p.State.Secondary)
 		if err != nil {
 			return nil, err
 		}
-		return DecodeStoreDeviceKey(dec)
+		return decodeStoreDeviceKey(dec)
 	}
 	switch len(p.State.Secondary) {
 	case 384:
-		return DecodeAndroidDeviceKey(p.State.Secondary)
+		return decodeAndroidDeviceKey(p.State.Secondary)
 	case 400:
-		return DecodeMacDeviceKey(p.State.Secondary)
+		return decodeMacDeviceKey(p.State.Secondary)
 	default:
 		return nil, fmt.Errorf("auth: unsupported GSA secondary length %d", len(p.State.Secondary))
 	}
@@ -108,7 +108,7 @@ func (p *DeviceProfile) OTPHeader(unixSeconds int64) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	cnt, err := TimeCounter(unixSeconds)
+	cnt, err := timeCounter(unixSeconds)
 	if err != nil {
 		return "", err
 	}
@@ -117,20 +117,20 @@ func (p *DeviceProfile) OTPHeader(unixSeconds int64) (string, error) {
 		return "", err
 	}
 	if p.State.Profile == ProfileStore {
-		payload, err := GenerateStoreOTP(seed, cnt, dk)
+		payload, err := generateStoreOTP(seed, cnt, dk)
 		if err != nil {
 			return "", err
 		}
 		return OTPHeader(payload, false, 1), nil
 	}
 	if len(p.State.Secondary) == 400 {
-		payload, err := GenerateMacOTP(seed, cnt, dk)
+		payload, err := generateMacOTP(seed, cnt, dk)
 		if err != nil {
 			return "", err
 		}
 		return OTPHeader(payload, true, 1), nil
 	}
-	payload, err := GenerateAndroidOTP(seed, cnt, dk)
+	payload, err := generateAndroidOTP(seed, cnt, dk)
 	if err != nil {
 		return "", err
 	}
@@ -163,7 +163,7 @@ func UnmarshalDeviceProfile(raw []byte) (*DeviceProfile, error) {
 	if err := json.Unmarshal(raw, &j); err != nil {
 		return nil, err
 	}
-	st, err := StateBodyFromJSON(j.State)
+	st, err := stateBodyFromJSON(j.State)
 	if err != nil {
 		return nil, err
 	}
@@ -411,7 +411,7 @@ func ProvisionStore(ctx context.Context, hc *http.Client, id fairplay.DeviceIden
 			return nil, err
 		}
 	}
-	sess, err := NewStoreProvisioningSession(spim, selRand[:], hwHash, BodyEntropy{
+	sess, err := newStoreProvisioningSession(spim, selRand[:], hwHash, bodyEntropy{
 		SessionRandom: sessRand[:],
 		FirstNonce:    n1[:],
 		SecondNonce:   n2[:],

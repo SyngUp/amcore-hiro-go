@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# Sync nested amcore-go submodules (playback, player) onto a
-# released root amcore-go tag (e.g. ./scripts/bump-submodules.sh v0.2.1) and
-# verify vet + tests across all modules.
+# Sync the nested player submodule onto a released root amcore-hiro-go tag
+# (e.g. ./scripts/bump-submodules.sh v0.1.0) and verify vet + race tests.
 set -euo pipefail
 
 if [ "$#" -ne 1 ]; then
-  echo "usage: $0 <root-tag>   (example: $0 v0.2.1)" >&2
+  echo "usage: $0 <root-tag>   (example: $0 v0.1.0)" >&2
   exit 2
 fi
 
@@ -19,24 +18,15 @@ case "$ROOT_TAG" in
 esac
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
-SUBMODULES=(playback player)
+export GOPRIVATE="${GOPRIVATE:-github.com/SyngUp/*}"
 
-for mod in "${SUBMODULES[@]}"; do
-  echo "=== bumping $mod -> github.com/AMDL-Web/amcore-go@$ROOT_TAG ==="
-  (
-    cd "$REPO_ROOT/$mod"
-    go get "github.com/AMDL-Web/amcore-go@$ROOT_TAG"
-    go mod tidy
-    CGO_ENABLED=0 go vet ./...
-    go test -race ./...
-  )
-done
-
-echo "=== checking activity ==="
+echo "=== bumping player -> github.com/SyngUp/amcore-hiro-go@$ROOT_TAG ==="
 (
-  cd "$REPO_ROOT/activity"
+  cd "$REPO_ROOT/player"
+  go get "github.com/SyngUp/amcore-hiro-go@$ROOT_TAG"
+  go mod tidy
   CGO_ENABLED=0 go vet ./...
   go test -race ./...
 )
 
-echo "Done. Review 'git diff', open a PR, and tag updated submodules if needed."
+echo "Done. Review 'git diff', commit with -s, and tag player/vX.Y.Z if needed."

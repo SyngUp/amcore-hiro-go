@@ -17,8 +17,8 @@ const (
 	provPTMMarker    = uint32(0xED9281D8)
 )
 
-// BodyEntropy carries the 84 random bytes embedded in a provisioning start body.
-type BodyEntropy struct {
+// bodyEntropy carries the 84 random bytes embedded in a provisioning start body.
+type bodyEntropy struct {
 	SessionRandom []byte // 32B
 	FirstNonce    []byte // 20B
 	SecondNonce   []byte // 20B
@@ -409,8 +409,8 @@ func mixProvisioningHardwareSeed(data, params []byte) ([]byte, error) {
 	return out, nil
 }
 
-// MakeProvisioningHardwareDigest computes the 20-byte hardware digest from hardwareHash and 256B params.
-func MakeProvisioningHardwareDigest(hwHash, params256 []byte) ([]byte, error) {
+// makeProvisioningHardwareDigest computes the 20-byte hardware digest from hardwareHash and 256B params.
+func makeProvisioningHardwareDigest(hwHash, params256 []byte) ([]byte, error) {
 	if len(params256) != 256 {
 		return nil, errors.New("auth: expected 256B hardware params")
 	}
@@ -495,21 +495,21 @@ func verifyEndPacket(pkt, authKey []byte) bool {
 	return subtle.ConstantTimeCompare(exp, pkt[len(pkt)-27:len(pkt)-7]) == 1
 }
 
-// StoreProvisioningSession manages the StartProvisioning -> EndProvisioning handshake
+// storeProvisioningSession manages the StartProvisioning -> EndProvisioning handshake
 // to build a 272-byte Store ADI StateBody.
-type StoreProvisioningSession struct {
+type storeProvisioningSession struct {
 	challenge []byte
 	startBody []byte
 	packet    []byte
 }
 
-// NewStoreProvisioningSession creates a provisioning session and its 260-byte clientData request.
-func NewStoreProvisioningSession(challenge, selectorRandom, hwHash []byte, entropy BodyEntropy, nonce []byte, unixSeconds uint32) (*StoreProvisioningSession, error) {
+// newStoreProvisioningSession creates a provisioning session and its 260-byte clientData request.
+func newStoreProvisioningSession(challenge, selectorRandom, hwHash []byte, entropy bodyEntropy, nonce []byte, unixSeconds uint32) (*storeProvisioningSession, error) {
 	if len(nonce) != 16 || len(hwHash) != 20 {
 		return nil, errors.New("auth: nonce must be 16B and hardware_hash 20B")
 	}
 	if len(entropy.SessionRandom) != 32 || len(entropy.FirstNonce) != 20 || len(entropy.SecondNonce) != 20 || len(entropy.Padding) != 12 {
-		return nil, errors.New("auth: invalid BodyEntropy lengths")
+		return nil, errors.New("auth: invalid bodyEntropy lengths")
 	}
 	if len(challenge) < provChallengeMin {
 		return nil, errors.New("auth: provisioning challenge truncated")
@@ -544,7 +544,7 @@ func NewStoreProvisioningSession(challenge, selectorRandom, hwHash []byte, entro
 	if err != nil {
 		return nil, err
 	}
-	hwDigest, err := MakeProvisioningHardwareDigest(hwHash, start.hardware[:256])
+	hwDigest, err := makeProvisioningHardwareDigest(hwHash, start.hardware[:256])
 	if err != nil {
 		return nil, err
 	}
@@ -609,7 +609,7 @@ func NewStoreProvisioningSession(challenge, selectorRandom, hwHash []byte, entro
 	copy(pkt[168:200], tag)
 	copy(pkt[200:260], challenge[264:324])
 
-	return &StoreProvisioningSession{
+	return &storeProvisioningSession{
 		challenge: append([]byte(nil), challenge...),
 		startBody: startBody,
 		packet:    pkt,
@@ -617,12 +617,12 @@ func NewStoreProvisioningSession(challenge, selectorRandom, hwHash []byte, entro
 }
 
 // Request returns the 260-byte clientData packet for amd-finish-provisioning.
-func (s *StoreProvisioningSession) Request() []byte {
+func (s *storeProvisioningSession) Request() []byte {
 	return append([]byte(nil), s.packet...)
 }
 
 // Finish decrypts settingInfo (PTM) with transportKey (trustKey) and returns a Store StateBody.
-func (s *StoreProvisioningSession) Finish(ptm, trustKey []byte) (StateBody, error) {
+func (s *storeProvisioningSession) Finish(ptm, trustKey []byte) (StateBody, error) {
 	if len(trustKey) != 16 {
 		return StateBody{}, errors.New("auth: transport key must be 16 bytes")
 	}

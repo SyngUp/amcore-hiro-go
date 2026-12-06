@@ -15,7 +15,7 @@ import (
 	"math/big"
 	"net/http"
 
-	"github.com/AMDL-Web/amcore-go/internal/plist"
+	"github.com/SyngUp/amcore-hiro-go/internal/plist"
 )
 
 const (
@@ -28,75 +28,75 @@ const (
 	sapMaxBlob          = 464
 )
 
-// SAPEntropy carries random material for establishing a SAP session.
-type SAPEntropy struct {
+// sapEntropy carries random material for establishing a SAP session.
+type sapEntropy struct {
 	Initial     []byte // 104B
 	Profile     []byte // 33B
 	Certificate []byte // 16B non-zero
 }
 
-// RandomSAPEntropy generates fresh cryptographic entropy for a SAP session.
-func RandomSAPEntropy() (SAPEntropy, error) {
+// randomSAPEntropy generates fresh cryptographic entropy for a SAP session.
+func randomSAPEntropy() (sapEntropy, error) {
 	initB := make([]byte, 104)
 	profB := make([]byte, 33)
 	certB := make([]byte, 16)
 	if _, err := rand.Read(initB); err != nil {
-		return SAPEntropy{}, err
+		return sapEntropy{}, err
 	}
 	if _, err := rand.Read(profB); err != nil {
-		return SAPEntropy{}, err
+		return sapEntropy{}, err
 	}
 	if _, err := rand.Read(certB); err != nil {
-		return SAPEntropy{}, err
+		return sapEntropy{}, err
 	}
 	var b [1]byte
 	for i := range certB {
 		for certB[i] == 0 {
 			if _, err := rand.Read(b[:]); err != nil {
-				return SAPEntropy{}, err
+				return sapEntropy{}, err
 			}
 			certB[i] = b[0]
 		}
 	}
-	return SAPEntropy{Initial: initB, Profile: profB, Certificate: certB}, nil
+	return sapEntropy{Initial: initB, Profile: profB, Certificate: certB}, nil
 }
 
-// SAPCertificateParams holds the modulus and 8-byte key identifier from Apple's SAP cert container.
-type SAPCertificateParams struct {
+// sapCertificateParams holds the modulus and 8-byte key identifier from Apple's SAP cert container.
+type sapCertificateParams struct {
 	Modulus    []byte // 256B
 	Identifier []byte // 8B
 }
 
-// ParseSAPCertificate extracts RSA-2048 modulus and 8-byte serial identifier from the SAP cert container.
-func ParseSAPCertificate(data []byte) (SAPCertificateParams, error) {
+// parseSAPCertificate extracts RSA-2048 modulus and 8-byte serial identifier from the SAP cert container.
+func parseSAPCertificate(data []byte) (sapCertificateParams, error) {
 	if len(data) < 6 || data[0] != 1 {
-		return SAPCertificateParams{}, errors.New("auth: unsupported SAP certificate container")
+		return sapCertificateParams{}, errors.New("auth: unsupported SAP certificate container")
 	}
 	count := int(data[1])
 	if count == 0 || count > 8 {
-		return SAPCertificateParams{}, errors.New("auth: unsupported SAP certificate count")
+		return sapCertificateParams{}, errors.New("auth: unsupported SAP certificate count")
 	}
 	off := 2
 	var leafDER []byte
 	for i := 0; i < count; i++ {
 		if len(data)-off < 4 {
-			return SAPCertificateParams{}, errors.New("auth: truncated SAP certificate length")
+			return sapCertificateParams{}, errors.New("auth: truncated SAP certificate length")
 		}
 		n := int(binary.BigEndian.Uint32(data[off : off+4]))
 		off += 4
 		if n == 0 || n > len(data)-off {
-			return SAPCertificateParams{}, errors.New("auth: truncated SAP certificate data")
+			return sapCertificateParams{}, errors.New("auth: truncated SAP certificate data")
 		}
 		leafDER = data[off : off+n]
 		off += n
 	}
 	cert, err := x509.ParseCertificate(leafDER)
 	if err != nil {
-		return SAPCertificateParams{}, fmt.Errorf("auth: parse SAP leaf cert: %w", err)
+		return sapCertificateParams{}, fmt.Errorf("auth: parse SAP leaf cert: %w", err)
 	}
 	pub, ok := cert.PublicKey.(*rsa.PublicKey)
 	if !ok || pub.E != 65537 || pub.N.BitLen() != 2048 {
-		return SAPCertificateParams{}, errors.New("auth: SAP certificate must be RSA-2048 with e=65537")
+		return sapCertificateParams{}, errors.New("auth: SAP certificate must be RSA-2048 with e=65537")
 	}
 	mod := make([]byte, 256)
 	pub.N.FillBytes(mod)
@@ -108,7 +108,7 @@ func ParseSAPCertificate(data []byte) (SAPCertificateParams, error) {
 	} else {
 		copy(id[8-len(serial):], serial)
 	}
-	return SAPCertificateParams{Modulus: mod, Identifier: id[:]}, nil
+	return sapCertificateParams{Modulus: mod, Identifier: id[:]}, nil
 }
 
 func mgf1SHA1(seed []byte, length int) []byte {
@@ -528,17 +528,17 @@ type SAPSession struct {
 	blob        []byte
 }
 
-// NewSAPSession initializes a SAP handshake from Apple's sign-sap-setup-cert container.
-func NewSAPSession(certContainer []byte, entropy *SAPEntropy, deviceType uint32) (*SAPSession, error) {
+// newSAPSession initializes a SAP handshake from Apple's sign-sap-setup-cert container.
+func newSAPSession(certContainer []byte, entropy *sapEntropy, deviceType uint32) (*SAPSession, error) {
 	if deviceType == 0 {
 		deviceType = 66
 	}
-	var ent SAPEntropy
+	var ent sapEntropy
 	if entropy != nil {
 		ent = *entropy
 	} else {
 		var err error
-		ent, err = RandomSAPEntropy()
+		ent, err = randomSAPEntropy()
 		if err != nil {
 			return nil, err
 		}
@@ -546,7 +546,7 @@ func NewSAPSession(certContainer []byte, entropy *SAPEntropy, deviceType uint32)
 	if len(ent.Initial) != 104 || len(ent.Profile) != 33 {
 		return nil, errors.New("auth: invalid SAP entropy lengths")
 	}
-	params, err := ParseSAPCertificate(certContainer)
+	params, err := parseSAPCertificate(certContainer)
 	if err != nil {
 		return nil, err
 	}
@@ -648,11 +648,11 @@ func (s *SAPSession) SignWithNonce(body, nonce []byte) ([]byte, error) {
 	if !s.Ready() {
 		return nil, errors.New("auth: SAP session not established")
 	}
-	return SignSAPRequest(s.macKey, nonce, s.blob, body)
+	return signSAPRequest(s.macKey, nonce, s.blob, body)
 }
 
-// SignSAPRequest computes a SAP request signature from raw session material.
-func SignSAPRequest(sessionKey, nonce, sessionBlob, body []byte) ([]byte, error) {
+// signSAPRequest computes a SAP request signature from raw session material.
+func signSAPRequest(sessionKey, nonce, sessionBlob, body []byte) ([]byte, error) {
 	if len(sessionKey) != 16 || len(nonce) != 16 {
 		return nil, errors.New("auth: SAP session key and nonce must be 16 bytes")
 	}
@@ -692,9 +692,9 @@ func SignSAPRequest(sessionKey, nonce, sessionBlob, body []byte) ([]byte, error)
 	return out, nil
 }
 
-// OpenSAPSession fetches the SAP setup certificate from bag, runs the handshake,
+// openSAPSession fetches the SAP setup certificate from bag, runs the handshake,
 // and returns a ready SAPSession.
-func OpenSAPSession(ctx context.Context, hc *http.Client, bag map[string]any, commonHeaders map[string]string, platform string) (*SAPSession, error) {
+func openSAPSession(ctx context.Context, hc *http.Client, bag map[string]any, commonHeaders map[string]string, platform string) (*SAPSession, error) {
 	if platform == "" {
 		platform = "android"
 	}
@@ -724,7 +724,7 @@ func OpenSAPSession(ctx context.Context, hc *http.Client, bag map[string]any, co
 		return nil, err
 	}
 
-	sess, err := NewSAPSession(certRaw, nil, 66)
+	sess, err := newSAPSession(certRaw, nil, 66)
 	if err != nil {
 		return nil, err
 	}

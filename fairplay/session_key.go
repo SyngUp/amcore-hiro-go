@@ -105,8 +105,8 @@ func aesCBCDecrypt(key, iv, ct []byte) ([]byte, error) {
 	return out, nil
 }
 
-// DFunc computes the 16-byte DASk = D(R2) from the 21-byte R2 value.
-func DFunc(r2 []byte) ([]byte, error) {
+// dFunc computes the 16-byte DASk = D(R2) from the 21-byte R2 value.
+func dFunc(r2 []byte) ([]byte, error) {
 	if len(r2) != 21 {
 		return nil, fmt.Errorf("kotone: R2 must be 21 bytes, got %d", len(r2))
 	}
@@ -143,8 +143,8 @@ func DFunc(r2 []byte) ([]byte, error) {
 	return dask, nil
 }
 
-// DeriveHUFromConfig derives 20-byte HU = SHA-1(config or default).
-func DeriveHUFromConfig(configHex string) []byte {
+// deriveHUFromConfig derives 20-byte HU = SHA-1(config or default).
+func deriveHUFromConfig(configHex string) []byte {
 	if configHex != "" {
 		cleaned := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(configHex)), "0x")
 		sum := sha1.Sum([]byte(strings.ToUpper(cleaned)))
@@ -154,8 +154,8 @@ func DeriveHUFromConfig(configHex string) []byte {
 	return sum[:]
 }
 
-// SessionKeyR1Params holds optional overrides for BuildSessionKeyR1.
-type SessionKeyR1Params struct {
+// sessionKeyR1Params holds optional overrides for buildSessionKeyR1.
+type sessionKeyR1Params struct {
 	SK        []byte
 	HU        []byte
 	R1        []byte
@@ -175,8 +175,8 @@ func fillRandom(r io.Reader, n int) ([]byte, error) {
 	return buf, nil
 }
 
-// BuildSessionKeyR1 builds the 112-byte SessionKeyR1 and 16-byte SessionKeyR1Integrity.
-func BuildSessionKeyR1(r2 []byte, params SessionKeyR1Params) (skr1, integrity []byte, err error) {
+// buildSessionKeyR1 builds the 112-byte SessionKeyR1 and 16-byte SessionKeyR1Integrity.
+func buildSessionKeyR1(r2 []byte, params sessionKeyR1Params) (skr1, integrity []byte, err error) {
 	if len(r2) != 21 {
 		return nil, nil, fmt.Errorf("kotone: R2 must be 21 bytes, got %d", len(r2))
 	}
@@ -214,7 +214,7 @@ func BuildSessionKeyR1(r2 []byte, params SessionKeyR1Params) (skr1, integrity []
 		return nil, nil, errors.New("kotone: invalid SessionKeyR1 component lengths")
 	}
 
-	dask, err := DFunc(r2)
+	dask, err := dFunc(r2)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -234,8 +234,8 @@ func BuildSessionKeyR1(r2 []byte, params SessionKeyR1Params) (skr1, integrity []
 	return out, append([]byte(nil), integ...), nil
 }
 
-// SessionKeyR1Decoded holds the decrypted SessionKeyR1 fields.
-type SessionKeyR1Decoded struct {
+// sessionKeyR1Decoded holds the decrypted SessionKeyR1 fields.
+type sessionKeyR1Decoded struct {
 	Valid     bool
 	DASk      []byte
 	SK        []byte
@@ -244,23 +244,23 @@ type SessionKeyR1Decoded struct {
 	Integrity []byte
 }
 
-// VerifySessionKeyR1 decrypts SessionKeyR1 with D(R2) and verifies trailing 16 B == integrity.
-func VerifySessionKeyR1(r2, skr1, integrity []byte) (SessionKeyR1Decoded, error) {
+// verifySessionKeyR1 decrypts SessionKeyR1 with D(R2) and verifies trailing 16 B == integrity.
+func verifySessionKeyR1(r2, skr1, integrity []byte) (sessionKeyR1Decoded, error) {
 	if len(skr1) != 112 {
-		return SessionKeyR1Decoded{}, fmt.Errorf("kotone: SessionKeyR1 must be 112 bytes, got %d", len(skr1))
+		return sessionKeyR1Decoded{}, fmt.Errorf("kotone: SessionKeyR1 must be 112 bytes, got %d", len(skr1))
 	}
 	if len(integrity) != 16 {
-		return SessionKeyR1Decoded{}, fmt.Errorf("kotone: SessionKeyR1Integrity must be 16 bytes, got %d", len(integrity))
+		return sessionKeyR1Decoded{}, fmt.Errorf("kotone: SessionKeyR1Integrity must be 16 bytes, got %d", len(integrity))
 	}
-	dask, err := DFunc(r2)
+	dask, err := dFunc(r2)
 	if err != nil {
-		return SessionKeyR1Decoded{}, err
+		return sessionKeyR1Decoded{}, err
 	}
 	pt96, err := aesCBCDecrypt(dask, skr1[:16], skr1[16:112])
 	if err != nil {
-		return SessionKeyR1Decoded{}, err
+		return sessionKeyR1Decoded{}, err
 	}
-	return SessionKeyR1Decoded{
+	return sessionKeyR1Decoded{
 		Valid:     bytes.Equal(pt96[80:96], integrity),
 		DASk:      dask,
 		SK:        append([]byte(nil), pt96[0:16]...),

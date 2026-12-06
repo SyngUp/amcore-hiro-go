@@ -27,8 +27,8 @@ type CKCMessage struct {
 	Payload  []byte
 }
 
-// CKCSlab is one TLV block inside a decrypted CKC payload.
-type CKCSlab struct {
+// ckcSlab is one TLV block inside a decrypted CKC payload.
+type ckcSlab struct {
 	Tag   uint64
 	Value []byte
 	Total uint32
@@ -39,7 +39,7 @@ type CKCKey struct {
 	Key   []byte
 	IV    []byte
 	R1    []byte
-	Slabs []CKCSlab
+	Slabs []ckcSlab
 }
 
 // ParseCKC parses a raw CKC binary message.
@@ -65,9 +65,9 @@ func ParseCKC(data []byte) (*CKCMessage, error) {
 	}, nil
 }
 
-// ParseCKCSlabs parses a decrypted CKC TLV stream.
-func ParseCKCSlabs(buf []byte) ([]CKCSlab, error) {
-	var slabs []CKCSlab
+// parseCKCSlabs parses a decrypted CKC TLV stream.
+func parseCKCSlabs(buf []byte) ([]ckcSlab, error) {
+	var slabs []ckcSlab
 	off := 0
 	for off < len(buf) {
 		if len(buf)-off < ckcSlabHeaderLen {
@@ -86,7 +86,7 @@ func ParseCKCSlabs(buf []byte) ([]CKCSlab, error) {
 		if end > len(buf) {
 			return nil, fmt.Errorf("kotone: CKC TLV 0x%016x overruns buffer at offset %d", tag, off)
 		}
-		slabs = append(slabs, CKCSlab{
+		slabs = append(slabs, ckcSlab{
 			Tag:   tag,
 			Value: append([]byte(nil), buf[off+ckcSlabHeaderLen:off+ckcSlabHeaderLen+int(vlen)]...),
 			Total: total,
@@ -96,8 +96,8 @@ func ParseCKCSlabs(buf []byte) ([]CKCSlab, error) {
 	return slabs, nil
 }
 
-// CKCWrapKey computes AES-128-ECB(SHA1(R1)[:16], antiReplaySeed).
-func CKCWrapKey(r1, antiReplaySeed []byte) ([]byte, error) {
+// ckcWrapKey computes AES-128-ECB(SHA1(R1)[:16], antiReplaySeed).
+func ckcWrapKey(r1, antiReplaySeed []byte) ([]byte, error) {
 	if len(antiReplaySeed) != 16 {
 		return nil, fmt.Errorf("kotone: anti-replay seed must be 16 bytes, got %d", len(antiReplaySeed))
 	}
@@ -116,7 +116,7 @@ func UnwrapCKC(msg *CKCMessage, r1, antiReplaySeed, sk []byte) (*CKCKey, error) 
 	if len(sk) != 16 {
 		return nil, fmt.Errorf("kotone: session key must be 16 bytes, got %d", len(sk))
 	}
-	wrapKey, err := CKCWrapKey(r1, antiReplaySeed)
+	wrapKey, err := ckcWrapKey(r1, antiReplaySeed)
 	if err != nil {
 		return nil, err
 	}
@@ -124,11 +124,11 @@ func UnwrapCKC(msg *CKCMessage, r1, antiReplaySeed, sk []byte) (*CKCKey, error) 
 	if err != nil {
 		return nil, err
 	}
-	slabs, err := ParseCKCSlabs(plain)
+	slabs, err := parseCKCSlabs(plain)
 	if err != nil {
 		return nil, err
 	}
-	byTag := make(map[uint64]CKCSlab, len(slabs))
+	byTag := make(map[uint64]ckcSlab, len(slabs))
 	for _, s := range slabs {
 		byTag[s.Tag] = s
 	}
@@ -153,42 +153,4 @@ func UnwrapCKC(msg *CKCMessage, r1, antiReplaySeed, sk []byte) (*CKCKey, error) 
 		R1:    append([]byte(nil), r1...),
 		Slabs: slabs,
 	}, nil
-}
-
-// BuildCKCForTest constructs a synthetic CKC blob mirroring server-side wrapping.
-func BuildCKCForTest(r1, antiReplaySeed, sk, contentKey, contentIV, ivSeed []byte) ([]byte, error) {
-	if len(contentKey) != 16 || len(contentIV) != 16 || len(ivSeed) != 16 {
-		return nil, errors.New("kotone: test CKC inputs must be 16 bytes each")
-	}
-	encParcel, err := aesECBEncrypt(sk, contentKey)
-	if err != nil {
-		return nil, err
-	}
-	encCK := append(append([]byte(nil), contentIV...), encParcel...)
-	payload := append(ckcSlabBytes(CKCTagR1, r1), ckcSlabBytes(CKCTagEncryptedCK, encCK)...)
-	wrapKey, err := CKCWrapKey(r1, antiReplaySeed)
-	if err != nil {
-		return nil, err
-	}
-	ct, err := aesCBCEncrypt(wrapKey, ivSeed, payload)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]byte, ckcHeaderLen+len(ct))
-	binary.BigEndian.PutUint32(out[0:4], 1)
-	binary.BigEndian.PutUint32(out[4:8], 0)
-	copy(out[8:24], ivSeed)
-	binary.BigEndian.PutUint32(out[24:28], uint32(len(ct)))
-	copy(out[28:], ct)
-	return out, nil
-}
-
-func ckcSlabBytes(tag uint64, val []byte) []byte {
-	total := ((len(val) / 16) + 1) * 16
-	out := make([]byte, ckcSlabHeaderLen+total)
-	binary.BigEndian.PutUint64(out[0:8], tag)
-	binary.BigEndian.PutUint32(out[8:12], uint32(total))
-	binary.BigEndian.PutUint32(out[12:16], uint32(len(val)))
-	copy(out[16:16+len(val)], val)
-	return out
 }

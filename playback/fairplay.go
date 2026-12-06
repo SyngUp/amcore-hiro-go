@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/AMDL-Web/amcore-go/amhelper"
-	"github.com/AMDL-Web/amcore-go/hls"
+	"github.com/SyngUp/amcore-hiro-go/amhelper"
+	"github.com/SyngUp/amcore-hiro-go/hls"
 )
 
 const (

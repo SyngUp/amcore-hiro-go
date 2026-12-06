@@ -18,31 +18,31 @@ func TestADIHashesAndOTPsParity(t *testing.T) {
 	}
 	counter := uint32(56666666)
 
-	ah := ArithmeticHash(seed)
+	ah := arithmeticHash(seed)
 	if hex.EncodeToString(ah[:]) != "d9a9fc1a9856ce095dc0bd918967db7ea5d2d8628a22b63d84f434db37c0ab69" {
-		t.Fatalf("ArithmeticHash = %x", ah)
+		t.Fatalf("arithmeticHash = %x", ah)
 	}
-	storeOTP, err := GenerateStoreOTP(seed, counter, dk)
+	storeOTP, err := generateStoreOTP(seed, counter, dk)
 	if err != nil || hex.EncodeToString(storeOTP) != "a5c371a19e8bacbf69fe0b7699fa8b41" {
-		t.Fatalf("GenerateStoreOTP = %x, err=%v", storeOTP, err)
+		t.Fatalf("generateStoreOTP = %x, err=%v", storeOTP, err)
 	}
 
-	anh := AndroidHash(seed)
+	anh := androidHash(seed)
 	if hex.EncodeToString(anh[:]) != "e9dd7d71dec6cdabd564b4d24f126bd2ff89480acc12cd6e43c590b87e5fef4b" {
-		t.Fatalf("AndroidHash = %x", anh)
+		t.Fatalf("androidHash = %x", anh)
 	}
-	andOTP, err := GenerateAndroidOTP(seed, counter, dk)
+	andOTP, err := generateAndroidOTP(seed, counter, dk)
 	if err != nil || hex.EncodeToString(andOTP) != "6c8d27936fa1776b422678d21e595400" {
-		t.Fatalf("GenerateAndroidOTP = %x, err=%v", andOTP, err)
+		t.Fatalf("generateAndroidOTP = %x, err=%v", andOTP, err)
 	}
 
-	mh := MacHash(seed)
+	mh := macHash(seed)
 	if hex.EncodeToString(mh[:]) != "4a5d47fe89794cfa050cd3d702eefd2590d8ba4e96a300e2e7f1d592cd1f97bf" {
-		t.Fatalf("MacHash = %x", mh)
+		t.Fatalf("macHash = %x", mh)
 	}
-	macOTP, err := GenerateMacOTP(seed, counter, dk)
+	macOTP, err := generateMacOTP(seed, counter, dk)
 	if err != nil || hex.EncodeToString(macOTP) != "cbf0bbb9999ba774c2c116f103bc51a4" {
-		t.Fatalf("GenerateMacOTP = %x, err=%v", macOTP, err)
+		t.Fatalf("generateMacOTP = %x, err=%v", macOTP, err)
 	}
 }
 
@@ -51,31 +51,31 @@ func TestDeviceKeyDecodingParity(t *testing.T) {
 	for i := range sec272 {
 		sec272[i] = byte(i*17 + 5)
 	}
-	dec272, err := DecodeStoreSecondary(sec272)
+	dec272, err := decodeStoreSecondary(sec272)
 	if err != nil {
-		t.Fatalf("DecodeStoreSecondary: %v", err)
+		t.Fatalf("decodeStoreSecondary: %v", err)
 	}
-	kStore, err := DecodeStoreDeviceKey(dec272)
+	kStore, err := decodeStoreDeviceKey(dec272)
 	if err != nil || hex.EncodeToString(kStore) != "3cdab46dab6a5f837f851ea5ea2ef4c3" {
-		t.Fatalf("DecodeStoreDeviceKey = %x, err=%v", kStore, err)
+		t.Fatalf("decodeStoreDeviceKey = %x, err=%v", kStore, err)
 	}
 
 	sec384 := make([]byte, 384)
 	for i := range sec384 {
 		sec384[i] = byte(i*23 + 11)
 	}
-	kAnd, err := DecodeAndroidDeviceKey(sec384)
+	kAnd, err := decodeAndroidDeviceKey(sec384)
 	if err != nil || hex.EncodeToString(kAnd) != "c0519fc33889ef81e24b8f05a1932cf2" {
-		t.Fatalf("DecodeAndroidDeviceKey = %x, err=%v", kAnd, err)
+		t.Fatalf("decodeAndroidDeviceKey = %x, err=%v", kAnd, err)
 	}
 
 	sec400 := make([]byte, 400)
 	for i := range sec400 {
 		sec400[i] = byte(i*29 + 13)
 	}
-	kMac, err := DecodeMacDeviceKey(sec400)
+	kMac, err := decodeMacDeviceKey(sec400)
 	if err != nil || hex.EncodeToString(kMac) != "55590ec149653664a681bf49e2ba7ab4" {
-		t.Fatalf("DecodeMacDeviceKey = %x, err=%v", kMac, err)
+		t.Fatalf("decodeMacDeviceKey = %x, err=%v", kMac, err)
 	}
 }
 
@@ -88,12 +88,12 @@ func TestProvisioningHardwareDigestParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseProvStartParams: %v", err)
 	}
-	dig, err := MakeProvisioningHardwareDigest(hw, sp.hardware[:256])
+	dig, err := makeProvisioningHardwareDigest(hw, sp.hardware[:256])
 	if err != nil {
-		t.Fatalf("MakeProvisioningHardwareDigest: %v", err)
+		t.Fatalf("makeProvisioningHardwareDigest: %v", err)
 	}
 	if hex.EncodeToString(dig) != "449ecba50794c26b710a5a59f30e417159a2349e" {
-		t.Fatalf("MakeProvisioningHardwareDigest = %x", dig)
+		t.Fatalf("makeProvisioningHardwareDigest = %x", dig)
 	}
 }
 
@@ -109,9 +109,9 @@ func TestSAPCryptoParity(t *testing.T) {
 		sblob[i] = byte(i * 7)
 	}
 	sbody := []byte("<plist>hello</plist>")
-	sig, err := SignSAPRequest(skey, snonce, sblob, sbody)
+	sig, err := signSAPRequest(skey, snonce, sblob, sbody)
 	if err != nil {
-		t.Fatalf("SignSAPRequest: %v", err)
+		t.Fatalf("signSAPRequest: %v", err)
 	}
 	sum := sha256.Sum256(sig)
 	if hex.EncodeToString(sum[:]) != "9d6006a26b66d9ee19eede664414c66f8c1d0448bd9f1846ad6336cabd9a41a9" {

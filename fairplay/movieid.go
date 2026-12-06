@@ -16,8 +16,8 @@ const (
 	movieIDXor  = byte(0x47)
 )
 
-// MovieIDGenerator implements the per-word-twist MT19937 movieId PRNG.
-type MovieIDGenerator struct {
+// movieIDGenerator implements the per-word-twist MT19937 movieId PRNG.
+type movieIDGenerator struct {
 	mt  [mtN]uint32
 	mti int
 }
@@ -65,8 +65,8 @@ func mtTemper(y uint32) uint32 {
 	return y
 }
 
-// MixEntropySeed mixes 3 arc4random words and 2 (sec, usec) pairs into a 32-bit seed.
-func MixEntropySeed(arc4 [3]uint32, gtod [2][2]uint64) uint32 {
+// mixEntropySeed mixes 3 arc4random words and 2 (sec, usec) pairs into a 32-bit seed.
+func mixEntropySeed(arc4 [3]uint32, gtod [2][2]uint64) uint32 {
 	acc := uint32(0x811C9DC5)
 	words := [9]uint32{
 		arc4[0], arc4[1], arc4[2],
@@ -80,13 +80,13 @@ func MixEntropySeed(arc4 [3]uint32, gtod [2][2]uint64) uint32 {
 	return acc
 }
 
-// NewMovieIDGeneratorSeeded creates a deterministic MovieIDGenerator from seed.
-func NewMovieIDGeneratorSeeded(seed uint32) *MovieIDGenerator {
-	return &MovieIDGenerator{mt: mtInitState(seed)}
+// newMovieIDGeneratorSeeded creates a deterministic movieIDGenerator from seed.
+func newMovieIDGeneratorSeeded(seed uint32) *movieIDGenerator {
+	return &movieIDGenerator{mt: mtInitState(seed)}
 }
 
-// NewMovieIDGenerator creates a MovieIDGenerator seeded from OS randomness and clock.
-func NewMovieIDGenerator() *MovieIDGenerator {
+// newMovieIDGenerator creates a movieIDGenerator seeded from OS randomness and clock.
+func newMovieIDGenerator() *movieIDGenerator {
 	var raw [12]byte
 	_, _ = rand.Read(raw[:])
 	arc4 := [3]uint32{
@@ -100,11 +100,11 @@ func NewMovieIDGenerator() *MovieIDGenerator {
 		{uint64(ns0 / 1_000_000_000), uint64((ns0 % 1_000_000_000) / 1000)},
 		{uint64(ns1 / 1_000_000_000), uint64((ns1 % 1_000_000_000) / 1000)},
 	}
-	return NewMovieIDGeneratorSeeded(MixEntropySeed(arc4, gtod))
+	return newMovieIDGeneratorSeeded(mixEntropySeed(arc4, gtod))
 }
 
 // NextMovieID returns the next 64-bit movieId (8 big-endian non-zero bytes).
-func (g *MovieIDGenerator) NextMovieID() uint64 {
+func (g *movieIDGenerator) NextMovieID() uint64 {
 	var out [8]byte
 	pos := 7
 	for pos >= 0 {
@@ -129,18 +129,18 @@ func (g *MovieIDGenerator) NextMovieID() uint64 {
 	return binary.BigEndian.Uint64(out[:])
 }
 
-// GenerateMovieID returns a freshly generated valid 64-bit movieId.
-func GenerateMovieID() uint64 {
-	return NewMovieIDGenerator().NextMovieID()
+// generateMovieID returns a freshly generated valid 64-bit movieId.
+func generateMovieID() uint64 {
+	return newMovieIDGenerator().NextMovieID()
 }
 
-// GenerateMovieIDSeeded returns a deterministic 64-bit movieId for seed.
-func GenerateMovieIDSeeded(seed uint32) uint64 {
-	return NewMovieIDGeneratorSeeded(seed).NextMovieID()
+// generateMovieIDSeeded returns a deterministic 64-bit movieId for seed.
+func generateMovieIDSeeded(seed uint32) uint64 {
+	return newMovieIDGeneratorSeeded(seed).NextMovieID()
 }
 
-// IsValidMovieID reports whether movieID has no 0x00 bytes in its 8-byte BE encoding.
-func IsValidMovieID(movieID uint64) bool {
+// isValidMovieID reports whether movieID has no 0x00 bytes in its 8-byte BE encoding.
+func isValidMovieID(movieID uint64) bool {
 	var buf [8]byte
 	binary.BigEndian.PutUint64(buf[:], movieID)
 	for _, b := range buf {

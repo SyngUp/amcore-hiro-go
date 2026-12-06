@@ -12,10 +12,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/AMDL-Web/amcore-go/amhelper"
-	"github.com/AMDL-Web/amcore-go/ampapi"
-	"github.com/AMDL-Web/amcore-go/hls"
-	"github.com/AMDL-Web/amcore-go/widevine"
+	"github.com/SyngUp/amcore-hiro-go/amhelper"
+	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/hls"
+	"github.com/SyngUp/amcore-hiro-go/widevine"
 )
 
 const aacBitRate = 256000

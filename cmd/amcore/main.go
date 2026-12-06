@@ -15,9 +15,9 @@ import (
 	"strings"
 	"time"
 
-	amcore "github.com/AMDL-Web/amcore-go"
-	"github.com/AMDL-Web/amcore-go/account"
-	"github.com/AMDL-Web/amcore-go/fairplay"
+	amcore "github.com/SyngUp/amcore-hiro-go"
+	"github.com/SyngUp/amcore-hiro-go/account"
+	"github.com/SyngUp/amcore-hiro-go/fairplay"
 )
 
 func main() {
@@ -236,7 +236,7 @@ func cmdRun(args []string) error {
 	if fs.NArg() < 1 {
 		return errors.New("usage: amcore run <url-or-adamId> --state <dir>")
 	}
-	adamID, err := amcore.ParseAdamID(fs.Arg(0))
+	adamID, err := parseAdamID(fs.Arg(0))
 	if err != nil {
 		return err
 	}
@@ -253,7 +253,7 @@ func cmdRun(args []string) error {
 	if outPath == "" {
 		outPath = adamID + ".m4a"
 	}
-	res, err := cl.DownloadAndDecrypt(context.Background(), adamID, *quality, outPath)
+	res, err := downloadAndDecrypt(context.Background(), cl, adamID, *quality, outPath)
 	if err != nil {
 		return err
 	}

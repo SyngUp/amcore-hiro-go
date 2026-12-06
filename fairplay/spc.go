@@ -90,7 +90,7 @@ func BuildSPC(req SPCRequest) (*SPCArtifact, error) {
 			return nil, fmt.Errorf("kotone: session_key_r1 must be 112 bytes, got %d", len(skr1))
 		}
 		if r1Int == nil {
-			dask, err := DFunc(r2)
+			dask, err := dFunc(r2)
 			if err != nil {
 				return nil, err
 			}
@@ -103,9 +103,9 @@ func BuildSPC(req SPCRequest) (*SPCArtifact, error) {
 	} else {
 		hu := req.HU
 		if hu == nil && req.Config != "" {
-			hu = DeriveHUFromConfig(req.Config)
+			hu = deriveHUFromConfig(req.Config)
 		}
-		skr1, r1Int, err = BuildSessionKeyR1(r2, SessionKeyR1Params{
+		skr1, r1Int, err = buildSessionKeyR1(r2, sessionKeyR1Params{
 			SK:        req.SK,
 			HU:        hu,
 			R1:        req.R1,
@@ -117,7 +117,7 @@ func BuildSPC(req SPCRequest) (*SPCArtifact, error) {
 			return nil, err
 		}
 	}
-	r1Check, err := VerifySessionKeyR1(r2, skr1, r1Int)
+	r1Check, err := verifySessionKeyR1(r2, skr1, r1Int)
 	if err != nil || !r1Check.Valid {
 		return nil, fmt.Errorf("kotone: SessionKeyR1 self-check failed: %v", err)
 	}
@@ -144,7 +144,7 @@ func BuildSPC(req SPCRequest) (*SPCArtifact, error) {
 	}
 	movieID := req.MovieID
 	if movieID == 0 {
-		movieID = GenerateMovieID()
+		movieID = generateMovieID()
 	}
 	nowTS := req.Now
 	if nowTS == 0 {
@@ -153,20 +153,20 @@ func BuildSPC(req SPCRequest) (*SPCArtifact, error) {
 
 	ext80 := req.ExtDeviceAuthBody
 	if ext80 == nil {
-		ext80, err = BuildExtDeviceAuthBody(req.CertDER, req.ExtNonce16, req.ExtTail32, r)
+		ext80, err = buildExtDeviceAuthBody(req.CertDER, req.ExtNonce16, req.ExtTail32, r)
 		if err != nil {
 			return nil, err
 		}
 	}
-	if err := VerifyExtDeviceAuthBody(ext80, req.CertDER); err != nil {
+	if err := verifyExtDeviceAuthBody(ext80, req.CertDER); err != nil {
 		return nil, fmt.Errorf("kotone: ExtDeviceAuthBlock self-check failed: %w", err)
 	}
 
-	layout, err := SampleDefaultLayout(len(req.KeyURI), r)
+	layout, err := sampleDefaultLayout(len(req.KeyURI), r)
 	if err != nil {
 		return nil, err
 	}
-	tllvBytes, err := BuildTLLVStream(TLLVStreamParams{
+	tllvBytes, err := buildTLLVStream(tllvStreamParams{
 		KeyURI:                req.KeyURI,
 		AdamID:                req.AdamID,
 		MovieID:               movieID,
@@ -182,11 +182,11 @@ func BuildSPC(req SPCRequest) (*SPCArtifact, error) {
 		return nil, err
 	}
 
-	spcBytes, err := BuildSPCContainer(tllvBytes, req.CertDER, spck, dataIV)
+	spcBytes, err := buildSPCContainer(tllvBytes, req.CertDER, spck, dataIV)
 	if err != nil {
 		return nil, err
 	}
-	parsed, err := ParseSPCContainer(spcBytes, req.CertDER, spck, nil)
+	parsed, err := parseSPCContainer(spcBytes, req.CertDER, spck, nil)
 	if err != nil {
 		return nil, fmt.Errorf("kotone: container self-check failed: %w", err)
 	}
@@ -194,7 +194,7 @@ func BuildSPC(req SPCRequest) (*SPCArtifact, error) {
 		return nil, errors.New("kotone: SPC AES-128-CBC round-trip mismatch")
 	}
 
-	materials, err := ParseSPCMaterials(spcBytes, spck)
+	materials, err := parseSPCMaterials(spcBytes, spck)
 	if err != nil {
 		return nil, err
 	}
@@ -205,16 +205,16 @@ func BuildSPC(req SPCRequest) (*SPCArtifact, error) {
 	}, nil
 }
 
-// ParseSPCMaterials extracts session materials needed to unwrap a CKC from an SPC and its SPCK.
-func ParseSPCMaterials(spcBytes, spck []byte) (SPCMaterials, error) {
+// parseSPCMaterials extracts session materials needed to unwrap a CKC from an SPC and its SPCK.
+func parseSPCMaterials(spcBytes, spck []byte) (SPCMaterials, error) {
 	if len(spck) != lenSPCK {
 		return SPCMaterials{}, fmt.Errorf("kotone: spck must be 16 bytes, got %d", len(spck))
 	}
-	parsed, err := ParseSPCContainer(spcBytes, nil, spck, nil)
+	parsed, err := parseSPCContainer(spcBytes, nil, spck, nil)
 	if err != nil {
 		return SPCMaterials{}, err
 	}
-	blocks, err := ParseTLLVStream(parsed.PlaintextTLLV)
+	blocks, err := parseTLLVStream(parsed.PlaintextTLLV)
 	if err != nil {
 		return SPCMaterials{}, err
 	}
@@ -231,7 +231,7 @@ func ParseSPCMaterials(spcBytes, spck []byte) (SPCMaterials, error) {
 	if len(antiReplay) != 16 || len(skr1) != 112 || len(r2) != 21 || len(r1Int) != 16 {
 		return SPCMaterials{}, errors.New("kotone: SPC missing required session TLLVs")
 	}
-	dec, err := VerifySessionKeyR1(r2, skr1, r1Int)
+	dec, err := verifySessionKeyR1(r2, skr1, r1Int)
 	if err != nil {
 		return SPCMaterials{}, err
 	}

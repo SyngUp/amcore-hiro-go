@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/AMDL-Web/amcore-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/ampapi"
 )
 
 type captured struct {

@@ -15,8 +15,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/AMDL-Web/amcore-go/hls"
-	ammp4 "github.com/AMDL-Web/amcore-go/mp4"
+	"github.com/SyngUp/amcore-hiro-go/hls"
+	ammp4 "github.com/SyngUp/amcore-hiro-go/mp4"
 )
 
 const (
@@ -249,7 +249,7 @@ func fetchLoudness(ctx context.Context, client *http.Client, mediaURL string, he
 }
 
 // trackStore persists resolved tracks in <dir>/tracks.json with debounced
-// atomic writes. Key template persistence is delegated to wrapper.DirStore.
+// atomic writes. FairPlay key persistence is handled by amcore.KeyStore.
 type trackStore struct {
 	dir string
 

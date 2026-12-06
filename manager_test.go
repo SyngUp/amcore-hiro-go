@@ -5,32 +5,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
-	"github.com/AMDL-Web/amcore-go/account"
-	"github.com/AMDL-Web/amcore-go/fairplay"
+	"github.com/SyngUp/amcore-hiro-go/account"
+	"github.com/SyngUp/amcore-hiro-go/fairplay"
 )
-
-func TestParseAdamID(t *testing.T) {
-	cases := []struct {
-		in   string
-		want string
-	}{
-		{"1440857786", "1440857786"},
-		{"https://music.apple.com/us/album/example/1440857781?i=1440857786", "1440857786"},
-		{"https://music.apple.com/jp/song/test/1720704575", "1720704575"},
-	}
-	for _, tc := range cases {
-		got, err := ParseAdamID(tc.in)
-		if err != nil || got != tc.want {
-			t.Fatalf("ParseAdamID(%q) = (%q, %v), want %q", tc.in, got, err, tc.want)
-		}
-	}
-	if _, err := ParseAdamID(""); err == nil {
-		t.Fatal("expected error for empty input")
-	}
-}
 
 func TestKeyStoreMemoryAndDiskRoundTrip(t *testing.T) {
 	dir := t.TempDir()
@@ -162,3 +148,114 @@ func TestManagerMultiAccountLifecycle(t *testing.T) {
 		t.Fatalf("after removal default = %+v, err=%v", info, err)
 	}
 }
+
+func TestKeyStoreDiskEviction(t *testing.T) {
+	dir := t.TempDir()
+	ks := NewKeyStore(dir, 16)
+	ks.SetMaxDisk(2)
+
+	base := time.Now().Add(-10 * time.Minute)
+	uris := []string{
+		"skd://itunes.apple.com/k1",
+		"skd://itunes.apple.com/k2",
+		"skd://itunes.apple.com/k3",
+	}
+	for i, uri := range uris {
+		k, err := fairplay.NewKey(bytes.Repeat([]byte{byte(i + 1)}, 16), bytes.Repeat([]byte{byte(i + 10)}, 16))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ks.Put(uri, k)
+		ts := base.Add(time.Duration(i) * time.Minute)
+		_ = os.Chtimes(filepath.Join(dir, keyFilename(uri)), ts, ts)
+	}
+	// Trigger eviction with a 4th key; k1 and k2 (oldest) should be pruned, leaving k3 and k4.
+	k4, err := fairplay.NewKey(bytes.Repeat([]byte{4}, 16), bytes.Repeat([]byte{14}, 16))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ks.Put("skd://itunes.apple.com/k4", k4)
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 .key files after disk eviction, got %d", len(entries))
+	}
+	ks.Clear()
+	if _, ok := ks.Get(uris[0]); ok {
+		t.Fatal("expected oldest key k1 to be evicted from disk")
+	}
+	if _, ok := ks.Get("skd://itunes.apple.com/k4"); !ok {
+		t.Fatal("expected newest key k4 to remain on disk")
+	}
+}
+
+func TestClientMediaUserTokenCacheAndSingleflight(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		time.Sleep(40 * time.Millisecond)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	// Route all outbound requests from this test HTTP client to our local mock server.
+	hc := srv.Client()
+	origTransport := hc.Transport
+	hc.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		clone := req.Clone(req.Context())
+		clone.URL.Scheme = "http"
+		clone.URL.Host = srv.Listener.Addr().String()
+		return origTransport.RoundTrip(clone)
+	})
+
+	prof := &account.DeviceProfile{
+		GUID: "GUID-SINGLEFLIGHT",
+		State: account.StateBody{
+			Profile:       account.ProfileStore,
+			ProfileData:   make([]byte, 60),
+			Secondary:     make([]byte, 272),
+			EncryptedSeed: make([]byte, 32),
+			ExtraData:     make([]byte, 8),
+		},
+		Storefront: "143441-1,29",
+	}
+	sess := &account.StoreSession{
+		GUID:           "GUID-SINGLEFLIGHT",
+		Storefront:     "143441-1,29",
+		DSID:           "10002000300",
+		PasswordToken:  "PT_SECRET",
+		MediaUserToken: "CACHED_MUT_123",
+	}
+	cl, err := NewClient(prof, sess, ClientOptions{HTTPClient: hc})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	// 1. Cached token returns without network hit.
+	tok, _, _, err := cl.MediaUserToken(context.Background(), false)
+	if err != nil || tok != "CACHED_MUT_123" || hits.Load() != 0 {
+		t.Fatalf("cached MediaUserToken = (%q, %v), hits=%d", tok, err, hits.Load())
+	}
+
+	// 2. Concurrent forceRefresh calls coalesce into a single flight.
+	var wg sync.WaitGroup
+	const workers = 12
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, _, _ = cl.MediaUserToken(context.Background(), true)
+		}()
+	}
+	wg.Wait()
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("concurrent forceRefresh made %d upstream requests, want 1", got)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

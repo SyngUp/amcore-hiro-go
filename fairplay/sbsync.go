@@ -95,7 +95,7 @@ func MachineID18FromGUID(guid string) ([]byte, error) {
 }
 
 // DeriveKeys computes H20, MAC key (20B), and AES-128 session key (16B).
-func DeriveSBSyncKeys(context12 []byte, dsid uint64, machineID18 []byte) (h20 [20]byte, macKey [20]byte, rawK16 [16]byte, err error) {
+func deriveSBSyncKeys(context12 []byte, dsid uint64, machineID18 []byte) (h20 [20]byte, macKey [20]byte, rawK16 [16]byte, err error) {
 	if len(context12) != 12 || len(machineID18) != 18 {
 		return h20, macKey, rawK16, errors.New("sbsync: context must be 12B and machineID18 must be 18B")
 	}
@@ -277,7 +277,7 @@ func GenerateSBSync(dsid uint64, syncType uint32, in60, machineID18 []byte, opts
 		return nil, fmt.Errorf("sbsync: internal plaintext length %d != %d", len(plain), PlaintextLen)
 	}
 
-	_, macKey, rawK16, err := DeriveSBSyncKeys(ctx, dsid, machineID18)
+	_, macKey, rawK16, err := deriveSBSyncKeys(ctx, dsid, machineID18)
 	if err != nil {
 		return nil, err
 	}
@@ -299,7 +299,7 @@ func GenerateSBSync(dsid uint64, syncType uint32, in60, machineID18 []byte, opts
 }
 
 // DecodedTLV is one parsed TLV entry from a decrypted sbsync plaintext.
-type DecodedSBSyncTLV struct {
+type decodedSBSyncTLV struct {
 	Index int
 	Name  string
 	TagOK bool
@@ -308,7 +308,7 @@ type DecodedSBSyncTLV struct {
 }
 
 // DecodedPacket holds the result of Decrypt.
-type DecodedSBSyncPacket struct {
+type decodedSBSyncPacket struct {
 	HeaderOK bool
 	MACOK    bool
 	Context  []byte
@@ -316,16 +316,16 @@ type DecodedSBSyncPacket struct {
 	MACKey   [20]byte
 	RawK16   [16]byte
 	Plain672 []byte
-	TLVs     []DecodedSBSyncTLV
+	TLVs     []decodedSBSyncTLV
 }
 
 // Decrypt verifies the HMAC-SHA1 and decrypts a 708-byte sbsync packet.
-func DecryptSBSync(pkt []byte, dsid uint64, machineID18 []byte) (*DecodedSBSyncPacket, error) {
+func decryptSBSync(pkt []byte, dsid uint64, machineID18 []byte) (*decodedSBSyncPacket, error) {
 	if len(pkt) != PacketLen {
 		return nil, fmt.Errorf("sbsync: packet must be %d bytes, got %d", PacketLen, len(pkt))
 	}
 	ctx := append([]byte(nil), pkt[4:16]...)
-	h20, macKey, rawK16, err := DeriveSBSyncKeys(ctx, dsid, machineID18)
+	h20, macKey, rawK16, err := deriveSBSyncKeys(ctx, dsid, machineID18)
 	if err != nil {
 		return nil, err
 	}
@@ -344,7 +344,7 @@ func DecryptSBSync(pkt []byte, dsid uint64, machineID18 []byte) (*DecodedSBSyncP
 	if err != nil && macOK {
 		return nil, err
 	}
-	return &DecodedSBSyncPacket{
+	return &decodedSBSyncPacket{
 		HeaderOK: bytes.Equal(pkt[:4], Header4B[:]),
 		MACOK:    macOK,
 		Context:  ctx,
@@ -356,11 +356,11 @@ func DecryptSBSync(pkt []byte, dsid uint64, machineID18 []byte) (*DecodedSBSyncP
 	}, nil
 }
 
-func parsePlaintext672(plain []byte) ([]DecodedSBSyncTLV, error) {
+func parsePlaintext672(plain []byte) ([]decodedSBSyncTLV, error) {
 	if len(plain) != PlaintextLen {
 		return nil, fmt.Errorf("sbsync: plaintext must be %d bytes", PlaintextLen)
 	}
-	out := make([]DecodedSBSyncTLV, 0, len(tlvSpecs))
+	out := make([]decodedSBSyncTLV, 0, len(tlvSpecs))
 	off := 0
 	for i, spec := range tlvSpecs {
 		if off+16 > PlaintextLen {
@@ -372,7 +372,7 @@ func parsePlaintext672(plain []byte) ([]DecodedSBSyncTLV, error) {
 		if vlen > plen || off+16+plen > PlaintextLen {
 			return nil, fmt.Errorf("sbsync: TLV #%d invalid plen=%d vlen=%d", i, plen, vlen)
 		}
-		out = append(out, DecodedSBSyncTLV{
+		out = append(out, decodedSBSyncTLV{
 			Index: i,
 			Name:  spec.name,
 			TagOK: bytes.Equal(tag, spec.tag[:]),

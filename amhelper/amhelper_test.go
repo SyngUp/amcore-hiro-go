@@ -27,10 +27,10 @@ import (
 	"testing"
 	"time"
 
-	amcore "github.com/AMDL-Web/amcore-go"
-	"github.com/AMDL-Web/amcore-go/fairplay"
-	ammp4 "github.com/AMDL-Web/amcore-go/mp4"
 	mp4ff "github.com/Eyevinn/mp4ff/mp4"
+	amcore "github.com/SyngUp/amcore-hiro-go"
+	"github.com/SyngUp/amcore-hiro-go/fairplay"
+	ammp4 "github.com/SyngUp/amcore-hiro-go/mp4"
 )
 
 func loadFairPlayGolden(t *testing.T) (fpKey *fairplay.Key, ct, pt []byte) {

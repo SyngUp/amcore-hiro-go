@@ -1,43 +1,34 @@
-# amcore-go
+# amcore-hiro-go
 
-`github.com/AMDL-Web/amcore-go` is the single source of truth for pure-Go (`CGO_ENABLED=0`) Apple Music core protocol, DRM, MP4, lyrics, wrapper, playback, and activity logic shared across:
+`github.com/SyngUp/amcore-hiro-go` is the private, pure-Go (`CGO_ENABLED=0`) native Apple Music core library fusing the Hiro/Kotone protocol stack directly into `amcore-go`.
 
-- `AMDL-Web/apple-music-downloader` (`amdl` CLI / Web / Desktop; root + `tools/temaridiff`)
-- `LYJW131/ringo` (native desktop Apple Music player)
-- `LYJW131/mygo-music-apple-music` (MyGo Music plugin `helper/`)
-- `AMDL-Web/native-lite` (groundtruth verification tooling)
+## Module Layout (2 Modules)
 
-## Ownership Boundary (Anti-Fork Contract)
+- **Root module (`github.com/SyngUp/amcore-hiro-go`)**:
+  - `amcore` (root): multi-account `Manager`, single-account `Client`, memory+disk LRU `KeyStore`
+  - `account`: Store provisioning, ADI/OTP, SAP signing, native Apple ID + 2FA login, signed-actions `/apiToken` -> `createMusicToken` exchange & `session.json` token cache, session expiry classification, subscription checks, remote device slots
+  - `fairplay`: device identity/GUID, SPC v2, CKC unwrap, `sbsync`/`subPlaybackDispatch`, and hardware-accelerated AES-128-CBC kernels
+  - `widevine`, `hls`, `lyrics`, `ampapi`, `mp4`, `amhelper`, `playback`, `activity`, `internal/plist`, `cmd/amcore`, `cmd/amhelper`
+- **Nested module (`github.com/SyngUp/amcore-hiro-go/player`)**:
+  - `player`, `player/audio`, `player/heaac` (isolates `purego`/`mygo`/`wazero`/`go-aac`/`simd` from root consumers)
 
-- **Must live in `amcore-go` (never duplicated in downstream repos)**:
-  - FairPlay CBCS & Widevine L3 CDM decryption (`fairplay`, `widevine`)
-  - HLS playlist parsing & variant scoring (`hls`)
-  - TTML lyrics parsing & conversion (`lyrics`)
-  - AMP API / WebPlayback client & token refresh (`ampapi`)
-  - Wrapper client protocol, key cache, and multi-account `NativeHub` host (`wrapper`, `wrapperhost`)
-  - fMP4 streaming box parser, `KeySource` caching, plausibility refresh protocol, sample extraction, passthrough/refragment encoding, ALAC terminator verification/repair, and `ludt` loudness (`mp4`)
-  - Local loopback proxy (`amhelper`), stream resolver (`playback`), progressive audio engine (`player`), and play-activity reporting (`activity`)
-- **Stays in downstream repos**:
-  - `apple-music-downloader`: transfer scheduler, segmented HTTP, checkpoint resume, live download/decrypt overlap, progressive flat M4A output + tagging, job queue, API/Web/Desktop UI.
-  - `ringo`: native desktop UI, library views, queue & session glue.
-  - `mygo-music-apple-music`: MyGo Music TypeScript plugin bridge and host adapters.
-- **API evolution rule**: When a downstream consumer needs a new integration point, expose a **cohesive high-level capability or callback contract** (for example `mp4.DecryptFragments`) that shares the internal state machine with existing APIs. Do **not** export scattered low-level helpers so a downstream repo can re-implement the box loop or key-refresh state machine on its own.
+## Ownership Boundary
 
-## Cross-Repo Development & Release Flow
-
-1. **Local multi-repo development**: Use a temporary untracked Go workspace (`GOWORK=/tmp/amcore.work`) spanning `amcore-go` and the downstream repo to test and benchmark changes end-to-end before opening PRs. Never commit local `replace` directives.
-2. **Release with semver tags, not pseudo-versions**:
-   - Land changes to `amcore-go` `main` via PR (DCO `git commit -s`), wait for CI across all 5 modules (`.`, `activity`, `playback`, `player`, `wrapperhost`).
-   - Tag the root module (`vX.Y.Z`) and push the tag.
-   - Run `./scripts/bump-submodules.sh vX.Y.Z` to sync `playback`, `player`, and `wrapperhost` onto the new root tag, merge that PR, and tag any updated submodules (`playback/v...`, `player/v...`, `wrapperhost/v...`).
-   - Sync downstream repos via `./scripts/sync-downstreams.sh` (or each downstream repo's `amcore-sync.yml` workflow) so every consumer stays aligned on released semver tags.
+- Keep protocol, DRM, account/session, MP4, lyrics, playback resolution, and audio engine logic inside `amcore-hiro-go`; downstream apps (`ringo`, `apple-music-downloader`, `mygo-music-apple-music`) should consume cohesive high-level APIs (`*amcore.Manager`, `playback.Resolver`, `mp4.DecryptFragments`, etc.).
+- Do not export internal crypto/table/parsing primitives from `account` or `fairplay` solely for unit tests; use same-package `*_test.go` files instead.
 
 ## Checking a Change
 
+Always test with a temporary `GOWORK` so `player` builds and tests against the current checkout of the root module (never commit `go.work` or local `replace` directives):
+
 ```bash
-CGO_ENABLED=0 go vet ./...
-go test -race ./...
-for mod in activity playback player wrapperhost; do
-  (cd "$mod" && CGO_ENABLED=0 go vet ./... && go test -race ./...)
-done
+GOWORK=$(mktemp /tmp/amcore-hiro-go.XXXXXX.work)
+trap 'rm -f "$GOWORK"' EXIT
+ROOT_VER=$(awk '$1 == "github.com/SyngUp/amcore-hiro-go" { print $2; exit }' player/go.mod)
+printf 'go 1.27.3\n\nuse (\n\t%s\n\t%s/player\n)\n\nreplace github.com/SyngUp/amcore-hiro-go %s => %s\n' "$PWD" "$PWD" "$ROOT_VER" "$PWD" > "$GOWORK"
+
+GOWORK="$GOWORK" CGO_ENABLED=0 go vet ./...
+(cd player && GOWORK="$GOWORK" CGO_ENABLED=0 go vet ./...)
+GOWORK="$GOWORK" go test -race ./...
+(cd player && GOWORK="$GOWORK" go test -race ./... && GOWORK="$GOWORK" go test -tags noheaac ./...)
 ```

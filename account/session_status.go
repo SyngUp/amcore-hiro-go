@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/AMDL-Web/amcore-go/internal/plist"
+	"github.com/SyngUp/amcore-hiro-go/internal/plist"
 )
 
 var (
@@ -26,8 +26,8 @@ var (
 )
 
 const (
-	SubscriptionStatusEndpoint = "getSubscriptionStatusSrv"
-	AccountFlagsEndpoint       = "account-flags"
+	subscriptionStatusEndpoint = "getSubscriptionStatusSrv"
+	accountFlagsEndpoint       = "account-flags"
 )
 
 var sessionExpiredCodes = map[string]bool{
@@ -349,7 +349,7 @@ func (c *StoreClient) SubscriptionStatus(ctx context.Context, session *StoreSess
 		return SubscriptionStatus{State: "unavailable", Reason: err.Error()}, nil
 	}
 
-	for _, ep := range []string{SubscriptionStatusEndpoint, AccountFlagsEndpoint} {
+	for _, ep := range []string{subscriptionStatusEndpoint, accountFlagsEndpoint} {
 		rawURL, _ := bag[ep].(string)
 		if !strings.HasPrefix(rawURL, "https://") {
 			continue
@@ -385,7 +385,7 @@ func (c *StoreClient) SubscriptionStatus(ctx context.Context, session *StoreSess
 			}
 			return eval, nil
 		}
-		if ep == AccountFlagsEndpoint {
+		if ep == accountFlagsEndpoint {
 			if flags, ok := doc["accountFlags"].(map[string]any); ok {
 				if session != nil {
 					if session.Account == nil {

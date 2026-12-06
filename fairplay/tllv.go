@@ -33,8 +33,8 @@ const (
 	PlaybackStateUnregistered uint32 = 0x5991BF20
 )
 
-// AllSemanticTags lists all 19 SPC v2 semantic tags in exact emission order.
-var AllSemanticTags = [19]uint64{
+// allSemanticTags lists all 19 SPC v2 semantic tags in exact emission order.
+var allSemanticTags = [19]uint64{
 	TagSecurityLevelReport,
 	TagAntiReplaySeed,
 	TagAssetID,
@@ -125,23 +125,23 @@ var (
 	}()
 )
 
-// PaddingBlockSpec defines the geometry of one padding/decoy TLLV block.
-type PaddingBlockSpec struct {
+// paddingBlockSpec defines the geometry of one padding/decoy TLLV block.
+type paddingBlockSpec struct {
 	Total int
 	VLen  int
 	Tag   uint64 // 0 -> random tag
 }
 
-// StreamLayout controls block total lengths and inter-semantic padding blocks.
-type StreamLayout struct {
+// streamLayout controls block total lengths and inter-semantic padding blocks.
+type streamLayout struct {
 	SemanticTotals          map[uint64]int
-	GapsBefore              [][]PaddingBlockSpec
-	TailGap                 []PaddingBlockSpec
+	GapsBefore              [][]paddingBlockSpec
+	TailGap                 []paddingBlockSpec
 	ReturnRequestDecoyCount int
 }
 
-// TLLVBlock is one parsed TLLV entry from a plaintext SPC stream.
-type TLLVBlock struct {
+// tllvBlock is one parsed TLLV entry from a plaintext SPC stream.
+type tllvBlock struct {
 	Index      int
 	Offset     int
 	Tag        uint64
@@ -242,14 +242,14 @@ func packTLLV(tag uint64, val []byte, total int, r io.Reader) ([]byte, error) {
 	return out, nil
 }
 
-// TLLVStreamParams holds inputs for BuildTLLVStream.
-type TLLVStreamParams struct {
+// tllvStreamParams holds inputs for buildTLLVStream.
+type tllvStreamParams struct {
 	KeyURI                string
 	AdamID                uint64
 	MovieID               uint64
 	Now                   uint32
 	Rand                  io.Reader
-	Layout                *StreamLayout
+	Layout                *streamLayout
 	ExtDeviceAuthBody     []byte
 	SessionKeyR1Integrity []byte
 	SessionKeyR1          []byte
@@ -257,8 +257,8 @@ type TLLVStreamParams struct {
 	PlaybackState         uint32
 }
 
-// BuildTLLVStream builds an SPC plaintext TLLV stream.
-func BuildTLLVStream(p TLLVStreamParams) ([]byte, error) {
+// buildTLLVStream builds an SPC plaintext TLLV stream.
+func buildTLLVStream(p tllvStreamParams) ([]byte, error) {
 	r := p.Rand
 	if r == nil {
 		r = rand.Reader
@@ -266,7 +266,7 @@ func BuildTLLVStream(p TLLVStreamParams) ([]byte, error) {
 	layout := p.Layout
 	if layout == nil {
 		var err error
-		layout, err = SampleDefaultLayout(len(p.KeyURI), r)
+		layout, err = sampleDefaultLayout(len(p.KeyURI), r)
 		if err != nil {
 			return nil, err
 		}
@@ -281,15 +281,15 @@ func BuildTLLVStream(p TLLVStreamParams) ([]byte, error) {
 	}
 
 	usedTags := make(map[uint64]struct{}, 64)
-	for _, t := range AllSemanticTags {
+	for _, t := range allSemanticTags {
 		usedTags[t] = struct{}{}
 	}
 
-	rrPos := 8 // index of TagReturnRequest in AllSemanticTags
-	renderedGaps := make([][]byte, len(AllSemanticTags))
+	rrPos := 8 // index of TagReturnRequest in allSemanticTags
+	renderedGaps := make([][]byte, len(allSemanticTags))
 	var decoyTagsBeforeRR []uint64
 
-	for i := range AllSemanticTags {
+	for i := range allSemanticTags {
 		if i >= len(layout.GapsBefore) {
 			continue
 		}
@@ -454,7 +454,7 @@ func BuildTLLVStream(p TLLVStreamParams) ([]byte, error) {
 	}
 
 	var out []byte
-	for i, tag := range AllSemanticTags {
+	for i, tag := range allSemanticTags {
 		out = append(out, renderedGaps[i]...)
 		val := semValues[tag]
 		total, ok := layout.SemanticTotals[tag]
@@ -499,9 +499,9 @@ func BuildTLLVStream(p TLLVStreamParams) ([]byte, error) {
 	return out, nil
 }
 
-// ParseTLLVStream parses a plaintext SPC TLLV stream into blocks.
-func ParseTLLVStream(data []byte) ([]TLLVBlock, error) {
-	var blocks []TLLVBlock
+// parseTLLVStream parses a plaintext SPC TLLV stream into blocks.
+func parseTLLVStream(data []byte) ([]tllvBlock, error) {
+	var blocks []tllvBlock
 	off := 0
 	idx := 0
 	for off < len(data) {
@@ -521,7 +521,7 @@ func ParseTLLVStream(data []byte) ([]TLLVBlock, error) {
 		}
 		val := append([]byte(nil), data[off+16:off+16+vlen]...)
 		pad := append([]byte(nil), data[off+16+vlen:off+16+total]...)
-		blocks = append(blocks, TLLVBlock{
+		blocks = append(blocks, tllvBlock{
 			Index:      idx,
 			Offset:     off,
 			Tag:        tag,

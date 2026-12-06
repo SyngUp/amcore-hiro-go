@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/AMDL-Web/amcore-go/player/audio"
+	"github.com/SyngUp/amcore-hiro-go/player/audio"
 )
 
 // EndedEvent is a track's natural end, with where it ended as the engine has

@@ -85,9 +85,9 @@ func applyPodToBuyURL(rawURL, pod string) string {
 	return rawURL
 }
 
-// ResolveDeviceSlotURLs resolves (manageDevicesSlotInfo URL, removeDeviceSlot template URL)
+// resolveDeviceSlotURLs resolves (manageDevicesSlotInfo URL, removeDeviceSlot template URL)
 // using the Store bag and account pod routing.
-func ResolveDeviceSlotURLs(pod string, bag map[string]any) (listURL, removeTemplate string, err error) {
+func resolveDeviceSlotURLs(pod string, bag map[string]any) (listURL, removeTemplate string, err error) {
 	pod = strings.TrimSpace(pod)
 	if pod != "" && !digitsOnlyRe.MatchString(pod) {
 		return "", "", fmt.Errorf("account: invalid pod identifier %q", pod)
@@ -130,8 +130,8 @@ func ResolveDeviceSlotURLs(pod string, bag map[string]any) (listURL, removeTempl
 	return listURL, removeTemplate, nil
 }
 
-// FormatRemoveSlotURL substitutes guid safely into the removeDeviceSlot URL template.
-func FormatRemoveSlotURL(template, guid string) (string, error) {
+// formatRemoveSlotURL substitutes guid safely into the removeDeviceSlot URL template.
+func formatRemoveSlotURL(template, guid string) (string, error) {
 	clean := strings.TrimSpace(guid)
 	if clean == "" {
 		return "", errors.New("account: device slot guid must not be empty")
@@ -208,9 +208,9 @@ func extractRemoteError(doc map[string]any) string {
 	return strings.Join(parts, "; ")
 }
 
-// ParseDeviceSlotsResponse parses a manageDevicesSlotInfo HTTP response into
+// parseDeviceSlotsResponse parses a manageDevicesSlotInfo HTTP response into
 // deterministically sorted DeviceSlots (newest registerDate first, GUID tie-breaker).
-func ParseDeviceSlotsResponse(status int, body []byte, localGUIDs map[string]bool) ([]DeviceSlot, error) {
+func parseDeviceSlotsResponse(status int, body []byte, localGUIDs map[string]bool) ([]DeviceSlot, error) {
 	doc, decErr := decodeJSONOrPlistDict(body)
 	if isReauthRequired(status, doc) {
 		return nil, fmt.Errorf("%w: device slot query requires fresh authentication", ErrReauthRequired)
@@ -300,7 +300,7 @@ func (c *StoreClient) ListDeviceSlots(ctx context.Context, session *StoreSession
 	bag, _ := c.LoadBag(ctx)
 	_, _ = c.EnsureSAP(ctx)
 	pod := ResolveStorePod(session)
-	listURL, _, err := ResolveDeviceSlotURLs(pod, bag)
+	listURL, _, err := resolveDeviceSlotURLs(pod, bag)
 	if err != nil {
 		return nil, err
 	}
@@ -320,7 +320,7 @@ func (c *StoreClient) ListDeviceSlots(ctx context.Context, session *StoreSession
 			localGUIDs[strings.ToLower(p.StoreGUID)] = true
 		}
 	}
-	slots, err := ParseDeviceSlotsResponse(status, body, localGUIDs)
+	slots, err := parseDeviceSlotsResponse(status, body, localGUIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -347,11 +347,11 @@ func (c *StoreClient) RemoveDeviceSlot(ctx context.Context, session *StoreSessio
 	bag, _ := c.LoadBag(ctx)
 	_, _ = c.EnsureSAP(ctx)
 	pod := ResolveStorePod(session)
-	_, removeTpl, err := ResolveDeviceSlotURLs(pod, bag)
+	_, removeTpl, err := resolveDeviceSlotURLs(pod, bag)
 	if err != nil {
 		return err
 	}
-	targetURL, err := FormatRemoveSlotURL(removeTpl, guid)
+	targetURL, err := formatRemoveSlotURL(removeTpl, guid)
 	if err != nil {
 		return err
 	}

@@ -4,7 +4,7 @@ import (
 	"encoding/base64"
 	"errors"
 
-	"github.com/AMDL-Web/amcore-go/internal/plist"
+	"github.com/SyngUp/amcore-hiro-go/internal/plist"
 )
 
 // BuildDispatchBody builds the XML plist body for subPlaybackDispatch.

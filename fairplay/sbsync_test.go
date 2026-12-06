@@ -28,7 +28,7 @@ func TestSBSyncParity(t *testing.T) {
 		pads[i] = p
 	}
 
-	h20, macKey, rawK16, err := DeriveSBSyncKeys(ctx, dsid, mid18)
+	h20, macKey, rawK16, err := deriveSBSyncKeys(ctx, dsid, mid18)
 	if err != nil {
 		t.Fatalf("DeriveKeys: %v", err)
 	}
@@ -61,7 +61,7 @@ func TestSBSyncParity(t *testing.T) {
 		t.Fatalf("708B packet SHA-256 = %x, want %s", sum, wantSHA)
 	}
 
-	dec, err := DecryptSBSync(pkt, dsid, mid18)
+	dec, err := decryptSBSync(pkt, dsid, mid18)
 	if err != nil {
 		t.Fatalf("Decrypt: %v", err)
 	}
@@ -89,7 +89,7 @@ func TestSBSyncDynamicRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
 	}
-	dec, err := DecryptSBSync(pkt, dsid, mid18)
+	dec, err := decryptSBSync(pkt, dsid, mid18)
 	if err != nil {
 		t.Fatalf("Decrypt: %v", err)
 	}

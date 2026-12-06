@@ -19,9 +19,9 @@ const (
 
 var segmentLengths = [6]int{36, 14, 14, 14, 14, 14}
 
-// NormalizeAndroidID validates that androidID is exactly 16 hex characters
+// normalizeAndroidID validates that androidID is exactly 16 hex characters
 // (case is preserved because it is hashed verbatim).
-func NormalizeAndroidID(androidID string) (string, error) {
+func normalizeAndroidID(androidID string) (string, error) {
 	if len(androidID) != 16 {
 		return "", fmt.Errorf("kotone: android_id must be exactly 16 hex characters, got %q", androidID)
 	}
@@ -34,9 +34,9 @@ func NormalizeAndroidID(androidID string) (string, error) {
 	return androidID, nil
 }
 
-// F4 returns segment F4 = sha1(androidID ASCII)[-14:] as 14 lowercase hex chars.
-func F4(androidID string) (string, error) {
-	if _, err := NormalizeAndroidID(androidID); err != nil {
+// f4 returns segment f4 = sha1(androidID ASCII)[-14:] as 14 lowercase hex chars.
+func f4(androidID string) (string, error) {
+	if _, err := normalizeAndroidID(androidID); err != nil {
 		return "", err
 	}
 	sum := sha1.Sum([]byte(androidID))
@@ -60,7 +60,7 @@ func checkSegment14(val, name string) (string, error) {
 // BuildGUID builds the full 111-character GUID for androidID.
 // When f2 or conf2 is empty, all-zero 14-char segments are used.
 func BuildGUID(androidID, f2, conf2 string) (string, error) {
-	aid, err := NormalizeAndroidID(androidID)
+	aid, err := normalizeAndroidID(androidID)
 	if err != nil {
 		return "", err
 	}
@@ -78,11 +78,11 @@ func BuildGUID(androidID, f2, conf2 string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	f1Bytes, err := F1(aid)
+	f1Bytes, err := f1(aid)
 	if err != nil {
 		return "", err
 	}
-	f4Str, err := F4(aid)
+	f4Str, err := f4(aid)
 	if err != nil {
 		return "", err
 	}
@@ -91,7 +91,7 @@ func BuildGUID(androidID, f2, conf2 string) (string, error) {
 
 // GUIDSegments holds the 6 dot-separated segments of a 111-character GUID.
 type GUIDSegments struct {
-	F1, F2, F3, F4, F5, F6 string
+	f1, F2, F3, f4, F5, F6 string
 }
 
 // ParseGUID splits a 111-character GUID into its six segments and validates lengths.
@@ -106,18 +106,18 @@ func ParseGUID(guid string) (GUIDSegments, error) {
 		}
 	}
 	return GUIDSegments{
-		F1: parts[0],
+		f1: parts[0],
 		F2: parts[1],
 		F3: parts[2],
-		F4: parts[3],
+		f4: parts[3],
 		F5: parts[4],
 		F6: parts[5],
 	}, nil
 }
 
-// VerifyGUID checks that guid's F1 and F4 match androidID.
+// VerifyGUID checks that guid's f1 and f4 match androidID.
 func VerifyGUID(guid, androidID string) (bool, error) {
-	aid, err := NormalizeAndroidID(androidID)
+	aid, err := normalizeAndroidID(androidID)
 	if err != nil {
 		return false, err
 	}
@@ -125,19 +125,19 @@ func VerifyGUID(guid, androidID string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	expF1, err := F1(aid)
+	expF1, err := f1(aid)
 	if err != nil {
 		return false, err
 	}
-	expF4, err := F4(aid)
+	expF4, err := f4(aid)
 	if err != nil {
 		return false, err
 	}
-	if !strings.EqualFold(seg.F1, hex.EncodeToString(expF1)) {
-		return false, errors.New("kotone: GUID F1 mismatch")
+	if !strings.EqualFold(seg.f1, hex.EncodeToString(expF1)) {
+		return false, errors.New("kotone: GUID f1 mismatch")
 	}
-	if !strings.EqualFold(seg.F4, expF4) {
-		return false, errors.New("kotone: GUID F4 mismatch")
+	if !strings.EqualFold(seg.f4, expF4) {
+		return false, errors.New("kotone: GUID f4 mismatch")
 	}
 	return true, nil
 }

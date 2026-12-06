@@ -6,26 +6,31 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"time"
 
-	"github.com/AMDL-Web/amcore-go/fairplay"
+	"github.com/SyngUp/amcore-hiro-go/fairplay"
 )
 
 const (
 	defaultKeyCacheSize = 2048
 	defaultDiskKeysKept = 2048
+	diskPruneBatchSize  = 64
 )
 
 // KeyStore caches 32-byte FairPlay AES-128-CBC keys in an in-memory LRU and
-// optionally persists them to disk as 32-byte binary files.
+// optionally persists them to disk as 32-byte binary files with mtime-based
+// eviction capped at maxDisk entries.
 type KeyStore struct {
-	mu      sync.Mutex
-	maxMem  int
-	ll      *list.List
-	items   map[string]*list.Element
-	diskDir string
-	maxDisk int
+	mu         sync.Mutex
+	maxMem     int
+	ll         *list.List
+	items      map[string]*list.Element
+	diskDir    string
+	maxDisk    int
+	diskWrites int
 }
 
 type keyCacheItem struct {
@@ -45,6 +50,17 @@ func NewKeyStore(diskDir string, maxMem int) *KeyStore {
 		diskDir: strings.TrimSpace(diskDir),
 		maxDisk: defaultDiskKeysKept,
 	}
+}
+
+// SetMaxDisk configures the maximum number of .key files retained on disk
+// (<= 0 disables automatic eviction).
+func (s *KeyStore) SetMaxDisk(n int) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.maxDisk = n
+	s.mu.Unlock()
 }
 
 func keyFilename(uri string) string {
@@ -70,30 +86,89 @@ func (s *KeyStore) Get(uri string) (*fairplay.Key, bool) {
 	if diskDir == "" {
 		return nil, false
 	}
-	raw, err := os.ReadFile(filepath.Join(diskDir, keyFilename(uri)))
+	path := filepath.Join(diskDir, keyFilename(uri))
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, false
 	}
 	k, err := fairplay.UnmarshalKey(raw)
 	if err != nil {
-		_ = os.Remove(filepath.Join(diskDir, keyFilename(uri)))
+		_ = os.Remove(path)
 		return nil, false
 	}
+	now := time.Now()
+	_ = os.Chtimes(path, now, now)
 	s.putMemory(uri, k)
 	return k, true
 }
 
 // Put stores k in memory and (if configured) persists its 32-byte binary form
-// atomically to disk.
+// atomically to disk, pruning the oldest on-disk entries when maxDisk is exceeded.
 func (s *KeyStore) Put(uri string, k *fairplay.Key) {
 	if s == nil || uri == "" || k == nil {
 		return
 	}
 	s.putMemory(uri, k)
-	if s.diskDir != "" {
-		if bin, err := k.MarshalBinary(); err == nil {
-			_ = writeAtomic(filepath.Join(s.diskDir, keyFilename(uri)), bin, 0o600)
+	s.mu.Lock()
+	diskDir := s.diskDir
+	maxDisk := s.maxDisk
+	s.mu.Unlock()
+	if diskDir == "" {
+		return
+	}
+	bin, err := k.MarshalBinary()
+	if err != nil {
+		return
+	}
+	if err := writeAtomic(filepath.Join(diskDir, keyFilename(uri)), bin, 0o600); err != nil {
+		return
+	}
+	if maxDisk <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.diskWrites++
+	shouldPrune := maxDisk <= diskPruneBatchSize || s.diskWrites%diskPruneBatchSize == 0
+	s.mu.Unlock()
+	if shouldPrune {
+		pruneKeyDir(diskDir, maxDisk)
+	}
+}
+
+func pruneKeyDir(dir string, limit int) {
+	if dir == "" || limit <= 0 {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	type diskEntry struct {
+		name    string
+		modTime time.Time
+	}
+	var keys []diskEntry
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".key") {
+			continue
 		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		keys = append(keys, diskEntry{name: e.Name(), modTime: info.ModTime()})
+	}
+	if len(keys) <= limit {
+		return
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if !keys[i].modTime.Equal(keys[j].modTime) {
+			return keys[i].modTime.Before(keys[j].modTime)
+		}
+		return keys[i].name < keys[j].name
+	})
+	for _, victim := range keys[:len(keys)-limit] {
+		_ = os.Remove(filepath.Join(dir, victim.name))
 	}
 }
 

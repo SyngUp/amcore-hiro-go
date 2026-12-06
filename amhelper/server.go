@@ -18,10 +18,10 @@ import (
 	"sync"
 	"time"
 
-	amcore "github.com/AMDL-Web/amcore-go"
-	"github.com/AMDL-Web/amcore-go/fairplay"
-	"github.com/AMDL-Web/amcore-go/hls"
-	ammp4 "github.com/AMDL-Web/amcore-go/mp4"
+	amcore "github.com/SyngUp/amcore-hiro-go"
+	"github.com/SyngUp/amcore-hiro-go/fairplay"
+	"github.com/SyngUp/amcore-hiro-go/hls"
+	ammp4 "github.com/SyngUp/amcore-hiro-go/mp4"
 )
 
 // FairPlayEngine is the in-process native Apple Music engine interface

@@ -16,8 +16,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/AMDL-Web/amcore-go/account"
-	"github.com/AMDL-Web/amcore-go/fairplay"
+	"github.com/SyngUp/amcore-hiro-go/account"
+	"github.com/SyngUp/amcore-hiro-go/fairplay"
 )
 
 const maxManagedAccounts = 10

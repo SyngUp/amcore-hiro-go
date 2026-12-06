@@ -28,8 +28,8 @@ type StateBody struct {
 	Option        *int
 }
 
-// StateBodyJSON is the JSON representation compatible with Hiro's device.json.
-type StateBodyJSON struct {
+// stateBodyJSON is the JSON representation compatible with Hiro's device.json.
+type stateBodyJSON struct {
 	Profile       uint64 `json:"profile"`
 	ProfileData   string `json:"profile_data"`
 	Secondary     string `json:"secondary"`
@@ -65,8 +65,8 @@ func (s StateBody) Validate() error {
 }
 
 // ToJSON converts StateBody to its Hiro-compatible JSON struct.
-func (s StateBody) ToJSON() StateBodyJSON {
-	return StateBodyJSON{
+func (s StateBody) ToJSON() stateBodyJSON {
+	return stateBodyJSON{
 		Profile:       s.Profile,
 		ProfileData:   hex.EncodeToString(s.ProfileData),
 		Secondary:     hex.EncodeToString(s.Secondary),
@@ -76,8 +76,8 @@ func (s StateBody) ToJSON() StateBodyJSON {
 	}
 }
 
-// StateBodyFromJSON parses a Hiro-compatible StateBodyJSON.
-func StateBodyFromJSON(j StateBodyJSON) (StateBody, error) {
+// stateBodyFromJSON parses a Hiro-compatible stateBodyJSON.
+func stateBodyFromJSON(j stateBodyJSON) (StateBody, error) {
 	pd, err := hex.DecodeString(j.ProfileData)
 	if err != nil {
 		return StateBody{}, fmt.Errorf("auth: decode profile_data: %w", err)
@@ -111,11 +111,11 @@ func StateBodyFromJSON(j StateBodyJSON) (StateBody, error) {
 // Seed decrypts the 32-byte ADI seed from EncryptedSeed.
 func (s StateBody) Seed() ([]byte, error) {
 	p := getStateParams().seedCipher
-	return DecodeStateSeed(s.EncryptedSeed, p.key[:], p.iv[:])
+	return decodeStateSeed(s.EncryptedSeed, p.key[:], p.iv[:])
 }
 
-// DecodeStateSeed decrypts a 32-byte encrypted ADI seed using CBC-style block decrypt.
-func DecodeStateSeed(ciphertext, key, iv []byte) ([]byte, error) {
+// decodeStateSeed decrypts a 32-byte encrypted ADI seed using CBC-style block decrypt.
+func decodeStateSeed(ciphertext, key, iv []byte) ([]byte, error) {
 	if len(ciphertext) != 32 {
 		return nil, fmt.Errorf("auth: encrypted seed must be 32 bytes, got %d", len(ciphertext))
 	}
@@ -185,8 +185,8 @@ func computeOTPMAC(hashes [3][32]byte, deviceKey []byte) ([]byte, error) {
 	return state, nil
 }
 
-// TimeCounter returns the 30-second OTP counter for unixSeconds.
-func TimeCounter(unixSeconds int64) (uint32, error) {
+// timeCounter returns the 30-second OTP counter for unixSeconds.
+func timeCounter(unixSeconds int64) (uint32, error) {
 	if unixSeconds < 0 || uint64(unixSeconds/30) > 0xFFFFFFFF {
 		return 0, errors.New("auth: time outside OTP counter range")
 	}
@@ -250,8 +250,8 @@ func arithmeticHashCompress(initSt [8]uint32, block []byte) [8]uint32 {
 	}
 }
 
-// ArithmeticHash computes the 32-byte Store arithmetic_hash digest.
-func ArithmeticHash(message []byte) [32]byte {
+// arithmeticHash computes the 32-byte Store arithmetic_hash digest.
+func arithmeticHash(message []byte) [32]byte {
 	st := adiArithHashInitial
 	complete := len(message) - len(message)%64
 	for off := 0; off < complete; off += 64 {
@@ -276,8 +276,8 @@ func ArithmeticHash(message []byte) [32]byte {
 	return out
 }
 
-// DecodeStoreSecondary decrypts the 272-byte store secondary block.
-func DecodeStoreSecondary(ciphertext []byte) ([]byte, error) {
+// decodeStoreSecondary decrypts the 272-byte store secondary block.
+func decodeStoreSecondary(ciphertext []byte) ([]byte, error) {
 	if len(ciphertext) == 0 || len(ciphertext)%16 != 0 {
 		return nil, errors.New("auth: store secondary must be complete AES blocks")
 	}
@@ -299,8 +299,8 @@ func DecodeStoreSecondary(ciphertext []byte) ([]byte, error) {
 	return out, nil
 }
 
-// DecodeStoreDeviceKey derives the 16-byte AES device key from a decoded 272-byte store secondary block.
-func DecodeStoreDeviceKey(decodedSecondary []byte) ([]byte, error) {
+// decodeStoreDeviceKey derives the 16-byte AES device key from a decoded 272-byte store secondary block.
+func decodeStoreDeviceKey(decodedSecondary []byte) ([]byte, error) {
 	if len(decodedSecondary) != 272 {
 		return nil, fmt.Errorf("auth: expected 272-byte store secondary, got %d", len(decodedSecondary))
 	}
@@ -331,15 +331,15 @@ func DecodeStoreDeviceKey(decodedSecondary []byte) ([]byte, error) {
 	return recoverAES128Key(finalRK[:])
 }
 
-// GenerateStoreOTP computes the 16-byte Store OTP payload.
-func GenerateStoreOTP(seed []byte, counter uint32, deviceKey []byte) ([]byte, error) {
-	seedHash := ArithmeticHash(seed)
+// generateStoreOTP computes the 16-byte Store OTP payload.
+func generateStoreOTP(seed []byte, counter uint32, deviceKey []byte) ([]byte, error) {
+	seedHash := arithmeticHash(seed)
 	exp := expandArithmeticDigest(seedHash[:])
 	cnt := storeCounterMessage(seed, counter)
 	hashes := [3][32]byte{
 		seedHash,
-		ArithmeticHash(exp[:]),
-		ArithmeticHash(cnt[:]),
+		arithmeticHash(exp[:]),
+		arithmeticHash(cnt[:]),
 	}
 	return computeOTPMAC(hashes, deviceKey)
 }
@@ -385,8 +385,8 @@ func androidHashCompress(initSt [8]uint32, block []byte) [8]uint32 {
 	}
 }
 
-// AndroidHash computes the 32-byte Android GSA hash digest.
-func AndroidHash(message []byte) [32]byte {
+// androidHash computes the 32-byte Android GSA hash digest.
+func androidHash(message []byte) [32]byte {
 	st := adiAndroidHashInitial
 	complete := len(message) - len(message)%64
 	for off := 0; off < complete; off += 64 {
@@ -438,8 +438,8 @@ func decodeGSASecondary(ciphertext []byte, raw80 []byte) ([]byte, error) {
 	return out, nil
 }
 
-// DecodeAndroidDeviceKey derives the 16-byte device key from a 384-byte Android GSA secondary.
-func DecodeAndroidDeviceKey(opaque384 []byte) ([]byte, error) {
+// decodeAndroidDeviceKey derives the 16-byte device key from a 384-byte Android GSA secondary.
+func decodeAndroidDeviceKey(opaque384 []byte) ([]byte, error) {
 	if len(opaque384) != 384 {
 		return nil, fmt.Errorf("auth: expected 384-byte android secondary, got %d", len(opaque384))
 	}
@@ -481,15 +481,15 @@ func DecodeAndroidDeviceKey(opaque384 []byte) ([]byte, error) {
 	return recoverAES128Key(rk[:])
 }
 
-// GenerateAndroidOTP computes the 16-byte Android GSA OTP payload.
-func GenerateAndroidOTP(seed []byte, counter uint32, deviceKey []byte) ([]byte, error) {
-	seedHash := AndroidHash(seed)
+// generateAndroidOTP computes the 16-byte Android GSA OTP payload.
+func generateAndroidOTP(seed []byte, counter uint32, deviceKey []byte) ([]byte, error) {
+	seedHash := androidHash(seed)
 	exp := expandArithmeticDigest(seedHash[:])
 	cnt := storeCounterMessage(seed, counter)
 	hashes := [3][32]byte{
 		seedHash,
-		AndroidHash(exp[:]),
-		AndroidHash(cnt[:]),
+		androidHash(exp[:]),
+		androidHash(cnt[:]),
 	}
 	return computeOTPMAC(hashes, deviceKey)
 }
@@ -533,8 +533,8 @@ func macHashCompress(initSt [8]uint32, block []byte) [8]uint32 {
 	}
 }
 
-// MacHash computes the 32-byte macOS GSA hash digest.
-func MacHash(message []byte) [32]byte {
+// macHash computes the 32-byte macOS GSA hash digest.
+func macHash(message []byte) [32]byte {
 	st := adiMacHashInitial
 	complete := len(message) - len(message)%64
 	for off := 0; off < complete; off += 64 {
@@ -559,8 +559,8 @@ func MacHash(message []byte) [32]byte {
 	return out
 }
 
-// DecodeMacDeviceKey derives the 16-byte device key from a 400-byte macOS GSA secondary.
-func DecodeMacDeviceKey(opaque400 []byte) ([]byte, error) {
+// decodeMacDeviceKey derives the 16-byte device key from a 400-byte macOS GSA secondary.
+func decodeMacDeviceKey(opaque400 []byte) ([]byte, error) {
 	if len(opaque400) != 400 {
 		return nil, fmt.Errorf("auth: expected 400-byte mac secondary, got %d", len(opaque400))
 	}
@@ -600,15 +600,15 @@ func DecodeMacDeviceKey(opaque400 []byte) ([]byte, error) {
 	return recoverAES128Key(rk[:])
 }
 
-// GenerateMacOTP computes the 16-byte macOS GSA OTP payload.
-func GenerateMacOTP(seed []byte, counter uint32, deviceKey []byte) ([]byte, error) {
-	seedHash := MacHash(seed)
+// generateMacOTP computes the 16-byte macOS GSA OTP payload.
+func generateMacOTP(seed []byte, counter uint32, deviceKey []byte) ([]byte, error) {
+	seedHash := macHash(seed)
 	exp := expandArithmeticDigest(seedHash[:])
 	cnt := storeCounterMessage(seed, counter)
 	hashes := [3][32]byte{
 		seedHash,
-		MacHash(exp[:]),
-		MacHash(cnt[:]),
+		macHash(exp[:]),
+		macHash(cnt[:]),
 	}
 	return computeOTPMAC(hashes, deviceKey)
 }

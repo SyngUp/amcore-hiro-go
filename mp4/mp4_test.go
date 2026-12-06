@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/AMDL-Web/amcore-go/fairplay"
 	mp4ff "github.com/Eyevinn/mp4ff/mp4"
+	"github.com/SyngUp/amcore-hiro-go/fairplay"
 )
 
 func makeEncryptedAudioEntry(origFormat, scheme string, kid []byte, ivSize byte, constIV []byte, cryptBlocks, skipBlocks byte) *mp4ff.AudioSampleEntryBox {

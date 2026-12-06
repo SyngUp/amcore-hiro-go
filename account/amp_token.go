@@ -27,9 +27,9 @@ const (
 	DefaultTokenExpirySkew = 300 * time.Second
 )
 
-// DefaultAPITokenSignedHeaders is the fallback signed-actions header list for /apiToken
+// defaultAPITokenSignedHeaders is the fallback signed-actions header list for /apiToken
 // when the Store bag does not provide a signed-actions.apiToken specification.
-var DefaultAPITokenSignedHeaders = []string{
+var defaultAPITokenSignedHeaders = []string{
 	"x-apple-store-front",
 	"x-apple-client-application",
 	"x-request-timestamp",
@@ -37,8 +37,8 @@ var DefaultAPITokenSignedHeaders = []string{
 	"x-dsid",
 }
 
-// DefaultAPITokenSignedFields is the fallback signed-actions query field list for /apiToken.
-var DefaultAPITokenSignedFields = []string{"clientId"}
+// defaultAPITokenSignedFields is the fallback signed-actions query field list for /apiToken.
+var defaultAPITokenSignedFields = []string{"clientId"}
 
 // AMPTokens holds the exchanged Android API developer JWT and Media-User-Token.
 type AMPTokens struct {
@@ -116,7 +116,7 @@ func signedActionsSpec(bag map[string]any, rawURL, section string) ([]string, []
 			}
 		}
 	}
-	return DefaultAPITokenSignedHeaders, DefaultAPITokenSignedFields
+	return defaultAPITokenSignedHeaders, defaultAPITokenSignedFields
 }
 
 func toStringSlice(raw any) []string {

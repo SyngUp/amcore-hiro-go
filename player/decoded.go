@@ -10,7 +10,7 @@ import (
 	_ "github.com/egoist/mygo/audio/aac" // AAC in MP4
 	"github.com/egoist/mygo/audio/mp4"
 
-	"github.com/AMDL-Web/amcore-go/player/audio"
+	"github.com/SyngUp/amcore-hiro-go/player/audio"
 )
 
 // Rebuffer hysteresis after starvation: once a read stalls for at least

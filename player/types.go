@@ -4,7 +4,7 @@ import (
 	"math"
 	"strings"
 
-	ammp4 "github.com/AMDL-Web/amcore-go/mp4"
+	ammp4 "github.com/SyngUp/amcore-hiro-go/mp4"
 )
 
 // StreamInfo describes a playable audio stream. It is the metadata the cache

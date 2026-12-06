@@ -16,10 +16,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/AMDL-Web/amcore-go/account"
-	"github.com/AMDL-Web/amcore-go/ampapi"
-	"github.com/AMDL-Web/amcore-go/fairplay"
-	"github.com/AMDL-Web/amcore-go/internal/plist"
+	"github.com/SyngUp/amcore-hiro-go/account"
+	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/fairplay"
+	"github.com/SyngUp/amcore-hiro-go/internal/plist"
 )
 
 const (
@@ -71,12 +71,21 @@ type Client struct {
 	certDER []byte
 
 	tokMu       sync.Mutex
+	tokFlight   *tokenFlight
 	mediaToken  string
 	apiToken    string
 	apiTokenExp float64
 	tokFetched  time.Time
 	tokExpires  time.Time
 	regionCache string
+}
+
+type tokenFlight struct {
+	done       chan struct{}
+	token      string
+	refreshed  time.Time
+	nextExpiry time.Time
+	err        error
 }
 
 // NewClient creates a Client from an in-memory Store DeviceProfile and StoreSession.
@@ -165,6 +174,9 @@ func (c *Client) StoreClient() *account.StoreClient { return c.store }
 
 // AMPClient returns the underlying ampapi.Client.
 func (c *Client) AMPClient() *ampapi.Client { return c.amp }
+
+// HTTPClient returns the underlying *http.Client used for Apple Music requests.
+func (c *Client) HTTPClient() *http.Client { return c.http }
 
 // Region returns the 2-letter lowercase region code derived from storefront
 // (falling back to AMP AccountStorefront when unknown).
@@ -461,25 +473,45 @@ func (c *Client) DeveloperToken(ctx context.Context) (string, error) {
 }
 
 // MediaUserToken returns a cached or freshly minted Apple Music media-user-token
-// along with its fetched and next-refresh timestamps. Fresh tokens acquired via
-// the Android apiToken (signed-actions) -> createMusicToken chain are cached in
-// memory and persisted atomically to session.json when available.
+// along with its fetched and next-refresh timestamps. Concurrent mint requests
+// are deduplicated via singleflight, and fresh tokens acquired via the Android
+// apiToken (signed-actions) -> createMusicToken chain are cached in memory and
+// persisted atomically to session.json when available.
 func (c *Client) MediaUserToken(ctx context.Context, forceRefresh bool) (token string, refreshedAt, nextRefreshAt time.Time, err error) {
-	if !forceRefresh {
+	c.tokMu.Lock()
+	if !forceRefresh && c.mediaToken != "" && (c.tokExpires.IsZero() || time.Now().Before(c.tokExpires)) {
+		tok, ref, exp := c.mediaToken, c.tokFetched, c.tokExpires
+		c.tokMu.Unlock()
+		if exp.IsZero() {
+			exp = time.Now().Add(mediaTokenTTL)
+		}
+		return tok, ref, exp, nil
+	}
+	if f := c.tokFlight; f != nil {
+		c.tokMu.Unlock()
+		select {
+		case <-f.done:
+			return f.token, f.refreshed, f.nextExpiry, f.err
+		case <-ctx.Done():
+			return "", time.Time{}, time.Time{}, ctx.Err()
+		}
+	}
+	f := &tokenFlight{done: make(chan struct{})}
+	c.tokFlight = f
+	c.tokMu.Unlock()
+
+	defer func() {
 		c.tokMu.Lock()
-		if c.mediaToken != "" && (c.tokExpires.IsZero() || time.Now().Before(c.tokExpires)) {
-			tok, ref, exp := c.mediaToken, c.tokFetched, c.tokExpires
-			c.tokMu.Unlock()
-			if exp.IsZero() {
-				exp = time.Now().Add(mediaTokenTTL)
-			}
-			return tok, ref, exp, nil
+		if c.tokFlight == f {
+			c.tokFlight = nil
 		}
 		c.tokMu.Unlock()
-	}
+		close(f.done)
+	}()
 
 	tokens, err := c.store.AcquireAMPTokens(ctx, c.session)
 	if err != nil {
+		f.err = err
 		return "", time.Time{}, time.Time{}, err
 	}
 
@@ -488,22 +520,26 @@ func (c *Client) MediaUserToken(ctx context.Context, forceRefresh bool) (token s
 		now = time.UnixMilli(int64(tokens.AcquiredAt * 1000))
 	}
 	exp := now.Add(mediaTokenTTL)
+
 	c.tokMu.Lock()
 	c.mediaToken = tokens.MediaUserToken
 	c.apiToken = tokens.APIToken
 	c.apiTokenExp = tokens.APITokenExpiresAt
 	c.tokFetched = now
 	c.tokExpires = exp
-	sessPath := c.sessionPath
-	c.tokMu.Unlock()
-
 	c.session.MediaUserToken = tokens.MediaUserToken
 	c.session.APIToken = tokens.APIToken
 	c.session.APITokenExpiresAt = tokens.APITokenExpiresAt
 	c.session.MediaUserTokenAcquiredAt = tokens.AcquiredAt
+	sessPath := c.sessionPath
+	c.tokMu.Unlock()
+
 	if sessPath != "" {
 		_ = account.UpdateSessionAMPTokens(sessPath, tokens)
 	}
+	f.token = tokens.MediaUserToken
+	f.refreshed = now
+	f.nextExpiry = exp
 	return tokens.MediaUserToken, now, exp, nil
 }
 

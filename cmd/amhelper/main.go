@@ -21,7 +21,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/AMDL-Web/amcore-go/amhelper"
+	"github.com/SyngUp/amcore-hiro-go/amhelper"
 )
 
 func main() {

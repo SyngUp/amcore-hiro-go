@@ -4,8 +4,8 @@ import (
 	"errors"
 	"time"
 
-	"github.com/AMDL-Web/amcore-go/account"
-	"github.com/AMDL-Web/amcore-go/hls"
+	"github.com/SyngUp/amcore-hiro-go/account"
+	"github.com/SyngUp/amcore-hiro-go/hls"
 )
 
 const (
