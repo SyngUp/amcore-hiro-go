@@ -206,7 +206,7 @@ func TestResolveFairPlayUsesCatalogMasterAndCachesPositivePrepare(t *testing.T) 
 			http.NotFound(w, req)
 		}
 	}, func(cfg *Config) {
-		cfg.WrapperEndpoint = func(context.Context) (Endpoint, error) { return Endpoint{URL: "wrapper", Mode: "remote"}, nil }
+		cfg.FairPlayReady = func(context.Context) error { return nil }
 	})
 	defer ts.Close()
 

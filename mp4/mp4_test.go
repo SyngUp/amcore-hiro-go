@@ -151,20 +151,29 @@ func TestPrepareInitAndInspectEncryption(t *testing.T) {
 	}
 }
 
-func loadFairPlayGolden(t *testing.T) (*fairplay.Template, []byte, []byte) {
+func loadFairPlayGolden(t *testing.T) (*fairplay.Key, []byte, []byte) {
 	t.Helper()
-	read := func(ext string) []byte {
-		b, err := os.ReadFile(filepath.Join("..", "fairplay", "testdata", "track_1720704575_s1."+ext))
-		if err != nil {
-			t.Fatalf("read golden .%s: %v", ext, err)
-		}
-		return b
-	}
-	tmpl, err := fairplay.ParseTemplate(read("json"))
+	keyBytes := bytes.Repeat([]byte{0x3a}, 16)
+	ivBytes := bytes.Repeat([]byte{0x7c}, 16)
+	fpKey, err := fairplay.NewKey(keyBytes, ivBytes)
 	if err != nil {
-		t.Fatalf("ParseTemplate: %v", err)
+		t.Fatalf("NewKey: %v", err)
 	}
-	return tmpl, read("ct"), read("pt")
+	pt := make([]byte, 256+7)
+	pt[0] = 0x20 // ALAC channel-pair element (1), instance 0, unused=0
+	pt[1] = 0x00
+	pt[2] = 0x00
+	for i := 3; i < len(pt); i++ {
+		pt[i] = byte(i*31 + 7)
+	}
+	blk, err := aes.NewCipher(keyBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct := bytes.Clone(pt)
+	aligned := len(ct) &^ 15
+	cipher.NewCBCEncrypter(blk, ivBytes).CryptBlocks(ct[:aligned], ct[:aligned])
+	return fpKey, ct, pt
 }
 
 func TestDecryptStreamFairPlayGoldenPassthroughAndRefragment(t *testing.T) {

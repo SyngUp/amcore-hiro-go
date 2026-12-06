@@ -1,7 +1,7 @@
 // Package playback resolves an Apple Music song and quality into the local
 // stream a player opens. It is the shared stream-resolution layer used by
 // desktop apps and plugin helpers: Apple WebPlayback and Widevine AAC-LC,
-// FairPlay HLS through a wrapper-backed amhelper, and uploaded library songs.
+// native FairPlay HLS through amhelper, and uploaded library songs.
 package playback
 
 import (
@@ -68,28 +68,19 @@ type Stream struct {
 	Loudness *amhelper.Loudness
 }
 
-// Endpoint is the active wrapper endpoint. URL need not be examined by the
-// resolver; asking the provider has the side effect of starting a local
-// wrapper when the app uses one.
-type Endpoint struct {
-	URL  string
-	Key  string
-	Mode string
-}
-
 // MediaUserTokenFunc returns the current media-user-token. When refresh is
-// true, the app first tries to replace a refused token (for example by asking
-// a wrapper-manager again). Returning an empty token means signed out.
+// true, the app first tries to replace a refused token. Returning an empty
+// token means signed out.
 type MediaUserTokenFunc func(ctx context.Context, refresh bool) (string, error)
 
 // StorefrontFunc returns the account storefront, or "" to ask Apple.
 type StorefrontFunc func(ctx context.Context) (string, error)
 
-// EndpointFunc returns the active wrapper endpoint. It should return an error
-// wrapping ErrNoWrapper when no wrapper is configured or supported. Other
-// errors already carrying a playback code are passed on; transient wrapper
-// errors normally fall back to AAC.
-type EndpointFunc func(ctx context.Context) (Endpoint, error)
+// FairPlayReadyFunc reports whether the native FairPlay engine is available for
+// the active account. It should return an error wrapping [ErrNoFairPlay] when
+// FairPlay is unavailable (e.g. cookie-only sign-in) so playback falls back to
+// Widevine AAC-LC cleanly.
+type FairPlayReadyFunc func(ctx context.Context) error
 
 // HelperBaseFunc returns the embedded amhelper server's secret-prefixed
 // loopback base URL, starting it if necessary.
@@ -108,7 +99,7 @@ type Config struct {
 	DeveloperTokenProvider ampapi.DeveloperTokenProvider
 	MediaUserToken         MediaUserTokenFunc
 	Storefront             StorefrontFunc
-	WrapperEndpoint        EndpointFunc
+	FairPlayReady          FairPlayReadyFunc
 	HelperBase             HelperBaseFunc
 
 	// CacheDir persists AAC keys, catalog audio traits, and negative FairPlay
@@ -203,12 +194,12 @@ func InRegionError(err error) bool {
 	return errors.As(err, &pe) && pe.Region
 }
 
-// ErrNoWrapper says no wrapper is configured or available. Endpoint providers
-// wrap or return it; the resolver then chooses AAC without treating it as a failure.
-var ErrNoWrapper = errors.New("no wrapper configured")
+// ErrNoFairPlay says native FairPlay is unavailable for the active account.
+// The resolver then chooses Widevine AAC-LC without treating it as a failure.
+var ErrNoFairPlay = errors.New("native fairplay unavailable")
 
-// NoWrapper reports whether err means playback should skip FairPlay and use AAC.
-func NoWrapper(err error) bool { return errors.Is(err, ErrNoWrapper) }
+// NoFairPlay reports whether err means playback should skip FairPlay and use AAC.
+func NoFairPlay(err error) bool { return errors.Is(err, ErrNoFairPlay) }
 
 type state struct {
 	AAC           map[string]aacEntry   `json:"aac,omitempty"`
@@ -247,7 +238,7 @@ type Resolver struct {
 	api            *ampapi.Client
 	mediaUserToken MediaUserTokenFunc
 	storefront     StorefrontFunc
-	wrapper        EndpointFunc
+	fairPlayReady  FairPlayReadyFunc
 	helperBase     HelperBaseFunc
 	cacheDir       string
 
@@ -287,7 +278,7 @@ func New(cfg Config) (*Resolver, error) {
 		api:            api,
 		mediaUserToken: cfg.MediaUserToken,
 		storefront:     cfg.Storefront,
-		wrapper:        cfg.WrapperEndpoint,
+		fairPlayReady:  cfg.FairPlayReady,
 		helperBase:     cfg.HelperBase,
 		cacheDir:       cfg.CacheDir,
 		state: state{

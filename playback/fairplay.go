@@ -159,19 +159,18 @@ func (r *Resolver) audioOf(ctx context.Context, id, token string) (audioInfo, bo
 	return a, true
 }
 
-func (r *Resolver) wrapperAvailable(ctx context.Context) error {
-	if r.wrapper == nil {
-		return ErrNoWrapper
+func (r *Resolver) fairPlayAvailable(ctx context.Context) error {
+	if r.fairPlayReady == nil {
+		return ErrNoFairPlay
 	}
-	_, err := r.wrapper(ctx)
-	return err
+	return r.fairPlayReady(ctx)
 }
 
 func (r *Resolver) prepareFairPlay(ctx context.Context, req Request, audio audioInfo, known bool, c candidate, ahead bool) (*streamPlan, error) {
 	if r.noAudioKnown(req.ID, c.quality) {
 		return nil, errCandidateMissing
 	}
-	if err := r.wrapperAvailable(ctx); err != nil {
+	if err := r.fairPlayAvailable(ctx); err != nil {
 		return nil, err
 	}
 	base, err := r.helperBaseURL(ctx)
@@ -275,22 +274,21 @@ func (r *Resolver) executePrepare(ctx context.Context, req Request) (*streamPlan
 	}
 	noAtmos := ask.atmos != "" && known && !audio.atmos
 	var lastErr error
-	wrapperChecked := false
+	fairPlayChecked := false
 	for _, c := range candidatesFor(ask, audio, known) {
-		if !wrapperChecked {
-			if err := r.wrapperAvailable(ctx); err != nil {
-				wrapperChecked = true
-				if NoWrapper(err) {
+		if !fairPlayChecked {
+			if err := r.fairPlayAvailable(ctx); err != nil {
+				fairPlayChecked = true
+				if NoFairPlay(err) {
 					break
 				}
 				if CodeOf(err) == "setup" || CodeOf(err) == "signIn" || CodeOf(err) == "unsupported" {
-					return nil, wrapError("wrapper", err)
+					return nil, wrapError("fairplay", err)
 				}
-				// A wrapper that is merely unreachable does not keep AAC from playing.
 				lastErr = err
 				break
 			}
-			wrapperChecked = true
+			fairPlayChecked = true
 		}
 		plan, err := r.prepareFairPlay(ctx, req, audio, known, c, req.Ahead)
 		if err == nil {
@@ -303,11 +301,11 @@ func (r *Resolver) executePrepare(ctx context.Context, req Request) (*streamPlan
 			lastErr = err
 			continue
 		}
-		if NoWrapper(err) {
+		if NoFairPlay(err) {
 			break
 		}
 		if CodeOf(err) == "setup" || CodeOf(err) == "signIn" || CodeOf(err) == "unsupported" {
-			return nil, wrapError("wrapper", err)
+			return nil, wrapError("fairplay", err)
 		}
 		lastErr = err
 	}

@@ -4,7 +4,7 @@
 //
 // Startup protocol:
 //   - Caller writes one JSON line to stdin:
-//     {"wrapper":"...","token":"...","cache":"...","covers":"...","uploads":"..."}
+//     {"stateDir":"...","cache":"...","covers":"...","uploads":"..."}
 //   - amhelper writes one JSON line to stdout:
 //     {"port":12345,"secret":"<32-hex>"}
 //   - amhelper serves until stdin closes or SIGINT/SIGTERM is received, then

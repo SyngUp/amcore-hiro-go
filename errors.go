@@ -1,0 +1,72 @@
+package amcore
+
+import (
+	"errors"
+	"time"
+
+	"github.com/AMDL-Web/amcore-go/hls"
+)
+
+const (
+	// PrefetchAdamID and PrefetchKeyURI identify Apple's shared opening-segment
+	// FairPlay key used for connectivity checks and opening segments.
+	PrefetchAdamID = "0"
+	PrefetchKeyURI = hls.PrefetchKey
+
+	LoginStatusLoggedIn     = "logged_in"
+	LoginStatusNeedsTwoStep = "needs_2fa"
+)
+
+var (
+	ErrNoAccount            = errors.New("amcore: no logged-in account")
+	ErrAccountNotFound      = errors.New("amcore: account not found")
+	ErrAlreadyLoggedIn      = errors.New("amcore: account already logged in")
+	ErrAccountLimit         = errors.New("amcore: account limit reached")
+	ErrAuthenticationFailed = errors.New("amcore: authentication failed")
+	ErrInvalidTwoStepCode   = errors.New("amcore: invalid two-step verification code")
+	ErrLoginSessionNotFound = errors.New("amcore: login session not found")
+	ErrLoginPending         = errors.New("amcore: login already pending for this account")
+	ErrLoginSessionBusy     = errors.New("amcore: login session is busy")
+	ErrCredentialsUnusable  = errors.New("amcore: credentials contain invalid characters")
+	ErrUnauthorized         = errors.New("amcore: unauthorized")
+)
+
+// AccountInfo describes one stored Apple Music account managed by [Manager].
+type AccountInfo struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Region  string `json:"region"`
+	DSID    string `json:"dsid,omitempty"`
+	Ready   bool   `json:"ready"`
+	Default bool   `json:"default,omitempty"`
+}
+
+// LoginResult is returned by [Manager.StartLogin] and [Manager.SubmitTwoFactor].
+type LoginResult struct {
+	Status  string       `json:"status"`
+	LoginID string       `json:"login_id,omitempty"`
+	Account *AccountInfo `json:"account,omitempty"`
+}
+
+// Token holds a minted Apple Music media-user-token for one account.
+type Token struct {
+	MusicToken    string    `json:"music_token"`
+	Region        string    `json:"region"`
+	AccountID     string    `json:"account_id"`
+	AccountName   string    `json:"account_name"`
+	RefreshedAt   time.Time `json:"refreshed_at"`
+	NextRefreshAt time.Time `json:"next_refresh_at"`
+}
+
+// CheckResult reports the outcome of a live FairPlay key health check.
+type CheckResult struct {
+	AccountID string        `json:"account_id"`
+	Region    string        `json:"region"`
+	Latency   time.Duration `json:"latency"`
+}
+
+// LyricsOptions selects optional lyric translation / transliteration variants.
+type LyricsOptions struct {
+	Language string
+	Script   string
+}

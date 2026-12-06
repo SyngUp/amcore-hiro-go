@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/AMDL-Web/amcore-go/fairplay"
@@ -46,19 +44,17 @@ func buildBenchFairPlayMP4(b *testing.B, ct []byte, frags, samplesPerFrag int) [
 }
 
 func BenchmarkDecryptStreamFairPlay(b *testing.B) {
-	tmplRaw, err := os.ReadFile(filepath.Join("..", "fairplay", "testdata", "track_1720704575_s1.json"))
+	keyBytes := bytes.Repeat([]byte{0x5a}, 16)
+	ivBytes := bytes.Repeat([]byte{0xa5}, 16)
+	ct := make([]byte, 9354)
+	for i := range ct {
+		ct[i] = byte(i*17 + 3)
+	}
+	fpKey, err := fairplay.NewKey(keyBytes, ivBytes)
 	if err != nil {
 		b.Fatal(err)
 	}
-	ct, err := os.ReadFile(filepath.Join("..", "fairplay", "testdata", "track_1720704575_s1.ct"))
-	if err != nil {
-		b.Fatal(err)
-	}
-	tmpl, err := fairplay.ParseTemplate(tmplRaw)
-	if err != nil {
-		b.Fatal(err)
-	}
-	fpDec, err := NewFairPlayDecrypter(tmpl)
+	fpDec, err := NewFairPlayDecrypter(fpKey)
 	if err != nil {
 		b.Fatal(err)
 	}

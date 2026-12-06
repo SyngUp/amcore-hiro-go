@@ -3,7 +3,6 @@ package amhelper
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha1"
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
@@ -14,42 +13,52 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
+	amcore "github.com/AMDL-Web/amcore-go"
 	"github.com/AMDL-Web/amcore-go/fairplay"
 	"github.com/AMDL-Web/amcore-go/hls"
 	ammp4 "github.com/AMDL-Web/amcore-go/mp4"
-	"github.com/AMDL-Web/amcore-go/wrapper"
 )
 
-const (
-	aheadPriority = 100
-	awakeWindow   = 4 * time.Minute
-)
+// FairPlayEngine is the in-process native Apple Music engine interface
+// satisfied directly by [*amcore.Manager].
+type FairPlayEngine interface {
+	Ready() bool
+	Regions() []string
+	Accounts() []amcore.AccountInfo
+	MediaUserToken(ctx context.Context, selector string, forceRefresh bool) (amcore.Token, error)
+	M3U8(ctx context.Context, adamID string) (string, error)
+	Key(ctx context.Context, adamID, keyURI string) (*fairplay.Key, error)
+	InvalidateKey(keyURI string)
+}
+
+var _ FairPlayEngine = (*amcore.Manager)(nil)
 
 // Config configures a running [Server].
 type Config struct {
-	Wrapper string `json:"wrapper"` // AMDL-Web/wrapper address; empty disables FairPlay/wrapper routes
-	Token   string `json:"token"`   // Bearer API key for the wrapper
-	Cache   string `json:"cache"`   // Directory for keys/ and tracks.json; empty disables disk cache
-	Covers  string `json:"covers"`  // Directory for playlist covers; empty disables /cover
-	Uploads string `json:"uploads"` // Directory for uploaded songs; empty keeps only temp files
-	Apple   string `json:"apple"`   // Optional test stand-in base URL for Apple CDN / blobstore requests
+	// Engine is an in-process native FairPlay engine (typically *amcore.Manager).
+	// When nil and StateDir is non-empty, Start opens an *amcore.Manager on StateDir.
+	Engine   FairPlayEngine `json:"-"`
+	StateDir string         `json:"stateDir,omitempty"` // Native amcore state directory (for out-of-process cmd/amhelper)
+	Cache    string         `json:"cache,omitempty"`    // Directory for tracks.json; empty disables disk cache
+	Covers   string         `json:"covers,omitempty"`   // Directory for playlist covers; empty disables /cover
+	Uploads  string         `json:"uploads,omitempty"`  // Directory for uploaded songs; empty keeps only temp files
+	Apple    string         `json:"apple,omitempty"`    // Optional test stand-in base URL for Apple CDN / blobstore requests
 }
 
 // Server is a running local amhelper HTTP server bound to 127.0.0.1.
 type Server struct {
-	srv    *http.Server
-	inner  *server
-	base   string
-	secret string
-	port   int
-	cancel context.CancelFunc
+	srv         *http.Server
+	inner       *server
+	ownedEngine *amcore.Manager
+	base        string
+	secret      string
+	port        int
+	cancel      context.CancelFunc
 }
 
 // Start starts an amhelper HTTP server on 127.0.0.1:0 under a random 128-bit
@@ -57,24 +66,22 @@ type Server struct {
 func Start(cfg Config) (*Server, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 
-	var store *wrapper.DirStore
-	if cfg.Cache != "" {
-		store = wrapper.NewDirStore(filepath.Join(cfg.Cache, "keys"), keysKept)
-	}
-	var wb *wrapperBridge
-	if strings.TrimSpace(cfg.Wrapper) != "" {
-		var err error
-		wb, err = newWrapperBridge(ctx, cfg.Wrapper, cfg.Token, store)
+	engine := cfg.Engine
+	var owned *amcore.Manager
+	if engine == nil && strings.TrimSpace(cfg.StateDir) != "" {
+		mgr, err := amcore.Open(cfg.StateDir, amcore.ManagerOptions{})
 		if err != nil {
 			cancel()
 			return nil, err
 		}
+		engine = mgr
+		owned = mgr
 	}
 
 	cdn, err := cdnClient(cfg.Apple)
 	if err != nil {
-		if wb != nil {
-			wb.close()
+		if owned != nil {
+			_ = owned.Close()
 		}
 		cancel()
 		return nil, err
@@ -82,8 +89,8 @@ func Start(cfg Config) (*Server, error) {
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		if wb != nil {
-			wb.close()
+		if owned != nil {
+			_ = owned.Close()
 		}
 		cancel()
 		return nil, err
@@ -92,8 +99,8 @@ func Start(cfg Config) (*Server, error) {
 	var secretBytes [16]byte
 	if _, err := rand.Read(secretBytes[:]); err != nil {
 		_ = ln.Close()
-		if wb != nil {
-			wb.close()
+		if owned != nil {
+			_ = owned.Close()
 		}
 		cancel()
 		return nil, err
@@ -104,7 +111,7 @@ func Start(cfg Config) (*Server, error) {
 	ts := &trackStore{dir: cfg.Cache}
 	s := &server{
 		ctx:        ctx,
-		keyStore:   store,
+		engine:     engine,
 		trackStore: ts,
 		cdn:        cdn,
 		covers:     newCovers(cfg.Covers, cdn.Transport),
@@ -116,9 +123,6 @@ func Start(cfg Config) (*Server, error) {
 		aacOpened:  map[string]*openedMedia{},
 		wvSessions: newLRU[wvEntry](wvMaxActive),
 	}
-	s.wrapperMu.Lock()
-	s.wrapper = wb
-	s.wrapperMu.Unlock()
 
 	for k, t := range ts.load() {
 		s.tracks.put(k, t)
@@ -134,23 +138,22 @@ func Start(cfg Config) (*Server, error) {
 	mux.HandleFunc("POST "+prefix+"/upload/{id}", s.uploadRegister)
 	mux.HandleFunc("GET "+prefix+"/upload/{file}", s.uploadFile)
 
-	needsWrapper := func(h func(*wrapperBridge, http.ResponseWriter, *http.Request)) http.HandlerFunc {
+	needsEngine := func(h func(FairPlayEngine, http.ResponseWriter, *http.Request)) http.HandlerFunc {
 		return func(rw http.ResponseWriter, r *http.Request) {
-			w := s.getWrapper()
-			if w == nil {
-				reply(rw, http.StatusBadGateway, errorBody{"wrapper", "no wrapper set"})
+			eng := s.getEngine()
+			if eng == nil {
+				reply(rw, http.StatusBadGateway, errorBody{"engine", "no native FairPlay engine configured"})
 				return
 			}
-			h(w, rw, r)
+			h(eng, rw, r)
 		}
 	}
-	mux.HandleFunc("GET "+prefix+"/status", needsWrapper(s.status))
-	mux.HandleFunc("POST "+prefix+"/wake", needsWrapper(s.wake))
-	mux.HandleFunc("GET "+prefix+"/accounts", needsWrapper(s.accountList))
-	mux.HandleFunc("GET "+prefix+"/token", needsWrapper(s.token))
-	mux.HandleFunc("GET "+prefix+"/find/{id}", needsWrapper(s.findOnly))
-	mux.HandleFunc("GET "+prefix+"/prepare/{id}", needsWrapper(s.prepare))
-	mux.HandleFunc("GET "+prefix+"/song/{file}", needsWrapper(s.song))
+	mux.HandleFunc("GET "+prefix+"/status", needsEngine(s.status))
+	mux.HandleFunc("GET "+prefix+"/accounts", needsEngine(s.accountList))
+	mux.HandleFunc("GET "+prefix+"/token", needsEngine(s.token))
+	mux.HandleFunc("GET "+prefix+"/find/{id}", needsEngine(s.findOnly))
+	mux.HandleFunc("GET "+prefix+"/prepare/{id}", needsEngine(s.prepare))
+	mux.HandleFunc("GET "+prefix+"/song/{file}", needsEngine(s.song))
 
 	httpSrv := &http.Server{Handler: mux}
 	go func() {
@@ -161,19 +164,20 @@ func Start(cfg Config) (*Server, error) {
 
 	tcpAddr := ln.Addr().(*net.TCPAddr)
 	return &Server{
-		srv:    httpSrv,
-		inner:  s,
-		base:   "http://" + ln.Addr().String() + prefix,
-		secret: secretHex,
-		port:   tcpAddr.Port,
-		cancel: cancel,
+		srv:         httpSrv,
+		inner:       s,
+		ownedEngine: owned,
+		base:        "http://" + ln.Addr().String() + prefix,
+		secret:      secretHex,
+		port:        tcpAddr.Port,
+		cancel:      cancel,
 	}, nil
 }
 
 // BaseURL returns the secret-prefixed base URL: http://127.0.0.1:<port>/<secret>.
 func (s *Server) BaseURL() string { return s.base }
 
-// Base is an alias for [Server.BaseURL] preserving compatibility with Ringo.
+// Base is an alias for [Server.BaseURL].
 func (s *Server) Base() string { return s.base }
 
 // Secret returns the hex-encoded random URL secret.
@@ -182,25 +186,12 @@ func (s *Server) Secret() string { return s.secret }
 // Port returns the ephemeral localhost TCP port.
 func (s *Server) Port() int { return s.port }
 
-// SetWrapper hot-swaps the active AMDL-Web/wrapper endpoint and Bearer token
-// at runtime. Passing an empty address disables wrapper-backed routes.
-func (s *Server) SetWrapper(address, token string) error {
-	var next *wrapperBridge
-	if strings.TrimSpace(address) != "" {
-		var err error
-		next, err = newWrapperBridge(s.inner.ctx, address, token, s.inner.keyStore)
-		if err != nil {
-			return err
-		}
-	}
-	s.inner.wrapperMu.Lock()
-	old := s.inner.wrapper
-	s.inner.wrapper = next
-	s.inner.wrapperMu.Unlock()
-	if old != nil {
-		old.close()
-	}
-	return nil
+// SetEngine hot-swaps the active in-process [FairPlayEngine] at runtime.
+// Passing nil disables FairPlay routes.
+func (s *Server) SetEngine(engine FairPlayEngine) {
+	s.inner.engineMu.Lock()
+	s.inner.engine = engine
+	s.inner.engineMu.Unlock()
 }
 
 // Close shuts down the HTTP server, cancels all background goroutines, closes
@@ -211,126 +202,16 @@ func (s *Server) Close() error {
 	s.inner.trackStore.close()
 	s.inner.closeOpened()
 	s.inner.uploads.closeAll()
-	if w := s.inner.getWrapper(); w != nil {
-		w.close()
+	if s.ownedEngine != nil {
+		_ = s.ownedEngine.Close()
 	}
 	return err
 }
 
-// wrapperBridge wraps amcore-go/wrapper.Client with Cloudflare wake throttling
-// and account selection helpers.
-type wrapperBridge struct {
-	ctx     context.Context
-	client  *wrapper.Client
-	baseURL string
-	token   string
-	store   *wrapper.DirStore
-	asked   atomic.Int64
-}
-
-func newWrapperBridge(ctx context.Context, address, token string, store *wrapper.DirStore) (*wrapperBridge, error) {
-	norm := wrapper.NormalizeAddress(address)
-	u, err := url.Parse(norm)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, fmt.Errorf("amhelper: invalid wrapper address %q", address)
-	}
-	opts := []wrapper.ClientOption{
-		wrapper.WithTemplateCacheSize(64),
-	}
-	if strings.TrimSpace(token) != "" {
-		opts = append(opts, wrapper.WithStaticToken(token))
-	}
-	if store != nil {
-		opts = append(opts, wrapper.WithTemplateStore(store))
-	}
-	c, err := wrapper.NewClient(wrapper.Config{Address: norm}, opts...)
-	if err != nil {
-		return nil, err
-	}
-	return &wrapperBridge{
-		ctx:     ctx,
-		client:  c,
-		baseURL: norm,
-		token:   strings.TrimSpace(token),
-		store:   store,
-	}, nil
-}
-
-func (w *wrapperBridge) close() {
-	if w != nil && w.client != nil {
-		w.client.Close()
-	}
-}
-
-func (w *wrapperBridge) noteAsked() {
-	w.asked.Store(time.Now().UnixNano())
-}
-
-// wake sends an uncached GET /key for PrefetchKeyURI at most once per
-// awakeWindow so a sleeping Cloudflare wrapper container warms up while the
-// user browses. It never discards an existing cached key if the wake fails.
-func (w *wrapperBridge) wake() bool {
-	last := w.asked.Load()
-	if last != 0 && time.Since(time.Unix(0, last)) < awakeWindow {
-		return false
-	}
-	if !w.asked.CompareAndSwap(last, time.Now().UnixNano()) {
-		return false
-	}
-	go func() {
-		ctx, cancel := context.WithTimeout(w.ctx, 2*time.Minute)
-		defer cancel()
-		if w.client.UsesDecryptSample(ctx) {
-			return
-		}
-		params := url.Values{"adamId": {wrapper.PrefetchAdamID}, "uri": {wrapper.PrefetchKeyURI}}
-		if w.client.SupportsCompactKey() {
-			params.Set("format", "aes128cbc")
-		}
-		u := w.baseURL + "/key?" + params.Encode()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-		if err != nil {
-			return
-		}
-		if w.token != "" {
-			req.Header.Set("Authorization", "Bearer "+w.token)
-		}
-		client := &http.Client{Timeout: 30 * time.Second}
-		res, err := client.Do(req)
-		if err != nil {
-			if ctx.Err() == nil {
-				log.Printf("amhelper: wake wrapper: %v", err)
-			}
-			return
-		}
-		defer res.Body.Close()
-		raw, err := io.ReadAll(io.LimitReader(res.Body, 4<<20))
-		if err != nil || res.StatusCode != http.StatusOK {
-			return
-		}
-		var env struct {
-			Code int             `json:"code"`
-			Data json.RawMessage `json:"data"`
-		}
-		if json.Unmarshal(raw, &env) != nil || env.Code != 0 || len(env.Data) == 0 {
-			return
-		}
-		if tmpl, err := fairplay.ParseTemplate(env.Data); err == nil && w.store != nil {
-			toSave := env.Data
-			if compact, ok := tmpl.CompactJSON(); ok {
-				toSave = compact
-			}
-			_ = w.store.Save(wrapper.PrefetchKeyURI, toSave)
-		}
-	}()
-	return true
-}
-
 type server struct {
 	ctx        context.Context
-	wrapperMu  sync.RWMutex
-	wrapper    *wrapperBridge
-	keyStore   *wrapper.DirStore
+	engineMu   sync.RWMutex
+	engine     FairPlayEngine
 	trackStore *trackStore
 	cdn        *http.Client
 	covers     *covers
@@ -357,11 +238,11 @@ type cachedTrack struct {
 	at time.Time
 }
 
-func (s *server) getWrapper() *wrapperBridge {
-	s.wrapperMu.RLock()
-	w := s.wrapper
-	s.wrapperMu.RUnlock()
-	return w
+func (s *server) getEngine() FairPlayEngine {
+	s.engineMu.RLock()
+	eng := s.engine
+	s.engineMu.RUnlock()
+	return eng
 }
 
 func (s *server) base() context.Context {
@@ -385,48 +266,32 @@ func (s *server) health(w http.ResponseWriter, _ *http.Request) {
 	reply(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (s *server) status(wb *wrapperBridge, w http.ResponseWriter, r *http.Request) {
-	st, err := wb.client.Status(r.Context())
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	regions := st.Regions
+func (s *server) status(eng FairPlayEngine, w http.ResponseWriter, _ *http.Request) {
+	regions := eng.Regions()
 	if regions == nil {
 		regions = []string{}
 	}
 	reply(w, http.StatusOK, struct {
 		Ready   bool     `json:"ready"`
 		Regions []string `json:"regions"`
-	}{Ready: st.Ready, Regions: regions})
+	}{Ready: eng.Ready(), Regions: regions})
 }
 
-func (s *server) wake(wb *wrapperBridge, w http.ResponseWriter, _ *http.Request) {
-	reply(w, http.StatusOK, map[string]bool{"woke": wb.wake()})
-}
-
-func (s *server) accountList(wb *wrapperBridge, w http.ResponseWriter, r *http.Request) {
-	res, err := wb.client.Accounts(r.Context())
-	if err != nil {
-		fail(w, err)
-		return
-	}
+func (s *server) accountList(eng FairPlayEngine, w http.ResponseWriter, _ *http.Request) {
 	type account struct {
 		ID     string `json:"id,omitempty"`
 		Region string `json:"region"`
 		Name   string `json:"name,omitempty"`
 	}
-	out := []account{}
-	if res.TokenSupported {
-		for _, a := range res.Accounts {
-			out = append(out, account{ID: a.ID, Region: strings.ToLower(a.Region), Name: a.Name})
-		}
+	accts := eng.Accounts()
+	out := make([]account, 0, len(accts))
+	for _, a := range accts {
+		out = append(out, account{ID: a.ID, Region: strings.ToLower(a.Region), Name: a.Name})
 	}
 	reply(w, http.StatusOK, map[string]any{"accounts": out})
 }
 
 var errAccount = errors.New("account")
-var errWrapper = errors.New("wrapper")
 
 type tokenResponse struct {
 	Token    string `json:"token"`
@@ -436,116 +301,29 @@ type tokenResponse struct {
 	Instance string `json:"instance,omitempty"`
 }
 
-func (s *server) token(wb *wrapperBridge, w http.ResponseWriter, r *http.Request) {
-	named := r.URL.Query().Get("account")
-	st, err := wb.client.Status(r.Context())
+func (s *server) token(eng FairPlayEngine, w http.ResponseWriter, r *http.Request) {
+	named := strings.TrimSpace(r.URL.Query().Get("account"))
+	force := r.URL.Query().Get("refresh") == "1"
+	tok, err := eng.MediaUserToken(r.Context(), named, force)
 	if err != nil {
-		fail(w, err)
-		return
-	}
-	accounts := statusAccounts(st)
-	inst, ok := pickAccount(accounts, named)
-	if !ok {
-		fail(w, fmt.Errorf("%w: the wrapper holds no account %q; it holds %s", errAccount, named, describeAccounts(accounts)))
-		return
-	}
-	if !inst.Ready {
-		fail(w, fmt.Errorf("%w: the wrapper's account %s isn't ready", errAccount, accountLabel(inst)))
-		return
-	}
-	var q wrapper.TokenQuery
-	if inst.ID != "" {
-		q.Instance = inst.ID
-	}
-	tok, err := wb.client.Token(r.Context(), q)
-	if err != nil {
-		if errors.Is(err, wrapper.ErrTokenUnsupported) {
-			fail(w, fmt.Errorf("%w: this wrapper does not support /token", errWrapper))
+		if errors.Is(err, amcore.ErrAccountNotFound) || errors.Is(err, amcore.ErrNoAccount) {
+			fail(w, fmt.Errorf("%w: %v", errAccount, err))
 			return
 		}
 		fail(w, err)
 		return
 	}
+	label := tok.AccountName
+	if label == "" {
+		label = strings.ToUpper(tok.Region)
+	}
 	reply(w, http.StatusOK, tokenResponse{
 		Token:    tok.MusicToken,
 		Region:   tok.Region,
-		Next:     tok.NextRefreshAt,
-		Account:  accountLabel(inst),
-		Instance: inst.ID,
+		Next:     tok.NextRefreshAt.Unix(),
+		Account:  label,
+		Instance: tok.AccountID,
 	})
-}
-
-func statusAccounts(st wrapper.Status) []wrapper.Instance {
-	if st.Listed {
-		return st.Instances
-	}
-	if len(st.Regions) == 0 {
-		return nil
-	}
-	return []wrapper.Instance{{Region: st.Regions[0], Name: st.Name, Ready: st.Ready}}
-}
-
-// instanceID mirrors wrapper-manager's deterministic UUID v5 (nil namespace)
-// so callers can address legacy accounts by Apple ID even before Name was stored.
-func instanceID(username string) string {
-	h := sha1.New()
-	h.Write(make([]byte, 16))
-	h.Write([]byte(username))
-	b := h.Sum(nil)[:16]
-	b[6] = b[6]&0x0f | 0x50
-	b[8] = b[8]&0x3f | 0x80
-	s := hex.EncodeToString(b)
-	return s[:8] + "-" + s[8:12] + "-" + s[12:16] + "-" + s[16:20] + "-" + s[20:]
-}
-
-func pickAccount(accounts []wrapper.Instance, named string) (wrapper.Instance, bool) {
-	named = strings.TrimSpace(named)
-	if named == "" {
-		for _, a := range accounts {
-			if a.Ready {
-				return a, true
-			}
-		}
-		return wrapper.Instance{}, false
-	}
-	id := instanceID(named)
-	for _, a := range accounts {
-		if (a.ID != "" && (strings.EqualFold(a.ID, named) || a.ID == id)) ||
-			(a.Name != "" && strings.EqualFold(a.Name, named)) {
-			return a, true
-		}
-	}
-	for _, a := range accounts {
-		if a.Ready && strings.EqualFold(a.Region, named) {
-			return a, true
-		}
-	}
-	return wrapper.Instance{}, false
-}
-
-func accountLabel(a wrapper.Instance) string {
-	if a.Name != "" {
-		return a.Name
-	}
-	return strings.ToUpper(a.Region)
-}
-
-func describeAccounts(accounts []wrapper.Instance) string {
-	if len(accounts) == 0 {
-		return "none"
-	}
-	parts := make([]string, 0, len(accounts))
-	for _, a := range accounts {
-		s := accountLabel(a)
-		if a.Name != "" {
-			s += " (" + strings.ToUpper(a.Region) + ")"
-		}
-		if !a.Ready {
-			s += ", not ready"
-		}
-		parts = append(parts, s)
-	}
-	return strings.Join(parts, "; ")
 }
 
 type trackRequest struct {
@@ -589,14 +367,7 @@ func (r trackRequest) cacheKey() string {
 	return key
 }
 
-func (s *server) requestContext(r *http.Request, req trackRequest) context.Context {
-	if req.ahead {
-		return wrapper.WithPriority(r.Context(), aheadPriority)
-	}
-	return r.Context()
-}
-
-func (s *server) resolve(ctx context.Context, wb *wrapperBridge, req trackRequest, tm *Timings, warm bool) (Track, error) {
+func (s *server) resolve(ctx context.Context, eng FairPlayEngine, req trackRequest, tm *Timings, warm bool) (Track, error) {
 	cacheKey := req.cacheKey()
 	s.mu.Lock()
 	if c, ok := s.tracks.get(cacheKey); ok && time.Since(c.at) < trackTTL {
@@ -609,14 +380,9 @@ func (s *server) resolve(ctx context.Context, wb *wrapperBridge, req trackReques
 		call = &resolveCall{done: make(chan struct{})}
 		s.resolving[cacheKey] = call
 		go func() {
-			// Detached from individual request cancellation, but bound to server shutdown.
-			base := s.base()
-			if req.ahead {
-				base = wrapper.WithPriority(base, aheadPriority)
-			}
-			c, cancel := context.WithTimeout(base, time.Minute)
+			c, cancel := context.WithTimeout(s.base(), time.Minute)
 			defer cancel()
-			call.t, call.err = s.find(c, wb, req, &call.tm, warm)
+			call.t, call.err = s.find(c, eng, req, &call.tm, warm)
 			s.mu.Lock()
 			delete(s.resolving, cacheKey)
 			if call.err == nil {
@@ -653,40 +419,32 @@ func (s *server) forgetTrack(req trackRequest) {
 	s.trackStore.save(s.allTracks)
 }
 
-func (s *server) find(ctx context.Context, wb *wrapperBridge, req trackRequest, tm *Timings, warm bool) (Track, error) {
+func (s *server) find(ctx context.Context, eng FairPlayEngine, req trackRequest, tm *Timings, warm bool) (Track, error) {
 	master, source := req.master, "catalog"
 	if req.device || master == "" {
 		start := time.Now()
-		wb.noteAsked()
-		m, err := wb.client.M3U8(ctx, req.id)
+		m, err := eng.M3U8(ctx, req.id)
 		tm.M3U8 = time.Since(start).Milliseconds()
 		switch {
 		case err == nil:
-			master, source = m, "wrapper"
+			master, source = m, "native"
 		case master == "" || ctx.Err() != nil:
 			return Track{}, err
 		default:
-			log.Printf("amhelper: song %s: wrapper /m3u8 failed (%v); falling back to catalog playlist", req.id, err)
+			log.Printf("amhelper: song %s: native dispatch failed (%v); falling back to catalog playlist", req.id, err)
 		}
 	}
 	tm.Source = source
 	var onKeys func([]string)
 	var onPrefix func(string, mediaPrefix)
 	if warm {
-		if !wb.client.UsesDecryptSample(ctx) {
-			onKeys = func(uris []string) {
-				copied := append([]string(nil), uris...)
-				go func() {
-					base := s.base()
-					if req.ahead {
-						base = wrapper.WithPriority(base, aheadPriority)
-					}
-					c, cancel := context.WithTimeout(base, time.Minute)
-					defer cancel()
-					wb.noteAsked()
-					_, _ = fetchKeys(c, wb, req.id, copied)
-				}()
-			}
+		onKeys = func(uris []string) {
+			copied := append([]string(nil), uris...)
+			go func() {
+				c, cancel := context.WithTimeout(s.base(), time.Minute)
+				defer cancel()
+				_, _ = fetchKeys(c, eng, req.id, copied)
+			}()
 		}
 		onPrefix = func(mediaURL string, p mediaPrefix) {
 			s.mu.Lock()
@@ -697,14 +455,14 @@ func (s *server) find(ctx context.Context, wb *wrapperBridge, req trackRequest, 
 	return resolveTrack(ctx, s.cdn, master, req.hlsCodec, req.maxRate, req.maxBits, tm, onKeys, onPrefix)
 }
 
-func (s *server) findOnly(wb *wrapperBridge, w http.ResponseWriter, r *http.Request) {
+func (s *server) findOnly(eng FairPlayEngine, w http.ResponseWriter, r *http.Request) {
 	req, err := parseTrackRequest(r, r.PathValue("id"))
 	if err != nil {
 		reply(w, http.StatusBadRequest, errorBody{"badRequest", err.Error()})
 		return
 	}
 	var tm Timings
-	t, err := s.resolve(s.requestContext(r, req), wb, req, &tm, false)
+	t, err := s.resolve(r.Context(), eng, req, &tm, false)
 	if err != nil {
 		fail(w, err)
 		return
@@ -715,35 +473,23 @@ func (s *server) findOnly(wb *wrapperBridge, w http.ResponseWriter, r *http.Requ
 	}{t, tm})
 }
 
-func (s *server) prepare(wb *wrapperBridge, w http.ResponseWriter, r *http.Request) {
+func (s *server) prepare(eng FairPlayEngine, w http.ResponseWriter, r *http.Request) {
 	req, err := parseTrackRequest(r, r.PathValue("id"))
 	if err != nil {
 		reply(w, http.StatusBadRequest, errorBody{"badRequest", err.Error()})
 		return
 	}
-	ctx := s.requestContext(r, req)
+	ctx := r.Context()
 	var tm Timings
-	useSampleAPI := wb.client.UsesDecryptSample(ctx)
-	if !useSampleAPI {
-		// Warm the global prefetch key in parallel while resolving playlists; bound to s.base().
-		go func() {
-			c, cancel := context.WithTimeout(s.base(), time.Minute)
-			defer cancel()
-			_, _ = wb.client.Key(c, wrapper.PrefetchAdamID, wrapper.PrefetchKeyURI)
-		}()
-	}
-	t, err := s.resolve(ctx, wb, req, &tm, true)
+	t, err := s.resolve(ctx, eng, req, &tm, true)
 	if err != nil {
 		fail(w, err)
 		return
 	}
 	start := time.Now()
-	wb.noteAsked()
-	if !useSampleAPI {
-		if _, err := fetchKeys(ctx, wb, req.id, t.Keys); err != nil {
-			fail(w, err)
-			return
-		}
+	if _, err := fetchKeys(ctx, eng, req.id, t.Keys); err != nil {
+		fail(w, err)
+		return
 	}
 	tm.Keys = time.Since(start).Milliseconds()
 	log.Printf("amhelper: prepare %s%s: %s (%s); m3u8 %dms, master %dms, media %dms, head %dms, keys %dms",
@@ -754,22 +500,30 @@ func (s *server) prepare(wb *wrapperBridge, w http.ResponseWriter, r *http.Reque
 	}{t, tm})
 }
 
-func fetchKeys(ctx context.Context, wb *wrapperBridge, adamID string, uris []string) ([]wrapper.SampleDecrypter, error) {
-	keys := make([]wrapper.SampleDecrypter, len(uris))
+func fetchKeys(ctx context.Context, eng FairPlayEngine, adamID string, uris []string) ([]*fairplay.Key, error) {
+	keys := make([]*fairplay.Key, len(uris))
 	errs := make([]error, len(uris))
 	var wg sync.WaitGroup
 	for i, uri := range uris {
 		wg.Add(1)
 		go func(idx int, keyURI string) {
 			defer wg.Done()
-			keys[idx], errs[idx] = wb.client.Key(ctx, adamID, keyURI)
+			reqAdam := adamID
+			if keyURI == hls.PrefetchKey {
+				reqAdam = amcore.PrefetchAdamID
+			}
+			k, err := eng.Key(ctx, reqAdam, keyURI)
+			if err != nil && reqAdam == amcore.PrefetchAdamID {
+				k, err = eng.Key(ctx, adamID, keyURI)
+			}
+			keys[idx], errs[idx] = k, err
 		}(i, uri)
 	}
 	wg.Wait()
 	return keys, errors.Join(errs...)
 }
 
-func (s *server) song(wb *wrapperBridge, w http.ResponseWriter, r *http.Request) {
+func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	id, ok := strings.CutSuffix(r.PathValue("file"), ".m4a")
 	req, err := parseTrackRequest(r, id)
@@ -777,27 +531,23 @@ func (s *server) song(wb *wrapperBridge, w http.ResponseWriter, r *http.Request)
 		reply(w, http.StatusBadRequest, errorBody{"badRequest", "not a song"})
 		return
 	}
-	ctx := s.requestContext(r, req)
+	ctx := r.Context()
 	var t Track
-	var keys []wrapper.SampleDecrypter
+	var keys []*fairplay.Key
 	var ready time.Duration
 	var body io.ReadCloser
-	useSampleAPI := wb.client.UsesDecryptSample(ctx)
 
 	for attempt := 0; ; attempt++ {
 		var tm Timings
-		t, err = s.resolve(ctx, wb, req, &tm, true)
+		t, err = s.resolve(ctx, eng, req, &tm, true)
 		if err != nil {
 			fail(w, err)
 			return
 		}
-		wb.noteAsked()
-		if !useSampleAPI {
-			keys, err = fetchKeys(ctx, wb, id, t.Keys)
-			if err != nil {
-				fail(w, err)
-				return
-			}
+		keys, err = fetchKeys(ctx, eng, id, t.Keys)
+		if err != nil {
+			fail(w, err)
+			return
 		}
 		ready = time.Since(start)
 		var prefix *mediaPrefix
@@ -837,31 +587,12 @@ func (s *server) song(wb *wrapperBridge, w http.ResponseWriter, r *http.Request)
 		w,
 		func(desc int, fresh bool) (ammp4.SampleDecrypter, error) {
 			i := desc - 1
-			if useSampleAPI {
-				if i < 0 || i >= len(t.Keys) {
-					i = 0
-				}
-				if len(t.Keys) == 0 {
-					return nil, errors.New("amhelper: track has no key URIs")
-				}
-				keyURI := t.Keys[i]
-				return ammp4.SampleDecrypterFunc(func(sample []byte, _ ammp4.SampleEncryption) error {
-					wb.noteAsked()
-					plain, derr := wb.client.DecryptSample(ctx, id, keyURI, sample)
-					if derr != nil {
-						return derr
-					}
-					copy(sample, plain)
-					return nil
-				}), nil
-			}
 			if i < 0 || i >= len(keys) {
 				i = 0
 			}
 			if fresh {
-				wb.client.InvalidateKey(t.Keys[i])
-				wb.noteAsked()
-				k, kerr := wb.client.Key(ctx, id, t.Keys[i])
+				eng.InvalidateKey(t.Keys[i])
+				k, kerr := eng.Key(ctx, id, t.Keys[i])
 				if kerr != nil {
 					return nil, kerr
 				}
@@ -900,10 +631,6 @@ func appleURL(raw string) bool {
 }
 
 func cdnClient(stand string) (*http.Client, error) {
-	// Use HTTP/1.1 with explicit ALPN so parallel Range workers open
-	// independent TCP flows to Apple's CDN instead of multiplexing behind one
-	// HTTP/2 TCP congestion window. Apple's CDN closes TLS handshakes that
-	// omit ALPN when HTTP/2 is disabled, so NextProtos must advertise http/1.1.
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.MaxIdleConnsPerHost = 8
 	tr.ForceAttemptHTTP2 = false
@@ -950,14 +677,11 @@ type errorBody struct {
 }
 
 func fail(w http.ResponseWriter, err error) {
-	var re *wrapper.ReplyError
 	switch {
-	case errors.Is(err, errAccount):
+	case errors.Is(err, errAccount), errors.Is(err, amcore.ErrAccountNotFound), errors.Is(err, amcore.ErrNoAccount):
 		reply(w, http.StatusNotFound, errorBody{"account", strings.TrimPrefix(err.Error(), errAccount.Error()+": ")})
 	case errors.Is(err, errNoAudio), errors.Is(err, hls.ErrCodecNotFound):
 		reply(w, http.StatusNotFound, errorBody{"noAudio", err.Error()})
-	case errors.Is(err, errWrapper), errors.Is(err, wrapper.ErrUnauthorized), errors.Is(err, wrapper.ErrTokenUnsupported), errors.Is(err, wrapper.ErrNoToken), errors.As(err, &re):
-		reply(w, http.StatusBadGateway, errorBody{"wrapper", err.Error()})
 	default:
 		reply(w, http.StatusBadGateway, errorBody{"failed", err.Error()})
 	}

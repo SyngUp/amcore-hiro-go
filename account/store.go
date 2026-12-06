@@ -1,0 +1,669 @@
+package account
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/AMDL-Web/amcore-go/internal/plist"
+)
+
+// ErrTwoFactorRequired is returned by StoreClient.Login when Apple challenges
+// with errorCode=-22947 and no two-factor callback/code was supplied.
+var ErrTwoFactorRequired = errors.New("auth: two-factor verification code required (-22947)")
+
+// Cookie represents one persisted HTTP cookie in a StoreSession.
+type Cookie struct {
+	Name    string   `json:"name"`
+	Value   string   `json:"value"`
+	Domain  string   `json:"domain"`
+	Path    string   `json:"path"`
+	Expires *float64 `json:"expires"`
+}
+
+func (c Cookie) matches(host, path string, now float64) bool {
+	if c.Expires != nil && *c.Expires <= now {
+		return false
+	}
+	dom := strings.ToLower(strings.TrimPrefix(c.Domain, "."))
+	h := strings.ToLower(host)
+	if h != dom && !strings.HasSuffix(h, "."+dom) {
+		return false
+	}
+	p := c.Path
+	if p == "" {
+		p = "/"
+	}
+	return strings.HasPrefix(path, p)
+}
+
+// CookieJar stores cookies across StoreClient requests.
+type CookieJar struct {
+	mu      sync.RWMutex
+	cookies []Cookie
+}
+
+// UpdateFromHeaders ingests Set-Cookie headers from an HTTP response.
+func (j *CookieJar) UpdateFromHeaders(rawURL string, hdr http.Header) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return
+	}
+	host := u.Hostname()
+	path := u.Path
+	if path == "" {
+		path = "/"
+	}
+	setCookies := hdr.Values("Set-Cookie")
+	if len(setCookies) == 0 {
+		return
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for _, sc := range setCookies {
+		parts := strings.Split(sc, ";")
+		if len(parts) == 0 {
+			continue
+		}
+		k, v, ok := strings.Cut(strings.TrimSpace(parts[0]), "=")
+		if !ok || strings.TrimSpace(k) == "" {
+			continue
+		}
+		c := Cookie{
+			Name:   strings.TrimSpace(k),
+			Value:  strings.TrimSpace(v),
+			Domain: host,
+			Path:   path,
+		}
+		for _, attr := range parts[1:] {
+			a := strings.TrimSpace(attr)
+			low := strings.ToLower(a)
+			switch {
+			case strings.HasPrefix(low, "domain="):
+				c.Domain = strings.TrimSpace(a[7:])
+			case strings.HasPrefix(low, "path="):
+				c.Path = strings.TrimSpace(a[5:])
+			case strings.HasPrefix(low, "expires="):
+				if ts, err := http.ParseTime(strings.TrimSpace(a[8:])); err == nil {
+					f := float64(ts.Unix())
+					c.Expires = &f
+				}
+			case strings.HasPrefix(low, "max-age="):
+				if secs, err := strconv.Atoi(strings.TrimSpace(a[8:])); err == nil {
+					f := float64(time.Now().Unix() + int64(secs))
+					c.Expires = &f
+				}
+			}
+		}
+		filtered := j.cookies[:0]
+		for _, existing := range j.cookies {
+			if existing.Name != c.Name || existing.Domain != c.Domain {
+				filtered = append(filtered, existing)
+			}
+		}
+		j.cookies = append(filtered, c)
+	}
+}
+
+// HeaderFor formats the Cookie header for rawURL.
+func (j *CookieJar) HeaderFor(rawURL string) string {
+	if j == nil {
+		return ""
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	host := u.Hostname()
+	path := u.Path
+	if path == "" {
+		path = "/"
+	}
+	now := float64(time.Now().Unix())
+	j.mu.RLock()
+	var matched []Cookie
+	for _, c := range j.cookies {
+		if c.matches(host, path, now) {
+			matched = append(matched, c)
+		}
+	}
+	j.mu.RUnlock()
+	sort.SliceStable(matched, func(i, k int) bool {
+		return len(matched[i].Path) > len(matched[k].Path)
+	})
+	pairs := make([]string, len(matched))
+	for i, c := range matched {
+		pairs[i] = c.Name + "=" + c.Value
+	}
+	return strings.Join(pairs, "; ")
+}
+
+// All returns a snapshot copy of all stored cookies.
+func (j *CookieJar) All() []Cookie {
+	if j == nil {
+		return nil
+	}
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	out := make([]Cookie, len(j.cookies))
+	copy(out, j.cookies)
+	return out
+}
+
+// CDNHeader returns all cookies joined as name=value for CDN requests.
+func (j *CookieJar) CDNHeader() string {
+	all := j.All()
+	if len(all) == 0 {
+		return ""
+	}
+	parts := make([]string, len(all))
+	for i, c := range all {
+		parts[i] = c.Name + "=" + c.Value
+	}
+	return strings.Join(parts, "; ")
+}
+
+// StoreSession holds authenticated Apple Store session credentials compatible
+// with both Hiro's flat session.json and nested store.json formats.
+type StoreSession struct {
+	GUID          string
+	UserAgent     string
+	MachineID     string
+	Storefront    string
+	DSID          string
+	PasswordToken string
+	Cookies       *CookieJar
+	Account       map[string]any
+}
+
+// LoadStoreSession loads either Hiro's flat session.json or nested store.json.
+func LoadStoreSession(path string) (*StoreSession, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return UnmarshalStoreSession(raw)
+}
+
+// UnmarshalStoreSession parses flat session.json or nested store.json.
+func UnmarshalStoreSession(raw []byte) (*StoreSession, error) {
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	s := &StoreSession{
+		Cookies: &CookieJar{},
+		Account: map[string]any{},
+	}
+	if acct, ok := doc["account"].(map[string]any); ok {
+		s.Account = acct
+	}
+	s.GUID = stringField(doc, "guid")
+	s.UserAgent = firstNonEmpty(stringField(doc, "user_agent"), stringField(doc, "userAgent"), DefaultAgent)
+	s.MachineID = firstNonEmpty(stringField(doc, "machine_id"), stringField(doc, "machineId"))
+	s.Storefront = firstNonEmpty(stringField(doc, "storefront"), "143441")
+	s.DSID = firstNonEmpty(stringField(doc, "dsid"), stringField(s.Account, "dsPersonId"))
+	s.PasswordToken = firstNonEmpty(
+		stringField(doc, "passwordToken"),
+		stringField(doc, "password_token"),
+		stringField(s.Account, "passwordToken"),
+	)
+	s.Cookies.cookies = parseCookiesAny(doc["cookies"])
+	if s.DSID == "" || s.PasswordToken == "" {
+		return nil, errors.New("auth: store session missing dsid or passwordToken")
+	}
+	return s, nil
+}
+
+// SaveRunSession writes a flat Hiro-compatible session.json file atomically.
+func SaveRunSession(path string, s *StoreSession) error {
+	payload := map[string]any{
+		"dsid":          s.DSID,
+		"passwordToken": s.PasswordToken,
+		"storefront":    firstNonEmpty(s.Storefront, "143441"),
+		"cookies":       s.Cookies.All(),
+		"userAgent":     firstNonEmpty(s.UserAgent, DefaultAgent),
+	}
+	if s.GUID != "" {
+		payload["guid"] = s.GUID
+	}
+	if s.MachineID != "" {
+		payload["machine_id"] = s.MachineID
+	}
+	raw, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, raw, 0o600)
+}
+
+func stringField(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	switch v := m[key].(type) {
+	case string:
+		return v
+	case float64:
+		return strconv.FormatInt(int64(v), 10)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case int:
+		return strconv.Itoa(v)
+	default:
+		return ""
+	}
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func parseCookiesAny(raw any) []Cookie {
+	if raw == nil {
+		return nil
+	}
+	if m, ok := raw.(map[string]any); ok {
+		if list, ok := m["list"]; ok {
+			raw = list
+		} else {
+			var out []Cookie
+			for k, v := range m {
+				if k != "" {
+					out = append(out, Cookie{
+						Name:   k,
+						Value:  fmt.Sprint(v),
+						Domain: ".apple.com",
+						Path:   "/",
+					})
+				}
+			}
+			return out
+		}
+	}
+	list, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]Cookie, 0, len(list))
+	for _, item := range list {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		name := stringField(m, "name")
+		if name == "" {
+			continue
+		}
+		c := Cookie{
+			Name:   name,
+			Value:  stringField(m, "value"),
+			Domain: firstNonEmpty(stringField(m, "domain"), ".apple.com"),
+			Path:   firstNonEmpty(stringField(m, "path"), "/"),
+		}
+		if f, ok := m["expires"].(float64); ok {
+			c.Expires = &f
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+// StoreClient performs authenticated Apple Store / Music API requests using a
+// provisioned Store DeviceProfile and optional SAPSession.
+type StoreClient struct {
+	http       *http.Client
+	noRedirect *http.Client
+	profile    *DeviceProfile
+	userAgent  string
+	bagURL     string
+
+	mu         sync.Mutex
+	bag        map[string]any
+	storefront string
+	sap        *SAPSession
+}
+
+// NewStoreClient creates a StoreClient bound to a provisioned Store DeviceProfile.
+func NewStoreClient(hc *http.Client, profile *DeviceProfile) (*StoreClient, error) {
+	if profile == nil {
+		return nil, errors.New("auth: nil device profile")
+	}
+	if profile.State.Profile != ProfileStore {
+		return nil, errors.New("auth: StoreClient requires a store device profile")
+	}
+	if hc == nil {
+		hc = &http.Client{Timeout: 30 * time.Second}
+	}
+	noRedir := *hc
+	noRedir.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	sf := profile.Storefront
+	if sf == "" {
+		sf = "143441"
+	}
+	return &StoreClient{
+		http:       hc,
+		noRedirect: &noRedir,
+		profile:    profile,
+		userAgent:  DefaultAgent,
+		bagURL:     StoreBagURL,
+		storefront: sf,
+	}, nil
+}
+
+// Profile returns the underlying DeviceProfile.
+func (c *StoreClient) Profile() *DeviceProfile { return c.profile }
+
+// SetSAP attaches a pre-established SAPSession.
+func (c *StoreClient) SetSAP(sap *SAPSession) {
+	c.mu.Lock()
+	c.sap = sap
+	c.mu.Unlock()
+}
+
+// LoadBag fetches and caches Apple's Store URL bag.
+func (c *StoreClient) LoadBag(ctx context.Context) (map[string]any, error) {
+	c.mu.Lock()
+	if c.bag != nil {
+		b := c.bag
+		c.mu.Unlock()
+		return b, nil
+	}
+	c.mu.Unlock()
+
+	status, _, body, err := doHTTP(ctx, c.http, http.MethodGet, c.bagURL, map[string]string{
+		"User-Agent": c.userAgent,
+	}, nil)
+	if err != nil {
+		return nil, fmt.Errorf("auth: load bag: %w", err)
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("auth: load bag HTTP %d", status)
+	}
+	doc, err := decodePlistOrJSON(body)
+	if err != nil {
+		return nil, fmt.Errorf("auth: decode bag: %w", err)
+	}
+	if ub, ok := doc["urlBag"].(map[string]any); ok {
+		doc = ub
+	}
+	sf := storefrontFromBag(doc)
+	c.mu.Lock()
+	c.bag = doc
+	if sf != "" {
+		c.storefront = sf
+	}
+	c.mu.Unlock()
+	return doc, nil
+}
+
+func storefrontFromBag(bag map[string]any) string {
+	id := stringField(bag, "storeFrontId")
+	if id == "" {
+		return ""
+	}
+	return id + stringField(bag, "storefront-header-suffix")
+}
+
+// BaseHeaders returns the standard Store request headers including fresh AMD OTP.
+func (c *StoreClient) BaseHeaders() (map[string]string, error) {
+	otp, err := c.profile.OTPHeader(time.Now().Unix())
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	sf := c.storefront
+	c.mu.Unlock()
+	return map[string]string{
+		"User-Agent":          c.userAgent,
+		"Content-Type":        "application/x-apple-plist",
+		"Accept-Language":     "en-US",
+		"X-Apple-Store-Front": sf,
+		"X-Apple-AMD-M":       c.profile.MachineIDHeader(),
+		"X-Apple-AMD":         otp,
+	}, nil
+}
+
+// EnsureSAP opens and caches a SAPSession if not already established.
+func (c *StoreClient) EnsureSAP(ctx context.Context) (*SAPSession, error) {
+	c.mu.Lock()
+	if c.sap != nil && c.sap.Ready() {
+		s := c.sap
+		c.mu.Unlock()
+		return s, nil
+	}
+	c.mu.Unlock()
+
+	bag, err := c.LoadBag(ctx)
+	if err != nil {
+		return nil, err
+	}
+	base, err := c.BaseHeaders()
+	if err != nil {
+		return nil, err
+	}
+	delete(base, "X-Apple-AMD")
+	delete(base, "X-Apple-AMD-M")
+	delete(base, "X-Apple-Store-Front")
+
+	sap, err := OpenSAPSession(ctx, c.http, bag, base, "android")
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	c.sap = sap
+	c.mu.Unlock()
+	return sap, nil
+}
+
+// Login performs Android native direct password login against authenticateAccount.
+// If twoFactorCode is non-empty, it is submitted immediately as attempt=2 (for
+// two-stage non-interactive flows). Otherwise, if Apple responds with -22947,
+// twoFactorFn (if non-nil) is called to obtain the 6-digit code; if nil,
+// ErrTwoFactorRequired is returned.
+func (c *StoreClient) Login(ctx context.Context, email, password, twoFactorCode string, twoFactorFn func() (string, error)) (*StoreSession, error) {
+	if email == "" || password == "" {
+		return nil, errors.New("auth: email and password are required")
+	}
+	bag, err := c.LoadBag(ctx)
+	if err != nil {
+		return nil, err
+	}
+	authURL, _ := bag["authenticateAccount"].(string)
+	if !strings.HasPrefix(authURL, "https://") {
+		return nil, errors.New("auth: bag missing authenticateAccount URL")
+	}
+	sap, err := c.EnsureSAP(ctx)
+	if err != nil {
+		return nil, err
+	}
+	guid := c.profile.GUID
+	if guid == "" {
+		guid, err = c.profile.StoreID()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	jar := &CookieJar{}
+	code := strings.Join(strings.Fields(twoFactorCode), "")
+	retried := false
+	redirects := 0
+
+	for {
+		attempt := "1"
+		if code != "" || retried {
+			attempt = "2"
+		}
+		body, err := plist.MarshalXML(map[string]any{
+			"attempt":       attempt,
+			"appleId":       email,
+			"password":      password + code,
+			"rmp":           "0",
+			"createSession": "true",
+			"why":           "signIn",
+			"guid":          guid,
+		})
+		if err != nil {
+			return nil, err
+		}
+		hdrs, err := c.BaseHeaders()
+		if err != nil {
+			return nil, err
+		}
+		if cookieHdr := jar.HeaderFor(authURL); cookieHdr != "" {
+			hdrs["Cookie"] = cookieHdr
+		}
+		sig, err := sap.Base64Sign(body)
+		if err != nil {
+			return nil, err
+		}
+		hdrs["X-Apple-ActionSignature"] = sig
+
+		status, respHdr, respBody, err := doHTTP(ctx, c.noRedirect, http.MethodPost, authURL, hdrs, body)
+		if err != nil {
+			return nil, fmt.Errorf("auth: store login request: %w", err)
+		}
+		jar.UpdateFromHeaders(authURL, respHdr)
+
+		if status == http.StatusFound || status == http.StatusTemporaryRedirect {
+			loc := respHdr.Get("Location")
+			redirects++
+			if loc == "" || redirects > 3 {
+				return nil, errors.New("auth: invalid store authentication redirect")
+			}
+			if strings.HasPrefix(loc, "/") {
+				u, _ := url.Parse(authURL)
+				loc = u.Scheme + "://" + u.Host + loc
+			}
+			authURL = loc
+			continue
+		}
+		if status != http.StatusOK {
+			return nil, fmt.Errorf("auth: store authentication HTTP %d", status)
+		}
+		res, err := decodePlistOrJSON(respBody)
+		if err != nil {
+			return nil, fmt.Errorf("auth: decode store login reply: %w", err)
+		}
+
+		action, _ := res["action"].(map[string]any)
+		mAllowed, _ := res["m-allowed"].(bool)
+		dsid := stringField(res, "dsPersonId")
+		pwTok := stringField(res, "passwordToken")
+		if mAllowed && stringField(action, "kind") == "SetUserAndReset" && dsid != "" && pwTok != "" {
+			sf := firstNonEmpty(
+				respHdr.Get("X-Set-Apple-Store-Front"),
+				respHdr.Get("X-Apple-Store-Front"),
+				c.storefront,
+			)
+			return &StoreSession{
+				GUID:          guid,
+				UserAgent:     c.userAgent,
+				MachineID:     c.profile.MachineIDHeader(),
+				Storefront:    sf,
+				DSID:          dsid,
+				PasswordToken: pwTok,
+				Cookies:       jar,
+				Account:       res,
+			}, nil
+		}
+
+		errCode := stringField(res, "errorCode")
+		failure := stringField(res, "failureType")
+		custMsg := stringField(res, "customerMessage")
+		if errCode == "-22947" || (failure == "" && custMsg == "MZFinance.BadLogin.Configurator_message") {
+			if code != "" {
+				return nil, errors.New("auth: verification code rejected (-22947)")
+			}
+			if twoFactorFn == nil {
+				return nil, ErrTwoFactorRequired
+			}
+			rawCode, err := twoFactorFn()
+			if err != nil {
+				return nil, err
+			}
+			clean := strings.Join(strings.Fields(rawCode), "")
+			if len(clean) != 6 {
+				return nil, errors.New("auth: verification code must be 6 digits")
+			}
+			code = clean
+			continue
+		}
+		if failure == "-5000" && !retried && code == "" {
+			retried = true
+			continue
+		}
+		return nil, fmt.Errorf("auth: store login rejected (failure=%q errorCode=%q customer=%q)", failure, errCode, custMsg)
+	}
+}
+
+// Request performs an authenticated Store request with X-Dsid, X-Token,
+// X-Apple-AMD/M, CookieJar, and optional SAP X-Apple-ActionSignature.
+func (c *StoreClient) Request(ctx context.Context, session *StoreSession, method, rawURL string, extraHeaders map[string]string, body []byte) (int, http.Header, []byte, error) {
+	if !strings.Contains(rawURL, "://") {
+		bag, err := c.LoadBag(ctx)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		target, _ := bag[rawURL].(string)
+		if target == "" {
+			return 0, nil, nil, fmt.Errorf("auth: unknown bag endpoint %q", rawURL)
+		}
+		rawURL = target
+	}
+	hdrs, err := c.BaseHeaders()
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	for k, v := range extraHeaders {
+		low := strings.ToLower(k)
+		switch low {
+		case "x-token", "x-dsid", "cookie", "x-apple-actionsignature", "x-apple-amd", "x-apple-amd-m":
+			continue
+		}
+		hdrs[k] = v
+	}
+	hdrs["X-Dsid"] = session.DSID
+	hdrs["X-Token"] = session.PasswordToken
+	if session.Storefront != "" {
+		hdrs["X-Apple-Store-Front"] = session.Storefront
+	}
+	if session.Cookies != nil {
+		if ch := session.Cookies.HeaderFor(rawURL); ch != "" {
+			hdrs["Cookie"] = ch
+		}
+	}
+	c.mu.Lock()
+	sap := c.sap
+	c.mu.Unlock()
+	if sap != nil && sap.Ready() {
+		sig, err := sap.Base64Sign(body)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		hdrs["X-Apple-ActionSignature"] = sig
+	}
+
+	status, respHdr, respBody, err := doHTTP(ctx, c.http, method, rawURL, hdrs, body)
+	if err == nil && session.Cookies != nil {
+		session.Cookies.UpdateFromHeaders(rawURL, respHdr)
+	}
+	return status, respHdr, respBody, err
+}

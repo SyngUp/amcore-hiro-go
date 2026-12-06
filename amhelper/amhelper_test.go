@@ -27,22 +27,77 @@ import (
 	"testing"
 	"time"
 
+	amcore "github.com/AMDL-Web/amcore-go"
+	"github.com/AMDL-Web/amcore-go/fairplay"
 	ammp4 "github.com/AMDL-Web/amcore-go/mp4"
-	"github.com/AMDL-Web/amcore-go/wrapper"
 	mp4ff "github.com/Eyevinn/mp4ff/mp4"
 )
 
-func loadFairPlayGolden(t *testing.T) (tmplJSON, ct, pt []byte) {
+func loadFairPlayGolden(t *testing.T) (fpKey *fairplay.Key, ct, pt []byte) {
 	t.Helper()
-	read := func(ext string) []byte {
-		b, err := os.ReadFile(filepath.Join("..", "fairplay", "testdata", "track_1720704575_s1."+ext))
-		if err != nil {
-			t.Fatalf("read golden .%s: %v", ext, err)
-		}
-		return b
+	keyBytes := bytes.Repeat([]byte{0x3a}, 16)
+	ivBytes := bytes.Repeat([]byte{0x7c}, 16)
+	var err error
+	fpKey, err = fairplay.NewKey(keyBytes, ivBytes)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return read("json"), read("ct"), read("pt")
+	pt = make([]byte, 256+7)
+	pt[0] = 0x20
+	pt[1] = 0x00
+	pt[2] = 0x00
+	for i := 3; i < len(pt); i++ {
+		pt[i] = byte(i*31 + 7)
+	}
+	blk, err := aes.NewCipher(keyBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct = bytes.Clone(pt)
+	aligned := len(ct) &^ 15
+	cipher.NewCBCEncrypter(blk, ivBytes).CryptBlocks(ct[:aligned], ct[:aligned])
+	return fpKey, ct, pt
 }
+
+type fakeEngine struct {
+	ready    bool
+	regions  []string
+	accounts []amcore.AccountInfo
+	m3u8URL  string
+	fpKey    *fairplay.Key
+	m3u8Hits atomic.Int32
+	keyHits  atomic.Int32
+}
+
+func (f *fakeEngine) Ready() bool                    { return f.ready }
+func (f *fakeEngine) Regions() []string              { return f.regions }
+func (f *fakeEngine) Accounts() []amcore.AccountInfo { return f.accounts }
+func (f *fakeEngine) MediaUserToken(_ context.Context, selector string, _ bool) (amcore.Token, error) {
+	for _, a := range f.accounts {
+		if selector == "" || strings.EqualFold(a.ID, selector) || strings.EqualFold(a.Name, selector) || strings.EqualFold(a.Region, selector) {
+			if !a.Ready {
+				return amcore.Token{}, amcore.ErrAccountNotFound
+			}
+			return amcore.Token{
+				MusicToken:    "mut-" + a.ID,
+				Region:        strings.ToLower(a.Region),
+				AccountID:     a.ID,
+				AccountName:   a.Name,
+				NextRefreshAt: time.Unix(1800000000, 0),
+			}, nil
+		}
+	}
+	return amcore.Token{}, amcore.ErrAccountNotFound
+}
+func (f *fakeEngine) M3U8(_ context.Context, _ string) (string, error) {
+	f.m3u8Hits.Add(1)
+	return f.m3u8URL, nil
+}
+func (f *fakeEngine) Key(_ context.Context, _, _ string) (*fairplay.Key, error) {
+	f.keyHits.Add(1)
+	return f.fpKey, nil
+}
+func (f *fakeEngine) InvalidateKey(string) {}
 
 func makeLoudnessBox(lkfsCode byte, truePeak uint16) []byte {
 	// Version 1, 1 set, eq=0, downmix=0, drc=0, samplePeak=0, truePeak, 1 measurement (programLoudness)
@@ -212,48 +267,17 @@ func buildEncryptedCENCMP4(t *testing.T, key []byte, samples int) ([]byte, [][]b
 	return out.Bytes(), expected
 }
 
-func TestHealthStatusAccountsTokenWakeAndSetWrapper(t *testing.T) {
-	tmplJSON, _, _ := loadFairPlayGolden(t)
-	var sawAuth atomic.Value
-	var wakeHits atomic.Int32
-	mockWrap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sawAuth.Store(r.Header.Get("Authorization"))
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/status":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"code": 0, "msg": "SUCCESS",
-				"data": map[string]any{
-					"ready": true, "clientCount": 3, "regions": []string{"US", "JP"},
-					"instances": []map[string]any{
-						{"id": "inst-us", "region": "US", "name": "alice@example.com", "ready": true},
-						{"id": "inst-jp", "region": "JP", "name": "bob@example.com", "ready": true},
-						{"id": "inst-uk", "region": "GB", "name": "unready@example.com", "ready": false},
-					},
-				},
-			})
-		case "/token":
-			inst := r.URL.Query().Get("instance")
-			region := "us"
-			if inst == "inst-jp" {
-				region = "jp"
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"code": 0, "msg": "SUCCESS",
-				"data": map[string]any{
-					"region": region, "music_token": "mut-" + inst, "next_refresh_at": 1800000000,
-				},
-			})
-		case "/key":
-			if r.URL.Query().Get("adamId") == "0" && r.URL.Query().Get("uri") == wrapper.PrefetchKeyURI {
-				wakeHits.Add(1)
-			}
-			_, _ = w.Write([]byte(`{"code":0,"msg":"SUCCESS","data":` + string(tmplJSON) + `}`))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer mockWrap.Close()
+func TestHealthStatusAccountsTokenAndSetEngine(t *testing.T) {
+	fpKey, _, _ := loadFairPlayGolden(t)
+	eng := &fakeEngine{
+		ready:   true,
+		regions: []string{"us", "jp"},
+		accounts: []amcore.AccountInfo{
+			{ID: "inst-us", Region: "US", Name: "alice@example.com", Ready: true},
+			{ID: "inst-jp", Region: "JP", Name: "bob@example.com", Ready: true},
+		},
+		fpKey: fpKey,
+	}
 
 	srv, err := Start(Config{Cache: t.TempDir()})
 	if err != nil {
@@ -261,7 +285,7 @@ func TestHealthStatusAccountsTokenWakeAndSetWrapper(t *testing.T) {
 	}
 	defer srv.Close()
 
-	// /health works without a wrapper; /status returns 502 wrapper error.
+	// /health works without an engine; /status returns 502 engine error.
 	res, err := http.Get(srv.BaseURL() + "/health")
 	if err != nil || res.StatusCode != http.StatusOK {
 		t.Fatalf("GET /health = (%v, %v)", res, err)
@@ -270,14 +294,12 @@ func TestHealthStatusAccountsTokenWakeAndSetWrapper(t *testing.T) {
 
 	res, err = http.Get(srv.Base() + "/status")
 	if err != nil || res.StatusCode != http.StatusBadGateway {
-		t.Fatalf("GET /status without wrapper = (%v, %v)", res, err)
+		t.Fatalf("GET /status without engine = (%v, %v)", res, err)
 	}
 	res.Body.Close()
 
-	// Hot-swap wrapper via SetWrapper.
-	if err := srv.SetWrapper(mockWrap.URL, "secret-key"); err != nil {
-		t.Fatalf("SetWrapper = %v", err)
-	}
+	// Hot-swap native engine via SetEngine.
+	srv.SetEngine(eng)
 
 	// /status
 	res, err = http.Get(srv.BaseURL() + "/status")
@@ -292,9 +314,6 @@ func TestHealthStatusAccountsTokenWakeAndSetWrapper(t *testing.T) {
 	res.Body.Close()
 	if !st.Ready || len(st.Regions) != 2 {
 		t.Fatalf("status = %+v", st)
-	}
-	if sawAuth.Load() != "Bearer secret-key" {
-		t.Fatalf("Authorization = %v, want Bearer secret-key", sawAuth.Load())
 	}
 
 	// /accounts
@@ -315,7 +334,7 @@ func TestHealthStatusAccountsTokenWakeAndSetWrapper(t *testing.T) {
 		t.Fatalf("accounts = %+v", accs.Accounts)
 	}
 
-	// /token by Apple ID, by region, unknown account (404), and unready account (404).
+	// /token by Apple ID and unknown account (404).
 	res, err = http.Get(srv.BaseURL() + "/token?account=bob@example.com")
 	if err != nil || res.StatusCode != http.StatusOK {
 		t.Fatalf("GET /token(bob) = (%v, %v)", res, err)
@@ -327,64 +346,24 @@ func TestHealthStatusAccountsTokenWakeAndSetWrapper(t *testing.T) {
 		t.Fatalf("token = %+v", tok)
 	}
 
-	res, err = http.Get(srv.BaseURL() + "/token?account=unready@example.com")
-	if err != nil || res.StatusCode != http.StatusNotFound {
-		t.Fatalf("GET /token(unready) status = %d, want 404", res.StatusCode)
-	}
-	res.Body.Close()
-
 	res, err = http.Get(srv.BaseURL() + "/token?account=nobody")
 	if err != nil || res.StatusCode != http.StatusNotFound {
 		t.Fatalf("GET /token(nobody) status = %d, want 404", res.StatusCode)
 	}
 	res.Body.Close()
-
-	// POST /wake: first returns woke=true and hits /key, second is throttled (woke=false).
-	for i, wantWoke := range []bool{true, false} {
-		res, err = http.Post(srv.BaseURL()+"/wake", "application/json", nil)
-		if err != nil || res.StatusCode != http.StatusOK {
-			t.Fatalf("POST /wake #%d = (%v, %v)", i, res, err)
-		}
-		var body struct{ Woke bool }
-		_ = json.NewDecoder(res.Body).Decode(&body)
-		res.Body.Close()
-		if body.Woke != wantWoke {
-			t.Fatalf("wake #%d = %v, want %v", i, body.Woke, wantWoke)
-		}
-	}
-	// Wait briefly for the async wake goroutine to complete.
-	deadline := time.Now().Add(2 * time.Second)
-	for wakeHits.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if wakeHits.Load() != 1 {
-		t.Fatalf("wakeHits = %d, want 1", wakeHits.Load())
-	}
 }
 
 func TestPrepareFindAndSongFairPlayGoldenDecrypt(t *testing.T) {
-	tmplJSON, ct, pt := loadFairPlayGolden(t)
+	fpKey, ct, pt := loadFairPlayGolden(t)
 	const nSamples = 18
 	mp4Data, headLen := buildEncryptedFairPlayMP4(t, ct, nSamples)
 
-	var keyHits, m3u8Hits atomic.Int32
-	mockWrap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/m3u8":
-			m3u8Hits.Add(1)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"code": 0, "msg": "SUCCESS",
-				"data": map[string]any{"m3u8": "https://aod.itunes.apple.com/master_device.m3u8"},
-			})
-		case "/key":
-			keyHits.Add(1)
-			_, _ = w.Write([]byte(`{"code":0,"msg":"SUCCESS","data":` + string(tmplJSON) + `}`))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer mockWrap.Close()
+	eng := &fakeEngine{
+		ready:   true,
+		regions: []string{"us"},
+		m3u8URL: "https://aod.itunes.apple.com/master_device.m3u8",
+		fpKey:   fpKey,
+	}
 
 	masterCatalog := `#EXTM3U
 #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-48000-24",NAME="ALAC48",SAMPLE-RATE=48000,BIT-DEPTH=24
@@ -444,9 +423,9 @@ song.mp4
 	defer func() { resumeWaits = origWaits }()
 
 	srv, err := Start(Config{
-		Wrapper: mockWrap.URL,
-		Cache:   t.TempDir(),
-		Apple:   mockCDN.URL,
+		Engine: eng,
+		Cache:  t.TempDir(),
+		Apple:  mockCDN.URL,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -470,8 +449,8 @@ song.mp4
 	if findResp.Loudness == nil || findResp.Loudness.LKFS != -16 || findResp.Loudness.Album == nil || findResp.Loudness.Album.LKFS != -13.75 {
 		t.Fatalf("findResp loudness = %+v", findResp.Loudness)
 	}
-	if keyHits.Load() != 0 {
-		t.Fatalf("/find unexpectedly hit /key %d times", keyHits.Load())
+	if eng.keyHits.Load() != 0 {
+		t.Fatalf("/find unexpectedly hit Key %d times", eng.keyHits.Load())
 	}
 
 	// 2. /find for binaural, he, and unavailable downmix (404 noAudio).
@@ -503,8 +482,8 @@ song.mp4
 	}
 	_ = json.NewDecoder(res.Body).Decode(&prepResp)
 	res.Body.Close()
-	if prepResp.SampleRate != 96000 || prepResp.Timings.Source != "wrapper" || m3u8Hits.Load() != 1 {
-		t.Fatalf("prepResp = %+v, m3u8Hits=%d", prepResp, m3u8Hits.Load())
+	if prepResp.SampleRate != 96000 || prepResp.Timings.Source != "native" || eng.m3u8Hits.Load() != 1 {
+		t.Fatalf("prepResp = %+v, m3u8Hits=%d", prepResp, eng.m3u8Hits.Load())
 	}
 
 	// 4. /song/{id}.m4a -> streams decrypted FairPlay golden vector with mid-stream Range recovery!

@@ -1,0 +1,216 @@
+// Command amcore is the pure-Go native Apple Music CLI for device identity,
+// account login, connectivity checks, and direct FairPlay ALAC/Atmos/AAC
+// track downloading and decryption.
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	amcore "github.com/AMDL-Web/amcore-go"
+	"github.com/AMDL-Web/amcore-go/account"
+	"github.com/AMDL-Web/amcore-go/fairplay"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	cmd := os.Args[1]
+	args := os.Args[2:]
+	var err error
+	switch cmd {
+	case "identity":
+		err = cmdIdentity(args)
+	case "device":
+		err = cmdDevice(args)
+	case "accounts":
+		err = cmdAccounts(args)
+	case "login":
+		err = cmdLogin(args)
+	case "check":
+		err = cmdCheck(args)
+	case "run":
+		err = cmdRun(args)
+	case "-h", "--help", "help":
+		usage()
+		return
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n", cmd)
+		usage()
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func usage() {
+	fmt.Fprintln(os.Stderr, `amcore — pure-Go native Apple Music core CLI
+
+Usage:
+  amcore identity --username <email> | --android-id <16hex>
+  amcore device verify --state <dir>
+  amcore accounts --state <dir>
+  amcore login --state <dir> --username <email> --password <pass>
+  amcore check --state <dir> [--account <id|email|region>]
+  amcore run <url-or-adamId> --state <dir> [--quality alac|hires|lossless|aac|atmos] [--out <file.m4a>]`)
+}
+
+func defaultStateDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "state"
+	}
+	return filepath.Join(home, ".amcore")
+}
+
+func cmdIdentity(args []string) error {
+	fs := flag.NewFlagSet("identity", flag.ExitOnError)
+	user := fs.String("username", "", "Apple ID username/email")
+	aid := fs.String("android-id", "", "16-hex Android ID")
+	_ = fs.Parse(args)
+	var id fairplay.DeviceIdentity
+	var err error
+	if *aid != "" {
+		id, err = fairplay.BuildIdentity(*aid, "", "cli")
+	} else if *user != "" {
+		id, err = fairplay.IdentityFromUsername(*user)
+	} else {
+		return errors.New("pass --username or --android-id")
+	}
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(id)
+}
+
+func cmdDevice(args []string) error {
+	if len(args) < 1 || args[0] != "verify" {
+		return errors.New("usage: amcore device verify --state <dir>")
+	}
+	fs := flag.NewFlagSet("device verify", flag.ExitOnError)
+	stateDir := fs.String("state", defaultStateDir(), "state directory")
+	_ = fs.Parse(args[1:])
+	prof, err := account.LoadProfile(filepath.Join(*stateDir, "device.json"))
+	if err != nil {
+		return err
+	}
+	otp, err := prof.OTPHeader(time.Now().Unix())
+	if err != nil {
+		return err
+	}
+	fmt.Printf("GUID:       %s\n", prof.GUID)
+	fmt.Printf("AndroidID:  %s\n", prof.AndroidID)
+	fmt.Printf("Storefront: %s\n", prof.Storefront)
+	fmt.Printf("MID:        %s\n", prof.MachineIDHeader())
+	fmt.Printf("OTP:        %s\n", otp)
+	return nil
+}
+
+func cmdAccounts(args []string) error {
+	fs := flag.NewFlagSet("accounts", flag.ExitOnError)
+	stateDir := fs.String("state", defaultStateDir(), "state directory")
+	_ = fs.Parse(args)
+	mgr, err := amcore.Open(*stateDir, amcore.ManagerOptions{})
+	if err != nil {
+		return err
+	}
+	defer mgr.Close()
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(mgr.Accounts())
+}
+
+func cmdLogin(args []string) error {
+	fs := flag.NewFlagSet("login", flag.ExitOnError)
+	stateDir := fs.String("state", defaultStateDir(), "state directory")
+	user := fs.String("username", "", "Apple ID")
+	pass := fs.String("password", "", "Password")
+	_ = fs.Parse(args)
+	mgr, err := amcore.Open(*stateDir, amcore.ManagerOptions{})
+	if err != nil {
+		return err
+	}
+	defer mgr.Close()
+	res, err := mgr.StartLogin(context.Background(), *user, *pass)
+	if err != nil {
+		return err
+	}
+	if res.Status == amcore.LoginStatusNeedsTwoStep {
+		fmt.Fprint(os.Stderr, "Enter 6-digit Apple 2FA code: ")
+		code, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		res, err = mgr.SubmitTwoFactor(context.Background(), res.LoginID, strings.TrimSpace(code))
+		if err != nil {
+			return err
+		}
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(res)
+}
+
+func cmdCheck(args []string) error {
+	fs := flag.NewFlagSet("check", flag.ExitOnError)
+	stateDir := fs.String("state", defaultStateDir(), "state directory")
+	acct := fs.String("account", "", "account selector")
+	_ = fs.Parse(args)
+	mgr, err := amcore.Open(*stateDir, amcore.ManagerOptions{})
+	if err != nil {
+		return err
+	}
+	defer mgr.Close()
+	res, err := mgr.Check(context.Background(), *acct)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("OK account=%s region=%s latency=%s\n", res.AccountID, res.Region, res.Latency)
+	return nil
+}
+
+func cmdRun(args []string) error {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	stateDir := fs.String("state", defaultStateDir(), "state directory")
+	acct := fs.String("account", "", "account selector")
+	quality := fs.String("quality", "alac", "quality: alac, hires, lossless, aac, atmos")
+	out := fs.String("out", "", "output .m4a path")
+	_ = fs.Parse(args)
+	if fs.NArg() < 1 {
+		return errors.New("usage: amcore run <url-or-adamId> --state <dir>")
+	}
+	adamID, err := amcore.ParseAdamID(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	mgr, err := amcore.Open(*stateDir, amcore.ManagerOptions{})
+	if err != nil {
+		return err
+	}
+	defer mgr.Close()
+	cl, _, err := mgr.Account(*acct)
+	if err != nil {
+		return err
+	}
+	outPath := *out
+	if outPath == "" {
+		outPath = adamID + ".m4a"
+	}
+	res, err := cl.DownloadAndDecrypt(context.Background(), adamID, *quality, outPath)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Saved %s (%d bytes, %s)\n", res.OutputPath, res.Bytes, res.Title)
+	return nil
+}

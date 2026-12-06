@@ -2,17 +2,16 @@
 // shared by in-process Go callers (such as Ringo) and out-of-process plugins
 // via cmd/amhelper (such as mygo-music-apple-music).
 //
-// It delegates FairPlay decryption, Widevine L3 CDM sessions, HLS playlist
-// parsing/selection, fragmented MP4 streaming decryption + plausibility checks
-// + ISO 14496-12 loudness (tlou/alou), and AMDL-Web/wrapper RPC + template
-// caching to the sibling amcore-go packages.
+// FairPlay playlist dispatch, key acquisition, and media-user-token minting
+// run directly in-process via an [amcore.Manager] (or any [FairPlayEngine])
+// without any external wrapper binary or secondary loopback hop. Widevine L3
+// CDM sessions remain supported for AAC-LC fallback.
 //
 // [Start] listens on 127.0.0.1 under an unguessable 128-bit secret prefix and
 // exposes:
 //
 //	GET  <base>/health              liveness probe ({ok: true})
-//	GET  <base>/status              wrapper {ready, regions}
-//	POST <base>/wake                wakes a sleeping remote wrapper
+//	GET  <base>/status              native engine {ready, regions}
 //	GET  <base>/accounts            {accounts: [{id, region, name}]}
 //	GET  <base>/token?account=      account media-user-token
 //	GET  <base>/find/<id>           resolves HLS variant & loudness without keys

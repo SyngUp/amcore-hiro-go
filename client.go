@@ -1,0 +1,582 @@
+package amcore
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/AMDL-Web/amcore-go/account"
+	"github.com/AMDL-Web/amcore-go/ampapi"
+	"github.com/AMDL-Web/amcore-go/fairplay"
+	"github.com/AMDL-Web/amcore-go/internal/plist"
+)
+
+const (
+	PlayHost      = "https://play.itunes.apple.com"
+	FPSURL        = PlayHost + "/WebObjects/MZPlay.woa/music/fps"
+	FPSCertURL    = "https://s.mzstatic.com/skdtool_2021_certbundle.bin"
+	DispatchURL   = PlayHost + "/WebObjects/MZPlay.woa/wa/subPlaybackDispatch"
+	AMPTokenURL   = PlayHost + "/WebObjects/MZPlay.woa/wa/createMusicToken"
+	SFAPITokenURL = "https://sf-api-token-service.itunes.apple.com/apiToken?clientId=musicAndroid&version=1"
+
+	bundleID      = "com.apple.android.music"
+	bundleVersion = account.DefaultAgent
+
+	mediaTokenTTL = 12 * time.Hour
+)
+
+// KeyMaterial is an unwrapped FairPlay AES-128-CBC content key and IV.
+type KeyMaterial struct {
+	Key    *fairplay.Key
+	KeyURI string
+	CKC    []byte
+}
+
+// DispatchResult holds the parsed subPlaybackDispatch response.
+type DispatchResult struct {
+	MasterURL string
+	InlineCKC []byte
+	Title     string
+	Raw       map[string]any
+}
+
+// ClientOptions configures a single-account [Client].
+type ClientOptions struct {
+	StateDir   string
+	CertPath   string
+	HTTPClient *http.Client
+	AMPClient  *ampapi.Client
+}
+
+// Client is a pure-Go Apple Music protocol client backed by a provisioned
+// Store DeviceProfile and authenticated StoreSession. Safe for concurrent use.
+type Client struct {
+	store    *account.StoreClient
+	session  *account.StoreSession
+	http     *http.Client
+	amp      *ampapi.Client
+	stateDir string
+	certPath string
+
+	certMu  sync.Mutex
+	certDER []byte
+
+	tokMu       sync.Mutex
+	mediaToken  string
+	tokFetched  time.Time
+	tokExpires  time.Time
+	regionCache string
+}
+
+// NewClient creates a Client from an in-memory Store DeviceProfile and StoreSession.
+func NewClient(profile *account.DeviceProfile, session *account.StoreSession, opts ClientOptions) (*Client, error) {
+	if profile == nil || session == nil {
+		return nil, errors.New("amcore: profile and session are required")
+	}
+	hc := opts.HTTPClient
+	if hc == nil {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		hc = &http.Client{Transport: tr, Timeout: 30 * time.Second}
+	}
+	storeClient, err := account.NewStoreClient(hc, profile)
+	if err != nil {
+		return nil, err
+	}
+	amp := opts.AMPClient
+	if amp == nil {
+		amp = ampapi.NewClient(ampapi.Config{HTTPClient: hc})
+	}
+	if session.GUID == "" && profile.GUID != "" {
+		session.GUID = profile.GUID
+	}
+	return &Client{
+		store:    storeClient,
+		session:  session,
+		http:     hc,
+		amp:      amp,
+		stateDir: opts.StateDir,
+		certPath: opts.CertPath,
+	}, nil
+}
+
+// OpenStateDir loads device.json and session.json (falling back to store.json)
+// from a state directory.
+func OpenStateDir(stateDir string, opts ClientOptions) (*Client, error) {
+	profile, err := account.LoadProfile(filepath.Join(stateDir, "device.json"))
+	if err != nil {
+		return nil, fmt.Errorf("amcore: load device.json: %w", err)
+	}
+	sessPath := filepath.Join(stateDir, "session.json")
+	if _, err := os.Stat(sessPath); err != nil {
+		sessPath = filepath.Join(stateDir, "store.json")
+	}
+	session, err := account.LoadStoreSession(sessPath)
+	if err != nil {
+		return nil, fmt.Errorf("amcore: load session: %w", err)
+	}
+	if opts.StateDir == "" {
+		opts.StateDir = stateDir
+	}
+	return NewClient(profile, session, opts)
+}
+
+// Profile returns the underlying DeviceProfile.
+func (c *Client) Profile() *account.DeviceProfile { return c.store.Profile() }
+
+// Session returns the underlying StoreSession.
+func (c *Client) Session() *account.StoreSession { return c.session }
+
+// StoreClient returns the underlying account.StoreClient.
+func (c *Client) StoreClient() *account.StoreClient { return c.store }
+
+// AMPClient returns the underlying ampapi.Client.
+func (c *Client) AMPClient() *ampapi.Client { return c.amp }
+
+// Region returns the 2-letter lowercase region code derived from storefront
+// (falling back to AMP AccountStorefront when unknown).
+func (c *Client) Region(ctx context.Context) string {
+	c.tokMu.Lock()
+	cached := c.regionCache
+	c.tokMu.Unlock()
+	if cached != "" {
+		return cached
+	}
+	if reg := account.RegionFromStorefront(c.session.Storefront); reg != "" {
+		c.tokMu.Lock()
+		c.regionCache = reg
+		c.tokMu.Unlock()
+		return reg
+	}
+	if reg := account.RegionFromStorefront(c.store.Profile().Storefront); reg != "" {
+		c.tokMu.Lock()
+		c.regionCache = reg
+		c.tokMu.Unlock()
+		return reg
+	}
+	if ctx != nil {
+		if tok, _, _, err := c.MediaUserToken(ctx, false); err == nil {
+			if sf, err := c.amp.AccountStorefront(ctx, tok); err == nil && sf != "" {
+				c.tokMu.Lock()
+				c.regionCache = strings.ToLower(sf)
+				c.tokMu.Unlock()
+				return strings.ToLower(sf)
+			}
+		}
+	}
+	return "us"
+}
+
+// FPSCertificate returns the DER-encoded FairPlay Streaming certificate bundle,
+// reading from explicit CertPath, stateDir/fps_cert.der cache, or fetching from
+// Apple's CDN and caching atomically.
+func (c *Client) FPSCertificate(ctx context.Context) ([]byte, error) {
+	c.certMu.Lock()
+	if len(c.certDER) > 0 {
+		out := append([]byte(nil), c.certDER...)
+		c.certMu.Unlock()
+		return out, nil
+	}
+	c.certMu.Unlock()
+
+	var loaded []byte
+	if c.certPath != "" {
+		raw, err := os.ReadFile(c.certPath)
+		if err != nil {
+			return nil, fmt.Errorf("amcore: read cert %s: %w", c.certPath, err)
+		}
+		if _, err := fairplay.SelectLeafCert(raw); err != nil {
+			return nil, fmt.Errorf("amcore: validate cert %s: %w", c.certPath, err)
+		}
+		loaded = raw
+	} else {
+		var cachePath string
+		if c.stateDir != "" {
+			cachePath = filepath.Join(c.stateDir, "fps_cert.der")
+			if raw, err := os.ReadFile(cachePath); err == nil && len(raw) > 0 {
+				if _, err := fairplay.SelectLeafCert(raw); err == nil {
+					loaded = raw
+				}
+			}
+		}
+		if len(loaded) == 0 {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, FPSCertURL, nil)
+			if err != nil {
+				return nil, err
+			}
+			req.Header.Set("User-Agent", account.DefaultAgent)
+			resp, err := c.http.Do(req)
+			if err != nil {
+				return nil, fmt.Errorf("amcore: fetch FPS cert: %w", err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return nil, fmt.Errorf("amcore: fetch FPS cert HTTP %d", resp.StatusCode)
+			}
+			raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			if err != nil {
+				return nil, err
+			}
+			if _, err := fairplay.SelectLeafCert(raw); err != nil {
+				return nil, fmt.Errorf("amcore: fetched FPS cert invalid: %w", err)
+			}
+			loaded = raw
+			if cachePath != "" {
+				_ = writeAtomic(cachePath, loaded, 0o600)
+			}
+		}
+	}
+
+	c.certMu.Lock()
+	c.certDER = append([]byte(nil), loaded...)
+	c.certMu.Unlock()
+	return loaded, nil
+}
+
+// EffectiveGUID returns the 111-char device GUID (or fallback store GUID).
+func (c *Client) EffectiveGUID() string {
+	if g := c.store.Profile().GUID; g != "" {
+		return g
+	}
+	if g := c.session.GUID; g != "" {
+		return g
+	}
+	id, _ := c.store.Profile().StoreID()
+	return id
+}
+
+// Dispatch posts an XML plist subPlaybackDispatch request with a freshly
+// generated 708-byte sbsync packet and returns the master HLS URL and optional
+// inline CKC.
+func (c *Client) Dispatch(ctx context.Context, adamID string) (*DispatchResult, error) {
+	dsid, err := strconv.ParseUint(strings.TrimSpace(c.session.DSID), 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("amcore: invalid session dsid %q: %w", c.session.DSID, err)
+	}
+	guid := c.EffectiveGUID()
+	mid18, err := fairplay.MachineID18FromGUID(guid)
+	if err != nil {
+		return nil, err
+	}
+	pkt, err := fairplay.GenerateSBSync(dsid, fairplay.SyncTypeTrack, c.store.Profile().State.ProfileData, mid18, nil)
+	if err != nil {
+		return nil, err
+	}
+	body, err := fairplay.BuildDispatchBody(guid, adamID, pkt, nil)
+	if err != nil {
+		return nil, err
+	}
+	status, _, respBody, err := c.store.Request(ctx, c.session, http.MethodPost, DispatchURL, map[string]string{
+		"Content-Type": "application/x-apple-plist",
+		"Accept":       "*/*",
+	}, body)
+	if err != nil {
+		return nil, fmt.Errorf("amcore: subPlaybackDispatch request: %w", err)
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("amcore: subPlaybackDispatch HTTP %d", status)
+	}
+	doc, err := plist.UnmarshalXMLDict(respBody)
+	if err != nil {
+		return nil, fmt.Errorf("amcore: decode subPlaybackDispatch plist: %w", err)
+	}
+	masterURL, err := fairplay.DispatchPlaylistURL(doc)
+	if err != nil {
+		return nil, fmt.Errorf("amcore: %w (status=%v failureType=%v errorCode=%v)",
+			err, doc["status"], doc["failureType"], doc["errorCode"])
+	}
+	inlineCKC, _ := fairplay.DispatchCKC(doc)
+	return &DispatchResult{
+		MasterURL: masterURL,
+		InlineCKC: inlineCKC,
+		Title:     extractTrackTitle(doc),
+		Raw:       doc,
+	}, nil
+}
+
+// MasterPlaylistURL returns the device master HLS playlist URL for adamID.
+func (c *Client) MasterPlaylistURL(ctx context.Context, adamID string) (string, error) {
+	res, err := c.Dispatch(ctx, adamID)
+	if err != nil {
+		return "", err
+	}
+	return res.MasterURL, nil
+}
+
+// FetchKey builds a fresh SPC v2, posts it to Apple's /music/fps endpoint,
+// and unwraps the returned CKC directly into a hardware-accelerated *fairplay.Key.
+func (c *Client) FetchKey(ctx context.Context, adamID, keyURI string) (*KeyMaterial, error) {
+	if keyURI == "" {
+		return nil, errors.New("amcore: empty keyURI")
+	}
+	certDER, err := c.FPSCertificate(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var numericAdam uint64
+	if adamID != "" {
+		numericAdam, _ = strconv.ParseUint(strings.TrimSpace(adamID), 10, 64)
+	}
+	art, err := fairplay.BuildSPC(fairplay.SPCRequest{
+		CertDER: certDER,
+		KeyURI:  keyURI,
+		AdamID:  numericAdam,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("amcore: build SPC: %w", err)
+	}
+
+	reqPayload := map[string]string{
+		"guid":    c.EffectiveGUID(),
+		"offline": "true",
+		"adamId":  strings.TrimSpace(adamID),
+		"spc":     base64.StdEncoding.EncodeToString(art.Data),
+		"keyUri":  keyURI,
+	}
+	body, err := json.Marshal(reqPayload)
+	if err != nil {
+		return nil, err
+	}
+	status, _, respBody, err := c.store.Request(ctx, c.session, http.MethodPost, FPSURL, map[string]string{
+		"Content-Type": "application/json",
+	}, body)
+	if err != nil {
+		return nil, fmt.Errorf("amcore: /music/fps request: %w", err)
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("amcore: /music/fps HTTP %d", status)
+	}
+	var reply struct {
+		Status    *int   `json:"status"`
+		ErrorCode any    `json:"errorCode"`
+		CKC       string `json:"ckc"`
+	}
+	if err := json.Unmarshal(respBody, &reply); err != nil {
+		return nil, fmt.Errorf("amcore: decode /music/fps reply: %w", err)
+	}
+	if reply.Status != nil && *reply.Status != 0 {
+		return nil, fmt.Errorf("amcore: /music/fps rejected SPC (status=%d errorCode=%v)", *reply.Status, reply.ErrorCode)
+	}
+	if reply.CKC == "" {
+		return nil, errors.New("amcore: /music/fps reply missing ckc")
+	}
+	ckcBytes, err := base64.StdEncoding.DecodeString(reply.CKC)
+	if err != nil {
+		return nil, fmt.Errorf("amcore: decode CKC base64: %w", err)
+	}
+	msg, err := fairplay.ParseCKC(ckcBytes)
+	if err != nil {
+		return nil, err
+	}
+	ck, err := fairplay.UnwrapCKC(msg, art.Materials.R1, art.Materials.AntiReplaySeed, art.Materials.SK)
+	if err != nil {
+		return nil, err
+	}
+	fpKey, err := fairplay.NewKey(ck.Key, ck.IV)
+	if err != nil {
+		return nil, err
+	}
+	return &KeyMaterial{
+		Key:    fpKey,
+		KeyURI: keyURI,
+		CKC:    ckcBytes,
+	}, nil
+}
+
+// DeveloperToken fetches a developer bearer JWT via sf-api-token-service,
+// falling back to ampapi's web-player scraper.
+func (c *Client) DeveloperToken(ctx context.Context) (string, error) {
+	status, _, respBody, err := c.store.Request(ctx, c.session, http.MethodGet, SFAPITokenURL, map[string]string{
+		"Accept": "*/*",
+	}, nil)
+	if err == nil && status == http.StatusOK {
+		var doc struct {
+			Token string `json:"token"`
+		}
+		if json.Unmarshal(respBody, &doc) == nil && doc.Token != "" {
+			return doc.Token, nil
+		}
+	}
+	return c.amp.DeveloperToken(ctx)
+}
+
+// MediaUserToken returns a cached or freshly minted Apple Music media-user-token
+// along with its fetched and next-refresh timestamps.
+func (c *Client) MediaUserToken(ctx context.Context, forceRefresh bool) (token string, refreshedAt, nextRefreshAt time.Time, err error) {
+	if !forceRefresh {
+		c.tokMu.Lock()
+		if c.mediaToken != "" && time.Now().Before(c.tokExpires) {
+			tok, ref, exp := c.mediaToken, c.tokFetched, c.tokExpires
+			c.tokMu.Unlock()
+			return tok, ref, exp, nil
+		}
+		c.tokMu.Unlock()
+	}
+
+	if _, err := c.store.EnsureSAP(ctx); err != nil {
+		return "", time.Time{}, time.Time{}, fmt.Errorf("amcore: open SAP for createMusicToken: %w", err)
+	}
+	devTok, err := c.DeveloperToken(ctx)
+	if err != nil {
+		return "", time.Time{}, time.Time{}, fmt.Errorf("amcore: developer token: %w", err)
+	}
+	now := time.Now()
+	body, err := json.Marshal(map[string]string{
+		"guid":                c.EffectiveGUID(),
+		"assertion":           devTok,
+		"tcc-acceptance-date": strconv.FormatInt(now.UnixMilli(), 10),
+	})
+	if err != nil {
+		return "", time.Time{}, time.Time{}, err
+	}
+	status, _, respBody, err := c.store.Request(ctx, c.session, http.MethodPost, AMPTokenURL, map[string]string{
+		"Content-Type":                      "application/json; charset=UTF-8",
+		"X-Apple-Requesting-Bundle-Id":      bundleID,
+		"X-Apple-Requesting-Bundle-Version": bundleVersion,
+		"Accept":                            "application/json",
+	}, body)
+	if err != nil {
+		return "", time.Time{}, time.Time{}, fmt.Errorf("amcore: createMusicToken request: %w", err)
+	}
+	if status != http.StatusOK {
+		return "", time.Time{}, time.Time{}, fmt.Errorf("amcore: createMusicToken HTTP %d", status)
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(respBody, &doc); err != nil {
+		doc, err = plist.UnmarshalXMLDict(respBody)
+		if err != nil {
+			return "", time.Time{}, time.Time{}, fmt.Errorf("amcore: decode createMusicToken reply: %w", err)
+		}
+	}
+	tok := ""
+	if v, ok := doc["token"].(string); ok && v != "" {
+		tok = v
+	} else {
+		for k, v := range doc {
+			if strings.HasSuffix(k, "_token") {
+				if s, ok := v.(string); ok && s != "" {
+					tok = s
+					break
+				}
+			}
+		}
+	}
+	if tok == "" {
+		return "", time.Time{}, time.Time{}, errors.New("amcore: createMusicToken returned no token")
+	}
+
+	exp := now.Add(mediaTokenTTL)
+	c.tokMu.Lock()
+	c.mediaToken = tok
+	c.tokFetched = now
+	c.tokExpires = exp
+	c.tokMu.Unlock()
+	return tok, now, exp, nil
+}
+
+// WebPlaybackURL returns the AAC-LC web-player HLS URL for adamID.
+func (c *Client) WebPlaybackURL(ctx context.Context, adamID string) (string, error) {
+	mut, _, _, err := c.MediaUserToken(ctx, false)
+	if err != nil {
+		return "", err
+	}
+	return c.amp.WebPlayback(ctx, mut, adamID)
+}
+
+// SongLyrics fetches TTML lyrics for adamID via AMP API using this account's token.
+func (c *Client) SongLyrics(ctx context.Context, adamID string, opts LyricsOptions) (string, error) {
+	mut, _, _, err := c.MediaUserToken(ctx, false)
+	if err != nil {
+		return "", err
+	}
+	return c.amp.SongLyrics(ctx, mut, c.Region(ctx), adamID, ampapi.LyricsOptions{
+		Language: opts.Language,
+		Script:   opts.Script,
+	})
+}
+
+// License acquires a Widevine license response for adamID via AMP API.
+func (c *Client) License(ctx context.Context, adamID, challengeB64, uri string) (string, error) {
+	mut, _, _, err := c.MediaUserToken(ctx, false)
+	if err != nil {
+		return "", err
+	}
+	return c.amp.License(ctx, mut, adamID, challengeB64, uri)
+}
+
+// CDNHeaders returns the User-Agent and Cookie headers used when fetching CDN playlists/segments.
+func (c *Client) CDNHeaders() map[string]string {
+	ua := c.session.UserAgent
+	if ua == "" {
+		ua = account.DefaultAgent
+	}
+	h := map[string]string{"User-Agent": ua}
+	if c.session.Cookies != nil {
+		if ch := c.session.Cookies.CDNHeader(); ch != "" {
+			h["Cookie"] = ch
+		}
+	}
+	return h
+}
+
+func extractTrackTitle(doc map[string]any) string {
+	list, _ := doc["songList"].([]any)
+	var item map[string]any
+	if len(list) > 0 {
+		item, _ = list[0].(map[string]any)
+	}
+	var meta map[string]any
+	if item != nil {
+		meta, _ = item["metadata"].(map[string]any)
+	}
+	for _, container := range []map[string]any{meta, item, doc} {
+		if container == nil {
+			continue
+		}
+		for _, k := range []string{"itemName", "songName", "name", "title"} {
+			if s, ok := container[k].(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	return ""
+}
+
+func writeAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		_ = os.Remove(name)
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		tmp.Close()
+		_ = os.Remove(name)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	return os.Rename(name, path)
+}
