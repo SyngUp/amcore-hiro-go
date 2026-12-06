@@ -4,6 +4,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/AMDL-Web/amcore-go/account"
 	"github.com/AMDL-Web/amcore-go/hls"
 )
 
@@ -29,7 +30,20 @@ var (
 	ErrLoginSessionBusy     = errors.New("amcore: login session is busy")
 	ErrCredentialsUnusable  = errors.New("amcore: credentials contain invalid characters")
 	ErrUnauthorized         = errors.New("amcore: unauthorized")
+	ErrSessionExpired       = account.ErrSessionExpired
+	ErrDeviceLimitReached   = account.ErrDeviceLimitReached
+	ErrSubscriptionInactive = account.ErrSubscriptionInactive
+	ErrReauthRequired       = account.ErrReauthRequired
 )
+
+// SubscriptionStatus re-exports [account.SubscriptionStatus].
+type SubscriptionStatus = account.SubscriptionStatus
+
+// DeviceSlot re-exports [account.DeviceSlot].
+type DeviceSlot = account.DeviceSlot
+
+// DeviceSlotList re-exports [account.DeviceSlotList].
+type DeviceSlotList = account.DeviceSlotList
 
 // AccountInfo describes one stored Apple Music account managed by [Manager].
 type AccountInfo struct {

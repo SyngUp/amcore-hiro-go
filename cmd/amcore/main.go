@@ -39,6 +39,10 @@ func main() {
 		err = cmdLogin(args)
 	case "check":
 		err = cmdCheck(args)
+	case "slots":
+		err = cmdSlots(args)
+	case "unbind":
+		err = cmdUnbind(args)
 	case "run":
 		err = cmdRun(args)
 	case "-h", "--help", "help":
@@ -64,6 +68,8 @@ Usage:
   amcore accounts --state <dir>
   amcore login --state <dir> --username <email> --password <pass>
   amcore check --state <dir> [--account <id|email|region>]
+  amcore slots --state <dir> [--account <id|email|region>]
+  amcore unbind --state <dir> --guid <guid> [--account <id|email|region>]
   amcore run <url-or-adamId> --state <dir> [--quality alac|hires|lossless|aac|atmos] [--out <file.m4a>]`)
 }
 
@@ -177,6 +183,46 @@ func cmdCheck(args []string) error {
 		return err
 	}
 	fmt.Printf("OK account=%s region=%s latency=%s\n", res.AccountID, res.Region, res.Latency)
+	return nil
+}
+
+func cmdSlots(args []string) error {
+	fs := flag.NewFlagSet("slots", flag.ExitOnError)
+	stateDir := fs.String("state", defaultStateDir(), "state directory")
+	acct := fs.String("account", "", "account selector")
+	_ = fs.Parse(args)
+	mgr, err := amcore.Open(*stateDir, amcore.ManagerOptions{})
+	if err != nil {
+		return err
+	}
+	defer mgr.Close()
+	list, err := mgr.ListDeviceSlots(context.Background(), *acct)
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(list)
+}
+
+func cmdUnbind(args []string) error {
+	fs := flag.NewFlagSet("unbind", flag.ExitOnError)
+	stateDir := fs.String("state", defaultStateDir(), "state directory")
+	acct := fs.String("account", "", "account selector")
+	guid := fs.String("guid", "", "device slot GUID to unbind")
+	_ = fs.Parse(args)
+	if strings.TrimSpace(*guid) == "" {
+		return errors.New("pass --guid <slot-guid>")
+	}
+	mgr, err := amcore.Open(*stateDir, amcore.ManagerOptions{})
+	if err != nil {
+		return err
+	}
+	defer mgr.Close()
+	if err := mgr.RemoveDeviceSlot(context.Background(), *acct, *guid); err != nil {
+		return err
+	}
+	fmt.Printf("Unbound device slot %s\n", *guid)
 	return nil
 }
 

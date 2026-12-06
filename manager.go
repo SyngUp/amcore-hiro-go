@@ -717,3 +717,30 @@ func (m *Manager) Check(ctx context.Context, selector string) (CheckResult, erro
 		Latency:   time.Since(start),
 	}, nil
 }
+
+// SubscriptionStatus checks the subscription state of the selected (or default) account.
+func (m *Manager) SubscriptionStatus(ctx context.Context, selector string) (SubscriptionStatus, error) {
+	a, err := m.pick(selector)
+	if err != nil {
+		return SubscriptionStatus{}, err
+	}
+	return a.client.SubscriptionStatus(ctx)
+}
+
+// ListDeviceSlots queries all remote device slots bound to the selected (or default) account.
+func (m *Manager) ListDeviceSlots(ctx context.Context, selector string) (*DeviceSlotList, error) {
+	a, err := m.pick(selector)
+	if err != nil {
+		return nil, err
+	}
+	return a.client.ListDeviceSlots(ctx)
+}
+
+// RemoveDeviceSlot unbinds a remote device slot by GUID from the selected (or default) account.
+func (m *Manager) RemoveDeviceSlot(ctx context.Context, selector, guid string) error {
+	a, err := m.pick(selector)
+	if err != nil {
+		return err
+	}
+	return a.client.RemoveDeviceSlot(ctx, guid)
+}

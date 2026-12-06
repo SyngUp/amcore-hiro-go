@@ -1,0 +1,421 @@
+package account
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/AMDL-Web/amcore-go/internal/plist"
+)
+
+var (
+	// ErrSessionExpired indicates Apple rejected the stored Store session and re-login is required.
+	ErrSessionExpired = errors.New("account: store session expired")
+	// ErrDeviceLimitReached indicates Apple returned 3058 (10-device slot limit reached).
+	ErrDeviceLimitReached = errors.New("account: device slot limit reached (3058)")
+	// ErrSubscriptionInactive indicates the Apple ID has no active Apple Music subscription.
+	ErrSubscriptionInactive = errors.New("account: Apple Music subscription inactive")
+	// ErrReauthRequired indicates a sensitive endpoint (e.g. device slot management) requires fresh auth (5008/401).
+	ErrReauthRequired = errors.New("account: fresh authentication required")
+)
+
+const (
+	SubscriptionStatusEndpoint = "getSubscriptionStatusSrv"
+	AccountFlagsEndpoint       = "account-flags"
+)
+
+var sessionExpiredCodes = map[string]bool{
+	"2002":  true,
+	"2019":  true,
+	"2034":  true,
+	"2042":  true,
+	"2059":  true,
+	"5000":  true,
+	"5002":  true,
+	"9006":  true,
+	"9610":  true,
+	"-5000": true,
+	"401":   true,
+}
+
+var nonExpiredServiceCodes = map[string]bool{
+	"3058":   true,
+	"-29004": true,
+	"-22947": true,
+}
+
+var (
+	subActiveStates = map[string]bool{
+		"enabled": true, "active": true, "subscribed": true,
+		"trial": true, "in_trial": true, "grace_period": true,
+	}
+	subExpiredStates = map[string]bool{
+		"expired": true, "lapsed": true, "billing_retry_expired": true,
+	}
+	subInactiveStates = map[string]bool{
+		"disabled": true, "inactive": true, "none": true,
+		"not_subscribed": true, "notsubscribed": true, "unsubscribed": true,
+		"canceled": true, "cancelled": true, "revoked": true, "suspended": true,
+	}
+)
+
+// SessionFailure describes a classified store session expiry response.
+type SessionFailure struct {
+	Expired     bool
+	Reason      string
+	HTTPStatus  int
+	FailureType string
+	ErrorCode   string
+}
+
+func cleanCode(v any) string {
+	if v == nil {
+		return ""
+	}
+	switch x := v.(type) {
+	case bool:
+		return ""
+	case string:
+		return strings.TrimSpace(x)
+	case int:
+		return strconv.Itoa(x)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case uint64:
+		return strconv.FormatUint(x, 10)
+	case float64:
+		if math.Trunc(x) == x {
+			return strconv.FormatInt(int64(x), 10)
+		}
+		return strings.TrimSpace(fmt.Sprint(x))
+	default:
+		return strings.TrimSpace(fmt.Sprint(x))
+	}
+}
+
+// IsDeviceLimitDoc reports whether doc indicates Apple's 10-device slot limit (3058).
+func IsDeviceLimitDoc(doc map[string]any) bool {
+	if doc == nil {
+		return false
+	}
+	for _, k := range []string{"failureType", "errorCode", "status"} {
+		if cleanCode(doc[k]) == "3058" {
+			return true
+		}
+	}
+	return false
+}
+
+// ClassifySessionFailure inspects an HTTP status and/or decoded Store plist/JSON
+// document to determine whether the session has expired and requires re-login.
+func ClassifySessionFailure(httpStatus int, doc map[string]any) *SessionFailure {
+	if httpStatus == http.StatusUnauthorized || httpStatus == http.StatusForbidden {
+		return &SessionFailure{
+			Expired:    true,
+			Reason:     fmt.Sprintf("HTTP %d", httpStatus),
+			HTTPStatus: httpStatus,
+		}
+	}
+	if doc == nil {
+		return nil
+	}
+	failure := cleanCode(doc["failureType"])
+	errCode := cleanCode(doc["errorCode"])
+	docStatus := cleanCode(doc["status"])
+	codes := []string{}
+	for _, c := range []string{failure, errCode, docStatus} {
+		if c != "" {
+			codes = append(codes, c)
+		}
+	}
+	for _, c := range codes {
+		if nonExpiredServiceCodes[c] {
+			return nil
+		}
+	}
+	for _, c := range codes {
+		if sessionExpiredCodes[c] {
+			fDisp := failure
+			if fDisp == "" {
+				fDisp = "-"
+			}
+			eDisp := errCode
+			if eDisp == "" {
+				eDisp = "-"
+			}
+			return &SessionFailure{
+				Expired:     true,
+				Reason:      fmt.Sprintf("store rejected session (failure=%s, errorCode=%s)", fDisp, eDisp),
+				HTTPStatus:  httpStatus,
+				FailureType: failure,
+				ErrorCode:   errCode,
+			}
+		}
+	}
+	hasNonZeroErr := errCode != "" && errCode != "0"
+	hasNonZeroStatus := docStatus != "" && docStatus != "0"
+	_, hasSongList := doc["songList"]
+	if (failure != "" || hasNonZeroErr || hasNonZeroStatus) && !hasSongList {
+		var parts []string
+		if failure != "" {
+			parts = append(parts, "failure="+failure)
+		}
+		if hasNonZeroErr {
+			parts = append(parts, "errorCode="+errCode)
+		}
+		if hasNonZeroStatus && len(parts) == 0 {
+			parts = append(parts, "status="+docStatus)
+		}
+		return &SessionFailure{
+			Expired:     true,
+			Reason:      "store rejected session (" + strings.Join(parts, ", ") + ")",
+			HTTPStatus:  httpStatus,
+			FailureType: failure,
+			ErrorCode:   errCode,
+		}
+	}
+	return nil
+}
+
+// SubscriptionStatus summarizes an account's Apple Music subscription state.
+type SubscriptionStatus struct {
+	Active    *bool      `json:"active"`
+	State     string     `json:"state"`
+	RawStatus string     `json:"raw_status,omitempty"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	Reason    string     `json:"reason,omitempty"`
+	Source    string     `json:"source,omitempty"`
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+func parseEpochTime(v any) *time.Time {
+	if v == nil {
+		return nil
+	}
+	var num float64
+	switch x := v.(type) {
+	case bool:
+		return nil
+	case int:
+		num = float64(x)
+	case int64:
+		num = float64(x)
+	case uint64:
+		num = float64(x)
+	case float64:
+		num = x
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
+		if err != nil {
+			return nil
+		}
+		num = f
+	default:
+		return nil
+	}
+	if num <= 0 {
+		return nil
+	}
+	if num > 1e11 {
+		num /= 1000.0
+	}
+	sec := int64(num)
+	nsec := int64((num - float64(sec)) * 1e9)
+	t := time.Unix(sec, nsec).UTC()
+	return &t
+}
+
+// EvaluateSubscriptionStatus interprets cached session fields or online
+// getSubscriptionStatusSrv / account-flags payloads.
+func EvaluateSubscriptionStatus(doc map[string]any, now time.Time, source string) SubscriptionStatus {
+	res := SubscriptionStatus{State: "unknown", Source: source}
+	if doc == nil {
+		return res
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	// Check restricted account flags first.
+	if flags, ok := doc["accountFlags"].(map[string]any); ok {
+		restricted := []struct{ key, label string }{
+			{"isDisabledAccount", "account disabled"},
+			{"isRestrictedAccount", "account restricted"},
+			{"isInBadCredit", "account billing issue"},
+			{"isInRestrictedRegion", "account in restricted region"},
+		}
+		for _, r := range restricted {
+			if b, ok := flags[r.key].(bool); ok && b {
+				res.Active = boolPtr(false)
+				res.State = "restricted"
+				res.Reason = r.label
+				return res
+			}
+		}
+	}
+
+	// Unwrap nested subscriptionStatus / music containers.
+	sub := doc
+	if nested, ok := doc["subscriptionStatus"].(map[string]any); ok {
+		sub = nested
+	}
+	musicBlock, _ := sub["music"].(map[string]any)
+
+	// Extract expiration timestamp if present.
+	for _, m := range []map[string]any{musicBlock, sub} {
+		if m != nil && res.ExpiresAt == nil {
+			if exp := parseEpochTime(m["expirationDate"]); exp != nil {
+				res.ExpiresAt = exp
+			}
+		}
+	}
+
+	// Check explicit string status fields.
+	for _, m := range []map[string]any{musicBlock, sub} {
+		if m == nil {
+			continue
+		}
+		if raw, ok := m["status"].(string); ok && strings.TrimSpace(raw) != "" {
+			norm := strings.ToLower(strings.TrimSpace(raw))
+			res.RawStatus = raw
+			switch {
+			case subActiveStates[norm]:
+				if res.ExpiresAt != nil && res.ExpiresAt.Before(now) {
+					res.Active = boolPtr(false)
+					res.State = "expired"
+					res.Reason = "subscription expired"
+					return res
+				}
+				res.Active = boolPtr(true)
+				res.State = "active"
+				return res
+			case subExpiredStates[norm]:
+				res.Active = boolPtr(false)
+				res.State = "expired"
+				res.Reason = "subscription " + norm
+				return res
+			case subInactiveStates[norm]:
+				res.Active = boolPtr(false)
+				res.State = "inactive"
+				res.Reason = "subscription " + norm
+				return res
+			}
+		}
+		for _, bk := range []string{"isActive", "isSubscribed", "active", "subscribed"} {
+			if b, ok := m[bk].(bool); ok {
+				if b {
+					if res.ExpiresAt != nil && res.ExpiresAt.Before(now) {
+						res.Active = boolPtr(false)
+						res.State = "expired"
+						res.Reason = "subscription expired"
+						return res
+					}
+					res.Active = boolPtr(true)
+					res.State = "active"
+					return res
+				}
+				res.Active = boolPtr(false)
+				res.State = "inactive"
+				res.Reason = bk + "=false"
+				return res
+			}
+		}
+	}
+
+	return res
+}
+
+// SubscriptionStatus checks the account's Apple Music subscription status,
+// first from cached session metadata (zero requests) and then online via
+// getSubscriptionStatusSrv / account-flags when unknown.
+func (c *StoreClient) SubscriptionStatus(ctx context.Context, session *StoreSession) (SubscriptionStatus, error) {
+	now := time.Now()
+	if session != nil && session.Account != nil {
+		local := EvaluateSubscriptionStatus(session.Account, now, "session")
+		if local.Active != nil {
+			return local, nil
+		}
+	}
+
+	bag, err := c.LoadBag(ctx)
+	if err != nil {
+		return SubscriptionStatus{State: "unavailable", Reason: err.Error()}, nil
+	}
+
+	for _, ep := range []string{SubscriptionStatusEndpoint, AccountFlagsEndpoint} {
+		rawURL, _ := bag[ep].(string)
+		if !strings.HasPrefix(rawURL, "https://") {
+			continue
+		}
+		status, _, body, reqErr := c.Request(ctx, session, http.MethodGet, rawURL, map[string]string{
+			"Accept": "application/json, text/xml, */*",
+		}, nil)
+		if reqErr != nil {
+			continue
+		}
+		if status == http.StatusUnauthorized || status == http.StatusForbidden {
+			return SubscriptionStatus{State: "session_expired", Source: ep, Reason: fmt.Sprintf("HTTP %d", status)},
+				fmt.Errorf("%w: HTTP %d", ErrSessionExpired, status)
+		}
+		if status != http.StatusOK || len(bytesTrimLeftSpace(body)) == 0 {
+			continue
+		}
+		doc, decErr := decodeJSONOrPlistDict(body)
+		if decErr != nil || doc == nil {
+			continue
+		}
+		if sf := ClassifySessionFailure(status, doc); sf != nil {
+			return SubscriptionStatus{State: "session_expired", Source: ep, Reason: sf.Reason},
+				fmt.Errorf("%w: %s", ErrSessionExpired, sf.Reason)
+		}
+		eval := EvaluateSubscriptionStatus(doc, now, ep)
+		if eval.Active != nil {
+			if *eval.Active && session != nil {
+				if session.Account == nil {
+					session.Account = map[string]any{}
+				}
+				session.Account["subscriptionStatus"] = doc
+			}
+			return eval, nil
+		}
+		if ep == AccountFlagsEndpoint {
+			if flags, ok := doc["accountFlags"].(map[string]any); ok {
+				if session != nil {
+					if session.Account == nil {
+						session.Account = map[string]any{}
+					}
+					session.Account["accountFlags"] = flags
+				}
+				eval.State = "account_ok"
+				return eval, nil
+			}
+		}
+	}
+
+	return SubscriptionStatus{State: "unavailable", Source: "none", Reason: "subscription endpoint unavailable"}, nil
+}
+
+func decodeJSONOrPlistDict(body []byte) (map[string]any, error) {
+	trimmed := bytesTrimLeftSpace(body)
+	if len(trimmed) == 0 {
+		return map[string]any{}, nil
+	}
+	if trimmed[0] == '{' {
+		var doc map[string]any
+		if err := json.Unmarshal(trimmed, &doc); err != nil {
+			return nil, err
+		}
+		return doc, nil
+	}
+	if trimmed[0] == '<' {
+		return plist.UnmarshalXMLDict(trimmed)
+	}
+	return nil, errors.New("account: response is neither JSON nor XML plist")
+}

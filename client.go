@@ -285,6 +285,9 @@ func (c *Client) Dispatch(ctx context.Context, adamID string) (*DispatchResult, 
 		return nil, fmt.Errorf("amcore: subPlaybackDispatch request: %w", err)
 	}
 	if status != http.StatusOK {
+		if sf := account.ClassifySessionFailure(status, nil); sf != nil {
+			return nil, fmt.Errorf("%w: subPlaybackDispatch %s", ErrSessionExpired, sf.Reason)
+		}
 		return nil, fmt.Errorf("amcore: subPlaybackDispatch HTTP %d", status)
 	}
 	doc, err := plist.UnmarshalXMLDict(respBody)
@@ -293,6 +296,12 @@ func (c *Client) Dispatch(ctx context.Context, adamID string) (*DispatchResult, 
 	}
 	masterURL, err := fairplay.DispatchPlaylistURL(doc)
 	if err != nil {
+		if account.IsDeviceLimitDoc(doc) {
+			return nil, fmt.Errorf("%w: subPlaybackDispatch %v", ErrDeviceLimitReached, err)
+		}
+		if sf := account.ClassifySessionFailure(status, doc); sf != nil {
+			return nil, fmt.Errorf("%w: %s", ErrSessionExpired, sf.Reason)
+		}
 		return nil, fmt.Errorf("amcore: %w (status=%v failureType=%v errorCode=%v)",
 			err, doc["status"], doc["failureType"], doc["errorCode"])
 	}
@@ -355,8 +364,13 @@ func (c *Client) FetchKey(ctx context.Context, adamID, keyURI string) (*KeyMater
 		return nil, fmt.Errorf("amcore: /music/fps request: %w", err)
 	}
 	if status != http.StatusOK {
+		if sf := account.ClassifySessionFailure(status, nil); sf != nil {
+			return nil, fmt.Errorf("%w: /music/fps %s", ErrSessionExpired, sf.Reason)
+		}
 		return nil, fmt.Errorf("amcore: /music/fps HTTP %d", status)
 	}
+	var rawDoc map[string]any
+	_ = json.Unmarshal(respBody, &rawDoc)
 	var reply struct {
 		Status    *int   `json:"status"`
 		ErrorCode any    `json:"errorCode"`
@@ -366,6 +380,12 @@ func (c *Client) FetchKey(ctx context.Context, adamID, keyURI string) (*KeyMater
 		return nil, fmt.Errorf("amcore: decode /music/fps reply: %w", err)
 	}
 	if reply.Status != nil && *reply.Status != 0 {
+		if account.IsDeviceLimitDoc(rawDoc) {
+			return nil, fmt.Errorf("%w: /music/fps (status=%d errorCode=%v)", ErrDeviceLimitReached, *reply.Status, reply.ErrorCode)
+		}
+		if sf := account.ClassifySessionFailure(status, rawDoc); sf != nil {
+			return nil, fmt.Errorf("%w: /music/fps %s", ErrSessionExpired, sf.Reason)
+		}
 		return nil, fmt.Errorf("amcore: /music/fps rejected SPC (status=%d errorCode=%v)", *reply.Status, reply.ErrorCode)
 	}
 	if reply.CKC == "" {
@@ -450,6 +470,9 @@ func (c *Client) MediaUserToken(ctx context.Context, forceRefresh bool) (token s
 		return "", time.Time{}, time.Time{}, fmt.Errorf("amcore: createMusicToken request: %w", err)
 	}
 	if status != http.StatusOK {
+		if sf := account.ClassifySessionFailure(status, nil); sf != nil {
+			return "", time.Time{}, time.Time{}, fmt.Errorf("%w: createMusicToken %s", ErrSessionExpired, sf.Reason)
+		}
 		return "", time.Time{}, time.Time{}, fmt.Errorf("amcore: createMusicToken HTTP %d", status)
 	}
 
@@ -514,6 +537,21 @@ func (c *Client) License(ctx context.Context, adamID, challengeB64, uri string) 
 		return "", err
 	}
 	return c.amp.License(ctx, mut, adamID, challengeB64, uri)
+}
+
+// SubscriptionStatus checks the account's Apple Music subscription status.
+func (c *Client) SubscriptionStatus(ctx context.Context) (SubscriptionStatus, error) {
+	return c.store.SubscriptionStatus(ctx, c.session)
+}
+
+// ListDeviceSlots lists all remote device slots bound to this Apple ID (max 10).
+func (c *Client) ListDeviceSlots(ctx context.Context) (*DeviceSlotList, error) {
+	return c.store.ListDeviceSlots(ctx, c.session)
+}
+
+// RemoveDeviceSlot unbinds a remote device slot by GUID from this Apple ID.
+func (c *Client) RemoveDeviceSlot(ctx context.Context, guid string) error {
+	return c.store.RemoveDeviceSlot(ctx, c.session, guid)
 }
 
 // CDNHeaders returns the User-Agent and Cookie headers used when fetching CDN playlists/segments.
