@@ -67,8 +67,9 @@ type Client struct {
 	sessionPath string
 	certPath    string
 
-	certMu  sync.Mutex
-	certDER []byte
+	certMu     sync.Mutex
+	certDER    []byte
+	radioCerts map[string][]byte
 
 	tokMu       sync.Mutex
 	tokFlight   *tokenFlight
