@@ -26,24 +26,6 @@ func TestADIHashesAndOTPsParity(t *testing.T) {
 	if err != nil || hex.EncodeToString(storeOTP) != "a5c371a19e8bacbf69fe0b7699fa8b41" {
 		t.Fatalf("generateStoreOTP = %x, err=%v", storeOTP, err)
 	}
-
-	anh := androidHash(seed)
-	if hex.EncodeToString(anh[:]) != "e9dd7d71dec6cdabd564b4d24f126bd2ff89480acc12cd6e43c590b87e5fef4b" {
-		t.Fatalf("androidHash = %x", anh)
-	}
-	andOTP, err := generateAndroidOTP(seed, counter, dk)
-	if err != nil || hex.EncodeToString(andOTP) != "6c8d27936fa1776b422678d21e595400" {
-		t.Fatalf("generateAndroidOTP = %x, err=%v", andOTP, err)
-	}
-
-	mh := macHash(seed)
-	if hex.EncodeToString(mh[:]) != "4a5d47fe89794cfa050cd3d702eefd2590d8ba4e96a300e2e7f1d592cd1f97bf" {
-		t.Fatalf("macHash = %x", mh)
-	}
-	macOTP, err := generateMacOTP(seed, counter, dk)
-	if err != nil || hex.EncodeToString(macOTP) != "cbf0bbb9999ba774c2c116f103bc51a4" {
-		t.Fatalf("generateMacOTP = %x, err=%v", macOTP, err)
-	}
 }
 
 func TestDeviceKeyDecodingParity(t *testing.T) {
@@ -58,24 +40,6 @@ func TestDeviceKeyDecodingParity(t *testing.T) {
 	kStore, err := decodeStoreDeviceKey(dec272)
 	if err != nil || hex.EncodeToString(kStore) != "3cdab46dab6a5f837f851ea5ea2ef4c3" {
 		t.Fatalf("decodeStoreDeviceKey = %x, err=%v", kStore, err)
-	}
-
-	sec384 := make([]byte, 384)
-	for i := range sec384 {
-		sec384[i] = byte(i*23 + 11)
-	}
-	kAnd, err := decodeAndroidDeviceKey(sec384)
-	if err != nil || hex.EncodeToString(kAnd) != "c0519fc33889ef81e24b8f05a1932cf2" {
-		t.Fatalf("decodeAndroidDeviceKey = %x, err=%v", kAnd, err)
-	}
-
-	sec400 := make([]byte, 400)
-	for i := range sec400 {
-		sec400[i] = byte(i*29 + 13)
-	}
-	kMac, err := decodeMacDeviceKey(sec400)
-	if err != nil || hex.EncodeToString(kMac) != "55590ec149653664a681bf49e2ba7ab4" {
-		t.Fatalf("decodeMacDeviceKey = %x, err=%v", kMac, err)
 	}
 }
 

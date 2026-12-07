@@ -9,8 +9,7 @@ import (
 )
 
 const (
-	ProfileStore     uint64 = 0xFFFFFFFFFFFFFFFF
-	ProfileGrandSlam uint64 = 0xFFFFFFFFFFFFFFFE
+	ProfileStore uint64 = 0xFFFFFFFFFFFFFFFF
 )
 
 var (
@@ -44,10 +43,6 @@ func (s StateBody) Validate() error {
 	case ProfileStore:
 		if len(s.Secondary) != 272 {
 			return fmt.Errorf("auth: store profile requires 272-byte secondary, got %d", len(s.Secondary))
-		}
-	case ProfileGrandSlam:
-		if len(s.Secondary) != 208 && len(s.Secondary) != 384 && len(s.Secondary) != 400 {
-			return fmt.Errorf("auth: grandslam profile requires 208/384/400-byte secondary, got %d", len(s.Secondary))
 		}
 	default:
 		return fmt.Errorf("auth: unsupported ADI profile 0x%x", s.Profile)
@@ -193,23 +188,16 @@ func timeCounter(unixSeconds int64) (uint32, error) {
 	return uint32(unixSeconds / 30), nil
 }
 
-// OTPHeader encodes a 16-byte OTP payload into the X-Apple-AMD / X-Apple-I-MD header value.
-func OTPHeader(payload []byte, grandslam bool, platform byte) string {
-	ver := byte(4)
-	if grandslam {
-		ver = 5
-	}
-	buf := make([]byte, 0, 28)
-	buf = append(buf, 0, 0, 0, ver, 0, 0, 0, 16)
+// storeOTPHeader encodes a 16-byte Store OTP payload into the X-Apple-AMD header value.
+func storeOTPHeader(payload []byte) string {
+	buf := make([]byte, 0, 24)
+	buf = append(buf, 0, 0, 0, 4, 0, 0, 0, 16)
 	buf = append(buf, payload...)
-	if grandslam {
-		buf = append(buf, 0, 0, 0, platform)
-	}
 	return base64.StdEncoding.EncodeToString(buf)
 }
 
-// MachineIDHeader encodes profile_data into the X-Apple-AMD-M / X-Apple-I-MD-M header value.
-func MachineIDHeader(machineID []byte) string {
+// machineIDHeader encodes profile_data into the X-Apple-AMD-M header value.
+func machineIDHeader(machineID []byte) string {
 	return base64.StdEncoding.EncodeToString(machineID)
 }
 
@@ -340,275 +328,6 @@ func generateStoreOTP(seed []byte, counter uint32, deviceKey []byte) ([]byte, er
 		seedHash,
 		arithmeticHash(exp[:]),
 		arithmeticHash(cnt[:]),
-	}
-	return computeOTPMAC(hashes, deviceKey)
-}
-
-// ---- Android GSA profile (384-byte secondary) + android_hash ----
-
-func androidHashRound(st [8]uint32, msg, constant uint32) [8]uint32 {
-	a, b, c, d, e, f, g, h := st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]
-	sigmaE := rotr32(e, 25) - rotr32(e, 6) - rotr32(e, 11)
-	mixedEFG := (e + g) ^ (e + f) ^ g
-	first := h + sigmaE + mixedEFG + msg + constant
-	sigmaA := (rotr32(a, 2) - rotr32(a, 13)) ^ rotr32(a, 22)
-	mixedABC := (b ^ c) + ((a ^ b) ^ (a + c))
-	second := sigmaA ^ mixedABC
-	return [8]uint32{first + second, a, b, c, d + first, e, f, g}
-}
-
-func androidHashCompress(initSt [8]uint32, block []byte) [8]uint32 {
-	var words [64]uint32
-	for i := 0; i < 16; i++ {
-		words[i] = binary.BigEndian.Uint32(block[i*4 : i*4+4])
-	}
-	for i := 16; i < 64; i++ {
-		fifteen := words[i-15]
-		two := words[i-2]
-		first := (rotr32(fifteen, 7) ^ rotr32(fifteen, 18)) + (fifteen >> 3)
-		second := (rotr32(two, 17) - rotr32(two, 19)) ^ (two >> 10)
-		words[i] = (first ^ words[i-7] ^ second) - words[i-16]
-	}
-	st := initSt
-	for i := 0; i < 64; i++ {
-		st = androidHashRound(st, words[i], adiAndroidHashRoundConsts[i])
-	}
-	return [8]uint32{
-		st[0] - initSt[0],
-		st[1] + initSt[1],
-		st[2] + initSt[2],
-		st[3] + initSt[3],
-		st[4] ^ initSt[4],
-		st[5] - initSt[5],
-		st[6] + initSt[6],
-		st[7] ^ initSt[7],
-	}
-}
-
-// androidHash computes the 32-byte Android GSA hash digest.
-func androidHash(message []byte) [32]byte {
-	st := adiAndroidHashInitial
-	complete := len(message) - len(message)%64
-	for off := 0; off < complete; off += 64 {
-		st = androidHashCompress(st, message[off:off+64])
-	}
-	var tail [128]byte
-	rem := len(message) - complete
-	copy(tail[:rem], message[complete:])
-	tail[rem] = 0x80
-	padded := 64
-	if rem >= 56 {
-		padded = 128
-	}
-	binary.BigEndian.PutUint64(tail[padded-8:padded], uint64(len(message))*8)
-	for off := 0; off < padded; off += 64 {
-		st = androidHashCompress(st, tail[off:off+64])
-	}
-	var out [32]byte
-	for i, w := range st {
-		binary.BigEndian.PutUint32(out[i*4:i*4+4], w)
-	}
-	return out
-}
-
-func decodeGSASecondary(ciphertext []byte, raw80 []byte) ([]byte, error) {
-	if len(ciphertext) == 0 || len(ciphertext)%16 != 0 {
-		return nil, errors.New("auth: GSA secondary must be complete AES blocks")
-	}
-	var p secondaryCipherParams
-	copy(p.key[:], raw80[0:16])
-	copy(p.iv[:], raw80[16:32])
-	copy(p.whitening[:], raw80[32:48])
-	for i := 0; i < 4; i++ {
-		copy(p.outputMaps[i][:], raw80[48+8*i:56+8*i])
-	}
-	prev := p.iv[:]
-	out := make([]byte, len(ciphertext))
-	for off := 0; off < len(ciphertext); off += 16 {
-		blk := ciphertext[off : off+16]
-		pt, err := aesBlockDecrypt(p.key[:], blk)
-		if err != nil {
-			return nil, err
-		}
-		for i := 0; i < 16; i++ {
-			out[off+i] = p.apply(i, pt[i]^prev[i]^p.whitening[i])
-		}
-		prev = blk
-	}
-	return out, nil
-}
-
-// decodeAndroidDeviceKey derives the 16-byte device key from a 384-byte Android GSA secondary.
-func decodeAndroidDeviceKey(opaque384 []byte) ([]byte, error) {
-	if len(opaque384) != 384 {
-		return nil, fmt.Errorf("auth: expected 384-byte android secondary, got %d", len(opaque384))
-	}
-	decoded, err := decodeGSASecondary(opaque384, adiAndroidSecondary[:])
-	if err != nil {
-		return nil, err
-	}
-	val := make([]byte, 384)
-	for i, b := range decoded {
-		val[i] = b ^ 0x46
-	}
-	fb := val[378] + val[286] + val[106] + val[93]
-	val[74] -= fb
-	for _, dst := range adiAndroidMixingPositions {
-		cur := val[dst]
-		switch fb & 3 {
-		case 0:
-			cur += fb
-		case 1:
-			cur -= fb
-		case 2:
-			cur ^= fb
-		}
-		val[dst] = cur
-		fb = (fb ^ cur) + 0x1B
-	}
-	for i := range val {
-		val[i] ^= 0x46
-	}
-	var rk [16]byte
-	copy(rk[:], adiAndroidKeyOffsets[:])
-	stride := len(adiAndroidKeySources) / 16
-	for i := 0; i < 16; i++ {
-		s0 := adiAndroidKeySources[stride*i]
-		s1 := adiAndroidKeySources[stride*i+1]
-		s2 := adiAndroidKeySources[stride*i+2]
-		rk[i] ^= val[s0] ^ applyLinear(adiAndroidKeyMap[:], val[s1]^val[s2])
-	}
-	return recoverAES128Key(rk[:])
-}
-
-// generateAndroidOTP computes the 16-byte Android GSA OTP payload.
-func generateAndroidOTP(seed []byte, counter uint32, deviceKey []byte) ([]byte, error) {
-	seedHash := androidHash(seed)
-	exp := expandArithmeticDigest(seedHash[:])
-	cnt := storeCounterMessage(seed, counter)
-	hashes := [3][32]byte{
-		seedHash,
-		androidHash(exp[:]),
-		androidHash(cnt[:]),
-	}
-	return computeOTPMAC(hashes, deviceKey)
-}
-
-// ---- macOS GSA profile (400-byte secondary) + mac_hash ----
-
-func macHashRound(st [8]uint32, msg, constant uint32) [8]uint32 {
-	a, b, c, d, e, f, g, h := st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]
-	sigmaE := rotr32(e, 6) - rotr32(e, 11) + rotr32(e, 25)
-	first := (sigmaE ^ h) + 2*g - e - (f ^ e) + constant - msg
-	mixedABC := (a ^ b) - (a ^ c) + c - b
-	second := rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22) ^ mixedABC
-	return [8]uint32{first + second, a, b, c, d + first, e, f, g}
-}
-
-func macHashCompress(initSt [8]uint32, block []byte) [8]uint32 {
-	var words [64]uint32
-	for i := 0; i < 16; i++ {
-		words[i] = binary.BigEndian.Uint32(block[i*4 : i*4+4])
-	}
-	for i := 16; i < 64; i++ {
-		fifteen := words[i-15]
-		two := words[i-2]
-		first := (rotr32(fifteen, 7) ^ rotr32(fifteen, 18)) - (fifteen >> 3)
-		second := rotr32(two, 17) ^ rotr32(two, 19) ^ (two >> 10)
-		words[i] = words[i-16] + (first ^ words[i-7] ^ second)
-	}
-	st := initSt
-	for i := 0; i < 64; i++ {
-		st = macHashRound(st, words[i], adiMacHashRoundConsts[i])
-	}
-	return [8]uint32{
-		st[0] - initSt[0],
-		st[1] ^ initSt[1],
-		st[2] - initSt[2],
-		st[3] ^ initSt[3],
-		st[4] + initSt[4],
-		st[5] ^ initSt[5],
-		st[6] - initSt[6],
-		st[7] - initSt[7],
-	}
-}
-
-// macHash computes the 32-byte macOS GSA hash digest.
-func macHash(message []byte) [32]byte {
-	st := adiMacHashInitial
-	complete := len(message) - len(message)%64
-	for off := 0; off < complete; off += 64 {
-		st = macHashCompress(st, message[off:off+64])
-	}
-	var tail [128]byte
-	rem := len(message) - complete
-	copy(tail[:rem], message[complete:])
-	tail[rem] = 0x80
-	padded := 64
-	if rem >= 56 {
-		padded = 128
-	}
-	binary.BigEndian.PutUint64(tail[padded-8:padded], uint64(len(message))*8)
-	for off := 0; off < padded; off += 64 {
-		st = macHashCompress(st, tail[off:off+64])
-	}
-	var out [32]byte
-	for i, w := range st {
-		binary.BigEndian.PutUint32(out[i*4:i*4+4], w)
-	}
-	return out
-}
-
-// decodeMacDeviceKey derives the 16-byte device key from a 400-byte macOS GSA secondary.
-func decodeMacDeviceKey(opaque400 []byte) ([]byte, error) {
-	if len(opaque400) != 400 {
-		return nil, fmt.Errorf("auth: expected 400-byte mac secondary, got %d", len(opaque400))
-	}
-	decoded, err := decodeGSASecondary(opaque400, adiMacSecondary[:])
-	if err != nil {
-		return nil, err
-	}
-	val := make([]byte, 400)
-	for i, b := range decoded {
-		val[i] = b ^ 0x4D
-	}
-	fb := val[14] + val[292] + val[290] + val[319]
-	val[108] -= fb
-	for _, dst := range adiMacMixingPositions {
-		cur := val[dst]
-		switch fb & 7 {
-		case 0:
-			cur -= fb
-		case 1:
-			cur += fb
-		case 2, 3:
-			cur ^= fb
-		}
-		val[dst] = cur
-		fb = (fb ^ cur) + 0x12
-	}
-	for i := range val {
-		val[i] ^= 0x4D
-	}
-	var rk [16]byte
-	copy(rk[:], adiMacKeyOffsets[:])
-	for i := 0; i < 16; i++ {
-		base := i * 4
-		s0, s1, s2, s3 := adiMacKeySources[base], adiMacKeySources[base+1], adiMacKeySources[base+2], adiMacKeySources[base+3]
-		rk[i] ^= val[s0] ^ applyLinear(adiMacKeyMap[:], val[s1]^val[s2]^val[s3])
-	}
-	return recoverAES128Key(rk[:])
-}
-
-// generateMacOTP computes the 16-byte macOS GSA OTP payload.
-func generateMacOTP(seed []byte, counter uint32, deviceKey []byte) ([]byte, error) {
-	seedHash := macHash(seed)
-	exp := expandArithmeticDigest(seedHash[:])
-	cnt := storeCounterMessage(seed, counter)
-	hashes := [3][32]byte{
-		seedHash,
-		macHash(exp[:]),
-		macHash(cnt[:]),
 	}
 	return computeOTPMAC(hashes, deviceKey)
 }

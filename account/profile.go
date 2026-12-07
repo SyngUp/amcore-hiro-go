@@ -78,32 +78,28 @@ func (p *DeviceProfile) StoreDeviceID() (string, error) {
 	return fairplay.DeviceIDFromAndroidID(p.AndroidID), nil
 }
 
-// DeviceKey extracts the 16-byte AES device key from p.State.
+// DeviceKey extracts the 16-byte AES device key from a Store DeviceProfile.
 func (p *DeviceProfile) DeviceKey() ([]byte, error) {
-	if p.State.Profile == ProfileStore {
-		dec, err := decodeStoreSecondary(p.State.Secondary)
-		if err != nil {
-			return nil, err
-		}
-		return decodeStoreDeviceKey(dec)
+	if p.State.Profile != ProfileStore {
+		return nil, fmt.Errorf("auth: unsupported ADI profile 0x%x (store profile required)", p.State.Profile)
 	}
-	switch len(p.State.Secondary) {
-	case 384:
-		return decodeAndroidDeviceKey(p.State.Secondary)
-	case 400:
-		return decodeMacDeviceKey(p.State.Secondary)
-	default:
-		return nil, fmt.Errorf("auth: unsupported GSA secondary length %d", len(p.State.Secondary))
+	dec, err := decodeStoreSecondary(p.State.Secondary)
+	if err != nil {
+		return nil, err
 	}
+	return decodeStoreDeviceKey(dec)
 }
 
 // MachineIDHeader returns the base64-encoded 60-byte profile_data (X-Apple-AMD-M).
 func (p *DeviceProfile) MachineIDHeader() string {
-	return MachineIDHeader(p.State.ProfileData)
+	return machineIDHeader(p.State.ProfileData)
 }
 
-// OTPHeader computes the X-Apple-AMD / X-Apple-I-MD header at unixSeconds.
+// OTPHeader computes the X-Apple-AMD header at unixSeconds for a Store DeviceProfile.
 func (p *DeviceProfile) OTPHeader(unixSeconds int64) (string, error) {
+	if p.State.Profile != ProfileStore {
+		return "", fmt.Errorf("auth: unsupported ADI profile 0x%x (store profile required)", p.State.Profile)
+	}
 	seed, err := p.State.Seed()
 	if err != nil {
 		return "", err
@@ -116,29 +112,11 @@ func (p *DeviceProfile) OTPHeader(unixSeconds int64) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if p.State.Profile == ProfileStore {
-		payload, err := generateStoreOTP(seed, cnt, dk)
-		if err != nil {
-			return "", err
-		}
-		return OTPHeader(payload, false, 1), nil
-	}
-	if len(p.State.Secondary) == 400 {
-		payload, err := generateMacOTP(seed, cnt, dk)
-		if err != nil {
-			return "", err
-		}
-		return OTPHeader(payload, true, 1), nil
-	}
-	payload, err := generateAndroidOTP(seed, cnt, dk)
+	payload, err := generateStoreOTP(seed, cnt, dk)
 	if err != nil {
 		return "", err
 	}
-	plat := byte(1)
-	if len(p.State.Secondary) == 384 {
-		plat = 4
-	}
-	return OTPHeader(payload, true, plat), nil
+	return storeOTPHeader(payload), nil
 }
 
 // MarshalJSON encodes DeviceProfile in Hiro device.json format.
