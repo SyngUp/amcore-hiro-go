@@ -16,7 +16,7 @@ import (
 
 const (
 	defaultKeyCacheSize = 2048
-	defaultDiskKeysKept = 2048
+	defaultDiskKeysKept = 16384
 	diskPruneBatchSize  = 64
 )
 

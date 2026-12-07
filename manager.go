@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/account"
+	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 )
 
@@ -49,8 +50,31 @@ type ManagerOptions struct {
 	KeyCacheDir string
 	// DisableDiskKeyCache keeps FairPlay keys in memory only.
 	DisableDiskKeyCache bool
-	// HTTPClient optionally overrides the outbound HTTP client.
+	// MaxMemKeys configures the in-memory FairPlay key LRU capacity (<= 0 uses default).
+	MaxMemKeys int
+	// MaxDiskKeys configures the on-disk FairPlay .key file retention cap (<= 0 uses default).
+	MaxDiskKeys int
+	// M3U8CacheSize configures the in-memory master M3U8 LRU capacity (<= 0 uses default).
+	M3U8CacheSize int
+	// M3U8CacheTTL configures how long resolved master M3U8 URLs are cached (<= 0 uses default).
+	M3U8CacheTTL time.Duration
+	// DisableM3U8Cache disables the Manager-level master M3U8 cache.
+	DisableM3U8Cache bool
+	// StoreMaxParallel, StoreRequestsPerSecond, and StoreRequestBurst configure
+	// each account's StoreGate pacing subPlaybackDispatch and /music/fps calls
+	// (<= 0 falls back to DefaultStore* conservative defaults).
+	StoreMaxParallel       int
+	StoreRequestsPerSecond int
+	StoreRequestBurst      int
+	// DisableStoreGate disables automatic per-account StoreGate pacing.
+	DisableStoreGate bool
+	// HTTPClient optionally overrides the outbound HTTP client shared across
+	// managed accounts.
 	HTTPClient *http.Client
+	// AMPClient optionally overrides the shared AMP API client used across all
+	// managed accounts (sharing one web-player JWT cache and AMP RequestGate).
+	// When nil, Manager creates one shared ampapi.Client automatically.
+	AMPClient *ampapi.Client
 }
 
 type managedAccount struct {
@@ -79,21 +103,35 @@ type keyFlight struct {
 	err  error
 }
 
+type m3u8Flight struct {
+	done chan struct{}
+	url  string
+	err  error
+}
+
 // Manager is the in-process multi-account native Apple Music engine.
 // It replaces all out-of-process wrapper clients, runtime hosts, and loopback
 // HTTP shims with direct Go method calls and hardware-accelerated decryption.
 type Manager struct {
-	stateDir string
-	http     *http.Client
-	keys     *KeyStore
+	stateDir         string
+	http             *http.Client
+	amp              *ampapi.Client
+	keys             *KeyStore
+	m3u8             *m3u8Cache
+	disableStoreGate bool
+	storeMaxParallel int
+	storeRPS         int
+	storeBurst       int
 
 	mu             sync.RWMutex
 	accounts       []*managedAccount
 	defaultAccount string
 	logins         map[string]*pendingLogin
 
-	flightMu sync.Mutex
-	flights  map[string]*keyFlight
+	flightMu     sync.Mutex
+	flights      map[string]*keyFlight
+	m3u8FlightMu sync.Mutex
+	m3u8Flights  map[string]*m3u8Flight
 }
 
 // Open opens (or initializes) a native Apple Music state directory, loading any
@@ -117,21 +155,77 @@ func Open(stateDir string, opts ManagerOptions) (*Manager, error) {
 	} else if keyDir == "" {
 		keyDir = filepath.Join(absDir, "keys")
 	}
+	maxMem := opts.MaxMemKeys
+	if maxMem <= 0 {
+		maxMem = defaultKeyCacheSize
+	}
+	ks := NewKeyStore(keyDir, maxMem)
+	if opts.MaxDiskKeys > 0 {
+		ks.SetMaxDisk(opts.MaxDiskKeys)
+	}
+	var m3u8Store *m3u8Cache
+	if !opts.DisableM3U8Cache {
+		m3u8Store = newM3U8Cache(opts.M3U8CacheSize, opts.M3U8CacheTTL)
+	}
+
+	hc := opts.HTTPClient
+	if hc == nil {
+		hc = defaultStoreHTTPClient()
+	}
+	ampClient := opts.AMPClient
+	if ampClient == nil {
+		ampClient = ampapi.NewClient(ampapi.Config{HTTPClient: hc})
+	}
 
 	m := &Manager{
-		stateDir: absDir,
-		http:     opts.HTTPClient,
-		keys:     NewKeyStore(keyDir, defaultKeyCacheSize),
-		logins:   map[string]*pendingLogin{},
-		flights:  map[string]*keyFlight{},
+		stateDir:         absDir,
+		http:             hc,
+		amp:              ampClient,
+		keys:             ks,
+		m3u8:             m3u8Store,
+		disableStoreGate: opts.DisableStoreGate,
+		storeMaxParallel: opts.StoreMaxParallel,
+		storeRPS:         opts.StoreRequestsPerSecond,
+		storeBurst:       opts.StoreRequestBurst,
+		logins:           map[string]*pendingLogin{},
+		flights:          map[string]*keyFlight{},
+		m3u8Flights:      map[string]*m3u8Flight{},
 	}
 	m.loadAccounts()
 	m.loadDefaultAccount()
 	return m, nil
 }
 
+func (m *Manager) clientOptions(stateDir string) ClientOptions {
+	opts := ClientOptions{
+		StateDir:         stateDir,
+		HTTPClient:       m.http,
+		AMPClient:        m.amp,
+		DisableStoreGate: m.disableStoreGate,
+	}
+	if !m.disableStoreGate {
+		maxPar := m.storeMaxParallel
+		if maxPar <= 0 {
+			maxPar = DefaultStoreMaxParallel
+		}
+		rps := m.storeRPS
+		if rps <= 0 {
+			rps = DefaultStoreRequestsPerSecond
+		}
+		burst := m.storeBurst
+		if burst <= 0 {
+			burst = DefaultStoreRequestBurst
+		}
+		opts.StoreGate = ampapi.NewRequestGate(maxPar, rps, burst)
+	}
+	return opts
+}
+
 // StateDir returns the absolute root state directory of m.
 func (m *Manager) StateDir() string { return m.stateDir }
+
+// AMPClient returns the shared AMP API client used across managed accounts.
+func (m *Manager) AMPClient() *ampapi.Client { return m.amp }
 
 // Close releases resources held by m.
 func (m *Manager) Close() error { return nil }
@@ -157,7 +251,7 @@ func legacyInstanceUUID(username string) string {
 func (m *Manager) loadAccounts() {
 	seen := map[string]bool{}
 	// 1. Direct single-account state directory (device.json + session.json/store.json)
-	if cl, err := OpenStateDir(m.stateDir, ClientOptions{HTTPClient: m.http}); err == nil {
+	if cl, err := OpenStateDir(m.stateDir, m.clientOptions(m.stateDir)); err == nil {
 		name := readAccountName(m.stateDir, cl)
 		id := AccountID(name)
 		seen[id] = true
@@ -182,7 +276,7 @@ func (m *Manager) loadAccounts() {
 				continue
 			}
 			dir := filepath.Join(parent, e.Name())
-			cl, err := OpenStateDir(dir, ClientOptions{HTTPClient: m.http})
+			cl, err := OpenStateDir(dir, m.clientOptions(dir))
 			if err != nil {
 				continue
 			}
@@ -510,7 +604,7 @@ func (m *Manager) finalizeAccount(ctx context.Context, id, username, dir string,
 	}, "", "  "); err == nil {
 		_ = writeAtomic(filepath.Join(dir, "identity.json"), idJSON, 0o600)
 	}
-	cl, err := NewClient(profile, sess, ClientOptions{StateDir: dir, HTTPClient: m.http})
+	cl, err := NewClient(profile, sess, m.clientOptions(dir))
 	if err != nil {
 		return AccountInfo{}, err
 	}
@@ -558,6 +652,7 @@ func (m *Manager) RemoveAccount(selector string) error {
 			if a.dir != m.stateDir {
 				_ = os.RemoveAll(a.dir)
 			}
+			m.m3u8.DeleteAccount(a.id)
 			if m.defaultAccount == a.id {
 				if len(m.accounts) > 0 {
 					m.defaultAccount = m.accounts[0].id
@@ -572,27 +667,109 @@ func (m *Manager) RemoveAccount(selector string) error {
 	return fmt.Errorf("%w: %s", ErrAccountNotFound, selector)
 }
 
+func detachedFlightContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	base := context.Background()
+	if parent != nil {
+		if p, ok := ampapi.PriorityFromContext(parent); ok {
+			base = ampapi.WithPriority(base, p)
+		}
+		if sp, ok := ampapi.SubpriorityFromContext(parent); ok {
+			base = ampapi.WithSubpriority(base, sp)
+		}
+	}
+	return context.WithTimeout(base, timeout)
+}
+
 // Dispatch posts subPlaybackDispatch for adamID using the context-selected (or default) account.
 func (m *Manager) Dispatch(ctx context.Context, adamID string) (*DispatchResult, error) {
 	a, err := m.pick(accountFromContext(ctx))
 	if err != nil {
 		return nil, err
 	}
-	return a.client.Dispatch(ctx, adamID)
+	res, err := a.client.Dispatch(ctx, adamID)
+	if err == nil && res != nil && res.MasterURL != "" {
+		m.m3u8.Put(a.id, adamID, res.MasterURL)
+	}
+	return res, err
 }
 
-// M3U8 returns the device master HLS playlist URL for adamID.
+// M3U8 returns the device master HLS playlist URL for adamID, serving from the
+// bounded TTL cache and deduplicating concurrent requests per (account, adamID)
+// via singleflight.
 func (m *Manager) M3U8(ctx context.Context, adamID string) (string, error) {
-	res, err := m.Dispatch(ctx, adamID)
+	adamID = strings.TrimSpace(adamID)
+	if adamID == "" {
+		return "", errors.New("amcore: empty adamID")
+	}
+	a, err := m.pick(accountFromContext(ctx))
 	if err != nil {
 		return "", err
 	}
-	return res.MasterURL, nil
+	if u, ok := m.m3u8.Get(a.id, adamID); ok {
+		return u, nil
+	}
+
+	flightKey := m3u8CacheKey(a.id, adamID)
+	m.m3u8FlightMu.Lock()
+	if f, ok := m.m3u8Flights[flightKey]; ok {
+		m.m3u8FlightMu.Unlock()
+		select {
+		case <-f.done:
+			return f.url, f.err
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	f := &m3u8Flight{done: make(chan struct{})}
+	m.m3u8Flights[flightKey] = f
+	m.m3u8FlightMu.Unlock()
+
+	go func() {
+		// Use a detached timeout (preserving StoreGate priority) so one cancelled
+		// caller doesn't fail coalesced peers.
+		fetchCtx, cancel := detachedFlightContext(ctx, 30*time.Second)
+		defer cancel()
+		res, ferr := a.client.Dispatch(fetchCtx, adamID)
+		if ferr == nil {
+			f.url = res.MasterURL
+			m.m3u8.Put(a.id, adamID, res.MasterURL)
+		} else {
+			f.err = ferr
+		}
+		m.m3u8FlightMu.Lock()
+		delete(m.m3u8Flights, flightKey)
+		m.m3u8FlightMu.Unlock()
+		close(f.done)
+	}()
+
+	select {
+	case <-f.done:
+		return f.url, f.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+// InvalidateM3U8 evicts cached master playlist URLs for adamID. When ctx carries
+// an account selector via [WithAccount] that matches a loaded account, only that
+// account's entry is removed; otherwise entries across all accounts are removed.
+func (m *Manager) InvalidateM3U8(ctx context.Context, adamID string) {
+	adamID = strings.TrimSpace(adamID)
+	if adamID == "" {
+		return
+	}
+	if sel := accountFromContext(ctx); sel != "" {
+		if a, err := m.pick(sel); err == nil {
+			m.m3u8.Delete(a.id, adamID)
+			return
+		}
+	}
+	m.m3u8.DeleteAdamID(adamID)
 }
 
 // Key returns a hardware-accelerated *fairplay.Key for (adamID, keyURI),
 // serving from the in-memory/disk 32-byte key cache and deduplicating
-// concurrent requests for the same keyURI via singleflight.
+// concurrent requests per (account, keyURI) via singleflight.
 func (m *Manager) Key(ctx context.Context, adamID, keyURI string) (*fairplay.Key, error) {
 	keyURI = strings.TrimSpace(keyURI)
 	if keyURI == "" {
@@ -606,8 +783,9 @@ func (m *Manager) Key(ctx context.Context, adamID, keyURI string) (*fairplay.Key
 		return nil, err
 	}
 
+	flightKey := a.id + "\x00" + keyURI
 	m.flightMu.Lock()
-	if f, ok := m.flights[keyURI]; ok {
+	if f, ok := m.flights[flightKey]; ok {
 		m.flightMu.Unlock()
 		select {
 		case <-f.done:
@@ -617,14 +795,22 @@ func (m *Manager) Key(ctx context.Context, adamID, keyURI string) (*fairplay.Key
 		}
 	}
 	f := &keyFlight{done: make(chan struct{})}
-	m.flights[keyURI] = f
+	m.flights[flightKey] = f
 	m.flightMu.Unlock()
 
 	go func() {
-		// Use a detached timeout so one cancelled caller doesn't fail coalesced peers.
-		fetchCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		// Use a detached timeout (preserving StoreGate priority) so one cancelled
+		// caller doesn't fail coalesced peers.
+		fetchCtx, cancel := detachedFlightContext(ctx, 30*time.Second)
 		defer cancel()
-		km, ferr := a.client.FetchKey(fetchCtx, adamID, keyURI)
+		reqAdam := strings.TrimSpace(adamID)
+		if keyURI == PrefetchKeyURI {
+			reqAdam = PrefetchAdamID
+		}
+		km, ferr := a.client.FetchKey(fetchCtx, reqAdam, keyURI)
+		if ferr != nil && keyURI == PrefetchKeyURI && strings.TrimSpace(adamID) != "" && strings.TrimSpace(adamID) != PrefetchAdamID {
+			km, ferr = a.client.FetchKey(fetchCtx, strings.TrimSpace(adamID), keyURI)
+		}
 		if ferr == nil {
 			f.key = km.Key
 			m.keys.Put(keyURI, km.Key)
@@ -632,7 +818,7 @@ func (m *Manager) Key(ctx context.Context, adamID, keyURI string) (*fairplay.Key
 			f.err = ferr
 		}
 		m.flightMu.Lock()
-		delete(m.flights, keyURI)
+		delete(m.flights, flightKey)
 		m.flightMu.Unlock()
 		close(f.done)
 	}()

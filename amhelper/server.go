@@ -535,6 +535,9 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 		}
 		log.Printf("amhelper: song %s: cached media URL expired (HTTP %d); re-resolving", id, status)
 		s.forgetTrack(req)
+		if inv, ok := eng.(interface{ InvalidateM3U8(context.Context, string) }); ok {
+			inv.InvalidateM3U8(ctx, id)
+		}
 	}
 	defer body.Close()
 
@@ -596,7 +599,12 @@ func appleURL(raw string) bool {
 }
 
 func cdnClient(stand string) (*http.Client, error) {
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = dialer.DialContext
+	tr.TLSHandshakeTimeout = 15 * time.Second
+	tr.ResponseHeaderTimeout = 30 * time.Second
+	tr.IdleConnTimeout = 90 * time.Second
 	tr.MaxIdleConnsPerHost = 8
 	tr.ForceAttemptHTTP2 = false
 	tr.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)

@@ -227,10 +227,10 @@ func (c *Client) requestLease(ctx context.Context, action, guid, adamID string) 
 		if err != nil {
 			return nil, err
 		}
-		status, _, respBody, err := c.store.Request(ctx, c.session, http.MethodPost, DispatchURL, map[string]string{
+		status, _, respBody, err := c.doStoreRequest(ctx, http.MethodPost, DispatchURL, map[string]string{
 			"Content-Type": "application/json",
 			"Accept":       "*/*",
-		}, body)
+		}, body, account.RequestOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("amcore: subPlaybackDispatch %s request: %w", action, err)
 		}

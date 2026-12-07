@@ -383,7 +383,7 @@ func extractRadioCertURL(asset map[string]any) string {
 }
 
 // RadioCertificate downloads (and caches in memory by URL) a DER-encoded live-radio
-// FairPlay Streaming certificate.
+// FairPlay Streaming certificate, deduplicating concurrent fetches via singleflight.
 func (c *Client) RadioCertificate(ctx context.Context, certURL string) ([]byte, error) {
 	certURL = strings.TrimSpace(certURL)
 	if !strings.HasPrefix(certURL, "https://") {
@@ -395,8 +395,56 @@ func (c *Client) RadioCertificate(ctx context.Context, certURL string) ([]byte, 
 		c.certMu.Unlock()
 		return out, nil
 	}
+	if f := c.radioCertFlights[certURL]; f != nil {
+		c.certMu.Unlock()
+		select {
+		case <-f.done:
+			if f.err != nil {
+				return nil, f.err
+			}
+			return append([]byte(nil), f.data...), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	f := &bytesFlight{done: make(chan struct{})}
+	if c.radioCertFlights == nil {
+		c.radioCertFlights = make(map[string]*bytesFlight)
+	}
+	c.radioCertFlights[certURL] = f
 	c.certMu.Unlock()
 
+	go func() {
+		fetchCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		raw, err := c.fetchRadioCertificate(fetchCtx, certURL)
+		f.data, f.err = raw, err
+		c.certMu.Lock()
+		if err == nil && len(raw) > 0 {
+			if c.radioCerts == nil {
+				c.radioCerts = make(map[string][]byte)
+			}
+			c.radioCerts[certURL] = append([]byte(nil), raw...)
+		}
+		if c.radioCertFlights[certURL] == f {
+			delete(c.radioCertFlights, certURL)
+		}
+		c.certMu.Unlock()
+		close(f.done)
+	}()
+
+	select {
+	case <-f.done:
+		if f.err != nil {
+			return nil, f.err
+		}
+		return append([]byte(nil), f.data...), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (c *Client) fetchRadioCertificate(ctx context.Context, certURL string) ([]byte, error) {
 	ua := c.session.UserAgent
 	if strings.TrimSpace(ua) == "" {
 		ua = account.DefaultAgent
@@ -428,13 +476,6 @@ func (c *Client) RadioCertificate(ctx context.Context, certURL string) ([]byte, 
 	if _, err := fairplay.SelectLeafCert(raw); err != nil {
 		return nil, fmt.Errorf("amcore: validate radio FPS cert: %w", err)
 	}
-
-	c.certMu.Lock()
-	if c.radioCerts == nil {
-		c.radioCerts = make(map[string][]byte)
-	}
-	c.radioCerts[certURL] = append([]byte(nil), raw...)
-	c.certMu.Unlock()
 	return raw, nil
 }
 
@@ -474,9 +515,8 @@ func (c *Client) FetchRadioKey(ctx context.Context, keyURI string, certDER []byt
 	if err != nil {
 		return nil, err
 	}
-	status, _, respBody, err := c.store.RequestWithOptions(
+	status, _, respBody, err := c.doStoreRequest(
 		ctx,
-		c.session,
 		http.MethodPost,
 		keyServerURL,
 		map[string]string{
@@ -564,13 +604,14 @@ func (m *Manager) RadioKey(ctx context.Context, selector, keyURI, certURL, keySe
 	if k, ok := m.keys.Get(keyURI); ok {
 		return k, nil
 	}
-	cl, _, err := m.Account(selector)
+	cl, info, err := m.Account(selector)
 	if err != nil {
 		return nil, err
 	}
 
+	flightKey := info.ID + "\x00" + keyURI
 	m.flightMu.Lock()
-	if f, ok := m.flights[keyURI]; ok {
+	if f, ok := m.flights[flightKey]; ok {
 		m.flightMu.Unlock()
 		select {
 		case <-f.done:
@@ -580,12 +621,12 @@ func (m *Manager) RadioKey(ctx context.Context, selector, keyURI, certURL, keySe
 		}
 	}
 	f := &keyFlight{done: make(chan struct{})}
-	m.flights[keyURI] = f
+	m.flights[flightKey] = f
 	m.flightMu.Unlock()
 
 	defer func() {
 		m.flightMu.Lock()
-		delete(m.flights, keyURI)
+		delete(m.flights, flightKey)
 		m.flightMu.Unlock()
 		close(f.done)
 	}()

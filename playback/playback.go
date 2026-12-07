@@ -3,6 +3,7 @@
 package playback
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -14,6 +15,8 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/amhelper"
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
 )
+
+const maxCachedPlans = 512
 
 // Kind is how a playable item is identified to Apple Music.
 type Kind string
@@ -206,6 +209,11 @@ type prepareCall struct {
 	err  error
 }
 
+type cachedPlanEntry struct {
+	key  string
+	plan *streamPlan
+}
+
 // Resolver resolves songs, live radio stations, and uploads to local playable
 // streams. It is safe for concurrent use; duplicate concurrent resolution of
 // the same request is single-flighted.
@@ -221,7 +229,8 @@ type Resolver struct {
 	state     state
 	calls     map[string]*prepareCall
 	prepared  map[string]bool
-	plans     map[string]*streamPlan
+	plans     map[string]*list.Element
+	planOrder *list.List
 	statePath string
 }
 
@@ -259,9 +268,10 @@ func New(cfg Config) (*Resolver, error) {
 			Audio:   map[string]audioEntry{},
 			NoAudio: map[string]int64{},
 		},
-		calls:    map[string]*prepareCall{},
-		prepared: map[string]bool{},
-		plans:    map[string]*streamPlan{},
+		calls:     map[string]*prepareCall{},
+		prepared:  map[string]bool{},
+		plans:     map[string]*list.Element{},
+		planOrder: list.New(),
 	}
 	r.loadState()
 	return r, nil
@@ -305,7 +315,9 @@ func (r *Resolver) prepare(ctx context.Context, req Request) (*streamPlan, error
 	}
 	key := requestKey(req)
 	r.mu.Lock()
-	if plan := r.plans[key]; plan != nil {
+	if el := r.plans[key]; el != nil {
+		r.planOrder.MoveToFront(el)
+		plan := el.Value.(*cachedPlanEntry).plan
 		r.mu.Unlock()
 		return plan, nil
 	}
@@ -328,7 +340,23 @@ func (r *Resolver) prepare(ctx context.Context, req Request) (*streamPlan, error
 	delete(r.calls, key)
 	if call.err == nil {
 		r.prepared[key] = true
-		r.plans[key] = call.plan
+		if el, ok := r.plans[key]; ok {
+			el.Value.(*cachedPlanEntry).plan = call.plan
+			r.planOrder.MoveToFront(el)
+		} else {
+			el := r.planOrder.PushFront(&cachedPlanEntry{key: key, plan: call.plan})
+			r.plans[key] = el
+			for r.planOrder.Len() > maxCachedPlans {
+				back := r.planOrder.Back()
+				if back == nil {
+					break
+				}
+				evicted := back.Value.(*cachedPlanEntry)
+				r.planOrder.Remove(back)
+				delete(r.plans, evicted.key)
+				delete(r.prepared, evicted.key)
+			}
+		}
 	}
 	r.mu.Unlock()
 	close(call.done)

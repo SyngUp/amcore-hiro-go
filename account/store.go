@@ -417,10 +417,24 @@ type StoreClient struct {
 
 	mu          sync.Mutex
 	bag         map[string]any
+	bagFlight   *bagFlight
 	storefront  string
 	sap         *SAPSession
+	sapFlight   *sapFlight
 	clockOffset time.Duration
 	nowFn       func() time.Time
+}
+
+type bagFlight struct {
+	done chan struct{}
+	bag  map[string]any
+	err  error
+}
+
+type sapFlight struct {
+	done chan struct{}
+	sap  *SAPSession
+	err  error
 }
 
 // NewStoreClient creates a StoreClient bound to a provisioned Store DeviceProfile.
@@ -515,7 +529,8 @@ func (c *StoreClient) SyncClockFromResponse(rawURL string, hdr http.Header) bool
 	return true
 }
 
-// LoadBag fetches and caches Apple's Store URL bag.
+// LoadBag fetches and caches Apple's Store URL bag, deduplicating concurrent
+// cold-start requests via singleflight.
 func (c *StoreClient) LoadBag(ctx context.Context) (map[string]any, error) {
 	c.mu.Lock()
 	if c.bag != nil {
@@ -523,8 +538,47 @@ func (c *StoreClient) LoadBag(ctx context.Context) (map[string]any, error) {
 		c.mu.Unlock()
 		return b, nil
 	}
+	if f := c.bagFlight; f != nil {
+		c.mu.Unlock()
+		select {
+		case <-f.done:
+			return f.bag, f.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	f := &bagFlight{done: make(chan struct{})}
+	c.bagFlight = f
 	c.mu.Unlock()
 
+	go func() {
+		fetchCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		doc, err := c.fetchBag(fetchCtx)
+		f.bag, f.err = doc, err
+		c.mu.Lock()
+		if err == nil {
+			c.bag = doc
+			if sf := storefrontFromBag(doc); sf != "" {
+				c.storefront = sf
+			}
+		}
+		if c.bagFlight == f {
+			c.bagFlight = nil
+		}
+		c.mu.Unlock()
+		close(f.done)
+	}()
+
+	select {
+	case <-f.done:
+		return f.bag, f.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (c *StoreClient) fetchBag(ctx context.Context) (map[string]any, error) {
 	status, respHdr, body, err := doHTTP(ctx, c.http, http.MethodGet, c.bagURL, map[string]string{
 		"User-Agent": c.userAgent,
 	}, nil)
@@ -542,13 +596,6 @@ func (c *StoreClient) LoadBag(ctx context.Context) (map[string]any, error) {
 	if ub, ok := doc["urlBag"].(map[string]any); ok {
 		doc = ub
 	}
-	sf := storefrontFromBag(doc)
-	c.mu.Lock()
-	c.bag = doc
-	if sf != "" {
-		c.storefront = sf
-	}
-	c.mu.Unlock()
 	return doc, nil
 }
 
@@ -579,7 +626,8 @@ func (c *StoreClient) BaseHeaders() (map[string]string, error) {
 	}, nil
 }
 
-// EnsureSAP opens and caches a SAPSession if not already established.
+// EnsureSAP opens and caches a SAPSession if not already established,
+// deduplicating concurrent cold-start handshakes via singleflight.
 func (c *StoreClient) EnsureSAP(ctx context.Context) (*SAPSession, error) {
 	c.mu.Lock()
 	if c.sap != nil && c.sap.Ready() {
@@ -587,8 +635,44 @@ func (c *StoreClient) EnsureSAP(ctx context.Context) (*SAPSession, error) {
 		c.mu.Unlock()
 		return s, nil
 	}
+	if f := c.sapFlight; f != nil {
+		c.mu.Unlock()
+		select {
+		case <-f.done:
+			return f.sap, f.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	f := &sapFlight{done: make(chan struct{})}
+	c.sapFlight = f
 	c.mu.Unlock()
 
+	go func() {
+		fetchCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		sap, err := c.openSAP(fetchCtx)
+		f.sap, f.err = sap, err
+		c.mu.Lock()
+		if err == nil {
+			c.sap = sap
+		}
+		if c.sapFlight == f {
+			c.sapFlight = nil
+		}
+		c.mu.Unlock()
+		close(f.done)
+	}()
+
+	select {
+	case <-f.done:
+		return f.sap, f.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (c *StoreClient) openSAP(ctx context.Context) (*SAPSession, error) {
 	bag, err := c.LoadBag(ctx)
 	if err != nil {
 		return nil, err
@@ -601,14 +685,7 @@ func (c *StoreClient) EnsureSAP(ctx context.Context) (*SAPSession, error) {
 	delete(base, "X-Apple-AMD-M")
 	delete(base, "X-Apple-Store-Front")
 
-	sap, err := openSAPSession(ctx, c.http, bag, base, "android")
-	if err != nil {
-		return nil, err
-	}
-	c.mu.Lock()
-	c.sap = sap
-	c.mu.Unlock()
-	return sap, nil
+	return openSAPSession(ctx, c.http, bag, base, "android")
 }
 
 // Login performs Android native direct password login against authenticateAccount.

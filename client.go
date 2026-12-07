@@ -3,11 +3,14 @@ package amcore
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -31,6 +34,15 @@ const (
 	SFAPITokenURL = account.SFAPITokenBaseURL + "?clientId=" + account.DefaultClientID + "&version=1"
 
 	mediaTokenTTL = 12 * time.Hour
+
+	// Conservative per-account Store/FPS request pacing defaults to keep
+	// concurrent native subPlaybackDispatch and /music/fps traffic well within
+	// Apple's rate limits while eliminating legacy serial bottlenecks.
+	DefaultStoreMaxParallel       = 4
+	DefaultStoreRequestsPerSecond = 4
+	DefaultStoreRequestBurst      = 6
+
+	storeMaxRetries = 2
 )
 
 // KeyMaterial is an unwrapped FairPlay AES-128-CBC content key and IV.
@@ -54,22 +66,35 @@ type ClientOptions struct {
 	CertPath   string
 	HTTPClient *http.Client
 	AMPClient  *ampapi.Client
+	// StoreGate optionally overrides the per-account gate pacing
+	// subPlaybackDispatch, /music/fps, radio key delivery, and lease calls.
+	// When nil and DisableStoreGate is false, a conservative gate
+	// (DefaultStoreMaxParallel, DefaultStoreRequestsPerSecond, DefaultStoreRequestBurst)
+	// is created automatically.
+	StoreGate *ampapi.RequestGate
+	// DisableStoreGate turns off automatic per-account StoreGate pacing.
+	DisableStoreGate bool
 }
 
 // Client is a pure-Go Apple Music protocol client backed by a provisioned
 // Store DeviceProfile and authenticated StoreSession. Safe for concurrent use.
 type Client struct {
-	store       *account.StoreClient
-	session     *account.StoreSession
-	http        *http.Client
-	amp         *ampapi.Client
-	stateDir    string
-	sessionPath string
-	certPath    string
+	store        *account.StoreClient
+	session      *account.StoreSession
+	http         *http.Client
+	amp          *ampapi.Client
+	storeGate    *ampapi.RequestGate
+	retryBackoff func(attempt int) time.Duration
+	retryDelay   func(http.Header) time.Duration
+	stateDir     string
+	sessionPath  string
+	certPath     string
 
-	certMu     sync.Mutex
-	certDER    []byte
-	radioCerts map[string][]byte
+	certMu           sync.Mutex
+	certDER          []byte
+	certFlight       *bytesFlight
+	radioCerts       map[string][]byte
+	radioCertFlights map[string]*bytesFlight
 
 	tokMu       sync.Mutex
 	tokFlight   *tokenFlight
@@ -81,12 +106,31 @@ type Client struct {
 	regionCache string
 }
 
+type bytesFlight struct {
+	done chan struct{}
+	data []byte
+	err  error
+}
+
 type tokenFlight struct {
 	done       chan struct{}
 	token      string
 	refreshed  time.Time
 	nextExpiry time.Time
 	err        error
+}
+
+func defaultStoreHTTPClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = dialer.DialContext
+	tr.TLSHandshakeTimeout = 15 * time.Second
+	tr.ResponseHeaderTimeout = 30 * time.Second
+	tr.MaxIdleConns = 64
+	tr.MaxIdleConnsPerHost = 16
+	tr.IdleConnTimeout = 90 * time.Second
+	tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	return &http.Client{Transport: tr, Timeout: 30 * time.Second}
 }
 
 // NewClient creates a Client from an in-memory Store DeviceProfile and StoreSession.
@@ -96,9 +140,7 @@ func NewClient(profile *account.DeviceProfile, session *account.StoreSession, op
 	}
 	hc := opts.HTTPClient
 	if hc == nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-		hc = &http.Client{Transport: tr, Timeout: 30 * time.Second}
+		hc = defaultStoreHTTPClient()
 	}
 	storeClient, err := account.NewStoreClient(hc, profile)
 	if err != nil {
@@ -108,16 +150,24 @@ func NewClient(profile *account.DeviceProfile, session *account.StoreSession, op
 	if amp == nil {
 		amp = ampapi.NewClient(ampapi.Config{HTTPClient: hc})
 	}
+	gate := opts.StoreGate
+	if gate == nil && !opts.DisableStoreGate {
+		gate = ampapi.NewRequestGate(DefaultStoreMaxParallel, DefaultStoreRequestsPerSecond, DefaultStoreRequestBurst)
+	}
 	if session.GUID == "" && profile.GUID != "" {
 		session.GUID = profile.GUID
 	}
 	cl := &Client{
-		store:    storeClient,
-		session:  session,
-		http:     hc,
-		amp:      amp,
-		stateDir: opts.StateDir,
-		certPath: opts.CertPath,
+		store:            storeClient,
+		session:          session,
+		http:             hc,
+		amp:              amp,
+		storeGate:        gate,
+		retryBackoff:     defaultStoreRetryBackoff,
+		retryDelay:       ampapi.DefaultRetryDelay,
+		stateDir:         opts.StateDir,
+		certPath:         opts.CertPath,
+		radioCertFlights: map[string]*bytesFlight{},
 	}
 	if opts.StateDir != "" {
 		cand := filepath.Join(opts.StateDir, "session.json")
@@ -215,7 +265,8 @@ func (c *Client) Region(ctx context.Context) string {
 
 // FPSCertificate returns the DER-encoded FairPlay Streaming certificate bundle,
 // reading from explicit CertPath, stateDir/fps_cert.der cache, or fetching from
-// Apple's CDN and caching atomically.
+// Apple's CDN and caching atomically. Concurrent cold-start fetches are
+// deduplicated via singleflight.
 func (c *Client) FPSCertificate(ctx context.Context) ([]byte, error) {
 	c.certMu.Lock()
 	if len(c.certDER) > 0 {
@@ -223,9 +274,50 @@ func (c *Client) FPSCertificate(ctx context.Context) ([]byte, error) {
 		c.certMu.Unlock()
 		return out, nil
 	}
+	if f := c.certFlight; f != nil {
+		c.certMu.Unlock()
+		select {
+		case <-f.done:
+			if f.err != nil {
+				return nil, f.err
+			}
+			return append([]byte(nil), f.data...), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	f := &bytesFlight{done: make(chan struct{})}
+	c.certFlight = f
 	c.certMu.Unlock()
 
-	var loaded []byte
+	go func() {
+		fetchCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		loaded, err := c.loadFPSCertificate(fetchCtx)
+		f.data, f.err = loaded, err
+		c.certMu.Lock()
+		if err == nil && len(loaded) > 0 {
+			c.certDER = append([]byte(nil), loaded...)
+		}
+		if c.certFlight == f {
+			c.certFlight = nil
+		}
+		c.certMu.Unlock()
+		close(f.done)
+	}()
+
+	select {
+	case <-f.done:
+		if f.err != nil {
+			return nil, f.err
+		}
+		return append([]byte(nil), f.data...), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (c *Client) loadFPSCertificate(ctx context.Context) ([]byte, error) {
 	if c.certPath != "" {
 		raw, err := os.ReadFile(c.certPath)
 		if err != nil {
@@ -234,49 +326,164 @@ func (c *Client) FPSCertificate(ctx context.Context) ([]byte, error) {
 		if _, err := fairplay.SelectLeafCert(raw); err != nil {
 			return nil, fmt.Errorf("amcore: validate cert %s: %w", c.certPath, err)
 		}
-		loaded = raw
-	} else {
-		var cachePath string
-		if c.stateDir != "" {
-			cachePath = filepath.Join(c.stateDir, "fps_cert.der")
-			if raw, err := os.ReadFile(cachePath); err == nil && len(raw) > 0 {
-				if _, err := fairplay.SelectLeafCert(raw); err == nil {
-					loaded = raw
-				}
-			}
-		}
-		if len(loaded) == 0 {
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, FPSCertURL, nil)
-			if err != nil {
-				return nil, err
-			}
-			req.Header.Set("User-Agent", account.DefaultAgent)
-			resp, err := c.http.Do(req)
-			if err != nil {
-				return nil, fmt.Errorf("amcore: fetch FPS cert: %w", err)
-			}
-			defer resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				return nil, fmt.Errorf("amcore: fetch FPS cert HTTP %d", resp.StatusCode)
-			}
-			raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-			if err != nil {
-				return nil, err
-			}
-			if _, err := fairplay.SelectLeafCert(raw); err != nil {
-				return nil, fmt.Errorf("amcore: fetched FPS cert invalid: %w", err)
-			}
-			loaded = raw
-			if cachePath != "" {
-				_ = writeAtomic(cachePath, loaded, 0o600)
+		return raw, nil
+	}
+	var cachePath string
+	if c.stateDir != "" {
+		cachePath = filepath.Join(c.stateDir, "fps_cert.der")
+		if raw, err := os.ReadFile(cachePath); err == nil && len(raw) > 0 {
+			if _, err := fairplay.SelectLeafCert(raw); err == nil {
+				return raw, nil
 			}
 		}
 	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, FPSCertURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", account.DefaultAgent)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("amcore: fetch FPS cert: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("amcore: fetch FPS cert HTTP %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	if _, err := fairplay.SelectLeafCert(raw); err != nil {
+		return nil, fmt.Errorf("amcore: fetched FPS cert invalid: %w", err)
+	}
+	if cachePath != "" {
+		_ = writeAtomic(cachePath, raw, 0o600)
+	}
+	return raw, nil
+}
 
-	c.certMu.Lock()
-	c.certDER = append([]byte(nil), loaded...)
-	c.certMu.Unlock()
-	return loaded, nil
+func defaultStoreRetryBackoff(attempt int) time.Duration {
+	base := 250 * time.Millisecond
+	if attempt >= 1 {
+		base = 750 * time.Millisecond
+	}
+	return base + rand.N(base/2+1)
+}
+
+func isRetryableStoreStatus(status int) bool {
+	switch status {
+	case http.StatusRequestTimeout,
+		http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func isRetryableStoreError(ctx context.Context, err error) bool {
+	if err == nil || (ctx != nil && ctx.Err() != nil) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var (
+		unknownAuth x509.UnknownAuthorityError
+		hostErr     x509.HostnameError
+		certErr     x509.CertificateInvalidError
+	)
+	if errors.As(err, &unknownAuth) || errors.As(err, &hostErr) || errors.As(err, &certErr) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
+}
+
+// doStoreRequest executes an authenticated Store/FPS request through the
+// client's StoreGate with bounded retries on HTTP 429 (shared cooldown),
+// transient 5xx/408 status codes, and transient transport drops.
+func (c *Client) doStoreRequest(
+	ctx context.Context,
+	method, rawURL string,
+	extraHeaders map[string]string,
+	body []byte,
+	opts account.RequestOptions,
+) (int, http.Header, []byte, error) {
+	backoffFn := c.retryBackoff
+	if backoffFn == nil {
+		backoffFn = defaultStoreRetryBackoff
+	}
+	delayFn := c.retryDelay
+	if delayFn == nil {
+		delayFn = ampapi.DefaultRetryDelay
+	}
+	for attempt := 0; ; attempt++ {
+		var release func()
+		if c.storeGate != nil {
+			var err error
+			release, err = c.storeGate.Acquire(ctx, true)
+			if err != nil {
+				return 0, nil, nil, err
+			}
+		}
+		status, respHdr, respBody, err := c.store.RequestWithOptions(ctx, c.session, method, rawURL, extraHeaders, body, opts)
+		if release != nil {
+			release()
+		}
+		if err != nil {
+			if attempt >= storeMaxRetries || !isRetryableStoreError(ctx, err) {
+				return 0, nil, nil, err
+			}
+			if waitErr := waitWithContext(ctx, backoffFn(attempt)); waitErr != nil {
+				return 0, nil, nil, waitErr
+			}
+			continue
+		}
+		if status == http.StatusTooManyRequests {
+			delay := delayFn(respHdr)
+			if c.storeGate != nil {
+				c.storeGate.Penalize(delay)
+			}
+			if attempt >= storeMaxRetries {
+				return status, respHdr, respBody, nil
+			}
+			if c.storeGate == nil {
+				if waitErr := waitWithContext(ctx, delay); waitErr != nil {
+					return 0, nil, nil, waitErr
+				}
+			}
+			continue
+		}
+		if isRetryableStoreStatus(status) && attempt < storeMaxRetries {
+			if waitErr := waitWithContext(ctx, backoffFn(attempt)); waitErr != nil {
+				return 0, nil, nil, waitErr
+			}
+			continue
+		}
+		return status, respHdr, respBody, nil
+	}
+}
+
+func waitWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // EffectiveGUID returns the 111-char device GUID (or fallback store GUID).
@@ -318,10 +525,10 @@ func (c *Client) Dispatch(ctx context.Context, adamID string) (*DispatchResult, 
 			return nil, err
 		}
 		var respBody []byte
-		status, _, respBody, err = c.store.Request(ctx, c.session, http.MethodPost, DispatchURL, map[string]string{
+		status, _, respBody, err = c.doStoreRequest(ctx, http.MethodPost, DispatchURL, map[string]string{
 			"Content-Type": "application/x-apple-plist",
 			"Accept":       "*/*",
-		}, body)
+		}, body, account.RequestOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("amcore: subPlaybackDispatch request: %w", err)
 		}
@@ -402,9 +609,9 @@ func (c *Client) FetchKey(ctx context.Context, adamID, keyURI string) (*KeyMater
 	if err != nil {
 		return nil, err
 	}
-	status, _, respBody, err := c.store.Request(ctx, c.session, http.MethodPost, FPSURL, map[string]string{
+	status, _, respBody, err := c.doStoreRequest(ctx, http.MethodPost, FPSURL, map[string]string{
 		"Content-Type": "application/json",
-	}, body)
+	}, body, account.RequestOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("amcore: /music/fps request: %w", err)
 	}
