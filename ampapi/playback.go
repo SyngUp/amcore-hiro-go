@@ -13,7 +13,6 @@ import (
 
 const (
 	playUserHeader = "X-Apple-Music-User-Token"
-	webAACLCFlavor = "28:ctrp256"
 	// DefaultLyricsScript is the standard Latin transliteration script parameter.
 	DefaultLyricsScript = "en-Latn"
 )
@@ -21,8 +20,6 @@ const (
 var (
 	// ErrNoLyrics indicates Apple returned a lyrics response with no TTML or text payload.
 	ErrNoLyrics error = NonRetryableError("Apple Music returned no lyrics")
-	// ErrNoWebPlaybackAsset indicates webPlayback returned no AAC-LC rendition.
-	ErrNoWebPlaybackAsset error = NonRetryableError("Apple Music webPlayback returned no AAC-LC asset")
 	// ErrNoEnhancedHLS indicates the catalog song carries no enhancedHls master playlist.
 	ErrNoEnhancedHLS error = NonRetryableError("no enhanced hls manifest")
 )
@@ -71,51 +68,6 @@ func (e PlaybackError) UnavailableInRegion() bool {
 	return e.FailureType == "3076" || e.FailureType == "3077"
 }
 
-// WebPlayback requests the AAC-LC WebPlayback HLS playlist URL for song adamID.
-func (c *Client) WebPlayback(ctx context.Context, mediaUserToken, adamID string) (string, error) {
-	body, err := json.Marshal(map[string]string{
-		"salableAdamId": adamID,
-		"language":      c.language,
-	})
-	if err != nil {
-		return "", err
-	}
-	var out struct {
-		FailureType     json.RawMessage `json:"failureType"`
-		CustomerMessage string          `json:"customerMessage"`
-		SongList        []struct {
-			HLSPlaylistURL string `json:"hls-playlist-url"`
-			Assets         []struct {
-				Flavor string `json:"flavor"`
-				URL    string `json:"URL"`
-			} `json:"assets"`
-		} `json:"songList"`
-	}
-	if err := c.postPlayback(ctx, c.webPlaybackURL, mediaUserToken, body, &out); err != nil {
-		return "", fmt.Errorf("webPlayback: %w", err)
-	}
-	if ft := parseFailureType(out.FailureType); ft != "" {
-		return "", PlaybackError{
-			Endpoint:        "webPlayback",
-			FailureType:     ft,
-			CustomerMessage: strings.TrimSpace(out.CustomerMessage),
-		}
-	}
-	if len(out.SongList) == 0 {
-		return "", ErrNoWebPlaybackAsset
-	}
-	song := out.SongList[0]
-	if song.HLSPlaylistURL != "" {
-		return song.HLSPlaylistURL, nil
-	}
-	for _, asset := range song.Assets {
-		if asset.Flavor == webAACLCFlavor && asset.URL != "" {
-			return asset.URL, nil
-		}
-	}
-	return "", ErrNoWebPlaybackAsset
-}
-
 // UploadAsset requests the unencrypted M4A asset URL of an uploaded library
 // song by its universalLibraryId. Apple answers a presigned blobstore URL,
 // normally valid for a day; matched DRM-protected M4P assets are ignored.
@@ -161,42 +113,6 @@ func (c *Client) UploadAsset(ctx context.Context, mediaUserToken, libraryID stri
 		}
 	}
 	return "", NonRetryableError("Apple Music webPlayback returned no unencrypted upload asset")
-}
-
-// License exchanges a base64 Widevine challenge for a base64 Widevine license
-// for keyURI of song adamID.
-func (c *Client) License(ctx context.Context, mediaUserToken, adamID, challengeB64, keyURI string) (string, error) {
-	body, err := json.Marshal(map[string]any{
-		"challenge":      challengeB64,
-		"uri":            keyURI,
-		"key-system":     "com.widevine.alpha",
-		"adamId":         adamID,
-		"isLibrary":      false,
-		"user-initiated": true,
-	})
-	if err != nil {
-		return "", err
-	}
-	var out struct {
-		FailureType     json.RawMessage `json:"failureType"`
-		CustomerMessage string          `json:"customerMessage"`
-		Status          int             `json:"status"`
-		License         string          `json:"license"`
-	}
-	if err := c.postPlayback(ctx, c.webLicenseURL, mediaUserToken, body, &out); err != nil {
-		return "", fmt.Errorf("acquireWebPlaybackLicense: %w", err)
-	}
-	if ft := parseFailureType(out.FailureType); ft != "" {
-		return "", PlaybackError{
-			Endpoint:        "acquireWebPlaybackLicense",
-			FailureType:     ft,
-			CustomerMessage: strings.TrimSpace(out.CustomerMessage),
-		}
-	}
-	if out.License == "" {
-		return "", fmt.Errorf("acquireWebPlaybackLicense: no license in answer (status %d)", out.Status)
-	}
-	return out.License, nil
 }
 
 func (c *Client) postPlayback(ctx context.Context, endpoint, mediaUserToken string, body []byte, out any) error {

@@ -8,7 +8,7 @@
   - `amcore` (root): multi-account `Manager`, single-account `Client`, memory+disk LRU `KeyStore`
   - `account`: Store provisioning, ADI/OTP, SAP signing, native Apple ID + 2FA login, signed-actions `/apiToken` -> `createMusicToken` exchange & `session.json` token cache, session expiry classification, subscription checks, remote device slots
   - `fairplay`: device identity/GUID, SPC v2, CKC unwrap, `sbsync`/`subPlaybackDispatch`, and hardware-accelerated AES-128-CBC kernels
-  - `widevine`, `hls`, `lyrics`, `ampapi`, `mp4`, `amhelper`, `playback`, `activity`, `internal/plist`, `cmd/amcore`, `cmd/amhelper`
+  - `hls`, `lyrics`, `ampapi`, `mp4`, `amhelper`, `playback`, `activity`, `internal/plist`, `cmd/amcore`, `cmd/amhelper`
 - **Nested module (`github.com/SyngUp/amcore-hiro-go/player`)**:
   - `player`, `player/audio`, `player/heaac` (isolates `purego`/`mygo`/`wazero`/`go-aac`/`simd` from root consumers)
 

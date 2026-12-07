@@ -106,7 +106,7 @@ func TestRequestGate429CooldownAndRetry(t *testing.T) {
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
-		_, _ = w.Write([]byte(`{"songList":[{"hls-playlist-url":"https://cdn.example/aac.m3u8"}]}`))
+		_, _ = w.Write([]byte(`{"songList":[{"assets":[{"URL":"https://aod-blobstore.apple.com/upload.m4a","metadata":{"fileExtension":"m4a"}}]}]}`))
 	}))
 	defer srv.Close()
 
@@ -120,13 +120,13 @@ func TestRequestGate429CooldownAndRetry(t *testing.T) {
 	})
 
 	start := time.Now()
-	playlist, err := c.WebPlayback(context.Background(), "user-tok", "12345")
+	assetURL, err := c.UploadAsset(context.Background(), "user-tok", "i.12345")
 	elapsed := time.Since(start)
 	if err != nil {
-		t.Fatalf("WebPlayback after 429 retry failed: %v", err)
+		t.Fatalf("UploadAsset after 429 retry failed: %v", err)
 	}
-	if playlist != "https://cdn.example/aac.m3u8" {
-		t.Fatalf("playlist = %q", playlist)
+	if assetURL != "https://aod-blobstore.apple.com/upload.m4a" {
+		t.Fatalf("assetURL = %q", assetURL)
 	}
 	if hits.Load() != 2 {
 		t.Fatalf("hits = %d, want 2", hits.Load())
@@ -135,7 +135,7 @@ func TestRequestGate429CooldownAndRetry(t *testing.T) {
 		t.Fatalf("429 cooldown was not honored (elapsed %v)", elapsed)
 	}
 	// Verify POST body was rewound via GetBody on the 429 retry.
-	if len(receivedBodies) != 2 || receivedBodies[0] != receivedBodies[1] || !strings.Contains(receivedBodies[1], `"12345"`) {
+	if len(receivedBodies) != 2 || receivedBodies[0] != receivedBodies[1] || !strings.Contains(receivedBodies[1], `"i.12345"`) {
 		t.Fatalf("POST bodies across 429 retry = %q", receivedBodies)
 	}
 
@@ -251,7 +251,7 @@ func TestAccountStorefrontMultiAccountMapIsolation(t *testing.T) {
 	}
 }
 
-func TestWebPlaybackAndLicenseFailureTypeSemantics(t *testing.T) {
+func TestUploadAssetFailureTypeSemantics(t *testing.T) {
 	var responseBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Apple-Music-User-Token") != "mut" {
@@ -263,7 +263,6 @@ func TestWebPlaybackAndLicenseFailureTypeSemantics(t *testing.T) {
 
 	c := NewClient(Config{
 		WebPlaybackURL:    srv.URL,
-		WebLicenseURL:     srv.URL,
 		AllowInsecureHTTP: true,
 		DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) {
 			return makeTestJWT("WebPlayKid", time.Now().Add(6*time.Hour)), time.Time{}, nil
@@ -272,7 +271,7 @@ func TestWebPlaybackAndLicenseFailureTypeSemantics(t *testing.T) {
 
 	// 2002 => token rejected, NOT region unavailable.
 	responseBody = `{"failureType":"2002","customerMessage":"Session expired"}`
-	_, err := c.WebPlayback(context.Background(), "mut", "111")
+	_, err := c.UploadAsset(context.Background(), "mut", "i.111")
 	if !IsUserTokenRejected(err) || IsRegionUnavailable(err) || !strings.Contains(err.Error(), "Session expired") {
 		t.Fatalf("2002 err = %v (rejected=%v region=%v)", err, IsUserTokenRejected(err), IsRegionUnavailable(err))
 	}
@@ -280,7 +279,7 @@ func TestWebPlaybackAndLicenseFailureTypeSemantics(t *testing.T) {
 	// 3076 & 3077 => region unavailable, NOT token rejected!
 	for _, ft := range []string{`3076`, `"3077"`} {
 		responseBody = fmt.Sprintf(`{"failureType":%s,"customerMessage":"Not available in this storefront"}`, ft)
-		_, err = c.WebPlayback(context.Background(), "mut", "111")
+		_, err = c.UploadAsset(context.Background(), "mut", "i.111")
 		if IsUserTokenRejected(err) {
 			t.Fatalf("failureType %s must NOT be classified as UserTokenRejected: %v", ft, err)
 		}
@@ -289,18 +288,11 @@ func TestWebPlaybackAndLicenseFailureTypeSemantics(t *testing.T) {
 		}
 	}
 
-	// Fallback to 28:ctrp256 flavor asset URL.
-	responseBody = `{"songList":[{"assets":[{"flavor":"28:ctrp256","URL":"https://cdn.example/flavor.m3u8"}]}]}`
-	got, err := c.WebPlayback(context.Background(), "mut", "111")
-	if err != nil || got != "https://cdn.example/flavor.m3u8" {
-		t.Fatalf("flavor fallback = %q, %v", got, err)
-	}
-
-	// License success.
-	responseBody = `{"license":"BASE64LIC"}`
-	lic, err := c.License(context.Background(), "mut", "111", "CHAL", "data:text/plain;base64,AAA")
-	if err != nil || lic != "BASE64LIC" {
-		t.Fatalf("License = %q, %v", lic, err)
+	// Unencrypted m4a blobstore asset succeeds.
+	responseBody = `{"songList":[{"assets":[{"URL":"https://aod-blobstore.apple.com/track.m4a","metadata":{"fileExtension":"m4a"}}]}]}`
+	got, err := c.UploadAsset(context.Background(), "mut", "i.111")
+	if err != nil || got != "https://aod-blobstore.apple.com/track.m4a" {
+		t.Fatalf("UploadAsset = %q, %v", got, err)
 	}
 }
 
@@ -471,49 +463,6 @@ func TestSongsBatchChunkingCatalogAndMotionArtwork(t *testing.T) {
 	}
 	if got := FormatArtworkURL("https://is1.mzstatic.com/{w}x{h}bb.jpg", "png", "1400x1400"); got != "https://is1.mzstatic.com/1400x1400bb.png" {
 		t.Fatalf("FormatArtworkURL = %q", got)
-	}
-}
-
-func TestEnhancedHLSSatisfiesMaxRate(t *testing.T) {
-	const master48 = `#EXTM3U
-#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-48000-24",SAMPLE-RATE="48000",BIT-DEPTH="24"
-#EXT-X-STREAM-INF:BANDWIDTH=1800000,CODECS="alac",AUDIO="audio-alac-stereo-48000-24"
-alac48.m3u8
-`
-	const master96 = master48 + `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-96000-24",SAMPLE-RATE="96000",BIT-DEPTH="24"
-#EXT-X-STREAM-INF:BANDWIDTH=3600000,CODECS="alac",AUDIO="audio-alac-stereo-96000-24"
-alac96.m3u8
-`
-	const master192 = master96 + `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-192000-24",SAMPLE-RATE="192000",BIT-DEPTH="24"
-#EXT-X-STREAM-INF:BANDWIDTH=7200000,CODECS="alac",AUDIO="audio-alac-stereo-192000-24"
-alac192.m3u8
-`
-	const masterAACOnly = `#EXTM3U
-#EXT-X-STREAM-INF:BANDWIDTH=256000,CODECS="mp4a.40.2",AUDIO="audio-stereo-256"
-aac.m3u8
-`
-
-	tests := []struct {
-		name              string
-		m3u8              string
-		maxRate, maxDepth int
-		want              bool
-	}{
-		{"48k satisfies 48k/24 cap", master48, 48000, 24, true},
-		{"48k does not satisfy 96k/24 cap", master48, 96000, 24, false},
-		{"48k does not satisfy uncapped hires", master48, 0, 0, false},
-		{"96k satisfies 96k/24 cap", master96, 96000, 24, true},
-		{"96k satisfies 48k/24 cap", master96, 48000, 24, true},
-		{"96k does not satisfy 192k cap", master96, 192000, 24, false},
-		{"192k satisfies uncapped hires", master192, 0, 0, true},
-		{"aac only never satisfies ALAC", masterAACOnly, 48000, 24, false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := EnhancedHLSSatisfiesMaxRate(tt.m3u8, tt.maxRate, tt.maxDepth); got != tt.want {
-				t.Fatalf("EnhancedHLSSatisfiesMaxRate = %v, want %v", got, tt.want)
-			}
-		})
 	}
 }
 

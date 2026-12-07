@@ -2,17 +2,16 @@ package hls
 
 import (
 	"bufio"
-	"encoding/base64"
-	"fmt"
 	"math"
 	"slices"
 	"strconv"
 	"strings"
 )
 
-// MediaPlaylist holds the parsed metadata of a FairPlay enhanced-HLS media playlist.
+// MediaPlaylist holds the parsed metadata of a FairPlay HLS media playlist
+// (both VOD audio tracks and live-radio CMAF streams).
 type MediaPlaylist struct {
-	// MediaURI is the resolved #EXT-X-MAP URI (typically the fragmented MP4 file).
+	// MediaURI is the first resolved #EXT-X-MAP URI (typically the fragmented MP4 file).
 	MediaURI string
 	// MapRange is the parsed #EXT-X-MAP BYTERANGE attribute, or nil when absent.
 	MapRange *ByteRange
@@ -24,26 +23,14 @@ type MediaPlaylist struct {
 	Keys []string
 	// Duration is the sum of positive #EXTINF segment durations in seconds.
 	Duration float64
+	// TargetDuration is the parsed #EXT-X-TARGETDURATION value in seconds.
+	TargetDuration float64
+	// MediaSequence is the parsed #EXT-X-MEDIA-SEQUENCE starting sequence number.
+	MediaSequence int64
+	// EndList reports whether #EXT-X-ENDLIST appeared in the playlist.
+	EndList bool
 	// Segments lists every media segment in playlist order with its resolved URI,
-	// active FairPlay KeyURI, optional ByteRange, and Duration.
-	Segments []Segment
-}
-
-// AACLCMedia holds the parsed metadata of a Widevine-encrypted AAC-LC WebPlayback playlist.
-type AACLCMedia struct {
-	// MediaURI is the resolved #EXT-X-MAP URI.
-	MediaURI string
-	// MapRange is the parsed #EXT-X-MAP BYTERANGE attribute, or nil when absent.
-	MapRange *ByteRange
-	// HeadLen is the length in bytes of the initialization segment when offset is 0 or absent.
-	HeadLen int
-	// KeyURI is the full Widevine #EXT-X-KEY URI (e.g. "data:text/plain;base64,...").
-	KeyURI string
-	// KID is the base64-encoded key identifier extracted after the comma in KeyURI.
-	KID string
-	// Duration is the sum of positive #EXTINF segment durations in seconds.
-	Duration float64
-	// Segments lists every media segment in playlist order.
+	// active FairPlay KeyURI, active #EXT-X-MAP, optional ByteRange, and Duration.
 	Segments []Segment
 }
 
@@ -69,7 +56,7 @@ func isFairPlayKey(attrs map[string]string) bool {
 }
 
 // ParseMediaPlaylist parses a FairPlay-encrypted HLS media playlist (ALAC, AAC,
-// HE-AAC, binaural, downmix, E-AC-3, AC-3).
+// HE-AAC, xHE-AAC, binaural, downmix, E-AC-3, AC-3, and live-radio CMAF).
 //
 // Multi-DRM playlists declaring Widevine or PlayReady #EXT-X-KEY lines alongside
 // FairPlay are handled cleanly: only FairPlay keys (KEYFORMAT="com.apple.streamingkeydelivery"
@@ -84,14 +71,35 @@ func ParseMediaPlaylist(body, baseURL string) (MediaPlaylist, error) {
 	}
 
 	var currentKey string
+	var currentMapURI string
+	var currentMapRange *ByteRange
 	var pendingDur float64
 	var pendingRange *ByteRange
+	var pendingPDT string
+	var pendingDiscont bool
+	var seqOffset int64
 
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		switch {
 		case line == "":
 			continue
+		case strings.HasPrefix(line, "#EXT-X-TARGETDURATION:"):
+			raw := strings.TrimSpace(strings.TrimPrefix(line, "#EXT-X-TARGETDURATION:"))
+			if f, err := strconv.ParseFloat(raw, 64); err == nil && f > 0 && !math.IsNaN(f) && !math.IsInf(f, 0) {
+				out.TargetDuration = f
+			}
+		case strings.HasPrefix(line, "#EXT-X-MEDIA-SEQUENCE:"):
+			raw := strings.TrimSpace(strings.TrimPrefix(line, "#EXT-X-MEDIA-SEQUENCE:"))
+			if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n >= 0 {
+				out.MediaSequence = n
+			}
+		case line == "#EXT-X-ENDLIST":
+			out.EndList = true
+		case line == "#EXT-X-DISCONTINUITY":
+			pendingDiscont = true
+		case strings.HasPrefix(line, "#EXT-X-PROGRAM-DATE-TIME:"):
+			pendingPDT = strings.TrimSpace(strings.TrimPrefix(line, "#EXT-X-PROGRAM-DATE-TIME:"))
 		case strings.HasPrefix(line, "#EXT-X-KEY:"):
 			attrs := ParseAttrs(strings.TrimPrefix(line, "#EXT-X-KEY:"))
 			if strings.EqualFold(attrs["METHOD"], "NONE") {
@@ -107,14 +115,22 @@ func ParseMediaPlaylist(body, baseURL string) (MediaPlaylist, error) {
 			}
 		case strings.HasPrefix(line, "#EXT-X-MAP:"):
 			attrs := ParseAttrs(strings.TrimPrefix(line, "#EXT-X-MAP:"))
-			if u := attrs["URI"]; u != "" {
-				out.MediaURI = ResolveURL(baseURL, u)
-			}
+			var brPtr *ByteRange
 			if raw := attrs["BYTERANGE"]; raw != "" {
 				if br, err := ParseByteRange(raw); err == nil {
-					out.MapRange = &br
-					if !br.HasOffset || br.Offset == 0 {
-						out.HeadLen = int(br.Length)
+					brCopy := br
+					brPtr = &brCopy
+				}
+			}
+			if u := attrs["URI"]; u != "" {
+				resolved := ResolveURL(baseURL, u)
+				currentMapURI = resolved
+				currentMapRange = brPtr
+				if out.MediaURI == "" {
+					out.MediaURI = resolved
+					out.MapRange = brPtr
+					if brPtr != nil && (!brPtr.HasOffset || brPtr.Offset == 0) {
+						out.HeadLen = int(brPtr.Length)
 					}
 				}
 			}
@@ -134,15 +150,23 @@ func ParseMediaPlaylist(body, baseURL string) (MediaPlaylist, error) {
 			continue
 		default:
 			segURI := ResolveURL(baseURL, line)
-			resolveImplicitByteRange(pendingRange, segURI, out.Segments, out.MediaURI, out.MapRange)
+			resolveImplicitByteRange(pendingRange, segURI, out.Segments, currentMapURI, currentMapRange)
 			out.Segments = append(out.Segments, Segment{
-				URI:       segURI,
-				KeyURI:    currentKey,
-				ByteRange: pendingRange,
-				Duration:  pendingDur,
+				URI:             segURI,
+				KeyURI:          currentKey,
+				MapURI:          currentMapURI,
+				MapRange:        currentMapRange,
+				ByteRange:       pendingRange,
+				Duration:        pendingDur,
+				MediaSequence:   out.MediaSequence + seqOffset,
+				ProgramDateTime: pendingPDT,
+				Discontinuity:   pendingDiscont,
 			})
+			seqOffset++
 			pendingDur = 0
 			pendingRange = nil
+			pendingPDT = ""
+			pendingDiscont = false
 		}
 	}
 	if err := sc.Err(); err != nil {
@@ -150,97 +174,6 @@ func ParseMediaPlaylist(body, baseURL string) (MediaPlaylist, error) {
 	}
 	if out.MediaURI == "" {
 		return MediaPlaylist{}, ErrNoMediaURI
-	}
-	return out, nil
-}
-
-// ParseAACLCMedia parses a Widevine-encrypted AAC-LC WebPlayback media playlist.
-// When multiple #EXT-X-KEY declarations appear (multi-DRM), an explicit Widevine
-// KEYFORMAT (urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed) takes precedence over
-// untagged data: URIs, and FairPlay/PlayReady keys are ignored.
-func ParseAACLCMedia(body, baseURL string) (AACLCMedia, error) {
-	sc := bufio.NewScanner(strings.NewReader(body))
-	sc.Buffer(make([]byte, 64*1024), 1024*1024)
-
-	var out AACLCMedia
-	var hasExplicitWidevine bool
-	var pendingDur float64
-	var pendingRange *ByteRange
-
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		switch {
-		case line == "":
-			continue
-		case strings.HasPrefix(line, "#EXT-X-KEY:"):
-			attrs := ParseAttrs(strings.TrimPrefix(line, "#EXT-X-KEY:"))
-			uri := attrs["URI"]
-			if uri == "" {
-				continue
-			}
-			format := strings.ToLower(attrs["KEYFORMAT"])
-			isWV := strings.Contains(format, WidevineSystemID)
-			isFallback := format == "" && !strings.HasPrefix(uri, "skd://") && strings.Contains(uri, ",")
-			if isWV || (!hasExplicitWidevine && isFallback) {
-				if _, kid, ok := strings.Cut(uri, ","); ok && kid != "" {
-					out.KeyURI = uri
-					out.KID = kid
-					if isWV {
-						hasExplicitWidevine = true
-					}
-				}
-			}
-		case strings.HasPrefix(line, "#EXT-X-MAP:"):
-			attrs := ParseAttrs(strings.TrimPrefix(line, "#EXT-X-MAP:"))
-			if u := attrs["URI"]; u != "" {
-				out.MediaURI = ResolveURL(baseURL, u)
-			}
-			if raw := attrs["BYTERANGE"]; raw != "" {
-				if br, err := ParseByteRange(raw); err == nil {
-					out.MapRange = &br
-					if !br.HasOffset || br.Offset == 0 {
-						out.HeadLen = int(br.Length)
-					}
-				}
-			}
-		case strings.HasPrefix(line, "#EXTINF:"):
-			raw := strings.TrimPrefix(line, "#EXTINF:")
-			raw, _, _ = strings.Cut(raw, ",")
-			if f, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil && f > 0 && !math.IsNaN(f) && !math.IsInf(f, 0) {
-				pendingDur = f
-				out.Duration += f
-			}
-		case strings.HasPrefix(line, "#EXT-X-BYTERANGE:"):
-			raw := strings.TrimPrefix(line, "#EXT-X-BYTERANGE:")
-			if br, err := ParseByteRange(raw); err == nil {
-				pendingRange = &br
-			}
-		case strings.HasPrefix(line, "#"):
-			continue
-		default:
-			segURI := ResolveURL(baseURL, line)
-			resolveImplicitByteRange(pendingRange, segURI, out.Segments, out.MediaURI, out.MapRange)
-			out.Segments = append(out.Segments, Segment{
-				URI:       segURI,
-				KeyURI:    out.KeyURI,
-				ByteRange: pendingRange,
-				Duration:  pendingDur,
-			})
-			pendingDur = 0
-			pendingRange = nil
-		}
-	}
-	if err := sc.Err(); err != nil {
-		return AACLCMedia{}, err
-	}
-	if out.MediaURI == "" {
-		return AACLCMedia{}, ErrNoMediaURI
-	}
-	if out.KeyURI == "" || out.KID == "" {
-		return AACLCMedia{}, ErrNoWidevineKey
-	}
-	if _, err := decodeBase64Flexible(out.KID); err != nil {
-		return AACLCMedia{}, fmt.Errorf("hls: decode aac-lc KID: %w", err)
 	}
 	return out, nil
 }
@@ -264,11 +197,4 @@ func resolveImplicitByteRange(br *ByteRange, segURI string, segments []Segment, 
 	if mapRange != nil && mapURI == segURI {
 		br.Offset = mapRange.Offset + mapRange.Length
 	}
-}
-
-func decodeBase64Flexible(s string) ([]byte, error) {
-	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
-		return b, nil
-	}
-	return base64.RawStdEncoding.DecodeString(s)
 }

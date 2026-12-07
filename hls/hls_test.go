@@ -5,7 +5,6 @@ import (
 	"math"
 	"reflect"
 	"slices"
-	"strings"
 	"testing"
 )
 
@@ -343,43 +342,80 @@ P1/song_m.mp4
 	})
 }
 
-func TestParseAACLCMedia(t *testing.T) {
-	const base = "https://cdn.example/aac/playlist.m3u8"
-	const kidB64 = "AAAAAAAAAAAAAAAAAAAAAA=="
+func TestSelectMonoHESpatialAndXHEAAC(t *testing.T) {
+	variants := []AudioVariant{
+		{Audio: "audio-mono-128", Codecs: "mp4a.40.2", Bandwidth: 128000, URI: "mono128.m3u8"},
+		{Audio: "audio-HE-mono-32", Codecs: "mp4a.40.5", Bandwidth: 32000, URI: "hemono32.m3u8"},
+		{Audio: "audio-HE-stereo-64-binaural", Codecs: "mp4a.40.5", Bandwidth: 64000, URI: "hebin64.m3u8"},
+		{Audio: "audio-HE-stereo-64-downmix", Codecs: "mp4a.40.5", Bandwidth: 64000, URI: "hedown64.m3u8"},
+		{Audio: "audio-stereo-48-usac", Codecs: "mp4a.40.42", Bandwidth: 48000, URI: "xhe48.m3u8"},
+	}
 
-	t.Run("multi-DRM prefers Widevine KEYFORMAT", func(t *testing.T) {
-		body := `#EXTM3U
-#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://itunes.apple.com/P1/c22",KEYFORMAT="com.apple.streamingkeydelivery"
-#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI="data:text/plain;base64,` + kidB64 + `",KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"
-#EXT-X-MAP:URI="track.mp4",BYTERANGE="800@0"
-#EXTINF:10.5,
-track.mp4
-#EXTINF:9.5,
-track.mp4
+	gotAAC, err := SelectAudioVariant(variants, CodecAAC, SelectOptions{})
+	if err != nil || gotAAC.Audio != "audio-mono-128" {
+		t.Fatalf("mono AAC = (%+v, %v), want audio-mono-128", gotAAC, err)
+	}
+	if br := GroupBitRate(gotAAC.Audio); br != 128000 {
+		t.Fatalf("GroupBitRate(audio-mono-128) = %d, want 128000", br)
+	}
+
+	gotHE, err := SelectAudioVariant(variants, CodecHE, SelectOptions{})
+	if err != nil || gotHE.Audio != "audio-HE-mono-32" {
+		t.Fatalf("mono HE = (%+v, %v), want audio-HE-mono-32", gotHE, err)
+	}
+
+	// HE-AAC binaural/downmix works both via explicit codec and as fallback for aac-binaural/downmix.
+	gotBin, err := SelectAudioVariant(variants, CodecAACBinaural, SelectOptions{})
+	if err != nil || gotBin.Audio != "audio-HE-stereo-64-binaural" {
+		t.Fatalf("binaural HE fallback = (%+v, %v)", gotBin, err)
+	}
+	gotHEBin, err := SelectAudioVariant(variants, CodecHEBinaural, SelectOptions{})
+	if err != nil || gotHEBin.Audio != "audio-HE-stereo-64-binaural" {
+		t.Fatalf("explicit he-binaural = (%+v, %v)", gotHEBin, err)
+	}
+	gotDown, err := SelectAudioVariant(variants, CodecAACDownmix, SelectOptions{})
+	if err != nil || gotDown.Audio != "audio-HE-stereo-64-downmix" {
+		t.Fatalf("downmix HE fallback = (%+v, %v)", gotDown, err)
+	}
+
+	// xHE-AAC matched via CODECS="mp4a.40.42" and alias "xhe-aac"/"usac".
+	gotXHE, err := SelectAudioVariant(variants, "xhe-aac", SelectOptions{})
+	if err != nil || gotXHE.URI != "xhe48.m3u8" {
+		t.Fatalf("xHE-AAC = (%+v, %v), want xhe48.m3u8", gotXHE, err)
+	}
+}
+
+func TestParseLiveRadioMultiKeyMediaPlaylist(t *testing.T) {
+	body := `#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXT-X-MEDIA-SEQUENCE:420
+#EXT-X-MAP:URI="init1.mp4"
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://linear/k1",KEYFORMAT="com.apple.streamingkeydelivery"
+#EXT-X-PROGRAM-DATE-TIME:2026-12-07T01:00:00Z
+#EXTINF:6.0,
+seg420.m4s
+#EXT-X-DISCONTINUITY
+#EXT-X-MAP:URI="init2.mp4"
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://linear/k2",KEYFORMAT="com.apple.streamingkeydelivery"
+#EXTINF:6.0,
+seg421.m4s
 `
-		got, err := ParseAACLCMedia(body, base)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got.MediaURI != "https://cdn.example/aac/track.mp4" || got.HeadLen != 800 {
-			t.Errorf("MediaURI/HeadLen = %q / %d", got.MediaURI, got.HeadLen)
-		}
-		if got.KID != kidB64 || !strings.HasSuffix(got.KeyURI, kidB64) {
-			t.Errorf("KeyURI/KID = %q / %q", got.KeyURI, got.KID)
-		}
-		if math.Abs(got.Duration-20.0) > 1e-6 || len(got.Segments) != 2 {
-			t.Errorf("Duration/Segments = %v / %d", got.Duration, len(got.Segments))
-		}
-	})
-
-	t.Run("missing key or invalid base64 errors", func(t *testing.T) {
-		if _, err := ParseAACLCMedia("#EXT-X-MAP:URI=\"a.mp4\"\n", base); !errors.Is(err, ErrNoWidevineKey) {
-			t.Errorf("missing key err = %v, want ErrNoWidevineKey", err)
-		}
-		if _, err := ParseAACLCMedia("#EXT-X-KEY:URI=\"data:text/plain;base64,!!!\"\n#EXT-X-MAP:URI=\"a.mp4\"\n", base); err == nil {
-			t.Error("expected base64 error for invalid KID")
-		}
-	})
+	got, err := ParseMediaPlaylist(body, "https://radio.example/live/audio.m3u8")
+	if err != nil {
+		t.Fatalf("ParseMediaPlaylist: %v", err)
+	}
+	if got.TargetDuration != 6 || got.MediaSequence != 420 || got.EndList {
+		t.Fatalf("live headers = target=%v seq=%d endlist=%v", got.TargetDuration, got.MediaSequence, got.EndList)
+	}
+	if len(got.Segments) != 2 {
+		t.Fatalf("len(Segments) = %d, want 2", len(got.Segments))
+	}
+	if got.Segments[0].MediaSequence != 420 || got.Segments[0].KeyURI != "skd://linear/k1" || got.Segments[0].MapURI != "https://radio.example/live/init1.mp4" {
+		t.Fatalf("seg[0] = %+v", got.Segments[0])
+	}
+	if got.Segments[1].MediaSequence != 421 || !got.Segments[1].Discontinuity || got.Segments[1].KeyURI != "skd://linear/k2" || got.Segments[1].MapURI != "https://radio.example/live/init2.mp4" {
+		t.Fatalf("seg[1] = %+v", got.Segments[1])
+	}
 }
 
 func TestVideoMasterSelectionAndMedia(t *testing.T) {

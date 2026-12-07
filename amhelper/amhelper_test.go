@@ -7,7 +7,6 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -15,7 +14,6 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -30,7 +28,6 @@ import (
 	mp4ff "github.com/Eyevinn/mp4ff/mp4"
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
-	ammp4 "github.com/SyngUp/amcore-hiro-go/mp4"
 )
 
 func loadFairPlayGolden(t *testing.T) (fpKey *fairplay.Key, ct, pt []byte) {
@@ -60,13 +57,15 @@ func loadFairPlayGolden(t *testing.T) (fpKey *fairplay.Key, ct, pt []byte) {
 }
 
 type fakeEngine struct {
-	ready    bool
-	regions  []string
-	accounts []amcore.AccountInfo
-	m3u8URL  string
-	fpKey    *fairplay.Key
-	m3u8Hits atomic.Int32
-	keyHits  atomic.Int32
+	ready      bool
+	regions    []string
+	accounts   []amcore.AccountInfo
+	m3u8URL    string
+	fpKey      *fairplay.Key
+	radioAsset *amcore.RadioAsset
+	radioKeys  map[string]*fairplay.Key
+	m3u8Hits   atomic.Int32
+	keyHits    atomic.Int32
 }
 
 func (f *fakeEngine) Ready() bool                    { return f.ready }
@@ -98,6 +97,34 @@ func (f *fakeEngine) Key(_ context.Context, _, _ string) (*fairplay.Key, error) 
 	return f.fpKey, nil
 }
 func (f *fakeEngine) InvalidateKey(string) {}
+
+func (f *fakeEngine) RadioStation(_ context.Context, _, stationID, storefront string) (*amcore.RadioStationInfo, error) {
+	if storefront == "" {
+		storefront = "us"
+	}
+	return &amcore.RadioStationInfo{
+		StationID:  stationID,
+		Name:       "Apple Music 1",
+		Storefront: storefront,
+		IsLive:     true,
+		PlayParams: map[string]any{"id": stationID, "kind": "radioStation"},
+	}, nil
+}
+
+func (f *fakeEngine) RadioPlayAsset(_ context.Context, _ string, _ map[string]any) (*amcore.RadioAsset, error) {
+	if f.radioAsset == nil {
+		return nil, fmt.Errorf("no radio asset")
+	}
+	return f.radioAsset, nil
+}
+
+func (f *fakeEngine) RadioKey(_ context.Context, _, keyURI, _, _, _ string) (*fairplay.Key, error) {
+	f.keyHits.Add(1)
+	if k, ok := f.radioKeys[keyURI]; ok {
+		return k, nil
+	}
+	return nil, fmt.Errorf("unknown radio key %q", keyURI)
+}
 
 func makeLoudnessBox(lkfsCode byte, truePeak uint16) []byte {
 	// Version 1, 1 set, eq=0, downmix=0, drc=0, samplePeak=0, truePeak, 1 measurement (programLoudness)
@@ -195,76 +222,6 @@ func buildEncryptedFairPlayMP4(t *testing.T, ct []byte, samples int) (fullMP4 []
 		t.Fatal(err)
 	}
 	return out.Bytes(), len(head)
-}
-
-func buildEncryptedCENCMP4(t *testing.T, key []byte, samples int) ([]byte, [][]byte) {
-	t.Helper()
-	init := mp4ff.CreateEmptyInit()
-	trak := init.AddEmptyTrack(44100, "audio", "und")
-	entry := mp4ff.NewAudioSampleEntryBox("enca")
-	sinf := &mp4ff.SinfBox{}
-	sinf.AddChild(&mp4ff.FrmaBox{DataFormat: "mp4a"})
-	sinf.AddChild(&mp4ff.SchmBox{SchemeType: "cenc", SchemeVersion: 0x00010000})
-	schi := &mp4ff.SchiBox{}
-	schi.AddChild(&mp4ff.TencBox{
-		Version:                1,
-		DefaultIsProtected:     1,
-		DefaultPerSampleIVSize: 8,
-		DefaultKID:             make(mp4ff.UUID, 16),
-	})
-	sinf.AddChild(schi)
-	entry.AddChild(sinf)
-	trak.Mdia.Minf.Stbl.Stsd.AddChild(entry)
-
-	var initBuf bytes.Buffer
-	if err := init.Encode(&initBuf); err != nil {
-		t.Fatal(err)
-	}
-	// Track -5 LKFS (211), Album -5 LKFS (211).
-	head := appendLudtToInit(t, initBuf.Bytes(), 211, 211, 645, 645)
-
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	frag, err := mp4ff.CreateFragment(1, trak.Tkhd.TrackID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	senc := mp4ff.CreateSencBox()
-	senc.SetPerSampleIVSize(8)
-	var expected [][]byte
-	var dt uint64
-	for i := range samples {
-		plain := make([]byte, 48)
-		plain[0] = 0x20
-		for j := 1; j < len(plain); j++ {
-			plain[j] = byte(i + j)
-		}
-		expected = append(expected, bytes.Clone(plain))
-		iv8 := []byte{0, 0, 0, 0, 0, 0, 0, byte(i + 1)}
-		var iv16 [16]byte
-		copy(iv16[:], iv8)
-		ct := bytes.Clone(plain)
-		cipher.NewCTR(block, iv16[:]).XORKeyStream(ct, ct)
-		frag.AddFullSample(mp4ff.FullSample{
-			Sample:     mp4ff.NewSample(mp4ff.SyncSampleFlags, 1024, uint32(len(ct)), 0),
-			DecodeTime: dt,
-			Data:       ct,
-		})
-		if err := senc.AddSample(mp4ff.SencSample{IV: iv8}); err != nil {
-			t.Fatal(err)
-		}
-		dt += 1024
-	}
-	frag.Moof.Traf.AddChild(senc)
-
-	var out bytes.Buffer
-	out.Write(head)
-	if err := frag.Encode(&out); err != nil {
-		t.Fatal(err)
-	}
-	return out.Bytes(), expected
 }
 
 func TestHealthStatusAccountsTokenAndSetEngine(t *testing.T) {
@@ -365,20 +322,22 @@ func TestPrepareFindAndSongFairPlayGoldenDecrypt(t *testing.T) {
 		fpKey:   fpKey,
 	}
 
-	masterCatalog := `#EXTM3U
+	masterDevice := `#EXTM3U
 #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-48000-24",NAME="ALAC48",SAMPLE-RATE=48000,BIT-DEPTH=24
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-96000-24",NAME="ALAC96",SAMPLE-RATE=96000,BIT-DEPTH=24
 #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-256-binaural",NAME="Binaural"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-256",NAME="AAC256"
 #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-HE-stereo-64",NAME="HE"
 #EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1500000,BANDWIDTH=1600000,AUDIO="audio-alac-stereo-48000-24"
 alac48.m3u8
-#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=260000,BANDWIDTH=270000,AUDIO="audio-stereo-256-binaural"
-binaural.m3u8
-#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=64000,BANDWIDTH=68000,AUDIO="audio-HE-stereo-64"
-he.m3u8
-`
-	masterDevice := masterCatalog + `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-96000-24",NAME="ALAC96",SAMPLE-RATE=96000,BIT-DEPTH=24
 #EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=3200000,BANDWIDTH=3500000,AUDIO="audio-alac-stereo-96000-24"
 alac96.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=260000,BANDWIDTH=270000,AUDIO="audio-stereo-256-binaural"
+binaural.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=256000,BANDWIDTH=262000,AUDIO="audio-stereo-256"
+aac256.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=64000,BANDWIDTH=68000,AUDIO="audio-HE-stereo-64"
+he.m3u8
 `
 	mediaM3U8 := fmt.Sprintf(`#EXTM3U
 #EXT-X-TARGETDURATION:15
@@ -395,11 +354,9 @@ song.mp4
 	var droppedOnce atomic.Bool
 	mockCDN := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/master_catalog.m3u8":
-			_, _ = w.Write([]byte(masterCatalog))
 		case "/master_device.m3u8":
 			_, _ = w.Write([]byte(masterDevice))
-		case "/alac48.m3u8", "/alac96.m3u8", "/binaural.m3u8", "/he.m3u8":
+		case "/alac48.m3u8", "/alac96.m3u8", "/binaural.m3u8", "/aac256.m3u8", "/he.m3u8":
 			_, _ = w.Write([]byte(mediaM3U8))
 		case "/song.mp4":
 			w.Header().Set("ETag", `"v1"`)
@@ -432,8 +389,8 @@ song.mp4
 	}
 	defer srv.Close()
 
-	// 1. /find with catalog master & maxRate=48000 -> resolves ALAC48 + loudness, does NOT hit /key.
-	res, err := http.Get(srv.BaseURL() + "/find/1720704575?master=https://aod.itunes.apple.com/master_catalog.m3u8&maxRate=48000")
+	// 1. /find with maxRate=48000 -> resolves ALAC48 + loudness via native M3U8, does NOT hit /key.
+	res, err := http.Get(srv.BaseURL() + "/find/1720704575?maxRate=48000")
 	if err != nil || res.StatusCode != http.StatusOK {
 		t.Fatalf("GET /find = (%v, %v)", res, err)
 	}
@@ -443,7 +400,7 @@ song.mp4
 	}
 	_ = json.NewDecoder(res.Body).Decode(&findResp)
 	res.Body.Close()
-	if findResp.Codec != "alac" || findResp.SampleRate != 48000 || findResp.BitDepth != 24 || findResp.Timings.Source != "catalog" {
+	if findResp.Codec != "alac" || findResp.SampleRate != 48000 || findResp.BitDepth != 24 || findResp.Timings.Source != "native" {
 		t.Fatalf("findResp = %+v", findResp)
 	}
 	if findResp.Loudness == nil || findResp.Loudness.LKFS != -16 || findResp.Loudness.Album == nil || findResp.Loudness.Album.LKFS != -13.75 {
@@ -453,8 +410,8 @@ song.mp4
 		t.Fatalf("/find unexpectedly hit Key %d times", eng.keyHits.Load())
 	}
 
-	// 2. /find for binaural, he, and unavailable downmix (404 noAudio).
-	res, err = http.Get(srv.BaseURL() + "/find/1720704575?kind=binaural&master=https://aod.itunes.apple.com/master_catalog.m3u8")
+	// 2. /find for binaural, aac, and unavailable downmix (404 noAudio).
+	res, err = http.Get(srv.BaseURL() + "/find/1720704575?kind=binaural")
 	if err != nil || res.StatusCode != http.StatusOK {
 		t.Fatalf("GET /find(binaural) = (%v, %v)", res, err)
 	}
@@ -465,14 +422,25 @@ song.mp4
 		t.Fatalf("binaural track = %+v", binResp)
 	}
 
-	res, err = http.Get(srv.BaseURL() + "/find/1720704575?kind=downmix&master=https://aod.itunes.apple.com/master_catalog.m3u8")
+	res, err = http.Get(srv.BaseURL() + "/find/1720704575?kind=aac")
+	if err != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("GET /find(aac) = (%v, %v)", res, err)
+	}
+	var aacResp Track
+	_ = json.NewDecoder(res.Body).Decode(&aacResp)
+	res.Body.Close()
+	if aacResp.Codec != "aac" || aacResp.BitRate != 256000 {
+		t.Fatalf("aac track = %+v", aacResp)
+	}
+
+	res, err = http.Get(srv.BaseURL() + "/find/1720704575?kind=downmix")
 	if err != nil || res.StatusCode != http.StatusNotFound {
 		t.Fatalf("GET /find(downmix) status = %d, want 404", res.StatusCode)
 	}
 	res.Body.Close()
 
-	// 3. /prepare with device=1 -> picks 96kHz Hi-Res from wrapper /m3u8 and warms keys.
-	res, err = http.Get(srv.BaseURL() + "/prepare/1720704575?device=1&master=https://aod.itunes.apple.com/master_catalog.m3u8")
+	// 3. /prepare without maxRate -> picks 96kHz Hi-Res from native M3U8 and warms keys.
+	res, err = http.Get(srv.BaseURL() + "/prepare/1720704575")
 	if err != nil || res.StatusCode != http.StatusOK {
 		t.Fatalf("GET /prepare = (%v, %v)", res, err)
 	}
@@ -482,12 +450,12 @@ song.mp4
 	}
 	_ = json.NewDecoder(res.Body).Decode(&prepResp)
 	res.Body.Close()
-	if prepResp.SampleRate != 96000 || prepResp.Timings.Source != "native" || eng.m3u8Hits.Load() != 1 {
+	if prepResp.SampleRate != 96000 || prepResp.Timings.Source != "native" || eng.m3u8Hits.Load() < 1 {
 		t.Fatalf("prepResp = %+v, m3u8Hits=%d", prepResp, eng.m3u8Hits.Load())
 	}
 
 	// 4. /song/{id}.m4a -> streams decrypted FairPlay golden vector with mid-stream Range recovery!
-	res, err = http.Get(srv.BaseURL() + "/song/1720704575.m4a?device=1&master=https://aod.itunes.apple.com/master_catalog.m3u8")
+	res, err = http.Get(srv.BaseURL() + "/song/1720704575.m4a")
 	if err != nil || res.StatusCode != http.StatusOK {
 		t.Fatalf("GET /song = (%v, %v)", res, err)
 	}
@@ -523,48 +491,147 @@ song.mp4
 	}
 }
 
-func TestAACRegisterStreamCENCLoudnessAndWidevine(t *testing.T) {
-	key := []byte{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f}
-	cencMP4, expected := buildEncryptedCENCMP4(t, key, 16)
+func encryptCBCS(t *testing.T, keyBytes, ivBytes, plain []byte) (*fairplay.Key, []byte) {
+	t.Helper()
+	k, err := fairplay.NewKey(keyBytes, ivBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blk, err := aes.NewCipher(keyBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct := bytes.Clone(plain)
+	aligned := len(ct) &^ 15
+	cipher.NewCBCEncrypter(blk, ivBytes).CryptBlocks(ct[:aligned], ct[:aligned])
+	return k, ct
+}
 
+func buildCMAFInitAndSegment(t *testing.T, ct []byte, baseDecodeTime uint64, samples int) (initBytes, segBytes []byte) {
+	t.Helper()
+	init := mp4ff.CreateEmptyInit()
+	trak := init.AddEmptyTrack(44100, "audio", "und")
+	entry := mp4ff.NewAudioSampleEntryBox("enca")
+	sinf := &mp4ff.SinfBox{}
+	sinf.AddChild(&mp4ff.FrmaBox{DataFormat: "mp4a"})
+	sinf.AddChild(&mp4ff.SchmBox{SchemeType: "cbcs", SchemeVersion: 0x00010000})
+	schi := &mp4ff.SchiBox{}
+	schi.AddChild(&mp4ff.TencBox{
+		Version:               1,
+		DefaultCryptByteBlock: 1,
+		DefaultIsProtected:    1,
+		DefaultKID:            make(mp4ff.UUID, 16),
+		DefaultConstantIV:     make([]byte, 16),
+	})
+	sinf.AddChild(schi)
+	entry.AddChild(sinf)
+	trak.Mdia.Minf.Stbl.Stsd.AddChild(entry)
+
+	var initBuf bytes.Buffer
+	if err := init.Encode(&initBuf); err != nil {
+		t.Fatal(err)
+	}
+	frag, err := mp4ff.CreateFragment(77, trak.Tkhd.TrackID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dt := baseDecodeTime
+	for range samples {
+		frag.AddFullSample(mp4ff.FullSample{
+			Sample:     mp4ff.NewSample(mp4ff.SyncSampleFlags, 1024, uint32(len(ct)), 0),
+			DecodeTime: dt,
+			Data:       bytes.Clone(ct),
+		})
+		dt += 1024
+	}
+	var segBuf bytes.Buffer
+	if err := frag.Encode(&segBuf); err != nil {
+		t.Fatal(err)
+	}
+	return initBuf.Bytes(), segBuf.Bytes()
+}
+
+func TestRadioStreamMultiKeyRotation(t *testing.T) {
+	pt1 := bytes.Repeat([]byte{0x21}, 64)
+	pt2 := bytes.Repeat([]byte{0x42}, 64)
+	key1, ct1 := encryptCBCS(t, bytes.Repeat([]byte{0x11}, 16), bytes.Repeat([]byte{0x22}, 16), pt1)
+	key2, ct2 := encryptCBCS(t, bytes.Repeat([]byte{0x33}, 16), bytes.Repeat([]byte{0x44}, 16), pt2)
+
+	initBytes, seg1Bytes := buildCMAFInitAndSegment(t, ct1, 9_000_000, 4)
+	_, seg2Bytes := buildCMAFInitAndSegment(t, ct2, 9_004_096, 4)
+
+	master := `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-256",NAME="AAC256"
+#EXT-X-STREAM-INF:BANDWIDTH=260000,AUDIO="audio-stereo-256"
+live_aac.m3u8
+`
+	var mediaPolls atomic.Int32
 	mockCDN := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/aac.mp4" {
-			http.ServeContent(w, r, "aac.mp4", time.Time{}, bytes.NewReader(cencMP4))
-			return
+		switch r.URL.Path {
+		case "/radio/master.m3u8":
+			_, _ = w.Write([]byte(master))
+		case "/radio/live_aac.m3u8":
+			if mediaPolls.Add(1) == 1 {
+				_, _ = w.Write([]byte(`#EXTM3U
+#EXT-X-TARGETDURATION:1
+#EXT-X-MEDIA-SEQUENCE:10
+#EXT-X-MAP:URI="init.mp4"
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://linear/k1",KEYFORMAT="com.apple.streamingkeydelivery"
+#EXTINF:0.1,
+seg1.m4s
+`))
+				return
+			}
+			_, _ = w.Write([]byte(`#EXTM3U
+#EXT-X-TARGETDURATION:1
+#EXT-X-MEDIA-SEQUENCE:10
+#EXT-X-MAP:URI="init.mp4"
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://linear/k1",KEYFORMAT="com.apple.streamingkeydelivery"
+#EXTINF:0.1,
+seg1.m4s
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://linear/k2",KEYFORMAT="com.apple.streamingkeydelivery"
+#EXTINF:0.1,
+seg2.m4s
+#EXT-X-ENDLIST
+`))
+		case "/radio/init.mp4":
+			_, _ = w.Write(initBytes)
+		case "/radio/seg1.m4s":
+			_, _ = w.Write(seg1Bytes)
+		case "/radio/seg2.m4s":
+			_, _ = w.Write(seg2Bytes)
+		default:
+			http.NotFound(w, r)
 		}
-		http.NotFound(w, r)
 	}))
 	defer mockCDN.Close()
 
-	srv, err := Start(Config{Apple: mockCDN.URL})
+	eng := &fakeEngine{
+		ready:   true,
+		regions: []string{"us"},
+		radioAsset: &amcore.RadioAsset{
+			HLSURL:       "https://linear.apple.com/radio/master.m3u8",
+			KeyServerURL: amcore.RadioFPSURL,
+			CertURL:      "https://linear.apple.com/cert.der",
+		},
+		radioKeys: map[string]*fairplay.Key{
+			"skd://linear/k1": key1,
+			"skd://linear/k2": key2,
+		},
+	}
+
+	srv, err := Start(Config{
+		Engine: eng,
+		Apple:  mockCDN.URL,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer srv.Close()
 
-	// POST /aac/{id} registers CENC track and extracts loudness from pre-opened stream.
-	body := fmt.Sprintf(`{"media":"https://aod.itunes.apple.com/aac.mp4","key":"%s","seconds":1.5}`, hex.EncodeToString(key))
-	res, err := http.Post(srv.BaseURL()+"/aac/123456", "application/json", strings.NewReader(body))
+	res, err := http.Get(srv.BaseURL() + "/radio/ra.978194965.m4a?storefront=us")
 	if err != nil || res.StatusCode != http.StatusOK {
-		t.Fatalf("POST /aac = (%v, %v)", res, err)
-	}
-	var regResp struct {
-		OK       bool     `json:"ok"`
-		Loudness Loudness `json:"loudness"`
-	}
-	_ = json.NewDecoder(res.Body).Decode(&regResp)
-	res.Body.Close()
-	if !regResp.OK || regResp.Loudness.LKFS != -5 || regResp.Loudness.Album == nil || regResp.Loudness.Album.LKFS != -5 {
-		t.Fatalf("aac register response = %+v", regResp)
-	}
-	if math.Abs(regResp.Loudness.SoundCheckGain()-(-11.0)) > 1e-9 {
-		t.Fatalf("SoundCheckGain = %v, want -11", regResp.Loudness.SoundCheckGain())
-	}
-
-	// GET /aac/{id}.m4a streams decrypted CENC fMP4 with AAC priming edit list.
-	res, err = http.Get(srv.BaseURL() + "/aac/123456.m4a")
-	if err != nil || res.StatusCode != http.StatusOK {
-		t.Fatalf("GET /aac.m4a = (%v, %v)", res, err)
+		t.Fatalf("GET /radio = (%v, %v)", res, err)
 	}
 	raw, err := io.ReadAll(res.Body)
 	res.Body.Close()
@@ -573,13 +640,10 @@ func TestAACRegisterStreamCENCLoudnessAndWidevine(t *testing.T) {
 	}
 	decoded, err := mp4ff.DecodeFile(bytes.NewReader(raw))
 	if err != nil {
-		t.Fatalf("DecodeFile(/aac.m4a) = %v", err)
-	}
-	edts := decoded.Init.Moov.Trak.Edts
-	if edts == nil || len(edts.Elst) != 1 || edts.Elst[0].Entries[0].MediaTime != int64(ammp4.AACPrimingSamples) {
-		t.Fatalf("expected AAC priming edit list %d, got %+v", ammp4.AACPrimingSamples, edts)
+		t.Fatalf("DecodeFile(/radio): %v", err)
 	}
 	var got [][]byte
+	var dts []uint64
 	for _, seg := range decoded.Segments {
 		for _, frag := range seg.Fragments {
 			ss, err := frag.GetFullSamples(decoded.Init.Moov.Mvex.Trex)
@@ -588,40 +652,32 @@ func TestAACRegisterStreamCENCLoudnessAndWidevine(t *testing.T) {
 			}
 			for _, s := range ss {
 				got = append(got, s.Data)
+				dts = append(dts, s.DecodeTime)
 			}
 		}
 	}
-	if len(got) != len(expected) {
-		t.Fatalf("got %d AAC samples, want %d", len(got), len(expected))
+	if len(got) != 8 {
+		t.Fatalf("got %d radio samples, want 8", len(got))
 	}
-	for i := range expected {
-		if !bytes.Equal(got[i], expected[i]) {
-			t.Fatalf("AAC sample %d mismatch", i)
+	for i := 0; i < 4; i++ {
+		if !bytes.Equal(got[i], pt1) {
+			t.Fatalf("epoch-1 sample %d mismatch", i)
+		}
+		if dts[i] != uint64(i*1024) {
+			t.Fatalf("sample %d decodeTime = %d, want %d", i, dts[i], i*1024)
 		}
 	}
-
-	// POST /widevine/challenge & /widevine/keys error path.
-	res, err = http.Post(srv.BaseURL()+"/widevine/challenge", "application/json",
-		strings.NewReader(`{"kid":"00112233445566778899aabbccddeeff"}`))
-	if err != nil || res.StatusCode != http.StatusOK {
-		t.Fatalf("POST /widevine/challenge = (%v, %v)", res, err)
+	for i := 4; i < 8; i++ {
+		if !bytes.Equal(got[i], pt2) {
+			t.Fatalf("epoch-2 sample %d mismatch", i)
+		}
+		if dts[i] != uint64(i*1024) {
+			t.Fatalf("sample %d decodeTime = %d, want %d", i, dts[i], i*1024)
+		}
 	}
-	var wvResp struct {
-		Session   string `json:"session"`
-		Challenge string `json:"challenge"`
+	if eng.keyHits.Load() != 2 {
+		t.Fatalf("radio keyHits = %d, want 2", eng.keyHits.Load())
 	}
-	_ = json.NewDecoder(res.Body).Decode(&wvResp)
-	res.Body.Close()
-	if wvResp.Session == "" || len(wvResp.Challenge) < 32 {
-		t.Fatalf("unexpected widevine challenge resp = %+v", wvResp)
-	}
-
-	res, err = http.Post(srv.BaseURL()+"/widevine/keys", "application/json",
-		strings.NewReader(`{"session":"missing","license":"AAAA"}`))
-	if err != nil || res.StatusCode != http.StatusNotFound {
-		t.Fatalf("POST /widevine/keys(missing) status = %d, want 404", res.StatusCode)
-	}
-	res.Body.Close()
 }
 
 func TestUploadRangeAndCoverDownscale(t *testing.T) {

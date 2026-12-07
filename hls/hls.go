@@ -1,8 +1,9 @@
 // Package hls parses Apple Music audio and animated-cover video HLS playlists.
 //
-// It unifies master and media playlist parsing across FairPlay enhanced HLS
-// (ALAC, AAC, HE-AAC, binaural, downmix, Dolby Atmos E-AC-3, AC-3), Widevine
-// AAC-LC web playback playlists, and unencrypted animated-cover video streams.
+// It unifies master and media playlist parsing across native FairPlay HLS
+// (ALAC, AAC stereo/mono, HE-AAC stereo/mono, AAC/HE binaural & downmix,
+// Dolby Atmos E-AC-3, AC-3, xHE-AAC, live radio CMAF) and unencrypted
+// animated-cover video streams.
 package hls
 
 import (
@@ -22,12 +23,6 @@ const (
 
 	// FairPlayKeyFormat is the HLS KEYFORMAT value identifying Apple FairPlay.
 	FairPlayKeyFormat = "com.apple.streamingkeydelivery"
-
-	// WidevineSystemID is the UUID identifying Widevine DRM in KEYFORMAT attributes.
-	WidevineSystemID = "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"
-
-	// WidevineKeyFormat is the full HLS KEYFORMAT URI for Widevine DRM.
-	WidevineKeyFormat = "urn:uuid:" + WidevineSystemID
 )
 
 // Supported audio codec identifiers for master playlist selection.
@@ -35,11 +30,13 @@ const (
 	CodecALAC        = "alac"
 	CodecAAC         = "aac"
 	CodecHE          = "he"
+	CodecXHE         = "xhe"
 	CodecAACBinaural = "aac-binaural"
 	CodecAACDownmix  = "aac-downmix"
+	CodecHEBinaural  = "he-binaural"
+	CodecHEDownmix   = "he-downmix"
 	CodecEC3         = "ec3"
 	CodecAC3         = "ac3"
-	CodecAACLC       = "aac-lc"
 )
 
 var (
@@ -48,9 +45,6 @@ var (
 
 	// ErrNoMediaURI indicates a media playlist does not declare an EXT-X-MAP URI.
 	ErrNoMediaURI = errors.New("hls: manifest has no EXT-X-MAP media URI")
-
-	// ErrNoWidevineKey indicates an AAC-LC playlist does not declare a Widevine key URI and KID.
-	ErrNoWidevineKey = errors.New("hls: playlist has no Widevine key URI")
 
 	// ErrNoVariants indicates a master playlist contains no stream variants.
 	ErrNoVariants = errors.New("hls: no variants in master playlist")
@@ -92,10 +86,15 @@ type ByteRange struct {
 
 // Segment is one media segment entry in an HLS media playlist.
 type Segment struct {
-	URI       string
-	KeyURI    string
-	ByteRange *ByteRange
-	Duration  float64
+	URI             string
+	KeyURI          string
+	MapURI          string
+	MapRange        *ByteRange
+	ByteRange       *ByteRange
+	Duration        float64
+	MediaSequence   int64
+	ProgramDateTime string
+	Discontinuity   bool
 }
 
 // ParseAttrs parses an HLS attribute list (key=value pairs separated by commas).
@@ -175,7 +174,7 @@ func ParseByteRange(raw string) (ByteRange, error) {
 	return br, nil
 }
 
-var groupBitRatePattern = regexp.MustCompile(`^audio-(?:HE-)?stereo-(\d{2,3})(?:-|$)`)
+var groupBitRatePattern = regexp.MustCompile(`^audio-(?:HE-)?(?:stereo|mono)-(\d{2,3})(?:-|$)`)
 
 // GroupBitRate returns the nominal bitrate in bits per second encoded in an
 // Apple Music AAC audio group ID (e.g. "audio-stereo-256-binaural" -> 256000,

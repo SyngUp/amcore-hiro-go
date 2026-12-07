@@ -21,17 +21,17 @@ const (
 type streamPlanKind int
 
 const (
-	planAAC streamPlanKind = iota
-	planFairPlay
+	planFairPlay streamPlanKind = iota
 	planUpload
+	planRadio
 )
 
 type streamPlan struct {
-	id        string
-	kind      streamPlanKind
-	aac       *aacResolved
-	fairplay  *fairplayPrepared
-	uploadURL string
+	id         string
+	kind       streamPlanKind
+	fairplay   *fairplayPrepared
+	uploadURL  string
+	storefront string
 
 	quality    string
 	codec      string
@@ -46,7 +46,7 @@ type streamPlan struct {
 
 type fairplayPrepared struct {
 	prepareQuery url.Values
-	songQuery    string
+	songURL      string
 }
 
 type qualityAsk struct {
@@ -76,19 +76,18 @@ func splitQuality(raw string) qualityAsk {
 }
 
 type candidate struct {
-	quality    string
-	hlsKind    string
-	codec      string
-	atmos      bool
-	maxRate    int
-	maxBits    int
-	deviceHint bool
+	quality string
+	hlsKind string
+	codec   string
+	atmos   bool
+	maxRate int
+	maxBits int
 }
 
 func candidatesFor(ask qualityAsk, audio audioInfo, known bool) []candidate {
 	var out []candidate
 	if ask.atmos != "" && (!known || audio.atmos) {
-		q := candidate{atmos: true, codec: "aac"}
+		q := candidate{atmos: true}
 		if ask.atmos == "headphones" {
 			q.quality = "atmos-binaural"
 			q.hlsKind = "binaural"
@@ -106,14 +105,25 @@ func candidatesFor(ask qualityAsk, audio audioInfo, known bool) []candidate {
 			q := candidate{quality: ask.level, codec: "alac", maxBits: hiResMaxBits}
 			if ask.level == "hires" {
 				q.maxRate = hiResMaxRate
-				q.deviceHint = known && audio.hiRes
 			} else {
 				q.maxRate = losslessMaxRate
 			}
 			out = append(out, q)
 		}
+		out = append(out,
+			candidate{quality: "high", hlsKind: "aac", codec: "aac"},
+			candidate{quality: "efficient", hlsKind: "he", codec: "he"},
+		)
 	case "efficient":
-		out = append(out, candidate{quality: "efficient", hlsKind: "he", codec: "he"})
+		out = append(out,
+			candidate{quality: "efficient", hlsKind: "he", codec: "he"},
+			candidate{quality: "high", hlsKind: "aac", codec: "aac"},
+		)
+	default: // "high"
+		out = append(out,
+			candidate{quality: "high", hlsKind: "aac", codec: "aac"},
+			candidate{quality: "efficient", hlsKind: "he", codec: "he"},
+		)
 	}
 	return out
 }
@@ -144,7 +154,7 @@ func (r *Resolver) audioOf(ctx context.Context, id, token string) (audioInfo, bo
 		// to keep a playable song from being tried.
 		return audioInfo{}, false
 	}
-	a := audioInfo{master: song.EnhancedHLS}
+	a := audioInfo{}
 	for _, trait := range song.AudioTraits {
 		switch trait {
 		case "lossless":
@@ -159,31 +169,15 @@ func (r *Resolver) audioOf(ctx context.Context, id, token string) (audioInfo, bo
 	return a, true
 }
 
-func (r *Resolver) fairPlayAvailable(ctx context.Context) error {
-	if r.fairPlayReady == nil {
-		return ErrNoFairPlay
-	}
-	return r.fairPlayReady(ctx)
-}
-
-func (r *Resolver) prepareFairPlay(ctx context.Context, req Request, audio audioInfo, known bool, c candidate, ahead bool) (*streamPlan, error) {
+func (r *Resolver) prepareFairPlay(ctx context.Context, req Request, c candidate, ahead, noAtmos bool) (*streamPlan, error) {
 	if r.noAudioKnown(req.ID, c.quality) {
 		return nil, errCandidateMissing
-	}
-	if err := r.fairPlayAvailable(ctx); err != nil {
-		return nil, err
 	}
 	base, err := r.helperBaseURL(ctx)
 	if err != nil {
 		return nil, err
 	}
 	q := url.Values{}
-	if known && audio.master != "" {
-		q.Set("master", audio.master)
-		if c.deviceHint && c.quality == "hires" {
-			q.Set("device", "1")
-		}
-	}
 	if c.hlsKind != "" {
 		q.Set("kind", c.hlsKind)
 	}
@@ -232,7 +226,7 @@ func (r *Resolver) prepareFairPlay(ctx context.Context, req Request, audio audio
 	return &streamPlan{
 		id:         req.ID,
 		kind:       planFairPlay,
-		fairplay:   &fairplayPrepared{prepareQuery: q, songQuery: songURL},
+		fairplay:   &fairplayPrepared{prepareQuery: q, songURL: songURL},
 		quality:    c.quality,
 		codec:      codec,
 		atmos:      c.atmos,
@@ -241,12 +235,26 @@ func (r *Resolver) prepareFairPlay(ctx context.Context, req Request, audio audio
 		bitDepth:   out.BitDepth,
 		seconds:    out.Seconds,
 		loudness:   out.Loudness,
+		noAtmos:    noAtmos && !c.atmos,
 	}, nil
 }
 
 var errCandidateMissing = errors.New("candidate missing")
 
 func (r *Resolver) executePrepare(ctx context.Context, req Request) (*streamPlan, error) {
+	if req.Kind == KindRadio || strings.HasPrefix(req.ID, "ra.") {
+		sf := ""
+		if r.storefront != nil {
+			sf, _ = r.storefront(ctx)
+		}
+		return &streamPlan{
+			id:         req.ID,
+			kind:       planRadio,
+			storefront: strings.ToLower(strings.TrimSpace(sf)),
+			quality:    "live",
+			codec:      "aac",
+		}, nil
+	}
 	if req.Kind == KindUpload || (req.Kind == KindLibrary && strings.HasPrefix(req.ID, "i.")) {
 		link, err := r.resolveUpload(ctx, req.ID)
 		if err != nil {
@@ -256,80 +264,62 @@ func (r *Resolver) executePrepare(ctx context.Context, req Request) (*streamPlan
 	}
 
 	ask := splitQuality(req.Quality)
-	if ask.level == "high" && ask.atmos == "" {
-		aac, err := r.resolveAAC(ctx, req.ID)
-		if err != nil {
-			return nil, err
-		}
-		return &streamPlan{id: req.ID, kind: planAAC, aac: aac, quality: "high", codec: "aac", bitRate: aacBitRate}, nil
-	}
-
-	// Audio traits need the account token only to discover the storefront when
-	// the app didn't supply one. Failure leaves the traits unknown, as before.
-	tok, tokErr := r.userToken(ctx, false)
 	var audio audioInfo
 	known := false
-	if tokErr == nil {
-		audio, known = r.audioOf(ctx, req.ID, tok)
+	// Catalog traits are only needed as a negative hint for Atmos/ALAC requests.
+	if ask.atmos != "" || ask.level == "lossless" || ask.level == "hires" {
+		tok, tokErr := r.userToken(ctx, false)
+		if tokErr == nil {
+			audio, known = r.audioOf(ctx, req.ID, tok)
+		}
 	}
 	noAtmos := ask.atmos != "" && known && !audio.atmos
+
 	var lastErr error
-	fairPlayChecked := false
 	for _, c := range candidatesFor(ask, audio, known) {
-		if !fairPlayChecked {
-			if err := r.fairPlayAvailable(ctx); err != nil {
-				fairPlayChecked = true
-				if NoFairPlay(err) {
-					break
-				}
-				if CodeOf(err) == "setup" || CodeOf(err) == "signIn" || CodeOf(err) == "unsupported" {
-					return nil, wrapError("fairplay", err)
-				}
-				lastErr = err
-				break
-			}
-			fairPlayChecked = true
-		}
-		plan, err := r.prepareFairPlay(ctx, req, audio, known, c, req.Ahead)
+		plan, err := r.prepareFairPlay(ctx, req, c, req.Ahead, noAtmos)
 		if err == nil {
 			return plan, nil
 		}
 		if errors.Is(err, errCandidateMissing) {
 			continue
 		}
-		if helperErrorCode(err) != "" {
-			lastErr = err
-			continue
-		}
-		if NoFairPlay(err) {
-			break
+		if helperErrorCode(err) == "engine" || helperErrorCode(err) == "account" {
+			return nil, errorf("fairplay", "signIn", err, "")
 		}
 		if CodeOf(err) == "setup" || CodeOf(err) == "signIn" || CodeOf(err) == "unsupported" {
 			return nil, wrapError("fairplay", err)
 		}
 		lastErr = err
 	}
-
-	// High Efficiency, ALAC and Atmos all degrade to the web player's AAC-LC.
-	aac, err := r.resolveAAC(ctx, req.ID)
-	if err != nil {
-		if lastErr != nil {
-			return nil, wrapError("aac fallback", err)
-		}
-		return nil, err
+	if lastErr != nil {
+		return nil, wrapError("fairplay", lastErr)
 	}
-	return &streamPlan{id: req.ID, kind: planAAC, aac: aac, quality: "high", codec: "aac", bitRate: aacBitRate, noAtmos: noAtmos}, nil
+	return nil, errorf("fairplay", "unavailable", nil, "no playable native audio variant for %s", req.ID)
 }
 
 func (r *Resolver) materialize(ctx context.Context, plan *streamPlan) (*Stream, error) {
 	switch plan.kind {
-	case planAAC:
-		return r.materializeAAC(ctx, plan)
+	case planRadio:
+		base, err := r.helperBaseURL(ctx)
+		if err != nil {
+			return nil, err
+		}
+		radioURL := base + "/radio/" + url.PathEscape(plan.id) + ".m4a"
+		if plan.storefront != "" {
+			radioURL += "?storefront=" + url.QueryEscape(plan.storefront)
+		}
+		return &Stream{
+			URL:     radioURL,
+			Type:    "m4a",
+			Codec:   "aac",
+			Quality: "live",
+		}, nil
 	case planUpload:
 		return r.materializeUpload(ctx, plan)
 	case planFairPlay:
 		return &Stream{
-			URL:        plan.fairplay.songQuery,
+			URL:        plan.fairplay.songURL,
 			Type:       "m4a",
 			Duration:   durationSeconds(plan.seconds),
 			Codec:      plan.codec,
@@ -349,8 +339,8 @@ func (r *Resolver) materialize(ctx context.Context, plan *streamPlan) (*Stream, 
 // NoteAudio records catalog audio traits learned while pages were listed, so
 // resolving a song needn't ask the catalog again. Apps may call it; resolution
 // works without it.
-func (r *Resolver) NoteAudio(id string, traits []string, enhancedHLS string) {
-	a := audioInfo{master: enhancedHLS}
+func (r *Resolver) NoteAudio(id string, traits []string) {
+	a := audioInfo{}
 	for _, trait := range traits {
 		switch trait {
 		case "lossless":

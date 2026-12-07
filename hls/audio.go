@@ -28,24 +28,36 @@ var alacGroupPattern = regexp.MustCompile(`^audio-alac-(?:stereo|mono)-(\d{5,6})
 
 // codecGroupPatterns maps canonical audio codec names to ordered slices of
 // matching Apple Music AUDIO group-ID patterns. Earlier patterns take priority
-// (e.g. HE-AAC prefers audio-HE-stereo-* and falls back to audio-stereo-64 on
-// older tracks).
+// (e.g. HE-AAC prefers audio-HE-stereo-* / audio-HE-mono-* and falls back to
+// audio-stereo-64 / audio-mono-64 on older tracks; AAC binaural/downmix falls
+// back to HE-AAC spatial groups when full-rate spatial groups are absent).
 var codecGroupPatterns = map[string][]*regexp.Regexp{
 	CodecALAC: {
 		regexp.MustCompile(`^audio-alac-(?:stereo|mono)-\d{5,6}-\d{2}$`),
 	},
 	CodecAAC: {
-		regexp.MustCompile(`^audio-stereo-\d{2,3}$`),
+		regexp.MustCompile(`^audio-(?:stereo|mono)-\d{2,3}$`),
 	},
 	CodecHE: {
-		regexp.MustCompile(`^audio-HE-stereo-\d{2,3}$`),
-		regexp.MustCompile(`^audio-stereo-64$`),
+		regexp.MustCompile(`^audio-HE-(?:stereo|mono)-\d{2,3}$`),
+		regexp.MustCompile(`^audio-(?:stereo|mono)-64$`),
+	},
+	CodecXHE: {
+		regexp.MustCompile(`^audio-(?:xhe|usac)-(?:stereo|mono)-\d{2,3}$`),
 	},
 	CodecAACBinaural: {
-		regexp.MustCompile(`^audio-stereo-\d{2,3}-binaural$`),
+		regexp.MustCompile(`^audio-(?:stereo|mono)-\d{2,3}-binaural$`),
+		regexp.MustCompile(`^audio-HE-(?:stereo|mono)-\d{2,3}-binaural$`),
 	},
 	CodecAACDownmix: {
-		regexp.MustCompile(`^audio-stereo-\d{2,3}-downmix$`),
+		regexp.MustCompile(`^audio-(?:stereo|mono)-\d{2,3}-downmix$`),
+		regexp.MustCompile(`^audio-HE-(?:stereo|mono)-\d{2,3}-downmix$`),
+	},
+	CodecHEBinaural: {
+		regexp.MustCompile(`^audio-HE-(?:stereo|mono)-\d{2,3}-binaural$`),
+	},
+	CodecHEDownmix: {
+		regexp.MustCompile(`^audio-HE-(?:stereo|mono)-\d{2,3}-downmix$`),
 	},
 	CodecEC3: {
 		regexp.MustCompile(`^audio-(?:atmos|ec3)-\d{3,4}$`),
@@ -56,7 +68,8 @@ var codecGroupPatterns = map[string][]*regexp.Regexp{
 }
 
 // NormalizeAudioCodec canonicalizes common audio codec aliases (e.g. "binaural"
-// -> "aac-binaural", "downmix" -> "aac-downmix", "atmos" -> "ec3", "he-aac" -> "he").
+// -> "aac-binaural", "downmix" -> "aac-downmix", "atmos" -> "ec3", "he-aac" -> "he",
+// "xhe-aac"/"usac" -> "xhe").
 func NormalizeAudioCodec(codec string) string {
 	switch strings.ToLower(strings.TrimSpace(codec)) {
 	case "binaural":
@@ -67,6 +80,8 @@ func NormalizeAudioCodec(codec string) string {
 		return CodecEC3
 	case "he-aac", "heaac":
 		return CodecHE
+	case "xhe-aac", "xheaac", "usac":
+		return CodecXHE
 	default:
 		return strings.ToLower(strings.TrimSpace(codec))
 	}
@@ -153,6 +168,22 @@ func SelectAudioVariant(variants []AudioVariant, codec string, opts SelectOption
 				}
 			}
 			filtered = append(filtered, v)
+		}
+		if len(filtered) > 0 {
+			sort.SliceStable(filtered, func(i, j int) bool {
+				return filtered[i].Bandwidth > filtered[j].Bandwidth
+			})
+			return filtered[0], nil
+		}
+	}
+	// Secondary CODECS-based match for xHE-AAC / USAC (mp4a.40.42) when Apple
+	// emits a generic AUDIO group name instead of audio-xhe-*.
+	if canonical == CodecXHE {
+		var filtered []AudioVariant
+		for _, v := range variants {
+			if strings.Contains(strings.ToLower(v.Codecs), "mp4a.40.42") {
+				filtered = append(filtered, v)
+			}
 		}
 		if len(filtered) > 0 {
 			sort.SliceStable(filtered, func(i, j int) bool {

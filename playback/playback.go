@@ -1,7 +1,5 @@
-// Package playback resolves an Apple Music song and quality into the local
-// stream a player opens. It is the shared stream-resolution layer used by
-// desktop apps and plugin helpers: Apple WebPlayback and Widevine AAC-LC,
-// native FairPlay HLS through amhelper, and uploaded library songs.
+// Package playback resolves an Apple Music song, live radio station, or
+// uploaded library track into the local amhelper stream a player opens.
 package playback
 
 import (
@@ -17,26 +15,28 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
 )
 
-// Kind is how a song is identified to Apple Music.
+// Kind is how a playable item is identified to Apple Music.
 type Kind string
 
 const (
 	// KindCatalog is a catalog song ID (the salable Adam ID).
 	KindCatalog Kind = "catalog"
 	// KindLibrary is a library song that Apple can still play as a catalog
-	// song. The current apps identify uploads separately; a library ID whose
-	// catalog pairing is unknown falls back to the upload path.
+	// song. A library ID whose catalog pairing is unknown falls back to the
+	// upload path when prefixed with "i.".
 	KindLibrary Kind = "library"
 	// KindUpload is a library song uploaded or matched as an unencrypted M4A,
 	// identified by its universalLibraryId.
 	KindUpload Kind = "upload"
+	// KindRadio is a live Apple Music radio station (e.g. "ra.978194965").
+	KindRadio Kind = "radio"
 )
 
 // Request is one stream-resolution request. Quality is either an Apple Music
-// level ("efficient", "high", "lossless", "hires"), one of the plugin's
-// combined Dolby Atmos qualities ("atmos-headphones", "atmos-speakers"), or
-// Ringo's level+atmos form ("hires+headphones"). Ahead marks speculative work
-// so speculative preparation may yield to playback the listener started.
+// level ("efficient", "high", "lossless", "hires"), one of the combined Dolby
+// Atmos qualities ("atmos-headphones", "atmos-speakers"), or Ringo's
+// level+atmos form ("hires+headphones"). Ahead marks speculative work so
+// speculative preparation may yield to playback the listener started.
 type Request struct {
 	ID      string
 	Kind    Kind
@@ -59,7 +59,8 @@ type Stream struct {
 	// Atmos says the stream is one of the stereo Dolby Atmos renderings.
 	Atmos bool
 	// Quality is the quality actually supplied: the Atmos quality, the
-	// requested FairPlay level, or "high" after AAC fallback.
+	// requested FairPlay level, "live" for live radio, or "high"/"efficient"
+	// after native fallback.
 	Quality string
 	// NoAtmos says the catalog positively says the song has no Dolby Atmos
 	// version while Atmos playback was requested.
@@ -75,12 +76,6 @@ type MediaUserTokenFunc func(ctx context.Context, refresh bool) (string, error)
 
 // StorefrontFunc returns the account storefront, or "" to ask Apple.
 type StorefrontFunc func(ctx context.Context) (string, error)
-
-// FairPlayReadyFunc reports whether the native FairPlay engine is available for
-// the active account. It should return an error wrapping [ErrNoFairPlay] when
-// FairPlay is unavailable (e.g. cookie-only sign-in) so playback falls back to
-// Widevine AAC-LC cleanly.
-type FairPlayReadyFunc func(ctx context.Context) error
 
 // HelperBaseFunc returns the embedded amhelper server's secret-prefixed
 // loopback base URL, starting it if necessary.
@@ -99,11 +94,10 @@ type Config struct {
 	DeveloperTokenProvider ampapi.DeveloperTokenProvider
 	MediaUserToken         MediaUserTokenFunc
 	Storefront             StorefrontFunc
-	FairPlayReady          FairPlayReadyFunc
 	HelperBase             HelperBaseFunc
 
-	// CacheDir persists AAC keys, catalog audio traits, and negative FairPlay
-	// results. Empty keeps them for the process only.
+	// CacheDir persists catalog audio traits and negative FairPlay results.
+	// Empty keeps them for the process only.
 	CacheDir string
 }
 
@@ -194,34 +188,16 @@ func InRegionError(err error) bool {
 	return errors.As(err, &pe) && pe.Region
 }
 
-// ErrNoFairPlay says native FairPlay is unavailable for the active account.
-// The resolver then chooses Widevine AAC-LC without treating it as a failure.
-var ErrNoFairPlay = errors.New("native fairplay unavailable")
-
-// NoFairPlay reports whether err means playback should skip FairPlay and use AAC.
-func NoFairPlay(err error) bool { return errors.Is(err, ErrNoFairPlay) }
-
 type state struct {
-	AAC           map[string]aacEntry   `json:"aac,omitempty"`
-	AACOrder      []string              `json:"aacOrder,omitempty"`
-	Widevine      map[string]string     `json:"widevine,omitempty"`
-	WidevineOrder []string              `json:"widevineOrder,omitempty"`
-	Audio         map[string]audioEntry `json:"audio,omitempty"`
-	NoAudio       map[string]int64      `json:"noAudio,omitempty"`
-}
-
-type aacEntry struct {
-	Media   string  `json:"media"`
-	Key     string  `json:"key"`
-	Seconds float64 `json:"seconds,omitempty"`
+	Audio   map[string]audioEntry `json:"audio,omitempty"`
+	NoAudio map[string]int64      `json:"noAudio,omitempty"`
 }
 
 type audioEntry struct {
-	Lossless bool   `json:"lossless"`
-	HiRes    bool   `json:"hiRes"`
-	Atmos    bool   `json:"atmos"`
-	Master   string `json:"master,omitempty"`
-	At       int64  `json:"at"`
+	Lossless bool  `json:"lossless"`
+	HiRes    bool  `json:"hiRes"`
+	Atmos    bool  `json:"atmos"`
+	At       int64 `json:"at"`
 }
 
 type prepareCall struct {
@@ -230,15 +206,14 @@ type prepareCall struct {
 	err  error
 }
 
-// Resolver resolves songs to local playable streams. It is safe for
-// concurrent use; duplicate concurrent resolution of the same request is
-// single-flighted.
+// Resolver resolves songs, live radio stations, and uploads to local playable
+// streams. It is safe for concurrent use; duplicate concurrent resolution of
+// the same request is single-flighted.
 type Resolver struct {
 	http           *http.Client
 	api            *ampapi.Client
 	mediaUserToken MediaUserTokenFunc
 	storefront     StorefrontFunc
-	fairPlayReady  FairPlayReadyFunc
 	helperBase     HelperBaseFunc
 	cacheDir       string
 
@@ -278,11 +253,9 @@ func New(cfg Config) (*Resolver, error) {
 		api:            api,
 		mediaUserToken: cfg.MediaUserToken,
 		storefront:     cfg.Storefront,
-		fairPlayReady:  cfg.FairPlayReady,
 		helperBase:     cfg.HelperBase,
 		cacheDir:       cfg.CacheDir,
 		state: state{
-			AAC:     map[string]aacEntry{},
 			Audio:   map[string]audioEntry{},
 			NoAudio: map[string]int64{},
 		},
@@ -299,62 +272,36 @@ func requestKey(req Request) string {
 }
 
 // PreparedOrPreparing reports whether a request was resolved successfully in
-// this process (or its AAC half is in the persistent cache), or is being
-// resolved now. Apps use it only to pace speculative warming.
+// this process or is being resolved now. Apps use it only to pace speculative
+// warming.
 func (r *Resolver) PreparedOrPreparing(req Request) bool {
+	normalizeRequest(&req)
 	key := requestKey(req)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.prepared[key] || r.calls[key] != nil {
-		return true
-	}
-	if req.Kind != KindUpload {
-		_, ok := r.state.AAC[req.ID]
-		return ok
-	}
-	return false
+	return r.prepared[key] || r.calls[key] != nil
 }
 
-// Warm resolves what can be reused later without handing a fresh upload or AAC
-// media registration to amhelper. For FairPlay it performs the same playlist
-// and key preparation as Resolve; for AAC it obtains and caches the WebPlayback
-// key. It is the right primitive for browse-ahead warming.
+// Warm resolves and prepares a song's native FairPlay playlist and keys ahead
+// of playback. It is the right primitive for browse-ahead warming.
 func (r *Resolver) Warm(ctx context.Context, req Request) error {
-	_, err := r.prepare(ctx, req, false)
+	_, err := r.prepare(ctx, req)
 	return err
 }
 
-// Resolve resolves req and registers the chosen media with amhelper as needed,
-// returning the local stream a player opens.
+// Resolve resolves req and returns the local amhelper stream a player opens.
 func (r *Resolver) Resolve(ctx context.Context, req Request) (*Stream, error) {
-	plan, err := r.prepare(ctx, req, false)
+	plan, err := r.prepare(ctx, req)
 	if err != nil {
 		return nil, err
 	}
-	st, err := r.materialize(ctx, plan)
-	if err == nil {
-		return st, nil
-	}
-	// A persistent AAC key can outlive Apple's media URL. amhelper reports that
-	// case with code "media"; forget the entry, resolve once more, and retry.
-	if plan.kind == planAAC && helperErrorCode(err) == "media" {
-		r.forgetAAC(req.ID)
-		plan, err = r.prepare(ctx, req, true)
-		if err != nil {
-			return nil, err
-		}
-		return r.materialize(ctx, plan)
-	}
-	return nil, err
+	return r.materialize(ctx, plan)
 }
 
-func (r *Resolver) prepare(ctx context.Context, req Request, force bool) (*streamPlan, error) {
+func (r *Resolver) prepare(ctx context.Context, req Request) (*streamPlan, error) {
 	normalizeRequest(&req)
 	if err := validateRequest(req); err != nil {
 		return nil, err
-	}
-	if force {
-		return r.executePrepare(ctx, req)
 	}
 	key := requestKey(req)
 	r.mu.Lock()
@@ -391,9 +338,12 @@ func (r *Resolver) prepare(ctx context.Context, req Request, force bool) (*strea
 func normalizeRequest(req *Request) {
 	req.ID = strings.TrimSpace(req.ID)
 	if req.Kind == "" {
-		if strings.HasPrefix(req.ID, "i.") {
+		switch {
+		case strings.HasPrefix(req.ID, "i."):
 			req.Kind = KindUpload
-		} else {
+		case strings.HasPrefix(req.ID, "ra."):
+			req.Kind = KindRadio
+		default:
 			req.Kind = KindCatalog
 		}
 	}
@@ -408,7 +358,7 @@ func validateRequest(req Request) error {
 		return errorf("resolve", "unavailable", nil, "track id is required")
 	}
 	switch req.Kind {
-	case KindCatalog, KindLibrary, KindUpload:
+	case KindCatalog, KindLibrary, KindUpload, KindRadio:
 		return nil
 	default:
 		return errorf("resolve", "unsupported", nil, "unsupported track kind %q", req.Kind)

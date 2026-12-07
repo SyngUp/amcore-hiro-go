@@ -674,15 +674,6 @@ func (m *Manager) MediaUserToken(ctx context.Context, selector string, forceRefr
 	}, nil
 }
 
-// WebPlaybackURL returns the AAC-LC web-player HLS URL for adamID.
-func (m *Manager) WebPlaybackURL(ctx context.Context, adamID string) (string, error) {
-	a, err := m.pick(accountFromContext(ctx))
-	if err != nil {
-		return "", err
-	}
-	return a.client.WebPlaybackURL(ctx, adamID)
-}
-
 // Lyrics fetches TTML lyrics for adamID via AMP API.
 func (m *Manager) Lyrics(ctx context.Context, adamID string, opts LyricsOptions) (string, error) {
 	a, err := m.pick(accountFromContext(ctx))
@@ -690,15 +681,6 @@ func (m *Manager) Lyrics(ctx context.Context, adamID string, opts LyricsOptions)
 		return "", err
 	}
 	return a.client.SongLyrics(ctx, adamID, opts)
-}
-
-// License fetches a Widevine license response via AMP API.
-func (m *Manager) License(ctx context.Context, adamID, challengeB64, uri string) (string, error) {
-	a, err := m.pick(accountFromContext(ctx))
-	if err != nil {
-		return "", err
-	}
-	return a.client.License(ctx, adamID, challengeB64, uri)
 }
 
 // Check runs a live FairPlay key probe on the selected (or default) account.

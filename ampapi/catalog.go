@@ -7,16 +7,11 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-
-	"github.com/SyngUp/amcore-hiro-go/hls"
 )
 
 const (
 	maxSongBatchSize        = 300
 	defaultStationNextLimit = 10
-	webALACMaxSampleRate    = 48000
-	topHiResSampleRate      = 192000
-	topHiResBitDepth        = 24
 )
 
 // ArtworkColors holds the optional hex color palette (without "#") attached to artwork.
@@ -842,40 +837,4 @@ func coverSizeFallbacks(preferred string) []string {
 		}
 	}
 	return out
-}
-
-// EnhancedHLSSatisfiesMaxRate reports whether a catalog enhancedHls master
-// playlist already contains an ALAC variant that meets the caller's requested
-// ALAC ceiling (maxSampleRate / maxBitDepth, 0 = uncapped), allowing callers
-// to skip an extra device subPlaybackDispatch round-trip.
-//
-// Specifically:
-//   - If maxSampleRate is within the web catalog's standard Lossless tier
-//     (1..48000 Hz), any ALAC variant within maxSampleRate/maxBitDepth suffices.
-//   - If maxSampleRate > 48000 Hz, masterM3U8 suffices when it already advertises
-//     an ALAC variant reaching maxSampleRate (and maxBitDepth if specified).
-//   - If maxSampleRate <= 0 (uncapped Hi-Res), masterM3U8 suffices only when it
-//     already advertises the top 192 kHz / 24-bit ALAC tier (otherwise a device
-//     /m3u8 manifest may carry a higher Hi-Res tier omitted from the web catalog).
-func EnhancedHLSSatisfiesMaxRate(masterM3U8 string, maxSampleRate, maxBitDepth int) bool {
-	variants := hls.ParseAudioMaster(masterM3U8, "https://aod.itunes.apple.com/")
-	best, err := hls.SelectAudioVariant(variants, hls.CodecALAC, hls.SelectOptions{
-		MaxSampleRate: maxSampleRate,
-		MaxBitDepth:   maxBitDepth,
-	})
-	if err != nil {
-		return false
-	}
-	if maxSampleRate > 0 && maxSampleRate <= webALACMaxSampleRate {
-		return true
-	}
-	wantRate := maxSampleRate
-	if wantRate <= 0 {
-		wantRate = topHiResSampleRate
-	}
-	wantBits := maxBitDepth
-	if wantBits <= 0 {
-		wantBits = topHiResBitDepth
-	}
-	return best.SampleRate >= wantRate && best.BitDepth >= wantBits
 }

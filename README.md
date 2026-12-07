@@ -4,9 +4,9 @@
 
 ## Design Principles
 
-1. **Strict `CGO_ENABLED=0` across all platforms** — Native Go implementations for device provisioning, ADI/OTP, SAP signing, FairPlay SPC/CKC key acquisition, hardware-accelerated AES-128-CBC decryption, Widevine L3 CDM, HLS parsing, TTML lyrics, and streaming fMP4 decryption/re-fragmentation/ALAC repair.
+1. **Strict `CGO_ENABLED=0` across all platforms** — Native Go implementations for device provisioning, ADI/OTP, SAP signing, FairPlay SPC/CKC key acquisition, live radio linear FairPlay key delivery, hardware-accelerated AES-128-CBC decryption, HLS parsing, TTML lyrics, and streaming fMP4 decryption/re-fragmentation/ALAC repair.
 2. **Two-module isolation**:
-   - **Root module (`github.com/SyngUp/amcore-hiro-go`)**: Minimal transitive dependencies (`github.com/Eyevinn/mp4ff` and `golang.org/x/time`). Root `amcore`, `account`, `fairplay`, `widevine`, `hls`, `lyrics`, and `activity` keep external deps near zero.
+   - **Root module (`github.com/SyngUp/amcore-hiro-go`)**: Minimal transitive dependencies (`github.com/Eyevinn/mp4ff` and `golang.org/x/time`). Root `amcore`, `account`, `fairplay`, `hls`, `lyrics`, and `activity` keep external deps near zero.
    - **Nested `player` module (`github.com/SyngUp/amcore-hiro-go/player`)**: Isolates heavyweight audio output and WASM decoder dependencies (`purego`, `mygo`, `wazero`, `go-aac`, `simd`) so headless CLI/server consumers never pull them in.
 3. **In-process multi-account orchestration** — Root package `amcore` (`Manager`, `Client`, `KeyStore`) manages multiple accounts, single-flight key/token acquisition, mtime-bounded disk key caching, and `session.json` AMP token persistence directly in process.
 4. **Hardened defaults** — Atomic `0600`/`0700` state files, single-flight deduplication, 429 cooldown gates, HTTPS-only credential pinning in `ampapi`, and automatic 401/403 `Media-User-Token` refresh retries.
@@ -19,16 +19,15 @@
 
 | Package | Third-Party Deps | Purpose |
 | :--- | :--- | :--- |
-| **`amcore`** (root) | None (internal pkgs only) | Multi-account `Manager` (login/2FA, region/selector routing, single-flight `Key`/`M3U8`/`MediaUserToken`, `Check`, `SubscriptionStatus`, `ListDeviceSlots`/`RemoveDeviceSlot`), single-account `Client`, and memory+disk LRU `KeyStore` with mtime eviction. |
+| **`amcore`** (root) | None (internal pkgs only) | Multi-account `Manager` (login/2FA, region/selector routing, single-flight `Key`/`M3U8`/`MediaUserToken`, subscription lease lifecycle, live radio `RadioStation`/`RadioPlayAsset`/`RadioKey`, `Check`, `SubscriptionStatus`, `ListDeviceSlots`/`RemoveDeviceSlot`), single-account `Client`, and memory+disk LRU `KeyStore` with mtime eviction. |
 | **`account`** | None (stdlib only) | Store device provisioning (`ProvisionStore`), ADI/OTP headers, SAP request signing, direct Apple ID + 2FA login (`StoreClient`), signed-actions `/apiToken` -> unsigned `createMusicToken` AMP token exchange & `session.json` caching, session failure classification, subscription checks, and remote device slot management. |
 | **`fairplay`** | None (stdlib only) | Device identity & 111-char GUID derivation, SPC v2 builder, CKC parser/unwrapper, 708-byte `sbsync` + `subPlaybackDispatch` helpers, and multi-block hardware assembly AES-128-CBC kernels (`amd64`: AES-NI / AVX2 VAES / AVX-512 VAES; `arm64`: ARMv8 Crypto; `-tags purego` portable fallback). |
-| **`widevine`** | None (stdlib only) | Pure-Go Widevine L3 CDM (`DefaultDevice`, `ParseWVD`, `NewSession`, `NewSessionFromPSSH`, challenge signing & license parsing). |
-| **`hls`** | None (stdlib only) | Apple Music audio & animated-cover video HLS master/media playlist parsing, codec/bit-depth/sample-rate variant scoring, and RFC 8216 byte-range resolution. |
+| **`hls`** | None (stdlib only) | Apple Music audio (ALAC, Atmos EC-3/AC-3, stereo/mono AAC, HE-AAC, HE spatial, xHE-AAC) & animated-cover video HLS master/media playlist parsing, multi-key live radio CMAF playlist support, codec/bit-depth/sample-rate variant scoring, and RFC 8216 byte-range resolution. |
 | **`lyrics`** | None (stdlib only) | TTML timed lyrics parser (syllable timing, translations, transliterations) and LRC/ELRC/plain converters. |
-| **`ampapi`** | `golang.org/x/time` | Apple Music AMP catalog API, WebPlayback, Widevine license, TTML lyrics, developer JWT management, and 429 cooldown gating. |
+| **`ampapi`** | `golang.org/x/time` | Apple Music AMP catalog API, iCloud upload asset lookup (`UploadAsset`), TTML lyrics, developer JWT management, and 429 cooldown gating. |
 | **`mp4`** | `github.com/Eyevinn/mp4ff` | Streaming fMP4 box parser, CBCS/CENC sample decryption, plausibility-checked `KeySource` refresh, passthrough/refragment encoding, ALAC terminator repair, and `ludt` loudness parsing. |
-| **`amhelper`** | Sibling root pkgs | Secret-prefixed `127.0.0.1` loopback playback proxy backed directly by `*amcore.Manager` (or any `FairPlayEngine`) for in-process desktop players and out-of-process plugins. |
-| **`playback`** | Sibling root pkgs | Shared song + quality -> playable stream resolver (native FairPlay HLS via `amhelper`, Widevine AAC-LC via WebPlayback, uploaded library tracks). |
+| **`amhelper`** | Sibling root pkgs | Secret-prefixed `127.0.0.1` loopback playback proxy backed directly by `*amcore.Manager` (`FairPlayEngine` + `RadioEngine`) with live radio CMAF streaming (`StreamRadio` / `GET /radio/{id}.m4a`), native song streaming, covers, and iCloud uploads. |
+| **`playback`** | Sibling root pkgs | Shared song, live radio, and iCloud upload -> playable local stream resolver routing all catalog qualities through native FairPlay `amhelper`. |
 | **`activity`** | None (stdlib only) | Apple Music play-activity reporting. |
 | **`cmd/amcore`** | Sibling root pkgs | Standalone CLI for device identity, provisioning verification, Apple ID login/2FA, account checks, device slot management, and direct track download/decryption. |
 | **`cmd/amhelper`** | Sibling root pkgs | Standalone stdin/stdout JSON-handshake proxy binary for out-of-process consumers. |

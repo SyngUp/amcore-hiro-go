@@ -6,9 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -50,7 +47,6 @@ func testResolver(t *testing.T, handler http.HandlerFunc, configure func(*Config
 			HTTPClient:        hc,
 			APIBase:           ts.URL,
 			WebPlaybackURL:    ts.URL + "/webPlayback",
-			WebLicenseURL:     ts.URL + "/license",
 			WebPlayerBase:     ts.URL,
 			AllowInsecureHTTP: true,
 			DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) {
@@ -71,143 +67,62 @@ func testResolver(t *testing.T, handler http.HandlerFunc, configure func(*Config
 	return r, ts
 }
 
-func catalogAnswer(id string, traits []string, master string) map[string]any {
+func catalogAnswer(id string, traits []string) map[string]any {
 	return map[string]any{"data": []any{map[string]any{
 		"id":         id,
 		"type":       "songs",
-		"attributes": map[string]any{"name": id, "audioTraits": traits, "extendedAssetUrls": map[string]any{"enhancedHls": master}},
+		"attributes": map[string]any{"name": id, "audioTraits": traits},
 	}}}
 }
 
-func TestResolveAACFromCacheRegistersWithAmhelper(t *testing.T) {
-	dir := t.TempDir()
-	st := state{
-		AAC:      map[string]aacEntry{"100": {Media: "https://aod.example/audio.mp4", Key: strings.Repeat("00", 16), Seconds: 200.5}},
-		AACOrder: []string{"100"},
-		Audio:    map[string]audioEntry{},
-		NoAudio:  map[string]int64{},
-	}
-	raw, _ := json.Marshal(st)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, stateFileName), raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
+func TestResolveHighUsesNativeFairPlayAAC(t *testing.T) {
 	rec := &captured{}
-	r, ts := testResolver(t, func(w http.ResponseWriter, req *http.Request) {
-		rec.note(req)
-		if req.URL.Path == "/s/aac/100" {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"loudness":{"lkfs":-10,"peak":0.8}}`))
-			return
-		}
-		http.NotFound(w, req)
-	}, func(cfg *Config) { cfg.CacheDir = dir })
-	defer ts.Close()
-
-	stream, err := r.Resolve(context.Background(), Request{ID: "100", Kind: KindCatalog, Quality: "high"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stream.URL != ts.URL+"/s/aac/100.m4a" || stream.Codec != "aac" || stream.Quality != "high" || stream.Duration != 200500*time.Millisecond {
-		t.Fatalf("stream %+v", stream)
-	}
-	if len(rec.all()) != 1 || rec.bodies[0]["media"] != "https://aod.example/audio.mp4" || rec.bodies[0]["seconds"] != 200.5 {
-		t.Fatalf("helper calls %v body %+v", rec.all(), rec.bodies[0])
-	}
-}
-
-// A Widevine content key kept by KID is used when the song's own entry was
-// evicted or never written, so webPlayback and the playlist still answer the
-// media URL but the license server is not asked again.
-func TestResolveAACUsesWidevineKeyCachedByKID(t *testing.T) {
-	dir := t.TempDir()
-	const keyHex = "01010101010101010101010101010101"
-	st := state{
-		Widevine:      map[string]string{"00000000000000000000000000000000": keyHex},
-		WidevineOrder: []string{"00000000000000000000000000000000"},
-		Audio:         map[string]audioEntry{},
-		NoAudio:       map[string]int64{},
-	}
-	raw, _ := json.Marshal(st)
-	if err := os.WriteFile(filepath.Join(dir, stateFileName), raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	rec := &captured{}
-	var serverURL string
 	r, ts := testResolver(t, func(w http.ResponseWriter, req *http.Request) {
 		rec.note(req)
 		w.Header().Set("Content-Type", "application/json")
-		switch req.URL.Path {
-		case "/webPlayback":
-			_ = json.NewEncoder(w).Encode(map[string]any{"songList": []any{map[string]any{"hls-playlist-url": serverURL + "/plist"}}})
-		case "/plist":
-			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-			_, _ = w.Write([]byte(`#EXTM3U
-#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI="data:text/plain;base64,AAAAAAAAAAAAAAAAAAAAAA==",KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"
-#EXT-X-MAP:URI="track.mp4",BYTERANGE="800@0"
-#EXTINF:10.0,
-track.mp4
-`))
-		case "/license":
-			t.Error("the license server was asked for a key already kept by KID")
-			http.Error(w, "no", http.StatusTeapot)
-		case "/s/aac/100":
-			_ = json.NewEncoder(w).Encode(map[string]any{"loudness": map[string]any{"lkfs": -10, "peak": .8}})
-		default:
-			http.NotFound(w, req)
+		if req.URL.Path == "/s/prepare/100" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"codec": "aac", "bitRate": 256000, "seconds": 200.5, "loudness": map[string]any{"lkfs": -10, "peak": 0.8}})
+			return
 		}
-	}, func(cfg *Config) { cfg.CacheDir = dir })
-	serverURL = ts.URL
+		http.NotFound(w, req)
+	}, nil)
 	defer ts.Close()
 
 	stream, err := r.Resolve(context.Background(), Request{ID: "100", Kind: KindCatalog, Quality: "high"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stream.URL != ts.URL+"/s/aac/100.m4a" {
+	if stream.URL != ts.URL+"/s/song/100.m4a?kind=aac" || stream.Codec != "aac" || stream.Quality != "high" || stream.Duration != 200500*time.Millisecond {
 		t.Fatalf("stream %+v", stream)
 	}
-	for _, path := range rec.all() {
-		if strings.HasPrefix(path, "/license") {
-			t.Fatalf("license asked: %v", rec.all())
-		}
-	}
-	var registered map[string]any
-	for _, body := range rec.bodies {
-		if body["media"] != nil {
-			registered = body
-		}
-	}
-	if registered["key"] != keyHex {
-		t.Fatalf("registered key %v in %+v", registered["key"], registered)
-	}
-	info, err := os.Stat(filepath.Join(dir, stateFileName))
-	if err != nil {
-		t.Fatalf("stat state file: %v", err)
-	}
-	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
-		t.Fatalf("state mode %v, want 0600", info.Mode())
+	if len(rec.all()) != 1 || rec.all()[0] != "/s/prepare/100?kind=aac" {
+		t.Fatalf("helper calls %v", rec.all())
 	}
 }
 
-func TestResolveFairPlayUsesCatalogMasterAndCachesPositivePrepare(t *testing.T) {
+func TestResolveFairPlayLosslessCachesPositivePrepareAndFallsBackToNativeAAC(t *testing.T) {
 	rec := &captured{}
 	r, ts := testResolver(t, func(w http.ResponseWriter, req *http.Request) {
 		rec.note(req)
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case req.URL.Path == "/v1/catalog/us/songs/100":
-			_ = json.NewEncoder(w).Encode(catalogAnswer("100", []string{"lossless"}, "https://aod.example/master.m3u8"))
+			_ = json.NewEncoder(w).Encode(catalogAnswer("100", []string{"lossless"}))
 		case req.URL.Path == "/s/prepare/100":
 			_ = json.NewEncoder(w).Encode(map[string]any{"sampleRate": 48000, "bitDepth": 24, "bandwidth": 1200000, "seconds": 201.25, "loudness": map[string]any{"lkfs": -11, "peak": .9}})
+		case req.URL.Path == "/v1/catalog/us/songs/200":
+			_ = json.NewEncoder(w).Encode(catalogAnswer("200", []string{"lossless"}))
+		case req.URL.Path == "/s/prepare/200":
+			if req.URL.Query().Get("kind") == "" {
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": "noAudio", "message": "missing alac"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"codec": "aac", "bitRate": 256000, "seconds": 180})
 		default:
 			http.NotFound(w, req)
 		}
-	}, func(cfg *Config) {
-		cfg.FairPlayReady = func(context.Context) error { return nil }
-	})
+	}, nil)
 	defer ts.Close()
 
 	req := Request{ID: "100", Kind: KindCatalog, Quality: "lossless", Ahead: true}
@@ -220,7 +135,7 @@ func TestResolveFairPlayUsesCatalogMasterAndCachesPositivePrepare(t *testing.T) 
 	}
 	var prepare *url.URL
 	for _, raw := range rec.all() {
-		if u, _ := url.Parse(raw); strings.HasPrefix(u.Path, "/s/prepare/") {
+		if u, _ := url.Parse(raw); u.Path == "/s/prepare/100" {
 			prepare = u
 		}
 	}
@@ -228,7 +143,7 @@ func TestResolveFairPlayUsesCatalogMasterAndCachesPositivePrepare(t *testing.T) 
 		t.Fatalf("no prepare in %v", rec.all())
 	}
 	q := prepare.Query()
-	if q.Get("master") != "https://aod.example/master.m3u8" || q.Get("maxRate") != "48000" || q.Get("maxBits") != "24" || q.Get("ahead") != "1" {
+	if q.Get("master") != "" || q.Get("device") != "" || q.Get("maxRate") != "48000" || q.Get("maxBits") != "24" || q.Get("ahead") != "1" {
 		t.Fatalf("prepare query %s", q)
 	}
 	before := len(rec.all())
@@ -237,6 +152,30 @@ func TestResolveFairPlayUsesCatalogMasterAndCachesPositivePrepare(t *testing.T) 
 	}
 	if len(rec.all()) != before {
 		t.Fatalf("positive prepare was not cached: %v", rec.all())
+	}
+
+	// Track 200 lacks ALAC -> degrades natively to kind=aac.
+	fallbackStream, err := r.Resolve(context.Background(), Request{ID: "200", Kind: KindCatalog, Quality: "lossless"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fallbackStream.Quality != "high" || fallbackStream.Codec != "aac" || !strings.Contains(fallbackStream.URL, "kind=aac") {
+		t.Fatalf("fallback stream %+v", fallbackStream)
+	}
+}
+
+func TestResolveRadioReturnsLiveStreamURL(t *testing.T) {
+	r, ts := testResolver(t, func(w http.ResponseWriter, req *http.Request) {
+		http.NotFound(w, req)
+	}, nil)
+	defer ts.Close()
+
+	stream, err := r.Resolve(context.Background(), Request{ID: "ra.978194965"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stream.URL != ts.URL+"/s/radio/ra.978194965.m4a?storefront=us" || stream.Quality != "live" || stream.Type != "m4a" {
+		t.Fatalf("radio stream %+v", stream)
 	}
 }
 
@@ -269,13 +208,13 @@ func TestUploadResolveRegistersBlobstoreURL(t *testing.T) {
 	}
 }
 
-func TestPlaybackFailureType3076IsRegionalUnavailability(t *testing.T) {
+func TestUploadFailureType3076IsRegionalUnavailability(t *testing.T) {
 	r, ts := testResolver(t, func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"failureType": "3076"})
 	}, nil)
 	defer ts.Close()
-	_, err := r.Resolve(context.Background(), Request{ID: "100", Kind: KindCatalog, Quality: "high"})
+	_, err := r.Resolve(context.Background(), Request{ID: "i.up", Kind: KindUpload, Quality: "high"})
 	if err == nil || CodeOf(err) != "unavailable" || !InRegionError(err) {
 		t.Fatalf("error %v code %q region %v", err, CodeOf(err), InRegionError(err))
 	}
@@ -287,11 +226,11 @@ func TestQualityCandidates(t *testing.T) {
 		t.Fatalf("ask %+v", ask)
 	}
 	cs := candidatesFor(ask, audioInfo{lossless: true, hiRes: true, atmos: true}, true)
-	if len(cs) != 2 || cs[0].hlsKind != "binaural" || cs[1].codec != "alac" || !cs[1].deviceHint {
+	if len(cs) != 4 || cs[0].hlsKind != "binaural" || cs[1].codec != "alac" || cs[2].hlsKind != "aac" || cs[3].hlsKind != "he" {
 		t.Fatalf("candidates %+v", cs)
 	}
 	cs = candidatesFor(splitQuality("atmos-speakers"), audioInfo{}, false)
-	if len(cs) != 1 || cs[0].quality != "atmos-downmix" {
+	if len(cs) != 3 || cs[0].quality != "atmos-downmix" || cs[1].hlsKind != "aac" || cs[2].hlsKind != "he" {
 		t.Fatalf("atmos candidates %+v", cs)
 	}
 }

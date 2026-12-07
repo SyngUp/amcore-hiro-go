@@ -18,10 +18,9 @@ const (
 	DefaultAPIBase = "https://amp-api.music.apple.com"
 	// DefaultWebPlayerBase is the Apple Music web player origin used for JWT scraping.
 	DefaultWebPlayerBase = "https://music.apple.com"
-	// DefaultWebPlaybackURL is the AAC-LC WebPlayback endpoint.
+	// DefaultWebPlaybackURL is the endpoint used by UploadAsset to resolve
+	// unencrypted iCloud Music Library upload blobstore URLs.
 	DefaultWebPlaybackURL = "https://play.music.apple.com/WebObjects/MZPlay.woa/wa/webPlayback"
-	// DefaultWebLicenseURL is the Widevine WebPlayback license endpoint.
-	DefaultWebLicenseURL = "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense"
 )
 
 // Config configures a Client. Zero fields receive safe production defaults.
@@ -41,7 +40,6 @@ type Config struct {
 	APIBase           string
 	WebPlayerBase     string
 	WebPlaybackURL    string
-	WebLicenseURL     string
 	AllowedAPIHosts   []string
 	AllowInsecureHTTP bool
 }
@@ -59,7 +57,6 @@ type Client struct {
 	apiBase           string
 	webPlayerBase     string
 	webPlaybackURL    string
-	webLicenseURL     string
 	allowedHosts      map[string]struct{}
 	allowInsecureHTTP bool
 
@@ -91,7 +88,6 @@ func NewClient(cfg Config) *Client {
 	apiBase := strings.TrimRight(firstNonEmpty(cfg.APIBase, DefaultAPIBase), "/")
 	webBase := strings.TrimRight(firstNonEmpty(cfg.WebPlayerBase, DefaultWebPlayerBase), "/")
 	playbackURL := firstNonEmpty(cfg.WebPlaybackURL, DefaultWebPlaybackURL)
-	licenseURL := firstNonEmpty(cfg.WebLicenseURL, DefaultWebLicenseURL)
 
 	allowedHosts := make(map[string]struct{}, len(DefaultAllowedAPIHosts)+len(cfg.AllowedAPIHosts)+4)
 	for _, h := range DefaultAllowedAPIHosts {
@@ -102,7 +98,7 @@ func NewClient(cfg Config) *Client {
 			allowedHosts[h] = struct{}{}
 		}
 	}
-	for _, raw := range []string{apiBase, playbackURL, licenseURL} {
+	for _, raw := range []string{apiBase, playbackURL} {
 		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
 			allowedHosts[strings.ToLower(u.Hostname())] = struct{}{}
 		}
@@ -149,7 +145,6 @@ func NewClient(cfg Config) *Client {
 		apiBase:            apiBase,
 		webPlayerBase:      webBase,
 		webPlaybackURL:     playbackURL,
-		webLicenseURL:      licenseURL,
 		allowedHosts:       allowedHosts,
 		allowInsecureHTTP:  cfg.AllowInsecureHTTP,
 		accountStorefronts: make(map[[sha256.Size]byte]string),

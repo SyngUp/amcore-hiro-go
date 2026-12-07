@@ -544,23 +544,6 @@ func (c *Client) MediaUserToken(ctx context.Context, forceRefresh bool) (token s
 	return tokens.MediaUserToken, now, exp, nil
 }
 
-// WebPlaybackURL returns the AAC-LC web-player HLS URL for adamID, retrying once
-// with a freshly minted Media-User-Token if Apple rejects a cached token.
-func (c *Client) WebPlaybackURL(ctx context.Context, adamID string) (string, error) {
-	mut, _, _, err := c.MediaUserToken(ctx, false)
-	if err != nil {
-		return "", err
-	}
-	out, err := c.amp.WebPlayback(ctx, mut, adamID)
-	if err != nil && ampapi.IsUserTokenRejected(err) {
-		mut2, _, _, rerr := c.MediaUserToken(ctx, true)
-		if rerr == nil && mut2 != "" && mut2 != mut {
-			return c.amp.WebPlayback(ctx, mut2, adamID)
-		}
-	}
-	return out, err
-}
-
 // SongLyrics fetches TTML lyrics for adamID via AMP API using this account's token,
 // retrying once with a freshly minted Media-User-Token if Apple rejects a cached token.
 func (c *Client) SongLyrics(ctx context.Context, adamID string, opts LyricsOptions) (string, error) {
@@ -578,23 +561,6 @@ func (c *Client) SongLyrics(ctx context.Context, adamID string, opts LyricsOptio
 		mut2, _, _, rerr := c.MediaUserToken(ctx, true)
 		if rerr == nil && mut2 != "" && mut2 != mut {
 			return c.amp.SongLyrics(ctx, mut2, region, adamID, ampOpts)
-		}
-	}
-	return out, err
-}
-
-// License acquires a Widevine license response for adamID via AMP API, retrying
-// once with a freshly minted Media-User-Token if Apple rejects a cached token.
-func (c *Client) License(ctx context.Context, adamID, challengeB64, uri string) (string, error) {
-	mut, _, _, err := c.MediaUserToken(ctx, false)
-	if err != nil {
-		return "", err
-	}
-	out, err := c.amp.License(ctx, mut, adamID, challengeB64, uri)
-	if err != nil && ampapi.IsUserTokenRejected(err) {
-		mut2, _, _, rerr := c.MediaUserToken(ctx, true)
-		if rerr == nil && mut2 != "" && mut2 != mut {
-			return c.amp.License(ctx, mut2, adamID, challengeB64, uri)
 		}
 	}
 	return out, err

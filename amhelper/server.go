@@ -119,9 +119,6 @@ func Start(cfg Config) (*Server, error) {
 		tracks:     newLRU[cachedTrack](tracksKept),
 		prefixes:   newLRU[mediaPrefix](prefixesKept),
 		resolving:  map[string]*resolveCall{},
-		aac:        newLRU[aacSong](aacKept),
-		aacOpened:  map[string]*openedMedia{},
-		wvSessions: newLRU[wvEntry](wvMaxActive),
 	}
 
 	for k, t := range ts.load() {
@@ -130,10 +127,6 @@ func Start(cfg Config) (*Server, error) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+prefix+"/health", s.health)
-	mux.HandleFunc("POST "+prefix+"/aac/{id}", s.aacRegister)
-	mux.HandleFunc("GET "+prefix+"/aac/{file}", s.aacSongFile)
-	mux.HandleFunc("POST "+prefix+"/widevine/challenge", s.widevineChallenge)
-	mux.HandleFunc("POST "+prefix+"/widevine/keys", s.widevineKeys)
 	mux.HandleFunc("POST "+prefix+"/cover/{name}", s.cover)
 	mux.HandleFunc("POST "+prefix+"/upload/{id}", s.uploadRegister)
 	mux.HandleFunc("GET "+prefix+"/upload/{file}", s.uploadFile)
@@ -154,6 +147,7 @@ func Start(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET "+prefix+"/find/{id}", needsEngine(s.findOnly))
 	mux.HandleFunc("GET "+prefix+"/prepare/{id}", needsEngine(s.prepare))
 	mux.HandleFunc("GET "+prefix+"/song/{file}", needsEngine(s.song))
+	mux.HandleFunc("GET "+prefix+"/radio/{file}", needsEngine(s.radio))
 
 	httpSrv := &http.Server{Handler: mux}
 	go func() {
@@ -195,12 +189,11 @@ func (s *Server) SetEngine(engine FairPlayEngine) {
 }
 
 // Close shuts down the HTTP server, cancels all background goroutines, closes
-// pre-opened CDN streams, and stops pending cache timers.
+// open upload streams, and stops pending cache timers.
 func (s *Server) Close() error {
 	s.cancel()
 	err := s.srv.Close()
 	s.inner.trackStore.close()
-	s.inner.closeOpened()
 	s.inner.uploads.closeAll()
 	if s.ownedEngine != nil {
 		_ = s.ownedEngine.Close()
@@ -217,13 +210,10 @@ type server struct {
 	covers     *covers
 	uploads    *uploads
 
-	mu         sync.Mutex
-	tracks     *lru[cachedTrack]
-	prefixes   *lru[mediaPrefix]
-	resolving  map[string]*resolveCall
-	aac        *lru[aacSong]
-	aacOpened  map[string]*openedMedia
-	wvSessions *lru[wvEntry]
+	mu        sync.Mutex
+	tracks    *lru[cachedTrack]
+	prefixes  *lru[mediaPrefix]
+	resolving map[string]*resolveCall
 }
 
 type resolveCall struct {
@@ -250,16 +240,6 @@ func (s *server) base() context.Context {
 		return context.Background()
 	}
 	return s.ctx
-}
-
-func (s *server) closeOpened() {
-	s.mu.Lock()
-	opened := s.aacOpened
-	s.aacOpened = map[string]*openedMedia{}
-	s.mu.Unlock()
-	for _, o := range opened {
-		o.close()
-	}
 }
 
 func (s *server) health(w http.ResponseWriter, _ *http.Request) {
@@ -329,8 +309,6 @@ func (s *server) token(eng FairPlayEngine, w http.ResponseWriter, r *http.Reques
 type trackRequest struct {
 	id               string
 	ahead            bool
-	master           string
-	device           bool
 	hlsCodec         string
 	maxRate, maxBits int
 }
@@ -340,8 +318,6 @@ func parseTrackRequest(r *http.Request, id string) (trackRequest, error) {
 	hlsCodec, ok := normalizeKind(q.Get("kind"))
 	req := trackRequest{
 		id:       id,
-		master:   q.Get("master"),
-		device:   q.Get("device") == "1",
 		ahead:    q.Get("ahead") == "1",
 		hlsCodec: hlsCodec,
 	}
@@ -353,14 +329,11 @@ func parseTrackRequest(r *http.Request, id string) (trackRequest, error) {
 	if !ok {
 		return req, errors.New("not a kind of audio")
 	}
-	if req.master != "" && !appleURL(req.master) {
-		return req, errors.New("not one of Apple's playlists")
-	}
 	return req, nil
 }
 
 func (r trackRequest) cacheKey() string {
-	key := fmt.Sprintf("%s/%d/%d/%t", r.id, r.maxRate, r.maxBits, r.device || r.master == "")
+	key := fmt.Sprintf("%s/%d/%d", r.id, r.maxRate, r.maxBits)
 	if r.hlsCodec != hls.CodecALAC {
 		key += "/" + r.hlsCodec
 	}
@@ -420,21 +393,13 @@ func (s *server) forgetTrack(req trackRequest) {
 }
 
 func (s *server) find(ctx context.Context, eng FairPlayEngine, req trackRequest, tm *Timings, warm bool) (Track, error) {
-	master, source := req.master, "catalog"
-	if req.device || master == "" {
-		start := time.Now()
-		m, err := eng.M3U8(ctx, req.id)
-		tm.M3U8 = time.Since(start).Milliseconds()
-		switch {
-		case err == nil:
-			master, source = m, "native"
-		case master == "" || ctx.Err() != nil:
-			return Track{}, err
-		default:
-			log.Printf("amhelper: song %s: native dispatch failed (%v); falling back to catalog playlist", req.id, err)
-		}
+	start := time.Now()
+	master, err := eng.M3U8(ctx, req.id)
+	tm.M3U8 = time.Since(start).Milliseconds()
+	if err != nil {
+		return Track{}, err
 	}
-	tm.Source = source
+	tm.Source = "native"
 	var onKeys func([]string)
 	var onPrefix func(string, mediaPrefix)
 	if warm {
