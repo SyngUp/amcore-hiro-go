@@ -255,12 +255,17 @@ func StreamRadio(
 			}
 
 			keyURI := seg.KeyURI
+			segEncrypted := false
 			var resolvedDec ammp4.SampleDecrypter
 			keySource := func(_ int, _ bool) (ammp4.SampleDecrypter, error) {
 				if resolvedDec != nil {
 					return resolvedDec, nil
 				}
 				if keyURI == "" {
+					if !segEncrypted {
+						resolvedDec = ammp4.SampleDecrypterFunc(func([]byte, ammp4.SampleEncryption) error { return nil })
+						return resolvedDec, nil
+					}
 					return nil, errors.New("amhelper: encrypted radio segment has no key URI")
 				}
 				var (
@@ -283,6 +288,7 @@ func StreamRadio(
 
 			err = ammp4.DecryptFragments(ctx, segReader, keySource, ammp4.FragmentOptions{
 				OnInit: func(initSeg *mp4ff.InitSegment, enc ammp4.InitEncryption) (ammp4.InitDecision, error) {
+					segEncrypted = enc.Scheme != ""
 					if enc.TrackID != 0 {
 						trackID = enc.TrackID
 					}
