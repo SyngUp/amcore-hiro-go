@@ -10,13 +10,13 @@ import (
 
 var (
 	clockAuthoritativeHosts = map[string]struct{}{
-		"play.itunes.apple.com":  {},
-		"buy.itunes.apple.com":   {},
-		"init.itunes.apple.com":  {},
-		"auth.itunes.apple.com":  {},
-		"gsa.apple.com":          {},
-		"idmsa.apple.com":        {},
-		"setup.icloud.com":       {},
+		"play.itunes.apple.com": {},
+		"buy.itunes.apple.com":  {},
+		"init.itunes.apple.com": {},
+		"auth.itunes.apple.com": {},
+		"gsa.apple.com":         {},
+		"idmsa.apple.com":       {},
+		"setup.icloud.com":      {},
 	}
 	clockAuthoritativeHostRe = regexp.MustCompile(`(?i)^p\d+-(?:buy|play|auth)\.itunes\.apple\.com$`)
 )
