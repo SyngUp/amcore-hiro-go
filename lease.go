@@ -206,44 +206,50 @@ func (c *Client) requestLease(ctx context.Context, action, guid, adamID string) 
 	if err != nil {
 		return nil, err
 	}
-	pkt, err := fairplay.GenerateSBSync(dsid, fairplay.SyncTypeLease, c.store.Profile().State.ProfileData, mid18, nil)
-	if err != nil {
-		return nil, err
-	}
-	payload := map[string]any{
-		"guid":   guid,
-		"action": action,
-		"sbsync": base64.StdEncoding.EncodeToString(pkt),
-	}
-	if trimmed := strings.TrimSpace(adamID); trimmed != "" {
-		if n, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
-			payload["salableAdamId"] = n
-		} else {
-			payload["salableAdamId"] = trimmed
+	for attempt := 0; attempt < 2; attempt++ {
+		pkt, err := fairplay.GenerateSBSync(dsid, fairplay.SyncTypeLease, c.store.Profile().State.ProfileData, mid18, nil)
+		if err != nil {
+			return nil, err
 		}
-	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
-	}
-	status, _, respBody, err := c.store.Request(ctx, c.session, http.MethodPost, DispatchURL, map[string]string{
-		"Content-Type": "application/json",
-		"Accept":       "*/*",
-	}, body)
-	if err != nil {
-		return nil, fmt.Errorf("amcore: subPlaybackDispatch %s request: %w", action, err)
-	}
-	if status != http.StatusOK {
-		if sf := account.ClassifySessionFailure(status, nil); sf != nil {
-			return nil, fmt.Errorf("%w: subPlaybackDispatch %s %s", ErrSessionExpired, action, sf.Reason)
+		payload := map[string]any{
+			"guid":   guid,
+			"action": action,
+			"sbsync": base64.StdEncoding.EncodeToString(pkt),
 		}
-		return nil, fmt.Errorf("amcore: subPlaybackDispatch %s HTTP %d", action, status)
+		if trimmed := strings.TrimSpace(adamID); trimmed != "" {
+			if n, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+				payload["salableAdamId"] = n
+			} else {
+				payload["salableAdamId"] = trimmed
+			}
+		}
+		body, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		status, _, respBody, err := c.store.Request(ctx, c.session, http.MethodPost, DispatchURL, map[string]string{
+			"Content-Type": "application/json",
+			"Accept":       "*/*",
+		}, body)
+		if err != nil {
+			return nil, fmt.Errorf("amcore: subPlaybackDispatch %s request: %w", action, err)
+		}
+		if status != http.StatusOK {
+			if sf := account.ClassifySessionFailure(status, nil); sf != nil {
+				return nil, fmt.Errorf("%w: subPlaybackDispatch %s %s", ErrSessionExpired, action, sf.Reason)
+			}
+			return nil, fmt.Errorf("amcore: subPlaybackDispatch %s HTTP %d", action, status)
+		}
+		doc, err := decodeLeaseBody(respBody)
+		if err != nil {
+			return nil, fmt.Errorf("amcore: decode subPlaybackDispatch %s reply: %w", action, err)
+		}
+		if attempt == 0 && fairplay.IsAMDClockRetryable(doc) {
+			continue
+		}
+		return doc, nil
 	}
-	doc, err := decodeLeaseBody(respBody)
-	if err != nil {
-		return nil, fmt.Errorf("amcore: decode subPlaybackDispatch %s reply: %w", action, err)
-	}
-	return doc, nil
+	return nil, fmt.Errorf("amcore: subPlaybackDispatch %s exhausted retries", action)
 }
 
 func decodeLeaseBody(raw []byte) (map[string]any, error) {
@@ -274,9 +280,7 @@ func validateLeaseDoc(doc map[string]any, action string) (time.Duration, *bool, 
 	mAllowed, hasAllowed := doc["m-allowed"].(bool)
 	failureType := strings.TrimSpace(anyString(doc["failureType"]))
 	if failureType != "" || (hasAllowed && !mAllowed) {
-		custMsg := strings.TrimSpace(anyString(doc["customerMessage"]))
-		return 0, nil, nil, fmt.Errorf("amcore: subPlaybackDispatch %s rejected (failureType=%q customer=%q)",
-			action, failureType, custMsg)
+		return 0, nil, nil, fmt.Errorf("amcore: %s (%s)", action, fairplay.FormatDispatchFailure(doc, fmt.Sprintf("subPlaybackDispatch %s rejected", action)))
 	}
 	secs := positiveInt64(doc["leaseDurationInSeconds"])
 	if secs <= 0 {

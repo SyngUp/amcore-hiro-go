@@ -45,7 +45,9 @@ var sessionExpiredCodes = map[string]bool{
 }
 
 var nonExpiredServiceCodes = map[string]bool{
-	"3058":   true,
+	"3046":   true, // item playback not permitted in current storefront/region
+	"3058":   true, // 10-device slot limit reached
+	"3077":   true, // playback asset unavailable for storefront/account
 	"-29004": true,
 	"-22947": true,
 }

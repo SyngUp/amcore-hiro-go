@@ -1,0 +1,116 @@
+package amcore
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/SyngUp/amcore-hiro-go/account"
+	"github.com/SyngUp/amcore-hiro-go/fairplay"
+)
+
+func newDispatchTestClient(t *testing.T, rt http.RoundTripper) *Client {
+	t.Helper()
+	id, err := fairplay.IdentityFromUsername("dispatch-test@example.com")
+	if err != nil {
+		t.Fatalf("IdentityFromUsername: %v", err)
+	}
+	prof := &account.DeviceProfile{
+		AndroidID:  id.AndroidID,
+		GUID:       id.GUID,
+		Storefront: "143441-1,29",
+		State: account.StateBody{
+			Profile:       account.ProfileStore,
+			ProfileData:   make([]byte, 60),
+			Secondary:     make([]byte, 272),
+			EncryptedSeed: make([]byte, 32),
+			ExtraData:     make([]byte, 8),
+		},
+	}
+	sess := &account.StoreSession{
+		GUID:          id.GUID,
+		DSID:          "1234567890",
+		PasswordToken: "tok",
+		Storefront:    "143441-1,29",
+		Cookies:       &account.CookieJar{},
+	}
+	cl, err := NewClient(prof, sess, ClientOptions{
+		HTTPClient: &http.Client{Transport: rt},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	return cl
+}
+
+func TestDispatchRetriesOnceOnAMDClockRejection(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	var seenOTPs [2]string
+	skewedServerTime := time.Now().UTC().Add(120 * time.Second).Truncate(time.Second)
+
+	cl := newDispatchTestClient(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		n := calls.Add(1)
+		if n <= 2 {
+			seenOTPs[n-1] = r.Header.Get("X-Apple-AMD")
+		}
+		hdr := http.Header{
+			"Content-Type": {"application/x-apple-plist"},
+			"Date":         {skewedServerTime.Format(http.TimeFormat)},
+		}
+		if n == 1 {
+			body := `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>m-allowed</key><false/><key>customerMessage</key><string>AMD-Action:subPlaybackDispatch:SM</string></dict></plist>`
+			return &http.Response{StatusCode: http.StatusOK, Header: hdr, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}
+		body := `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>songList</key><array><dict><key>hls-playlist-url</key><string>https://example.com/master.m3u8</string></dict></array></dict></plist>`
+		return &http.Response{StatusCode: http.StatusOK, Header: hdr, Body: io.NopCloser(strings.NewReader(body))}, nil
+	}))
+
+	res, err := cl.Dispatch(context.Background(), "1440857781")
+	if err != nil {
+		t.Fatalf("Dispatch failed after retry: %v", err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("Dispatch attempts = %d, want 2", calls.Load())
+	}
+	if res.MasterURL != "https://example.com/master.m3u8" {
+		t.Fatalf("MasterURL = %q, want https://example.com/master.m3u8", res.MasterURL)
+	}
+	if seenOTPs[0] == "" || seenOTPs[1] == "" || seenOTPs[0] == seenOTPs[1] {
+		t.Fatalf("expected second Dispatch attempt to use refreshed OTP after clock sync (first=%q, second=%q)", seenOTPs[0], seenOTPs[1])
+	}
+	if off := cl.StoreClient().ClockOffset(); off < 100*time.Second || off > 140*time.Second {
+		t.Fatalf("ClockOffset = %v, want ~120s", off)
+	}
+}
+
+func TestDispatchFormatsNonRetryableFailureWithoutRetry(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	cl := newDispatchTestClient(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		body := `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>m-allowed</key><false/><key>failureType</key><string>3046</string><key>customerMessage</key><string>Not Available In Region</string></dict></plist>`
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/x-apple-plist"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}, nil
+	}))
+
+	_, err := cl.Dispatch(context.Background(), "1440857781")
+	if err == nil {
+		t.Fatal("expected Dispatch error for failureType=3046")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("Dispatch attempts = %d, want 1 (non-retryable)", calls.Load())
+	}
+	for _, want := range []string{"failureType=3046", "m-allowed=false", "storefront or region"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("Dispatch error = %q, missing %q", err.Error(), want)
+		}
+	}
+}

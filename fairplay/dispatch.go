@@ -3,6 +3,8 @@ package fairplay
 import (
 	"encoding/base64"
 	"errors"
+	"fmt"
+	"strings"
 
 	"github.com/SyngUp/amcore-hiro-go/internal/plist"
 )
@@ -73,4 +75,171 @@ func firstSongItem(doc map[string]any) map[string]any {
 	}
 	m, _ := list[0].(map[string]any)
 	return m
+}
+
+// DispatchDiagnostics holds structured server refusal fields and recovery
+// guidance extracted from a failed subPlaybackDispatch response.
+type DispatchDiagnostics struct {
+	FailureType     string
+	ErrorCode       string
+	Status          string
+	MAllowed        *bool
+	CustomerMessage string
+	DialogMessage   string
+	Hint            string
+}
+
+var dispatchServiceHints = map[string]string{
+	"AMD-Action:subPlaybackDispatch:SM": "AMD device/OTP verification rejected on subPlaybackDispatch — check system clock synchronization (or stale CDN clock skew), verify the store profile, or re-authenticate.",
+	"5113":                              "Subscription playback authorization refused — verify that the account has an active subscription matching the target storefront, or refresh the session.",
+	"3077":                              "Playback asset unavailable for this account or storefront — verify storefront availability for this track.",
+	"3046":                              "Item playback not permitted in the current storefront or region — verify that your account storefront matches the track region.",
+	"3006":                              "Account authorization refused for playback — refresh account credentials and verify subscription eligibility.",
+}
+
+func cleanDocStr(v any) string {
+	if v == nil {
+		return ""
+	}
+	if _, isBool := v.(bool); isBool {
+		return ""
+	}
+	return strings.TrimSpace(fmt.Sprint(v))
+}
+
+func extractDialogMessage(doc map[string]any) string {
+	dialog, ok := doc["dialog"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	var parts []string
+	for _, key := range []string{"message", "explanation"} {
+		val := cleanDocStr(dialog[key])
+		if val == "" {
+			continue
+		}
+		dup := false
+		for _, p := range parts {
+			if p == val {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			parts = append(parts, val)
+		}
+	}
+	return strings.Join(parts, " — ")
+}
+
+func lookupDispatchHint(candidates ...string) string {
+	for _, c := range candidates {
+		if c == "" {
+			continue
+		}
+		if hint, ok := dispatchServiceHints[c]; ok {
+			return hint
+		}
+	}
+	return ""
+}
+
+// IsAMDClockRetryable reports whether doc is a transient
+// AMD-Action:subPlaybackDispatch* refusal (m-allowed=false, no songList, empty
+// failureType) that typically recovers on a single immediate retry after
+// synchronizing the OTP clock from Apple's authoritative Date header.
+func IsAMDClockRetryable(doc map[string]any) bool {
+	if doc == nil {
+		return false
+	}
+	if firstSongItem(doc) != nil {
+		return false
+	}
+	mAllowed, hasAllowed := doc["m-allowed"].(bool)
+	if !hasAllowed || mAllowed {
+		return false
+	}
+	if cleanDocStr(doc["failureType"]) != "" {
+		return false
+	}
+	return strings.HasPrefix(cleanDocStr(doc["customerMessage"]), "AMD-Action:subPlaybackDispatch")
+}
+
+// DiagnoseDispatchDocument extracts structured server refusal fields and
+// recovery hints from a subPlaybackDispatch response dictionary.
+func DiagnoseDispatchDocument(doc map[string]any) *DispatchDiagnostics {
+	if doc == nil {
+		return nil
+	}
+	failureType := cleanDocStr(doc["failureType"])
+	errorCode := cleanDocStr(doc["errorCode"])
+	statusStr := cleanDocStr(doc["status"])
+	hasNonZeroErr := errorCode != "" && errorCode != "0"
+	hasNonZeroStatus := statusStr != "" && statusStr != "0"
+	mAllowed, hasAllowed := doc["m-allowed"].(bool)
+	mAllowedFalse := hasAllowed && !mAllowed
+	customerMsg := cleanDocStr(doc["customerMessage"])
+	dialogMsg := extractDialogMessage(doc)
+	hint := lookupDispatchHint(errorCode, failureType, statusStr, customerMsg)
+
+	if failureType == "" && !hasNonZeroErr && !hasNonZeroStatus && !mAllowedFalse && customerMsg == "" && dialogMsg == "" && hint == "" {
+		return nil
+	}
+	diag := &DispatchDiagnostics{
+		FailureType:     failureType,
+		CustomerMessage: customerMsg,
+		DialogMessage:   dialogMsg,
+		Hint:            hint,
+	}
+	if hasNonZeroErr {
+		diag.ErrorCode = errorCode
+	}
+	if hasNonZeroStatus {
+		diag.Status = statusStr
+	}
+	if mAllowedFalse {
+		f := false
+		diag.MAllowed = &f
+	}
+	return diag
+}
+
+// FormatDispatchFailure formats a clear user-facing error message for a failed
+// subPlaybackDispatch response dictionary, including structured server refusal
+// fields and actionable recovery hints when available.
+func FormatDispatchFailure(doc map[string]any, defaultMsg string) string {
+	if defaultMsg == "" {
+		defaultMsg = "subPlaybackDispatch returned no playlist URL"
+	}
+	diag := DiagnoseDispatchDocument(doc)
+	if diag == nil {
+		return defaultMsg
+	}
+	var parts []string
+	if diag.FailureType != "" {
+		parts = append(parts, "failureType="+diag.FailureType)
+	}
+	if diag.ErrorCode != "" {
+		parts = append(parts, "errorCode="+diag.ErrorCode)
+	}
+	if diag.Status != "" {
+		parts = append(parts, "status="+diag.Status)
+	}
+	if diag.MAllowed != nil && !*diag.MAllowed {
+		parts = append(parts, "m-allowed=false")
+	}
+	if diag.CustomerMessage != "" {
+		parts = append(parts, "customerMessage="+diag.CustomerMessage)
+	}
+	if diag.DialogMessage != "" {
+		parts = append(parts, "dialog="+diag.DialogMessage)
+	}
+	base := defaultMsg
+	if len(parts) > 0 {
+		base = fmt.Sprintf("subPlaybackDispatch rejected (%s)", strings.Join(parts, ", "))
+	}
+	if diag.Hint != "" {
+		return base + " — " + diag.Hint
+	}
+	return base
 }

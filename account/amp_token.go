@@ -328,7 +328,7 @@ func (c *StoreClient) AcquireAMPTokens(ctx context.Context, session *StoreSessio
 	if err != nil {
 		return AMPTokens{}, err
 	}
-	mut, err := c.ExchangeMediaUserToken(ctx, session, apiTok, now, DefaultBundleID, DefaultAgent)
+	mut, err := c.ExchangeMediaUserToken(ctx, session, apiTok, c.ServerNow(), DefaultBundleID, DefaultAgent)
 	if err != nil {
 		return AMPTokens{}, err
 	}

@@ -415,10 +415,12 @@ type StoreClient struct {
 	userAgent  string
 	bagURL     string
 
-	mu         sync.Mutex
-	bag        map[string]any
-	storefront string
-	sap        *SAPSession
+	mu          sync.Mutex
+	bag         map[string]any
+	storefront  string
+	sap         *SAPSession
+	clockOffset time.Duration
+	nowFn       func() time.Time
 }
 
 // NewStoreClient creates a StoreClient bound to a provisioned Store DeviceProfile.
@@ -460,6 +462,59 @@ func (c *StoreClient) SetSAP(sap *SAPSession) {
 	c.mu.Unlock()
 }
 
+func (c *StoreClient) localNow() time.Time {
+	c.mu.Lock()
+	fn := c.nowFn
+	c.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
+}
+
+// ServerNow returns the current time adjusted by the latest authoritative
+// Apple store/auth server clock offset.
+func (c *StoreClient) ServerNow() time.Time {
+	c.mu.Lock()
+	offset := c.clockOffset
+	fn := c.nowFn
+	c.mu.Unlock()
+	if fn != nil {
+		return fn().Add(offset)
+	}
+	return time.Now().Add(offset)
+}
+
+// ClockOffset returns the currently tracked authoritative server clock offset.
+func (c *StoreClient) ClockOffset() time.Duration {
+	c.mu.Lock()
+	offset := c.clockOffset
+	c.mu.Unlock()
+	return offset
+}
+
+// SyncClockFromResponse updates the client's OTP clock offset from hdr's Date
+// header only when rawURL and hdr represent an authoritative non-cached Apple
+// store/auth response. Returns true if the clock offset was updated.
+func (c *StoreClient) SyncClockFromResponse(rawURL string, hdr http.Header) bool {
+	if !IsClockAuthoritativeResponse(rawURL, hdr) || hdr == nil {
+		return false
+	}
+	dateVal := strings.TrimSpace(hdr.Get("Date"))
+	if dateVal == "" {
+		return false
+	}
+	serverTime, err := http.ParseTime(dateVal)
+	if err != nil {
+		return false
+	}
+	offset := serverTime.Sub(c.localNow())
+	c.mu.Lock()
+	c.clockOffset = offset
+	c.mu.Unlock()
+	return true
+}
+
 // LoadBag fetches and caches Apple's Store URL bag.
 func (c *StoreClient) LoadBag(ctx context.Context) (map[string]any, error) {
 	c.mu.Lock()
@@ -470,12 +525,13 @@ func (c *StoreClient) LoadBag(ctx context.Context) (map[string]any, error) {
 	}
 	c.mu.Unlock()
 
-	status, _, body, err := doHTTP(ctx, c.http, http.MethodGet, c.bagURL, map[string]string{
+	status, respHdr, body, err := doHTTP(ctx, c.http, http.MethodGet, c.bagURL, map[string]string{
 		"User-Agent": c.userAgent,
 	}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("auth: load bag: %w", err)
 	}
+	c.SyncClockFromResponse(c.bagURL, respHdr)
 	if status != http.StatusOK {
 		return nil, fmt.Errorf("auth: load bag HTTP %d", status)
 	}
@@ -506,7 +562,7 @@ func storefrontFromBag(bag map[string]any) string {
 
 // BaseHeaders returns the standard Store request headers including fresh AMD OTP.
 func (c *StoreClient) BaseHeaders() (map[string]string, error) {
-	otp, err := c.profile.OTPHeader(time.Now().Unix())
+	otp, err := c.profile.OTPHeader(c.ServerNow().Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -623,6 +679,7 @@ func (c *StoreClient) Login(ctx context.Context, email, password, twoFactorCode 
 		if err != nil {
 			return nil, fmt.Errorf("auth: store login request: %w", err)
 		}
+		c.SyncClockFromResponse(authURL, respHdr)
 		jar.UpdateFromHeaders(authURL, respHdr)
 
 		if status == http.StatusFound || status == http.StatusTemporaryRedirect {
@@ -781,8 +838,11 @@ func (c *StoreClient) RequestWithOptions(ctx context.Context, session *StoreSess
 	}
 
 	status, respHdr, respBody, err := doHTTP(ctx, c.http, method, rawURL, hdrs, body)
-	if err == nil && session.Cookies != nil {
-		session.Cookies.UpdateFromHeaders(rawURL, respHdr)
+	if err == nil {
+		c.SyncClockFromResponse(rawURL, respHdr)
+		if session.Cookies != nil {
+			session.Cookies.UpdateFromHeaders(rawURL, respHdr)
+		}
 	}
 	return status, respHdr, respBody, err
 }

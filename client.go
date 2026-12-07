@@ -304,30 +304,41 @@ func (c *Client) Dispatch(ctx context.Context, adamID string) (*DispatchResult, 
 	if err != nil {
 		return nil, err
 	}
-	pkt, err := fairplay.GenerateSBSync(dsid, fairplay.SyncTypeTrack, c.store.Profile().State.ProfileData, mid18, nil)
-	if err != nil {
-		return nil, err
-	}
-	body, err := fairplay.BuildDispatchBody(guid, adamID, pkt, nil)
-	if err != nil {
-		return nil, err
-	}
-	status, _, respBody, err := c.store.Request(ctx, c.session, http.MethodPost, DispatchURL, map[string]string{
-		"Content-Type": "application/x-apple-plist",
-		"Accept":       "*/*",
-	}, body)
-	if err != nil {
-		return nil, fmt.Errorf("amcore: subPlaybackDispatch request: %w", err)
-	}
-	if status != http.StatusOK {
-		if sf := account.ClassifySessionFailure(status, nil); sf != nil {
-			return nil, fmt.Errorf("%w: subPlaybackDispatch %s", ErrSessionExpired, sf.Reason)
+	var (
+		status int
+		doc    map[string]any
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		pkt, err := fairplay.GenerateSBSync(dsid, fairplay.SyncTypeTrack, c.store.Profile().State.ProfileData, mid18, nil)
+		if err != nil {
+			return nil, err
 		}
-		return nil, fmt.Errorf("amcore: subPlaybackDispatch HTTP %d", status)
-	}
-	doc, err := plist.UnmarshalXMLDict(respBody)
-	if err != nil {
-		return nil, fmt.Errorf("amcore: decode subPlaybackDispatch plist: %w", err)
+		body, err := fairplay.BuildDispatchBody(guid, adamID, pkt, nil)
+		if err != nil {
+			return nil, err
+		}
+		var respBody []byte
+		status, _, respBody, err = c.store.Request(ctx, c.session, http.MethodPost, DispatchURL, map[string]string{
+			"Content-Type": "application/x-apple-plist",
+			"Accept":       "*/*",
+		}, body)
+		if err != nil {
+			return nil, fmt.Errorf("amcore: subPlaybackDispatch request: %w", err)
+		}
+		if status != http.StatusOK {
+			if sf := account.ClassifySessionFailure(status, nil); sf != nil {
+				return nil, fmt.Errorf("%w: subPlaybackDispatch %s", ErrSessionExpired, sf.Reason)
+			}
+			return nil, fmt.Errorf("amcore: subPlaybackDispatch HTTP %d", status)
+		}
+		doc, err = plist.UnmarshalXMLDict(respBody)
+		if err != nil {
+			return nil, fmt.Errorf("amcore: decode subPlaybackDispatch plist: %w", err)
+		}
+		if attempt == 0 && fairplay.IsAMDClockRetryable(doc) {
+			continue
+		}
+		break
 	}
 	masterURL, err := fairplay.DispatchPlaylistURL(doc)
 	if err != nil {
@@ -335,10 +346,9 @@ func (c *Client) Dispatch(ctx context.Context, adamID string) (*DispatchResult, 
 			return nil, fmt.Errorf("%w: subPlaybackDispatch %v", ErrDeviceLimitReached, err)
 		}
 		if sf := account.ClassifySessionFailure(status, doc); sf != nil {
-			return nil, fmt.Errorf("%w: %s", ErrSessionExpired, sf.Reason)
+			return nil, fmt.Errorf("%w: %s", ErrSessionExpired, fairplay.FormatDispatchFailure(doc, sf.Reason))
 		}
-		return nil, fmt.Errorf("amcore: %w (status=%v failureType=%v errorCode=%v)",
-			err, doc["status"], doc["failureType"], doc["errorCode"])
+		return nil, fmt.Errorf("amcore: %s", fairplay.FormatDispatchFailure(doc, err.Error()))
 	}
 	inlineCKC, _ := fairplay.DispatchCKC(doc)
 	return &DispatchResult{
