@@ -3,6 +3,7 @@ package ampapi
 import (
 	"container/heap"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
@@ -16,10 +17,15 @@ import (
 	"golang.org/x/time/rate"
 )
 
-// MaxCooldown caps the process-wide pause a single HTTP 429 Retry-After header
-// can impose, preventing one malformed or oversized upstream header from
+// MaxCooldown caps the process-wide or per-host pause a single HTTP 429 Retry-After
+// header can impose, preventing one malformed or oversized upstream header from
 // stalling all API traffic for minutes.
 const MaxCooldown = 60 * time.Second
+
+// BackgroundPriority is the lowest priority rank for background sync tasks so
+// they never outrank interactive API requests (untagged) or active download
+// jobs when shared pools are contended.
+const BackgroundPriority int64 = math.MaxInt64 - 1
 
 type priorityKey struct{}
 type subpriorityKey struct{}
@@ -125,6 +131,20 @@ func NewSemaphore(limit int) *Semaphore {
 	return &Semaphore{limit: limit}
 }
 
+// TryAcquire immediately takes one permit when capacity is free and no waiter
+// is already queued ahead of it. Otherwise it returns (nil, false) without
+// blocking.
+func (s *Semaphore) TryAcquire() (func(), bool) {
+	s.mu.Lock()
+	if s.inUse < s.limit && s.waiters.Len() == 0 {
+		s.inUse++
+		s.mu.Unlock()
+		return s.releaseFunc(), true
+	}
+	s.mu.Unlock()
+	return nil, false
+}
+
 // Acquire waits for a permit and returns an idempotent release function.
 func (s *Semaphore) Acquire(ctx context.Context) (func(), error) {
 	if err := ctx.Err(); err != nil {
@@ -194,14 +214,15 @@ func (s *Semaphore) releaseLocked() {
 }
 
 // RequestGate combines a shared priority concurrency limit, a token bucket for
-// rate-limited API endpoints, and a process-wide cooldown triggered by HTTP 429.
-// It is safe for concurrent use.
+// rate-limited API endpoints, and cooldowns (global and host-scoped) triggered
+// by HTTP 429. It is safe for concurrent use.
 type RequestGate struct {
 	concurrency *Semaphore
 	limiter     *rate.Limiter
 
 	cooldownMu    sync.Mutex
 	cooldownUntil time.Time
+	hostCooldowns map[string]time.Time
 }
 
 // NewRequestGate returns a gate admitting maxParallel concurrent requests and,
@@ -214,32 +235,52 @@ func NewRequestGate(maxParallel, requestsPerSecond, burst int) *RequestGate {
 		burst = 1
 	}
 	return &RequestGate{
-		concurrency: NewSemaphore(maxParallel),
-		limiter:     rate.NewLimiter(rate.Limit(requestsPerSecond), burst),
+		concurrency:   NewSemaphore(maxParallel),
+		limiter:       rate.NewLimiter(rate.Limit(requestsPerSecond), burst),
+		hostCooldowns: make(map[string]time.Time),
 	}
 }
 
 // Acquire waits for any active 429 cooldown, a concurrency permit, and (when
-// rateLimited is true) a token-bucket slot.
+// rateLimited is true) a token-bucket slot without starving non-rate-limited
+// callers behind token-bucket sleeps.
 func (g *RequestGate) Acquire(ctx context.Context, rateLimited bool) (func(), error) {
+	return g.acquireHost(ctx, "", rateLimited)
+}
+
+func (g *RequestGate) acquireHost(ctx context.Context, host string, rateLimited bool) (func(), error) {
 	for {
-		if err := g.waitCooldown(ctx); err != nil {
+		if err := g.waitCooldown(ctx, host); err != nil {
 			return nil, err
 		}
 		release, err := g.concurrency.Acquire(ctx)
 		if err != nil {
 			return nil, err
 		}
-		if g.coolingDown() {
+		if g.coolingDown(host) {
 			release()
 			continue
 		}
 		if rateLimited {
-			if err := g.limiter.Wait(ctx); err != nil {
+			res := g.limiter.Reserve()
+			if !res.OK() {
 				release()
-				return nil, err
+				return nil, fmt.Errorf("ampapi: request rate limiter cannot admit request")
 			}
-			if g.coolingDown() {
+			if delay := res.Delay(); delay > 0 {
+				res.Cancel()
+				release()
+				timer := time.NewTimer(delay)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, ctx.Err()
+				}
+				continue
+			}
+			if g.coolingDown(host) {
+				res.Cancel()
 				release()
 				continue
 			}
@@ -248,9 +289,16 @@ func (g *RequestGate) Acquire(ctx context.Context, rateLimited bool) (func(), er
 	}
 }
 
+func requestHost(req *http.Request) string {
+	if req == nil || req.URL == nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(req.URL.Hostname()))
+}
+
 // Do executes req through client while holding a gate permit until resp.Body is closed.
 func (g *RequestGate) Do(ctx context.Context, client *http.Client, req *http.Request, rateLimited bool) (*http.Response, error) {
-	release, err := g.Acquire(ctx, rateLimited)
+	release, err := g.acquireHost(ctx, requestHost(req), rateLimited)
 	if err != nil {
 		return nil, err
 	}
@@ -267,9 +315,9 @@ func (g *RequestGate) Do(ctx context.Context, client *http.Client, req *http.Req
 	return resp, nil
 }
 
-// DoWith429Retry executes req like Do, penalizing all callers via the shared
-// cooldown on HTTP 429 and automatically retrying once if the request body can
-// be rewound via req.GetBody (or has no body).
+// DoWith429Retry executes req like Do, penalizing requests to that upstream
+// host via the gate's host-scoped cooldown on HTTP 429 and automatically
+// retrying once if the request body can be rewound via req.GetBody (or has no body).
 func (g *RequestGate) DoWith429Retry(
 	ctx context.Context,
 	client *http.Client,
@@ -288,7 +336,7 @@ func (g *RequestGate) DoWith429Retry(
 		if resp.StatusCode != http.StatusTooManyRequests {
 			return resp, nil
 		}
-		g.Penalize(retryDelay(resp.Header))
+		g.PenalizeHost(requestHost(req), retryDelay(resp.Header))
 		if attempt == 1 {
 			return resp, nil
 		}
@@ -297,6 +345,7 @@ func (g *RequestGate) DoWith429Retry(
 			return resp, nil
 		}
 		if resp.Body != nil {
+			_, _ = io.CopyN(io.Discard, resp.Body, 64<<10)
 			_ = resp.Body.Close()
 		}
 		req = next
@@ -354,12 +403,63 @@ func (g *RequestGate) Penalize(delay time.Duration) {
 	g.cooldownMu.Unlock()
 }
 
-func (g *RequestGate) waitCooldown(ctx context.Context) error {
+// PenalizeHost extends the cooldown for host by delay, clamped to MaxCooldown,
+// so a 429 from one Apple upstream (e.g. amp-api) does not stall unrelated
+// hosts (e.g. artwork CDN or play.*). An empty host falls back to Penalize.
+func (g *RequestGate) PenalizeHost(host string, delay time.Duration) {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		g.Penalize(delay)
+		return
+	}
+	if delay <= 0 {
+		return
+	}
+	if delay > MaxCooldown {
+		slog.Default().Warn("upstream retry delay exceeds cooldown cap; clamping",
+			"component", "ampapi", "host", host, "requested", delay, "applied", MaxCooldown)
+		delay = MaxCooldown
+	}
+	now := time.Now()
+	until := now.Add(delay)
+	g.cooldownMu.Lock()
+	if g.hostCooldowns == nil {
+		g.hostCooldowns = make(map[string]time.Time)
+	}
+	if len(g.hostCooldowns) > 16 {
+		for k, exp := range g.hostCooldowns {
+			if !now.Before(exp) {
+				delete(g.hostCooldowns, k)
+			}
+		}
+	}
+	if until.After(g.hostCooldowns[host]) {
+		g.hostCooldowns[host] = until
+	}
+	g.cooldownMu.Unlock()
+}
+
+// CooldownRemaining reports the remaining cooldown duration for host (or the
+// global cooldown when host is empty).
+func (g *RequestGate) CooldownRemaining(host string) time.Duration {
+	return time.Until(g.cooldownDeadline(strings.ToLower(strings.TrimSpace(host))))
+}
+
+func (g *RequestGate) cooldownDeadline(host string) time.Time {
+	g.cooldownMu.Lock()
+	until := g.cooldownUntil
+	if host != "" && len(g.hostCooldowns) > 0 {
+		if hostUntil := g.hostCooldowns[host]; hostUntil.After(until) {
+			until = hostUntil
+		}
+	}
+	g.cooldownMu.Unlock()
+	return until
+}
+
+func (g *RequestGate) waitCooldown(ctx context.Context, host string) error {
 	for {
-		g.cooldownMu.Lock()
-		until := g.cooldownUntil
-		g.cooldownMu.Unlock()
-		delay := time.Until(until)
+		delay := time.Until(g.cooldownDeadline(host))
 		if delay <= 0 {
 			return nil
 		}
@@ -373,10 +473,8 @@ func (g *RequestGate) waitCooldown(ctx context.Context) error {
 	}
 }
 
-func (g *RequestGate) coolingDown() bool {
-	g.cooldownMu.Lock()
-	defer g.cooldownMu.Unlock()
-	return time.Now().Before(g.cooldownUntil)
+func (g *RequestGate) coolingDown(host string) bool {
+	return time.Now().Before(g.cooldownDeadline(host))
 }
 
 type releaseOnClose struct {
