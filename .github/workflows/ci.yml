@@ -107,6 +107,10 @@ jobs:
             echo "=== go vet ($mod) ==="
             (cd "$mod" && go vet ./...)
           done
+      - name: Test root with -tags purego
+        run: |
+          set -euo pipefail
+          go test -tags purego ./fairplay/... ./mp4/...
       - name: Test player with -tags noheaac
         run: |
           set -euo pipefail
@@ -124,7 +128,7 @@ jobs:
           root_ver=$(awk '$1 == "github.com/SyngUp/amcore-hiro-go" { print $2; exit }' player/go.mod)
           printf 'go 1.27.3\n\nuse (\n\t%s\n\t%s/player\n)\n\nreplace github.com/SyngUp/amcore-hiro-go %s => %s\n' "$PWD" "$PWD" "$root_ver" "$PWD" > "$gowork"
           export GOWORK="$gowork"
-          for target in darwin/arm64 windows/amd64 linux/arm64; do
+          for target in linux/amd64 linux/arm64 darwin/arm64 darwin/amd64 windows/amd64 windows/arm64; do
             os="${target%/*}"
             arch="${target#*/}"
             echo "=== cross-build $target ==="

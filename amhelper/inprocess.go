@@ -51,10 +51,10 @@ func (rt *inProcessRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 	}
 
 	rw := &pipeResponseWriter{
-		header:  make(http.Header),
-		pw:      pw,
-		ready:   make(chan struct{}),
-		isHead:  hreq.Method == http.MethodHead,
+		header: make(http.Header),
+		pw:     pw,
+		ready:  make(chan struct{}),
+		isHead: hreq.Method == http.MethodHead,
 	}
 
 	go func() {

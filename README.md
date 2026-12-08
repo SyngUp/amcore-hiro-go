@@ -1,6 +1,6 @@
 # amcore-hiro-go
 
-**`amcore-hiro-go`** (`github.com/SyngUp/amcore-hiro-go`) is the private, pure-Go (`CGO_ENABLED=0`) native Apple Music core library fusing the Hiro/Kotone protocol stack directly into `amcore-go` — zero external wrapper daemons, zero QEMU/VM guests, zero white-box templates, and zero CGo.
+**`amcore-hiro-go`** (`github.com/SyngUp/amcore-hiro-go`) is a pure-Go (`CGO_ENABLED=0`) native Apple Music core library fusing the Hiro/Kotone protocol stack directly into `amcore-go` — zero external wrapper daemons, zero QEMU/VM guests, zero white-box templates, and zero CGo.
 
 ## Design Principles
 
@@ -25,8 +25,8 @@
 | **`hls`** | None (stdlib only) | Apple Music audio (ALAC, Atmos EC-3/AC-3, stereo/mono AAC, HE-AAC, HE spatial, xHE-AAC) & animated-cover video HLS master/media playlist parsing, multi-key live radio CMAF playlist support, codec/bit-depth/sample-rate variant scoring, and RFC 8216 byte-range resolution. |
 | **`lyrics`** | None (stdlib only) | TTML timed lyrics parser (syllable timing, translations, transliterations) and LRC/ELRC/plain converters. |
 | **`ampapi`** | `golang.org/x/time` | Apple Music AMP catalog API, iCloud upload asset lookup (`UploadAsset`), TTML lyrics, developer JWT management, and 429 cooldown gating. |
-| **`mp4`** | `github.com/Eyevinn/mp4ff` | Streaming fMP4 box parser, CBCS/CENC sample decryption, plausibility-checked `KeySource` refresh, passthrough/refragment encoding, ALAC terminator repair, and `ludt` loudness parsing. |
-| **`amhelper`** | Sibling root pkgs | Secret-prefixed `127.0.0.1` loopback playback proxy backed directly by `*amcore.Manager` (`FairPlayEngine` + `RadioEngine`) with live radio CMAF streaming (`StreamRadio` / `GET /radio/{id}.m4a`), native song streaming, covers, and iCloud uploads. |
+| **`mp4`** | `github.com/Eyevinn/mp4ff` | Streaming fMP4 box parser, CBCS/CENC sample decryption, plausibility-checked `KeySource` refresh, passthrough/refragment encoding, ALAC terminator repair & opt-in bilateral VAR escape-frame concealment, and `ludt` loudness parsing. |
+| **`amhelper`** | Sibling root pkgs | In-process (`StartInProcess`) or secret-prefixed `127.0.0.1` loopback playback proxy backed directly by `*amcore.Manager` (`FairPlayEngine` + `RadioEngine`) with live radio CMAF streaming (`StreamRadio` / `GET /radio/{id}.m4a`), native song streaming, covers, and iCloud uploads. |
 | **`playback`** | Sibling root pkgs | Shared song, live radio, and iCloud upload -> playable local stream resolver routing all catalog qualities through native FairPlay `amhelper`. |
 | **`activity`** | None (stdlib only) | Apple Music play-activity reporting. |
 | **`cmd/amcore`** | Sibling root pkgs | Standalone CLI for device identity, provisioning verification, Apple ID login/2FA, account checks, device slot management, and direct track download/decryption. |
