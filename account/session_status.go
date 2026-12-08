@@ -191,11 +191,20 @@ type SubscriptionStatus struct {
 	State     string     `json:"state"`
 	RawStatus string     `json:"raw_status,omitempty"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	IsFamily  bool       `json:"is_family,omitempty"`
 	Reason    string     `json:"reason,omitempty"`
 	Source    string     `json:"source,omitempty"`
 }
 
 func boolPtr(v bool) *bool { return &v }
+
+func optionalBoolField(m map[string]any, key string) (bool, bool) {
+	if m == nil {
+		return false, false
+	}
+	b, ok := m[key].(bool)
+	return b, ok
+}
 
 func parseEpochTime(v any) *time.Time {
 	if v == nil {
@@ -270,6 +279,25 @@ func EvaluateSubscriptionStatus(doc map[string]any, now time.Time, source string
 	}
 	musicBlock, _ := sub["music"].(map[string]any)
 
+	// Detect Family Sharing / shared member entitlement. For Family Sharing
+	// members (isFamilySubscription=true or isPurchaser=false) and live
+	// getSubscriptionStatusSrv responses, Apple frequently returns status="Enabled"
+	// alongside a historical/past expirationDate from an earlier bundle or
+	// individual cycle. Never override Apple's authoritative Enabled status to
+	// expired in those cases.
+	isFamily, _ := optionalBoolField(musicBlock, "isFamilySubscription")
+	if !isFamily {
+		isFamily, _ = optionalBoolField(sub, "isFamilySubscription")
+	}
+	isPurchaser, hasPurchaser := optionalBoolField(musicBlock, "isPurchaser")
+	if !hasPurchaser {
+		isPurchaser, hasPurchaser = optionalBoolField(sub, "isPurchaser")
+	}
+	if isFamily {
+		res.IsFamily = true
+	}
+	trustActiveOverPastExpiry := source == subscriptionStatusEndpoint || isFamily || (hasPurchaser && !isPurchaser)
+
 	// Extract expiration timestamp if present.
 	for _, m := range []map[string]any{musicBlock, sub} {
 		if m != nil && res.ExpiresAt == nil {
@@ -290,10 +318,14 @@ func EvaluateSubscriptionStatus(doc map[string]any, now time.Time, source string
 			switch {
 			case subActiveStates[norm]:
 				if res.ExpiresAt != nil && res.ExpiresAt.Before(now) {
-					res.Active = boolPtr(false)
-					res.State = "expired"
-					res.Reason = "subscription expired"
-					return res
+					if trustActiveOverPastExpiry {
+						res.ExpiresAt = nil
+					} else {
+						res.Active = boolPtr(false)
+						res.State = "expired"
+						res.Reason = "subscription expired"
+						return res
+					}
 				}
 				res.Active = boolPtr(true)
 				res.State = "active"
@@ -314,10 +346,14 @@ func EvaluateSubscriptionStatus(doc map[string]any, now time.Time, source string
 			if b, ok := m[bk].(bool); ok {
 				if b {
 					if res.ExpiresAt != nil && res.ExpiresAt.Before(now) {
-						res.Active = boolPtr(false)
-						res.State = "expired"
-						res.Reason = "subscription expired"
-						return res
+						if trustActiveOverPastExpiry {
+							res.ExpiresAt = nil
+						} else {
+							res.Active = boolPtr(false)
+							res.State = "expired"
+							res.Reason = "subscription expired"
+							return res
+						}
 					}
 					res.Active = boolPtr(true)
 					res.State = "active"
@@ -336,18 +372,27 @@ func EvaluateSubscriptionStatus(doc map[string]any, now time.Time, source string
 
 // SubscriptionStatus checks the account's Apple Music subscription status,
 // first from cached session metadata (zero requests) and then online via
-// getSubscriptionStatusSrv / account-flags when unknown.
+// getSubscriptionStatusSrv / account-flags when unknown or when cached
+// metadata looks expired (in case an auto-renewed or shared plan updated).
 func (c *StoreClient) SubscriptionStatus(ctx context.Context, session *StoreSession) (SubscriptionStatus, error) {
 	now := time.Now()
+	var staleLocal *SubscriptionStatus
 	if session != nil && session.Account != nil {
 		local := EvaluateSubscriptionStatus(session.Account, now, "session")
 		if local.Active != nil {
-			return local, nil
+			if *local.Active || local.State != "expired" {
+				return local, nil
+			}
+			// Cached session expirationDate may be stale after renewal; verify online.
+			staleLocal = &local
 		}
 	}
 
 	bag, err := c.LoadBag(ctx)
 	if err != nil {
+		if staleLocal != nil {
+			return *staleLocal, nil
+		}
 		return SubscriptionStatus{State: "unavailable", Reason: err.Error()}, nil
 	}
 
@@ -401,6 +446,9 @@ func (c *StoreClient) SubscriptionStatus(ctx context.Context, session *StoreSess
 		}
 	}
 
+	if staleLocal != nil {
+		return *staleLocal, nil
+	}
 	return SubscriptionStatus{State: "unavailable", Source: "none", Reason: "subscription endpoint unavailable"}, nil
 }
 

@@ -42,9 +42,46 @@ func TestEvaluateSubscriptionStatus(t *testing.T) {
 
 	expired := EvaluateSubscriptionStatus(map[string]any{
 		"music": map[string]any{"status": "Enabled", "expirationDate": pastMS},
-	}, now, "test")
+	}, now, "session")
 	if expired.Active == nil || *expired.Active || expired.State != "expired" {
-		t.Fatalf("expected expired subscription, got %+v", expired)
+		t.Fatalf("expected expired cached session subscription, got %+v", expired)
+	}
+
+	// Family Sharing members frequently have status="Enabled" alongside a past
+	// historical expirationDate; this must stay active and drop the stale expiry.
+	family := EvaluateSubscriptionStatus(map[string]any{
+		"music": map[string]any{
+			"status":               "Enabled",
+			"reason":               "Member",
+			"isFamilySubscription": true,
+			"isPurchaser":          false,
+			"expirationDate":       pastMS,
+		},
+	}, now, "session")
+	if family.Active == nil || !*family.Active || family.State != "active" || !family.IsFamily || family.ExpiresAt != nil {
+		t.Fatalf("expected active family subscription without past expiry, got %+v", family)
+	}
+
+	// Live getSubscriptionStatusSrv "Enabled" is authoritative even if expirationDate is in the past.
+	live := EvaluateSubscriptionStatus(map[string]any{
+		"music": map[string]any{
+			"status":         "Enabled",
+			"expirationDate": pastMS,
+		},
+	}, now, subscriptionStatusEndpoint)
+	if live.Active == nil || !*live.Active || live.State != "active" || live.ExpiresAt != nil {
+		t.Fatalf("expected live Enabled status to stay active, got %+v", live)
+	}
+
+	// Explicit live "Expired" status still reports expired.
+	liveExpired := EvaluateSubscriptionStatus(map[string]any{
+		"music": map[string]any{
+			"status":               "Expired",
+			"isFamilySubscription": true,
+		},
+	}, now, subscriptionStatusEndpoint)
+	if liveExpired.Active == nil || *liveExpired.Active || liveExpired.State != "expired" {
+		t.Fatalf("expected live Expired status to report expired, got %+v", liveExpired)
 	}
 
 	restricted := EvaluateSubscriptionStatus(map[string]any{
