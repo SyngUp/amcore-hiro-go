@@ -558,14 +558,16 @@ func (s *server) radio(eng FairPlayEngine, w http.ResponseWriter, r *http.Reques
 		OnFlush:    dw.Flush,
 	})
 	if err != nil {
-		if ctx.Err() != nil {
-			return
-		}
 		if !dw.started {
+			if ctx.Err() != nil {
+				return
+			}
 			fail(w, err)
 			return
 		}
-		log.Printf("amhelper: radio %s: %v", stationID, err)
+		if ctx.Err() == nil {
+			log.Printf("amhelper: radio %s: %v", stationID, err)
+		}
 		panic(http.ErrAbortHandler)
 	}
 	log.Printf("amhelper: radio %s: %d segments (%.1fs) in %dms",

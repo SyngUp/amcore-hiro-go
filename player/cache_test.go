@@ -1,6 +1,9 @@
 package player
 
 import (
+	"context"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -121,5 +124,63 @@ func TestCacheKeepsDolbyAtmosApart(t *testing.T) {
 		if got != want.found {
 			t.Errorf("%s asked as %s: found %q, want %q", want.id, want.ask, got, want.found)
 		}
+	}
+}
+
+type cancelEOFRoundTripper struct {
+	gotFirst chan struct{}
+}
+
+func (rt *cancelEOFRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	pr, pw := io.Pipe()
+	go func() {
+		_, _ = pw.Write([]byte("partial-m4a-bytes"))
+		close(rt.gotFirst)
+		<-req.Context().Done()
+		// Deliberately close with clean io.EOF on cancel to verify Download
+		// itself refuses to commit canceled unknown-length streams to Cache.
+		_ = pw.Close()
+	}()
+	return &http.Response{
+		StatusCode:    http.StatusOK,
+		Status:        "200 OK",
+		Header:        make(http.Header),
+		Body:          pr,
+		ContentLength: -1,
+		Request:       req,
+	}, nil
+}
+
+func TestCacheNeverCommitsCanceledUnknownLengthDownload(t *testing.T) {
+	dir := t.TempDir()
+	c := NewCache(dir, 10<<20)
+	rt := &cancelEOFRoundTripper{gotFirst: make(chan struct{})}
+	dl := c.Download(
+		context.Background(),
+		"1818784638",
+		"hires",
+		&StreamInfo{URL: "http://example.invalid/song.m4a", Quality: "hires", Type: "m4a"},
+		DownloadOptions{Client: &http.Client{Transport: rt}},
+	)
+	<-rt.gotFirst
+	dl.waitFor(int64(len("partial-m4a-bytes")))
+	dl.Close()
+
+	// Wait briefly for download goroutine to finish releasing its file.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		entries, _ := os.ReadDir(dir)
+		if len(entries) == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if c.Has("1818784638", "hires") {
+		t.Fatal("canceled unknown-length download was committed to song cache")
+	}
+	if entries, err := os.ReadDir(dir); err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	} else if len(entries) != 0 {
+		t.Fatalf("expected empty cache dir after canceled download, found %d entries", len(entries))
 	}
 }

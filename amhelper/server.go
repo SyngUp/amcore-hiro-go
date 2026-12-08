@@ -612,8 +612,10 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 			},
 		},
 	)
-	if err != nil && ctx.Err() == nil {
-		log.Printf("amhelper: song %s: %v", id, err)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("amhelper: song %s: %v", id, err)
+		}
 		panic(http.ErrAbortHandler)
 	}
 	if err == nil {

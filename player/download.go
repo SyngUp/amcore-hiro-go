@@ -140,6 +140,10 @@ func (d *Download) run(ctx context.Context, url string, opts DownloadOptions) {
 			d.write(buf[:n])
 		}
 		if err == io.EOF {
+			if cerr := ctx.Err(); cerr != nil {
+				finish(cerr)
+				return
+			}
 			// Whole if as long as promised: the cache's.
 			if d.part != "" && (d.size <= 0 || d.n == d.size) {
 				d.hand()
@@ -191,6 +195,9 @@ func (d *Download) toMemory() {
 func (d *Download) hand() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.closed || d.done || d.err != nil || d.file == nil || d.part == "" {
+		return
+	}
 	d.file.Close()
 	path, ok := d.keep(d.part, d.n)
 	f, err := os.Open(path)

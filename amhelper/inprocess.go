@@ -57,10 +57,23 @@ func (rt *inProcessRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 		isHead: hreq.Method == http.MethodHead,
 	}
 
+	stopCancel := context.AfterFunc(ctx, func() {
+		err := ctx.Err()
+		if err == nil {
+			err = context.Canceled
+		}
+		_ = pw.CloseWithError(err)
+	})
+
 	go func() {
 		defer func() {
+			stopCancel()
 			if rec := recover(); rec != nil {
 				rw.finish(fmt.Errorf("amhelper in-process panic: %v", rec))
+				return
+			}
+			if err := ctx.Err(); err != nil {
+				rw.finish(err)
 				return
 			}
 			rw.finish(nil)

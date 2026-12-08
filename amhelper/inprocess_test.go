@@ -1,6 +1,8 @@
 package amhelper
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -61,5 +63,50 @@ func TestStartInProcessNoTCPAndStreamingCancel(t *testing.T) {
 	case <-cancelled:
 	case <-time.After(2 * time.Second):
 		t.Fatal("closing streaming response body did not cancel handler context")
+	}
+}
+
+func TestInProcessCancelReturnsErrorNotEOF(t *testing.T) {
+	// Simulate a streaming handler (like /song/*.m4a) that writes one chunk and
+	// exits cleanly when r.Context() is canceled. The caller must observe a
+	// cancellation error rather than clean io.EOF so partial streams are never
+	// mistaken for complete downloads and committed to disk caches.
+	started := make(chan struct{})
+	streaming := newInProcessRoundTripper(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/mp4")
+		_, _ = w.Write([]byte("partial-fragment"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		close(started)
+		<-r.Context().Done()
+	}))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+InProcessHost+"/song/1.m4a", nil)
+	if err != nil {
+		t.Fatalf("NewRequestWithContext: %v", err)
+	}
+	client := &http.Client{Transport: streaming}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("Do: %v", err)
+	}
+	defer resp.Body.Close()
+
+	first := make([]byte, len("partial-fragment"))
+	if _, err := io.ReadFull(resp.Body, first); err != nil {
+		t.Fatalf("ReadFull first chunk: %v", err)
+	}
+	<-started
+
+	cancel()
+
+	var buf [32]byte
+	_, err = resp.Body.Read(buf[:])
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Read after cancel returned err = %v, want context.Canceled (never io.EOF)", err)
 	}
 }
