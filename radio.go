@@ -373,7 +373,7 @@ func extractRadioCertURL(asset map[string]any) string {
 			continue
 		}
 		low := strings.ToLower(k)
-		if strings.Contains(low, "cert") && !strings.Contains(low, "widevine") && !strings.Contains(low, "playready") {
+		if strings.Contains(low, "cert") && (strings.Contains(low, "fairplay") || strings.Contains(low, "fps") || strings.Contains(low, "skd") || low == "certurl" || low == "certificateurl" || low == "keycertificateurl") {
 			if trimmed := strings.TrimSpace(s); strings.HasPrefix(trimmed, "https://") {
 				return trimmed
 			}
