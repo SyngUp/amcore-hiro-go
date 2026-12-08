@@ -1,6 +1,10 @@
 # amcore-hiro-go
 
-**`amcore-hiro-go`** (`github.com/SyngUp/amcore-hiro-go`) is a pure-Go (`CGO_ENABLED=0`) native Apple Music core library fusing the Hiro/Kotone protocol stack directly into `amcore-go` — zero external wrapper daemons, zero QEMU/VM guests, zero white-box templates, and zero CGo.
+`amcore-hiro-go` is a pure-Go (`CGO_ENABLED=0`) Apple Music core library, bringing native playback, download, and catalog capabilities into Go without external wrapper daemons, QEMU/VM guests, white-box templates, or CGo.
+
+Its original implementation comes from [Hiro](https://github.com/SyngUp/Hiro), from which the project also takes its name (after [Hiro Shinosawa (篠澤広)](https://bangumi.tv/character/153582)).
+
+> **Usage notice:** This library is intended solely for accessing and saving authorized media within the scope of a personal, valid Apple Music subscription account. Users are responsible for complying with the Apple Terms of Service and all applicable laws.
 
 ## Design Principles
 
