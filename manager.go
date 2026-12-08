@@ -35,6 +35,11 @@ func WithAccount(ctx context.Context, selector string) context.Context {
 	return context.WithValue(ctx, accountContextKey{}, selector)
 }
 
+// AccountFromContext returns the account selector attached to ctx via [WithAccount].
+func AccountFromContext(ctx context.Context) string {
+	return accountFromContext(ctx)
+}
+
 func accountFromContext(ctx context.Context) string {
 	if ctx == nil {
 		return ""
