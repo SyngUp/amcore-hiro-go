@@ -50,9 +50,12 @@ type Config struct {
 	Apple    string         `json:"apple,omitempty"`    // Optional test stand-in base URL for Apple CDN / blobstore requests
 }
 
-// Server is a running local amhelper HTTP server bound to 127.0.0.1.
+// Server is a running local amhelper HTTP server (either bound to 127.0.0.1
+// via [Start] or purely in-process via [StartInProcess]).
 type Server struct {
 	srv         *http.Server
+	handler     http.Handler
+	rt          http.RoundTripper
 	inner       *server
 	ownedEngine *amcore.Manager
 	base        string
@@ -64,6 +67,10 @@ type Server struct {
 // Start starts an amhelper HTTP server on 127.0.0.1:0 under a random 128-bit
 // secret path prefix. Call [Server.Close] to shut it down cleanly.
 func Start(cfg Config) (*Server, error) {
+	return startServer(cfg, true)
+}
+
+func startServer(cfg Config, listenTCP bool) (*Server, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	engine := cfg.Engine
@@ -87,18 +94,23 @@ func Start(cfg Config) (*Server, error) {
 		return nil, err
 	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		if owned != nil {
-			_ = owned.Close()
+	var ln net.Listener
+	if listenTCP {
+		ln, err = net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			if owned != nil {
+				_ = owned.Close()
+			}
+			cancel()
+			return nil, err
 		}
-		cancel()
-		return nil, err
 	}
 
 	var secretBytes [16]byte
 	if _, err := rand.Read(secretBytes[:]); err != nil {
-		_ = ln.Close()
+		if ln != nil {
+			_ = ln.Close()
+		}
 		if owned != nil {
 			_ = owned.Close()
 		}
@@ -149,6 +161,19 @@ func Start(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET "+prefix+"/song/{file}", needsEngine(s.song))
 	mux.HandleFunc("GET "+prefix+"/radio/{file}", needsEngine(s.radio))
 
+	rt := newInProcessRoundTripper(mux)
+	if !listenTCP {
+		return &Server{
+			handler:     mux,
+			rt:          rt,
+			inner:       s,
+			ownedEngine: owned,
+			base:        "http://" + InProcessHost + prefix,
+			secret:      secretHex,
+			cancel:      cancel,
+		}, nil
+	}
+
 	httpSrv := &http.Server{Handler: mux}
 	go func() {
 		if err := httpSrv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
@@ -159,6 +184,8 @@ func Start(cfg Config) (*Server, error) {
 	tcpAddr := ln.Addr().(*net.TCPAddr)
 	return &Server{
 		srv:         httpSrv,
+		handler:     mux,
+		rt:          rt,
 		inner:       s,
 		ownedEngine: owned,
 		base:        "http://" + ln.Addr().String() + prefix,
@@ -192,7 +219,10 @@ func (s *Server) SetEngine(engine FairPlayEngine) {
 // open upload streams, and stops pending cache timers.
 func (s *Server) Close() error {
 	s.cancel()
-	err := s.srv.Close()
+	var err error
+	if s.srv != nil {
+		err = s.srv.Close()
+	}
 	s.inner.trackStore.close()
 	s.inner.uploads.closeAll()
 	if s.ownedEngine != nil {
