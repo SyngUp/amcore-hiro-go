@@ -114,6 +114,12 @@ type m3u8Flight struct {
 	err  error
 }
 
+type leaseFlight struct {
+	done  chan struct{}
+	lease *LeaseState
+	err   error
+}
+
 // Manager is the in-process multi-account native Apple Music engine.
 // It replaces all out-of-process wrapper clients, runtime hosts, and loopback
 // HTTP shims with direct Go method calls and hardware-accelerated decryption.
@@ -137,6 +143,9 @@ type Manager struct {
 	flights      map[string]*keyFlight
 	m3u8FlightMu sync.Mutex
 	m3u8Flights  map[string]*m3u8Flight
+	leaseMu      sync.Mutex
+	leases       map[string]*LeaseState
+	leaseFlights map[string]*leaseFlight
 }
 
 // Open opens (or initializes) a native Apple Music state directory, loading any
@@ -195,6 +204,8 @@ func Open(stateDir string, opts ManagerOptions) (*Manager, error) {
 		logins:           map[string]*pendingLogin{},
 		flights:          map[string]*keyFlight{},
 		m3u8Flights:      map[string]*m3u8Flight{},
+		leases:           map[string]*LeaseState{},
+		leaseFlights:     map[string]*leaseFlight{},
 	}
 	m.loadAccounts()
 	m.loadDefaultAccount()
@@ -232,8 +243,19 @@ func (m *Manager) StateDir() string { return m.stateDir }
 // AMPClient returns the shared AMP API client used across managed accounts.
 func (m *Manager) AMPClient() *ampapi.Client { return m.amp }
 
-// Close releases resources held by m.
-func (m *Manager) Close() error { return nil }
+// Close releases resources held by m and stops all local playback leases.
+func (m *Manager) Close() error {
+	now := time.Now()
+	m.leaseMu.Lock()
+	for id, l := range m.leases {
+		if l != nil {
+			l.Stop(now)
+		}
+		delete(m.leases, id)
+	}
+	m.leaseMu.Unlock()
+	return nil
+}
 
 // AccountID derives a deterministic account identifier for username.
 func AccountID(username string) string {
@@ -916,4 +938,98 @@ func (m *Manager) RemoveDeviceSlot(ctx context.Context, selector, guid string) e
 		return err
 	}
 	return a.client.RemoveDeviceSlot(ctx, guid)
+}
+
+// EnsurePlaybackLease returns a valid cached subscription playback lease for
+// selector, starting one on first play and renewing it automatically once
+// within DefaultLeaseRenewBuffer of expiration. Concurrent calls for the same
+// account coalesce into a single subPlaybackDispatch request.
+func (m *Manager) EnsurePlaybackLease(ctx context.Context, selector, adamID string) (*LeaseState, error) {
+	if selector == "" {
+		selector = accountFromContext(ctx)
+	}
+	a, err := m.pick(selector)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	m.leaseMu.Lock()
+	existing := m.leases[a.id]
+	if existing != nil && !existing.IsExpired(now) && !existing.NeedsRenew(now, DefaultLeaseRenewBuffer) {
+		cp := *existing
+		m.leaseMu.Unlock()
+		return &cp, nil
+	}
+	if f, ok := m.leaseFlights[a.id]; ok {
+		m.leaseMu.Unlock()
+		select {
+		case <-f.done:
+			if f.lease == nil {
+				return nil, f.err
+			}
+			cp := *f.lease
+			return &cp, f.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	f := &leaseFlight{done: make(chan struct{})}
+	m.leaseFlights[a.id] = f
+	var prevCopy *LeaseState
+	if existing != nil && !existing.IsExpired(now) {
+		c := *existing
+		prevCopy = &c
+	}
+	m.leaseMu.Unlock()
+
+	go func() {
+		fetchCtx, cancel := detachedFlightContext(ctx, 20*time.Second)
+		defer cancel()
+		var (
+			next *LeaseState
+			lerr error
+		)
+		if prevCopy != nil {
+			next, lerr = a.client.RenewLease(fetchCtx, prevCopy, adamID)
+		} else {
+			next, lerr = a.client.StartLease(fetchCtx)
+		}
+		m.leaseMu.Lock()
+		if lerr == nil && next != nil {
+			m.leases[a.id] = next
+			cp := *next
+			f.lease = &cp
+		} else {
+			f.err = lerr
+		}
+		delete(m.leaseFlights, a.id)
+		m.leaseMu.Unlock()
+		close(f.done)
+	}()
+
+	select {
+	case <-f.done:
+		if f.lease == nil {
+			return nil, f.err
+		}
+		cp := *f.lease
+		return &cp, f.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// StopLease stops and drops the cached local playback lease for selector (zero HTTP calls).
+func (m *Manager) StopLease(selector string) {
+	a, err := m.pick(selector)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	m.leaseMu.Lock()
+	if l := m.leases[a.id]; l != nil {
+		l.Stop(now)
+	}
+	delete(m.leases, a.id)
+	m.leaseMu.Unlock()
 }

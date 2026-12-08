@@ -147,3 +147,37 @@ func TestLeaseLifecycleStartRenewStopAndErrors(t *testing.T) {
 		t.Fatalf("DownloadLease = (%+v, %v)", dl, err)
 	}
 }
+
+func TestManagerEnsurePlaybackLeaseAndStop(t *testing.T) {
+	var hits int
+	cl := testLeaseClient(t, func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"status":0,"leaseDurationInSeconds":600,"offlineSlotAvailable":true}`)
+	})
+	m := &Manager{
+		accounts: []*managedAccount{{
+			id:     "acct-1",
+			name:   "lease-test@example.com",
+			region: "us",
+			client: cl,
+		}},
+		defaultAccount: "acct-1",
+		leases:         map[string]*LeaseState{},
+		leaseFlights:   map[string]*leaseFlight{},
+	}
+
+	l1, err := m.EnsurePlaybackLease(context.Background(), "acct-1", "1440857786")
+	if err != nil || !l1.Active || l1.Duration != 600*time.Second || hits != 1 {
+		t.Fatalf("first EnsurePlaybackLease = (%+v, %v) hits=%d", l1, err, hits)
+	}
+	l2, err := m.EnsurePlaybackLease(context.Background(), "acct-1", "1440857786")
+	if err != nil || !l2.Active || hits != 1 {
+		t.Fatalf("cached EnsurePlaybackLease = (%+v, %v) hits=%d, want 1", l2, err, hits)
+	}
+	m.StopLease("acct-1")
+	l3, err := m.EnsurePlaybackLease(context.Background(), "acct-1", "1440857786")
+	if err != nil || !l3.Active || hits != 2 {
+		t.Fatalf("post-stop EnsurePlaybackLease = (%+v, %v) hits=%d, want 2", l3, err, hits)
+	}
+}
