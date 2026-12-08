@@ -4,6 +4,7 @@ Thumbs.db
 *.swp
 *.swo
 *~
+.cloudflare/
 
 # Go build & test artifacts
 *.exe
