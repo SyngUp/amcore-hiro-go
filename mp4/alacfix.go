@@ -316,10 +316,12 @@ type alacTrackData struct {
 
 // ALACRepairOptions configures [RepairALACWithOptions].
 type ALACRepairOptions struct {
-	// ConcealEscapeSamples enables perceptually lossless (lossy) two-sided AR24
-	// single-sample error concealment via [ConcealALACEscapePacket] on damaged
-	// uncompressed escape frames before normalizing TYPE_END and zero padding.
-	// Leave false (default) to patch terminators only without altering PCM bits.
+	// ConcealEscapeSamples enables perceptually lossless (lossy) single-sample
+	// error concealment via [ConcealALACEscapePacket] (bilateral 2x2 VAR with
+	// residual covariance on stereo frames, two-sided AR(24) on mono/fallback)
+	// on damaged uncompressed escape frames before normalizing TYPE_END and zero
+	// padding. Leave false (default) to patch terminators only without altering
+	// PCM bits.
 	ConcealEscapeSamples bool
 }
 

@@ -533,3 +533,83 @@ func TestRepairALACWithOptionsConcealment(t *testing.T) {
 		t.Fatalf("expected concealment to dramatically reduce error: endR=%d conR=%d trueR=%d", endR[fl-1], conR[fl-1], trueR)
 	}
 }
+
+func TestConcealALACEscapePacket16BitStereoUsesCrossChannelAnchor(t *testing.T) {
+	t.Parallel()
+	const fl = 4096
+	params := ALACParams{
+		MaxSamplesPerFrame: fl,
+		SampleSize:         16,
+		RiceHistoryMult:    40,
+		RiceInitialHistory: 10,
+		RiceLimit:          14,
+		Channels:           2,
+	}
+
+	// Synthesize a realistic correlated stereo signal (common center innovation
+	// + small independent side noise) with an unpredicted stereo transient peak
+	// right at sample fl-1. Independent single-channel AR cannot predict a fresh
+	// impulse in R (all 16 bits lost), whereas bilateral 2x2 VAR uses L's
+	// surviving top 9 bits and zero-lag L/R residual covariance to recover R.
+	var rng uint64 = 0x9e3779b97f4a7c15
+	nextNorm := func() float64 {
+		// Deterministic Box-Muller-like sum of uniforms in [-1, 1].
+		var s float64
+		for k := 0; k < 4; k++ {
+			rng ^= rng << 13
+			rng ^= rng >> 7
+			rng ^= rng << 17
+			s += float64(rng>>11)/float64(uint64(1)<<53)*2.0 - 1.0
+		}
+		return s * 0.5
+	}
+
+	total := fl * 2
+	left := make([]int32, total)
+	right := make([]int32, total)
+	var mState, sState float64
+	for i := 0; i < total; i++ {
+		mIn := nextNorm() * 2400.0
+		sIn := nextNorm() * 140.0
+		if i == fl-1 {
+			// Sudden correlated stereo transient right on the corrupted sample.
+			mIn = 11000.0
+		}
+		mState = 0.72*mState + mIn
+		sState = 0.60*sState + sIn
+		lv := clampInt32Range(int32(math.Round(mState+sState)), -32768, 32767)
+		rv := clampInt32Range(int32(math.Round(0.95*mState-sState)), -32768, 32767)
+		left[i] = lv
+		right[i] = rv
+	}
+
+	l0, r0 := left[:fl], right[:fl]
+	l1, r1 := left[fl:], right[fl:]
+	trueL, trueR := l0[fl-1], r0[fl-1]
+
+	// Independent single-channel AR baseline for R[fl-1] on the same window.
+	winR := append(append([]int32(nil), r0[fl-600:]...), r1[:24]...)
+	indepR := predictBoundarySample(winR, 599, 24, nil, false)
+	indepErrR := math.Abs(indepR - float64(trueR))
+
+	pkt0 := buildTestEscapePacket(t, 16, 2, l0, r0, []byte{0x10, 0x40, 0x00, 0x00})
+	pkt1 := buildTestEscapePacket(t, 16, 2, l1, r1, nil)
+	if ok := ConcealALACEscapePacket(pkt0, pkt1, params); !ok {
+		t.Fatalf("ConcealALACEscapePacket returned false")
+	}
+
+	gotL, gotR, _, _, err := readALACEscapePCM(pkt0, &params)
+	if err != nil {
+		t.Fatalf("readALACEscapePCM: %v", err)
+	}
+	if (uint16(gotL[fl-1]) & 0xff80) != (uint16(trueL) & 0xff80) {
+		t.Fatalf("L[last] top 9 bits altered: got=0x%04x want=0x%04x", uint16(gotL[fl-1]), uint16(trueL))
+	}
+	varErrR := math.Abs(float64(gotR[fl-1] - trueR))
+	if varErrR >= indepErrR/4 {
+		t.Fatalf("expected bilateral VAR to beat independent AR by >4x on correlated 16-bit transient: varErrR=%.1f indepErrR=%.1f (gotR=%d trueR=%d)",
+			varErrR, indepErrR, gotR[fl-1], trueR)
+	}
+	t.Logf("16-bit correlated transient R recovery: indepAR err=%.1f LSB -> bilateral VAR err=%.1f LSB (trueL=%d gotL=%d trueR=%d gotR=%d)",
+		indepErrR, varErrR, trueL, gotL[fl-1], trueR, gotR[fl-1])
+}
