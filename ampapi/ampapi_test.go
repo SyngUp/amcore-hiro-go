@@ -538,3 +538,27 @@ func TestResolveNextURLAndInitialHopSecurity(t *testing.T) {
 		t.Fatal("disallowed pagination host was contacted with credentials")
 	}
 }
+
+func TestRefreshDeveloperToken(t *testing.T) {
+	var calls atomic.Int32
+	c := NewClient(Config{
+		DeveloperTokenProvider: func(_ context.Context, forceRefresh bool) (string, time.Time, error) {
+			n := calls.Add(1)
+			if n == 1 && !forceRefresh {
+				return "tok-v1", time.Now().Add(time.Hour), nil
+			}
+			return "tok-v2", time.Now().Add(time.Hour), nil
+		},
+	})
+	tok1, err := c.DeveloperToken(context.Background())
+	if err != nil || tok1 != "tok-v1" {
+		t.Fatalf("DeveloperToken() = (%q, %v), want tok-v1", tok1, err)
+	}
+	tok2, err := c.RefreshDeveloperToken(context.Background(), tok1)
+	if err != nil || tok2 != "tok-v2" {
+		t.Fatalf("RefreshDeveloperToken() = (%q, %v), want tok-v2", tok2, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("provider calls = %d, want 2", calls.Load())
+	}
+}

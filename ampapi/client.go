@@ -172,6 +172,12 @@ func (c *Client) DeveloperToken(ctx context.Context) (string, error) {
 	return c.webToken.get(ctx)
 }
 
+// RefreshDeveloperToken invalidates rejected (if still current) and acquires a
+// fresh developer JWT.
+func (c *Client) RefreshDeveloperToken(ctx context.Context, rejected string) (string, error) {
+	return c.webToken.forceRefresh(ctx, rejected)
+}
+
 func (c *Client) doAppleRequest(ctx context.Context, req *http.Request, rateLimited bool) (*http.Response, error) {
 	return c.gate.DoWith429Retry(ctx, c.http, req, rateLimited, c.retryDelay)
 }
