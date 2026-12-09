@@ -4,8 +4,8 @@ github.com/SyngUp/amcore-hiro-go v1.0.0 h1:y6cq/3+qgf+F2sHJ611+RydX7GifLSpQ+M2l0
 github.com/SyngUp/amcore-hiro-go v1.0.0/go.mod h1:+E0XjkIy5+NRFlmhM0jKFyqjtB4b6GAX+vd2oT8R+cY=
 github.com/ebitengine/purego v0.11.1 h1:2zpWRSQNVKN4eKsKO9eM1ILDgWfYMY9GwqRmK6XeQ/0=
 github.com/ebitengine/purego v0.11.1/go.mod h1:DCHPP08djqhNSoTfImcnHYQRZmd0qhakvrozqaEYhGQ=
-github.com/egoist/mygo v1.0.0-beta.6 h1:bPAT+eV/+s/Zy2+d8np1XLfeag0oyuj26uWZaJQBYW4=
-github.com/egoist/mygo v1.0.0-beta.6/go.mod h1:iAc9i/Bl2Xfjb76Xia5pMHmUC/rbtmjrYuN666m7ueQ=
+github.com/egoist/mygo v1.0.0-beta.9 h1:t3yN8kyMCI1Fd7Gj2WUnwkcHQcQiddA0C9sQg4aHMJw=
+github.com/egoist/mygo v1.0.0-beta.9/go.mod h1:iAc9i/Bl2Xfjb76Xia5pMHmUC/rbtmjrYuN666m7ueQ=
 github.com/go-test/deep v1.1.0 h1:WOcxcdHcvdgThNXjw0t76K42FXTU7HpNQWHpA2HHNlg=
 github.com/go-test/deep v1.1.0/go.mod h1:5C2ZWiW0ErCdrYzpqxLbTX7MG14M9iiw8DgHncVwcsE=
 github.com/icza/bitio v1.1.0 h1:ysX4vtldjdi3Ygai5m1cWy4oLkhWTAi+SyO6HC8L9T0=

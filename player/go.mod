@@ -5,7 +5,7 @@ go 1.27.3
 require (
 	github.com/SyngUp/amcore-hiro-go v1.0.0
 	github.com/ebitengine/purego v0.11.1
-	github.com/egoist/mygo v1.0.0-beta.6
+	github.com/egoist/mygo v1.0.0-beta.9
 	github.com/tetratelabs/wazero v1.12.0
 )
 
