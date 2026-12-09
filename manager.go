@@ -243,6 +243,14 @@ func (m *Manager) StateDir() string { return m.stateDir }
 // AMPClient returns the shared AMP API client used across managed accounts.
 func (m *Manager) AMPClient() *ampapi.Client { return m.amp }
 
+// KeyStore returns the shared memory+disk FairPlay key store used by m.
+func (m *Manager) KeyStore() *KeyStore {
+	if m == nil {
+		return nil
+	}
+	return m.keys
+}
+
 // Close releases resources held by m and stops all local playback leases.
 func (m *Manager) Close() error {
 	now := time.Now()
