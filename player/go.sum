@@ -1,5 +1,7 @@
 github.com/Eyevinn/mp4ff v0.64.0 h1:9uKPANQjulMzv13BiNVEI/JKUV4d9tko5XqJH2dsWbg=
 github.com/Eyevinn/mp4ff v0.64.0/go.mod h1:97zsDIJUiDTYqKpqq/b1K9foamxXmvsgE4GdPrPK3ks=
+github.com/SyngUp/amcore-hiro-go v1.0.0 h1:y6cq/3+qgf+F2sHJ611+RydX7GifLSpQ+M2l0WszdGM=
+github.com/SyngUp/amcore-hiro-go v1.0.0/go.mod h1:+E0XjkIy5+NRFlmhM0jKFyqjtB4b6GAX+vd2oT8R+cY=
 github.com/ebitengine/purego v0.11.1 h1:2zpWRSQNVKN4eKsKO9eM1ILDgWfYMY9GwqRmK6XeQ/0=
 github.com/ebitengine/purego v0.11.1/go.mod h1:DCHPP08djqhNSoTfImcnHYQRZmd0qhakvrozqaEYhGQ=
 github.com/egoist/mygo v1.0.0-beta.6 h1:bPAT+eV/+s/Zy2+d8np1XLfeag0oyuj26uWZaJQBYW4=
