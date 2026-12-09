@@ -120,6 +120,13 @@ type tokenFlight struct {
 	err        error
 }
 
+// WithAppleRootCAs returns a cloned *tls.Config whose RootCAs trust Apple's
+// official root CAs (used by gsa.apple.com during device provisioning) in
+// addition to the operating system trust store and any caller-supplied RootCAs.
+func WithAppleRootCAs(cfg *tls.Config) *tls.Config {
+	return account.WithAppleRootCAs(cfg)
+}
+
 func defaultStoreHTTPClient() *http.Client {
 	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
@@ -129,7 +136,7 @@ func defaultStoreHTTPClient() *http.Client {
 	tr.MaxIdleConns = 64
 	tr.MaxIdleConnsPerHost = 16
 	tr.IdleConnTimeout = 90 * time.Second
-	tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	tr.TLSClientConfig = account.WithAppleRootCAs(&tls.Config{MinVersion: tls.VersionTLS12})
 	return &http.Client{Transport: tr, Timeout: 30 * time.Second}
 }
 

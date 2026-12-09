@@ -255,7 +255,9 @@ func extractBytesField(doc map[string]any, key string) ([]byte, error) {
 
 func doHTTP(ctx context.Context, hc *http.Client, method, rawURL string, headers map[string]string, body []byte) (int, http.Header, []byte, error) {
 	if hc == nil {
-		hc = &http.Client{Timeout: 30 * time.Second}
+		var cleanup func()
+		hc, cleanup = httpClientWithAppleRoots(nil)
+		defer cleanup()
 	}
 	var r io.Reader
 	if len(body) > 0 {
@@ -330,7 +332,10 @@ func ProvisionStore(ctx context.Context, hc *http.Client, id fairplay.DeviceIden
 		return nil, errors.New("auth: bag missing amd-finish-provisioning")
 	}
 
-	status, _, body, err = doHTTP(ctx, hc, http.MethodGet, GSALookupURL, controlHeaders, nil)
+	gsaHC, cleanupGSA := httpClientWithAppleRoots(hc)
+	defer cleanupGSA()
+
+	status, _, body, err = doHTTP(ctx, gsaHC, http.MethodGet, GSALookupURL, controlHeaders, nil)
 	if err != nil {
 		return nil, fmt.Errorf("auth: GSA lookup: %w", err)
 	}
@@ -354,7 +359,7 @@ func ProvisionStore(ctx context.Context, hc *http.Client, id fairplay.DeviceIden
 	if err != nil {
 		return nil, err
 	}
-	status, _, body, err = doHTTP(ctx, hc, http.MethodPost, startURL, controlHeaders, emptyReq)
+	status, _, body, err = doHTTP(ctx, gsaHC, http.MethodPost, startURL, controlHeaders, emptyReq)
 	if err != nil {
 		return nil, fmt.Errorf("auth: start provisioning: %w", err)
 	}

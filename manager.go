@@ -74,7 +74,9 @@ type ManagerOptions struct {
 	// DisableStoreGate disables automatic per-account StoreGate pacing.
 	DisableStoreGate bool
 	// HTTPClient optionally overrides the outbound HTTP client shared across
-	// managed accounts.
+	// managed accounts. Callers supplying a custom non-*http.Transport
+	// RoundTripper should configure its TLSClientConfig with [WithAppleRootCAs]
+	// so gsa.apple.com device provisioning succeeds on Linux and Windows.
 	HTTPClient *http.Client
 	// AMPClient optionally overrides the shared AMP API client used across all
 	// managed accounts (sharing one web-player JWT cache and AMP RequestGate).
