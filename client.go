@@ -120,9 +120,18 @@ type tokenFlight struct {
 	err        error
 }
 
+// IsAppleGSAHost reports whether host is an Apple Grand Slam Authentication
+// (GSA) endpoint served under Apple's private Root CA (gsa.apple.com,
+// gsas.apple.com, or *.gsa.apple.com).
+func IsAppleGSAHost(host string) bool {
+	return account.IsAppleGSAHost(host)
+}
+
 // WithAppleRootCAs returns a cloned *tls.Config whose RootCAs trust Apple's
 // official root CAs (used by gsa.apple.com during device provisioning) in
 // addition to the operating system trust store and any caller-supplied RootCAs.
+//
+// Prefer scoping any transport using this config to [IsAppleGSAHost] endpoints.
 func WithAppleRootCAs(cfg *tls.Config) *tls.Config {
 	return account.WithAppleRootCAs(cfg)
 }
@@ -136,7 +145,7 @@ func defaultStoreHTTPClient() *http.Client {
 	tr.MaxIdleConns = 64
 	tr.MaxIdleConnsPerHost = 16
 	tr.IdleConnTimeout = 90 * time.Second
-	tr.TLSClientConfig = account.WithAppleRootCAs(&tls.Config{MinVersion: tls.VersionTLS12})
+	tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	return &http.Client{Transport: tr, Timeout: 30 * time.Second}
 }
 

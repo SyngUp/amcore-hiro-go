@@ -446,7 +446,7 @@ func NewStoreClient(hc *http.Client, profile *DeviceProfile) (*StoreClient, erro
 		return nil, errors.New("auth: StoreClient requires a store device profile")
 	}
 	if hc == nil {
-		hc = defaultAccountHTTPClient()
+		hc = &http.Client{Timeout: 30 * time.Second}
 	}
 	noRedir := *hc
 	noRedir.CheckRedirect = func(*http.Request, []*http.Request) error {

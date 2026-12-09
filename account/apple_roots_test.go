@@ -5,9 +5,11 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -54,6 +56,31 @@ func TestEmbeddedAppleRootCAs(t *testing.T) {
 	}
 }
 
+func TestIsAppleGSAHost(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		host string
+		want bool
+	}{
+		{"gsa.apple.com", true},
+		{"GSA.APPLE.COM.", true},
+		{" gsas.apple.com ", true},
+		{"p01.gsa.apple.com", true},
+		{"init.itunes.apple.com", false},
+		{"auth.itunes.apple.com", false},
+		{"amp-api.music.apple.com", false},
+		{"fakegsa.apple.com", false},
+		{"gsa.apple.com.evil.com", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := IsAppleGSAHost(tc.host); got != tc.want {
+			t.Errorf("IsAppleGSAHost(%q) = %v, want %v", tc.host, got, tc.want)
+		}
+	}
+}
+
 func TestWithAppleRootCAsPreservesCallerRootsAndOptions(t *testing.T) {
 	t.Parallel()
 
@@ -91,30 +118,23 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestHTTPClientWithAppleRoots(t *testing.T) {
+func TestHTTPClientForGSA(t *testing.T) {
 	t.Parallel()
 
-	t.Run("nil client gets Apple roots", func(t *testing.T) {
+	t.Run("nil client gets Apple roots and GSA redirect guard", func(t *testing.T) {
 		t.Parallel()
-		cl, cleanup := httpClientWithAppleRoots(nil)
+		cl, cleanup := httpClientForGSA(nil)
 		defer cleanup()
 		tr, ok := cl.Transport.(*http.Transport)
 		if !ok || tr.TLSClientConfig == nil || tr.TLSClientConfig.RootCAs != SystemAndAppleRootCAs() {
 			t.Fatalf("expected *http.Transport with SystemAndAppleRootCAs")
 		}
-	})
-
-	t.Run("already configured transport takes fast path", func(t *testing.T) {
-		t.Parallel()
-		base := defaultAccountHTTPClient()
-		got, cleanup := httpClientWithAppleRoots(base)
-		defer cleanup()
-		if got != base {
-			t.Fatalf("expected fast path returning base client unchanged")
+		if cl.CheckRedirect == nil {
+			t.Fatal("expected GSA redirect guard on CheckRedirect")
 		}
 	})
 
-	t.Run("http.Transport preserves Proxy while adding Apple roots", func(t *testing.T) {
+	t.Run("http.Transport preserves Proxy without mutating caller", func(t *testing.T) {
 		t.Parallel()
 		proxyCalled := false
 		baseTr := &http.Transport{
@@ -124,7 +144,7 @@ func TestHTTPClientWithAppleRoots(t *testing.T) {
 			},
 		}
 		base := &http.Client{Transport: baseTr}
-		got, cleanup := httpClientWithAppleRoots(base)
+		got, cleanup := httpClientForGSA(base)
 		defer cleanup()
 		if got == base {
 			t.Fatal("expected cloned client for transport without Apple roots")
@@ -143,15 +163,58 @@ func TestHTTPClientWithAppleRoots(t *testing.T) {
 		}
 	})
 
-	t.Run("opaque custom RoundTripper is returned unchanged", func(t *testing.T) {
+	t.Run("opaque custom RoundTripper is preserved with GSA redirect guard", func(t *testing.T) {
 		t.Parallel()
-		base := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		rt := roundTripFunc(func(*http.Request) (*http.Response, error) {
 			return &http.Response{StatusCode: http.StatusOK}, nil
-		})}
-		got, cleanup := httpClientWithAppleRoots(base)
+		})
+		base := &http.Client{Transport: rt}
+		got, cleanup := httpClientForGSA(base)
 		defer cleanup()
-		if got != base {
-			t.Fatal("expected opaque custom RoundTripper client to be returned unchanged")
+		if got.Transport == nil {
+			t.Fatal("expected caller Transport to be preserved")
+		}
+		if got.CheckRedirect == nil {
+			t.Fatal("expected GSA redirect guard on cloned client")
 		}
 	})
+
+	t.Run("redirect guard blocks non-GSA and non-HTTPS targets", func(t *testing.T) {
+		t.Parallel()
+		cl, cleanup := httpClientForGSA(nil)
+		defer cleanup()
+
+		okReq, _ := http.NewRequest(http.MethodGet, "https://gsas.apple.com/grandslam", nil)
+		if err := cl.CheckRedirect(okReq, nil); err != nil {
+			t.Fatalf("expected https://gsas.apple.com redirect to be allowed, got: %v", err)
+		}
+		for _, raw := range []string{
+			"https://example.com/hijack",
+			"https://auth.itunes.apple.com/other",
+			"http://gsa.apple.com/downgrade",
+		} {
+			badReq, _ := http.NewRequest(http.MethodGet, raw, nil)
+			if err := cl.CheckRedirect(badReq, nil); err == nil {
+				t.Errorf("expected redirect to %q to be refused", raw)
+			}
+		}
+	})
+}
+
+func TestAnnotateGSATLSError(t *testing.T) {
+	t.Parallel()
+
+	ua := x509.UnknownAuthorityError{}
+	wrapped := annotateGSATLSError(ua)
+	if !errors.As(wrapped, &x509.UnknownAuthorityError{}) {
+		t.Fatalf("annotateGSATLSError lost x509.UnknownAuthorityError in error chain")
+	}
+	if !strings.Contains(wrapped.Error(), "Apple GSA private root CA") {
+		t.Fatalf("unexpected annotated error: %v", wrapped)
+	}
+
+	other := errors.New("dial tcp: i/o timeout")
+	if got := annotateGSATLSError(other); got != other {
+		t.Fatalf("non-authority error was unexpectedly rewritten: %v", got)
+	}
 }

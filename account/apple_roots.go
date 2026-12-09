@@ -3,7 +3,10 @@ package account
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
+	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -102,6 +105,19 @@ var (
 	systemAndAppleRootsPool *x509.CertPool
 )
 
+// IsAppleGSAHost reports whether host is an Apple Grand Slam Authentication
+// (GSA) endpoint served under Apple's private Root CA (gsa.apple.com,
+// gsas.apple.com, or *.gsa.apple.com).
+func IsAppleGSAHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	return h == "gsa.apple.com" || h == "gsas.apple.com" || strings.HasSuffix(h, ".gsa.apple.com")
+}
+
+func isAppleHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	return h == "apple.com" || strings.HasSuffix(h, ".apple.com")
+}
+
 // AppleRootCAsPEM returns a copy of the embedded official Apple Root CA
 // certificates in PEM format (Apple Root CA, G2, and G3).
 func AppleRootCAsPEM() []byte {
@@ -112,6 +128,9 @@ func AppleRootCAsPEM() []byte {
 // operating system trust store (when available) augmented with Apple's official
 // root CAs. On Windows and macOS Go's verifier tries the platform verifier first
 // and falls back to the appended Apple roots when needed.
+//
+// Callers should restrict use of this pool to Apple GSA hosts ([IsAppleGSAHost])
+// rather than trusting Apple's private root CAs for unrelated domains.
 func SystemAndAppleRootCAs() *x509.CertPool {
 	systemAndAppleRootsOnce.Do(func() {
 		pool, err := x509.SystemCertPool()
@@ -129,6 +148,8 @@ func SystemAndAppleRootCAs() *x509.CertPool {
 // WithAppleRootCAs returns a cloned *tls.Config whose RootCAs trust Apple's
 // official root CAs in addition to the system store (or any caller-supplied
 // cfg.RootCAs). When cfg is nil, a new TLS 1.2+ config is returned.
+//
+// Prefer scoping any transport using this config to [IsAppleGSAHost] endpoints.
 func WithAppleRootCAs(cfg *tls.Config) *tls.Config {
 	applePool := SystemAndAppleRootCAs()
 	if cfg == nil {
@@ -151,45 +172,72 @@ func WithAppleRootCAs(cfg *tls.Config) *tls.Config {
 	return out
 }
 
-func defaultAccountHTTPClient() *http.Client {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.TLSClientConfig = WithAppleRootCAs(tr.TLSClientConfig)
-	return &http.Client{
-		Transport: tr,
-		Timeout:   30 * time.Second,
+func gsaCheckRedirect(base func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https") || !IsAppleGSAHost(req.URL.Hostname()) {
+			host := ""
+			if req.URL != nil {
+				host = req.URL.Hostname()
+			}
+			return fmt.Errorf("auth: refusing GSA redirect to non-GSA target %q", host)
+		}
+		if base != nil {
+			return base(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
 	}
 }
 
-// httpClientWithAppleRoots returns an *http.Client that trusts Apple's root
-// CAs while preserving caller proxy, timeout, redirect, and custom RootCAs
-// settings when base uses nil or *http.Transport. The returned cleanup closes
-// idle connections on any temporary cloned transport.
-func httpClientWithAppleRoots(base *http.Client) (*http.Client, func()) {
+func annotateGSATLSError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ua x509.UnknownAuthorityError
+	if errors.As(err, &ua) {
+		return fmt.Errorf("%w (Apple GSA private root CA verification failed; update client if Apple rotated its root CA)", err)
+	}
+	return err
+}
+
+// httpClientForGSA returns an *http.Client scoped strictly to Apple GSA
+// provisioning requests. It trusts Apple's embedded root CAs while preserving
+// caller proxy, timeout, dialer, and custom RootCAs settings when base uses
+// nil or *http.Transport, and refuses HTTP redirects to non-GSA hosts. The
+// returned cleanup closes idle connections on any temporary cloned transport.
+func httpClientForGSA(base *http.Client) (*http.Client, func()) {
 	noop := func() {}
 	if base == nil {
-		cl := defaultAccountHTTPClient()
-		if tr, ok := cl.Transport.(*http.Transport); ok {
-			return cl, tr.CloseIdleConnections
-		}
-		return cl, noop
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.TLSClientConfig = WithAppleRootCAs(tr.TLSClientConfig)
+		return &http.Client{
+			Transport:     tr,
+			Timeout:       30 * time.Second,
+			CheckRedirect: gsaCheckRedirect(nil),
+		}, tr.CloseIdleConnections
 	}
+
+	cl := *base
+	cl.CheckRedirect = gsaCheckRedirect(base.CheckRedirect)
+
 	if base.Transport == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
 		tr.TLSClientConfig = WithAppleRootCAs(tr.TLSClientConfig)
-		cl := *base
 		cl.Transport = tr
 		return &cl, tr.CloseIdleConnections
 	}
+
 	tr, ok := base.Transport.(*http.Transport)
 	if !ok {
-		return base, noop
+		return &cl, noop
 	}
 	if tr.TLSClientConfig != nil && tr.TLSClientConfig.RootCAs == SystemAndAppleRootCAs() {
-		return base, noop
+		return &cl, noop
 	}
 	cloned := tr.Clone()
 	cloned.TLSClientConfig = WithAppleRootCAs(cloned.TLSClientConfig)
-	cl := *base
 	cl.Transport = cloned
 	return &cl, cloned.CloseIdleConnections
 }

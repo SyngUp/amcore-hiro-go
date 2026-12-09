@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -255,9 +256,7 @@ func extractBytesField(doc map[string]any, key string) ([]byte, error) {
 
 func doHTTP(ctx context.Context, hc *http.Client, method, rawURL string, headers map[string]string, body []byte) (int, http.Header, []byte, error) {
 	if hc == nil {
-		var cleanup func()
-		hc, cleanup = httpClientWithAppleRoots(nil)
-		defer cleanup()
+		hc = &http.Client{Timeout: 30 * time.Second}
 	}
 	var r io.Reader
 	if len(body) > 0 {
@@ -332,12 +331,12 @@ func ProvisionStore(ctx context.Context, hc *http.Client, id fairplay.DeviceIden
 		return nil, errors.New("auth: bag missing amd-finish-provisioning")
 	}
 
-	gsaHC, cleanupGSA := httpClientWithAppleRoots(hc)
+	gsaHC, cleanupGSA := httpClientForGSA(hc)
 	defer cleanupGSA()
 
 	status, _, body, err = doHTTP(ctx, gsaHC, http.MethodGet, GSALookupURL, controlHeaders, nil)
 	if err != nil {
-		return nil, fmt.Errorf("auth: GSA lookup: %w", err)
+		return nil, fmt.Errorf("auth: GSA lookup: %w", annotateGSATLSError(err))
 	}
 	if status != http.StatusOK {
 		return nil, fmt.Errorf("auth: GSA lookup failed (HTTP %d)", status)
@@ -351,6 +350,10 @@ func ProvisionStore(ctx context.Context, hc *http.Client, id fairplay.DeviceIden
 	if startURL == "" {
 		return nil, errors.New("auth: GSA lookup missing midStartProvisioning")
 	}
+	parsedStartURL, err := url.Parse(startURL)
+	if err != nil || !strings.EqualFold(parsedStartURL.Scheme, "https") || !isAppleHost(parsedStartURL.Hostname()) {
+		return nil, fmt.Errorf("auth: unexpected midStartProvisioning URL %q", startURL)
+	}
 
 	emptyReq, err := plist.MarshalXML(map[string]any{
 		"Header":  map[string]any{},
@@ -359,8 +362,16 @@ func ProvisionStore(ctx context.Context, hc *http.Client, id fairplay.DeviceIden
 	if err != nil {
 		return nil, err
 	}
-	status, _, body, err = doHTTP(ctx, gsaHC, http.MethodPost, startURL, controlHeaders, emptyReq)
+	startHC := hc
+	useGSARoots := IsAppleGSAHost(parsedStartURL.Hostname())
+	if useGSARoots {
+		startHC = gsaHC
+	}
+	status, _, body, err = doHTTP(ctx, startHC, http.MethodPost, startURL, controlHeaders, emptyReq)
 	if err != nil {
+		if useGSARoots {
+			err = annotateGSATLSError(err)
+		}
 		return nil, fmt.Errorf("auth: start provisioning: %w", err)
 	}
 	if status != http.StatusOK {

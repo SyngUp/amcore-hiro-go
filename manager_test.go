@@ -301,3 +301,16 @@ func TestClientMediaUserTokenCacheAndSingleflight(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestDefaultStoreHTTPClientUsesSystemRootsOnly(t *testing.T) {
+	t.Parallel()
+
+	cl := defaultStoreHTTPClient()
+	tr, ok := cl.Transport.(*http.Transport)
+	if !ok || tr.TLSClientConfig == nil {
+		t.Fatalf("expected *http.Transport with TLSClientConfig")
+	}
+	if tr.TLSClientConfig.RootCAs != nil {
+		t.Fatalf("defaultStoreHTTPClient should use system roots only, got non-nil RootCAs")
+	}
+}
