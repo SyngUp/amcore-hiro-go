@@ -425,7 +425,8 @@ func (m *Manager) Regions() []string {
 	return regions
 }
 
-// SetDefault selects the preferred account used when no explicit selector is supplied.
+// SetDefault selects the preferred account used when no explicit selector is
+// supplied or when a region selector matches multiple accounts.
 func (m *Manager) SetDefault(selector string) error {
 	sel := strings.TrimSpace(selector)
 	m.mu.Lock()
@@ -461,10 +462,20 @@ func (m *Manager) pick(selector string) (*managedAccount, error) {
 				return a, nil
 			}
 		}
+		var firstRegion *managedAccount
 		for _, a := range m.accounts {
-			if strings.EqualFold(a.region, sel) {
+			if !strings.EqualFold(a.region, sel) {
+				continue
+			}
+			if m.defaultAccount != "" && a.matches(m.defaultAccount) {
 				return a, nil
 			}
+			if firstRegion == nil {
+				firstRegion = a
+			}
+		}
+		if firstRegion != nil {
+			return firstRegion, nil
 		}
 		return nil, fmt.Errorf("%w: %s", ErrAccountNotFound, selector)
 	}

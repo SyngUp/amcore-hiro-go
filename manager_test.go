@@ -149,6 +149,48 @@ func TestManagerMultiAccountLifecycle(t *testing.T) {
 	}
 }
 
+func TestManagerPickPrefersDefaultForRegion(t *testing.T) {
+	mgr := &Manager{
+		accounts: []*managedAccount{
+			{id: "acct-cn-1", name: "first@example.com", dsid: "1001", region: "cn"},
+			{id: "acct-jp-1", name: "jp@example.com", dsid: "1002", region: "jp"},
+			{id: "acct-cn-2", name: "second@example.com", dsid: "1003", region: "cn"},
+		},
+		defaultAccount: "acct-cn-2",
+	}
+
+	// Region selector should prefer the default account when it matches the region.
+	got, err := mgr.pick("cn")
+	if err != nil || got.id != "acct-cn-2" {
+		t.Fatalf("pick(cn) with default acct-cn-2 = (%+v, %v), want acct-cn-2", got, err)
+	}
+	got, err = mgr.pick("CN")
+	if err != nil || got.id != "acct-cn-2" {
+		t.Fatalf("pick(CN) with default acct-cn-2 = (%+v, %v), want acct-cn-2", got, err)
+	}
+
+	// Explicit account selector still overrides defaultAccount.
+	got, err = mgr.pick("first@example.com")
+	if err != nil || got.id != "acct-cn-1" {
+		t.Fatalf("pick(first@example.com) = (%+v, %v), want acct-cn-1", got, err)
+	}
+
+	// When default account belongs to another region, pick(cn) falls back to the first cn account.
+	mgr.defaultAccount = "acct-jp-1"
+	got, err = mgr.pick("cn")
+	if err != nil || got.id != "acct-cn-1" {
+		t.Fatalf("pick(cn) with default acct-jp-1 = (%+v, %v), want acct-cn-1", got, err)
+	}
+	got, err = mgr.pick("jp")
+	if err != nil || got.id != "acct-jp-1" {
+		t.Fatalf("pick(jp) = (%+v, %v), want acct-jp-1", got, err)
+	}
+	got, err = mgr.pick("")
+	if err != nil || got.id != "acct-jp-1" {
+		t.Fatalf("pick('') = (%+v, %v), want acct-jp-1", got, err)
+	}
+}
+
 func TestKeyStoreDiskEviction(t *testing.T) {
 	dir := t.TempDir()
 	ks := NewKeyStore(dir, 16)
