@@ -164,7 +164,7 @@ func DecryptFragments(ctx context.Context, r io.Reader, keyOf KeySource, opts Fr
 	}
 
 	if decision.Passthrough != nil {
-		return decryptStreamPassthrough(ctx, br, decision.Passthrough, initSeg, offset, trex, encInfo, state, StreamOptions{
+		return decryptStreamPassthrough(ctx, br, decision.Passthrough, initSeg, offset, trex, encInfo, state, nil, StreamOptions{
 			Mode:       OutputPassthrough,
 			Check:      decision.Check,
 			OnFlush:    func() {},

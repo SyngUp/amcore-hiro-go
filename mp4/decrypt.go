@@ -291,6 +291,14 @@ type StreamOptions struct {
 	// Workers bounds parallel sample decryption per batch. Values <= 0 default
 	// to min(runtime.NumCPU(), 4).
 	Workers int
+	// ALACRepair, when non-zero, inspects decrypted ALAC packets inline and
+	// repairs upstream-damaged Apple Music escape frames (patching terminators
+	// only or concealing the overwritten final sample with bilateral
+	// VAR(16)/AR(24) lookahead). Non-ALAC streams are unaffected.
+	ALACRepair ALACRepairMode
+	// OnALACRepair, when non-nil and ALACRepair is enabled on an ALAC stream,
+	// is invoked once at end-of-stream with the cumulative [ALACRepairReport].
+	OnALACRepair func(ALACRepairReport)
 }
 
 // DecryptStream reads an encrypted fragmented MP4 from r and writes a clean,
@@ -335,14 +343,16 @@ func DecryptStream(ctx context.Context, r io.Reader, w io.Writer, keyOf KeySourc
 		checked: make(map[int]bool, 2),
 	}
 
+	repairer := newStreamALACRepairer(init, encInfo.TrackID, opts.ALACRepair)
+
 	switch opts.Mode {
 	case OutputPassthrough:
-		return decryptStreamPassthrough(ctx, br, w, init, offset, trex, encInfo, state, opts)
+		return decryptStreamPassthrough(ctx, br, w, init, offset, trex, encInfo, state, repairer, opts)
 	case OutputRefragment:
 		if len(init.Moov.Traks) != 1 {
 			return fmt.Errorf("mp4: refragment mode requires 1 track, got %d", len(init.Moov.Traks))
 		}
-		return decryptStreamRefragment(ctx, br, w, init, offset, trex, encInfo, state, opts)
+		return decryptStreamRefragment(ctx, br, w, init, offset, trex, encInfo, state, repairer, opts)
 	default:
 		return fmt.Errorf("mp4: unknown OutputMode %d", opts.Mode)
 	}
@@ -516,6 +526,7 @@ func decryptStreamPassthrough(
 	trex *mp4ff.TrexBox,
 	encInfo InitEncryption,
 	state *streamDecryptState,
+	repairer *streamALACRepairer,
 	opts StreamOptions,
 ) error {
 	bw, releaseWriter := acquireBufioWriter(w)
@@ -619,6 +630,9 @@ func decryptStreamPassthrough(
 						return err
 					}
 				}
+				if repairer != nil {
+					repairer.processBatch(sampleData, nil, false)
+				}
 				if err := stripMoofEncryption(fragCount, moof); err != nil {
 					return err
 				}
@@ -664,6 +678,9 @@ func decryptStreamPassthrough(
 						return err
 					}
 				}
+				if repairer != nil {
+					repairer.processBatch(sampleData, nil, false)
+				}
 				if err := EncodeDecryptedFragment(bw, fragCount, frag, sampleData); err != nil {
 					return err
 				}
@@ -693,6 +710,9 @@ func decryptStreamPassthrough(
 	}
 	if fragCount == 0 {
 		return errors.New("mp4: no fragments extracted from media")
+	}
+	if opts.OnALACRepair != nil && repairer != nil {
+		opts.OnALACRepair(repairer.report)
 	}
 	return bw.Flush()
 }
@@ -763,6 +783,7 @@ func decryptStreamRefragment(
 	trex *mp4ff.TrexBox,
 	encInfo InitEncryption,
 	state *streamDecryptState,
+	repairer *streamALACRepairer,
 	opts StreamOptions,
 ) error {
 	bw, releaseWriter := acquireBufioWriter(w)
@@ -789,14 +810,15 @@ func decryptStreamRefragment(
 	}
 
 	out := &refragmenter{
-		ctx:     ctx,
-		bw:      bw,
-		flush:   opts.OnFlush,
-		trackID: encInfo.TrackID,
-		every:   every,
-		state:   state,
-		encInfo: encInfo,
-		slab:    acquirePayloadSlab(),
+		ctx:        ctx,
+		bw:         bw,
+		flush:      opts.OnFlush,
+		trackID:    encInfo.TrackID,
+		every:      every,
+		state:      state,
+		encInfo:    encInfo,
+		alacRepair: repairer,
+		slab:       acquirePayloadSlab(),
 	}
 	defer func() { releasePayloadSlab(out.slab) }()
 
@@ -811,8 +833,14 @@ func decryptStreamRefragment(
 		}
 		hdr, err := mp4ff.DecodeHeader(br)
 		if errors.Is(err, io.EOF) {
+			if err := out.finish(); err != nil {
+				return err
+			}
 			if out.seq == 0 {
 				return errors.New("mp4: media has no samples")
+			}
+			if opts.OnALACRepair != nil && out.alacRepair != nil {
+				opts.OnALACRepair(out.alacRepair.report)
 			}
 			return bw.Flush()
 		}
@@ -875,6 +903,7 @@ type refragmenter struct {
 	seq        uint32
 	state      *streamDecryptState
 	encInfo    InitEncryption
+	alacRepair *streamALACRepairer
 	slab       []byte
 	spans      []sampleSpan
 	sampleData [][]byte
@@ -1003,17 +1032,63 @@ func (f *refragmenter) emit(desc int, encrypted bool) error {
 	if err := f.ctx.Err(); err != nil {
 		return err
 	}
-	if encrypted {
+	if encrypted || f.alacRepair != nil {
 		f.sampleData = f.sampleData[:0]
 		for _, sp := range f.spans {
 			f.sampleData = append(f.sampleData, f.slab[sp.off:sp.off+sp.size])
 		}
+	}
+	if encrypted {
 		if err := f.state.decryptBatch(desc, f.sampleData, f.encs); err != nil {
 			return err
 		}
 	}
-	f.seq++
-	if err := f.encodeChunk(); err != nil {
+
+	emitted := false
+	emitSpans := f.spans
+	emitSlab := f.slab
+	if f.alacRepair != nil {
+		if pe := f.alacRepair.finishPending(f.sampleData[0]); pe != nil {
+			if err := f.emitPending(pe); err != nil {
+				return err
+			}
+			emitted = true
+		}
+		if f.alacRepair.processBatch(f.sampleData, f.spans, true) {
+			n := len(f.spans)
+			emitSpans = f.spans[:n-1]
+			if len(emitSpans) > 0 {
+				emitSlab = f.slab[:f.spans[n-1].off]
+			} else {
+				emitSlab = nil
+			}
+		}
+	}
+	if len(emitSpans) > 0 {
+		f.seq++
+		if err := f.encodeChunk(emitSpans, emitSlab); err != nil {
+			return err
+		}
+		emitted = true
+	}
+	if emitted && f.flush != nil {
+		if err := f.bw.Flush(); err != nil {
+			return err
+		}
+		f.flush()
+	}
+	return nil
+}
+
+func (f *refragmenter) finish() error {
+	if f.alacRepair == nil {
+		return nil
+	}
+	pe := f.alacRepair.finishPending(nil)
+	if pe == nil {
+		return nil
+	}
+	if err := f.emitPending(pe); err != nil {
 		return err
 	}
 	if f.flush != nil {
@@ -1025,14 +1100,22 @@ func (f *refragmenter) emit(desc int, encrypted bool) error {
 	return nil
 }
 
+func (f *refragmenter) emitPending(pe *pendingALACSample) error {
+	f.seq++
+	single := [1]sampleSpan{pe.span}
+	single[0].off = 0
+	single[0].size = len(pe.pkt)
+	return f.encodeChunk(single[:], pe.pkt)
+}
+
 // encodeChunk writes one ISO BMFF moof+mdat fragment directly to f.bw without
 // allocating intermediate mp4ff.Fragment trees or copying sample payloads.
-func (f *refragmenter) encodeChunk() error {
-	n := len(f.spans)
+func (f *refragmenter) encodeChunk(spans []sampleSpan, slab []byte) error {
+	n := len(spans)
 	hasCto := false
 	negCto := false
 	for i := range n {
-		cto := f.spans[i].sample.CompositionTimeOffset
+		cto := spans[i].sample.CompositionTimeOffset
 		if cto != 0 {
 			hasCto = true
 			if cto < 0 {
@@ -1057,10 +1140,10 @@ func (f *refragmenter) encodeChunk() error {
 	moofSize := 8 + mfhdSize + trafSize
 
 	mdatHdrLen := 8
-	mdatTotal := uint64(8) + uint64(len(f.slab))
+	mdatTotal := uint64(8) + uint64(len(slab))
 	if mdatTotal > math.MaxUint32 {
 		mdatHdrLen = 16
-		mdatTotal = uint64(16) + uint64(len(f.slab))
+		mdatTotal = uint64(16) + uint64(len(slab))
 	}
 
 	need := moofSize + mdatHdrLen
@@ -1100,7 +1183,7 @@ func (f *refragmenter) encodeChunk() error {
 	binary.BigEndian.PutUint32(b[pos:], tfdtSize)
 	copy(b[pos+4:], "tfdt")
 	binary.BigEndian.PutUint32(b[pos+8:], 0x01000000)
-	binary.BigEndian.PutUint64(b[pos+12:], f.spans[0].decodeTime)
+	binary.BigEndian.PutUint64(b[pos+12:], spans[0].decodeTime)
 	pos += tfdtSize
 
 	// trun
@@ -1115,7 +1198,7 @@ func (f *refragmenter) encodeChunk() error {
 	binary.BigEndian.PutUint32(b[pos+16:], uint32(moofSize+mdatHdrLen))
 	pos += 20
 	for i := range n {
-		s := f.spans[i].sample
+		s := spans[i].sample
 		binary.BigEndian.PutUint32(b[pos:], s.Dur)
 		binary.BigEndian.PutUint32(b[pos+4:], s.Size)
 		binary.BigEndian.PutUint32(b[pos+8:], s.Flags)
@@ -1139,7 +1222,7 @@ func (f *refragmenter) encodeChunk() error {
 	if _, err := f.bw.Write(b); err != nil {
 		return err
 	}
-	_, err := f.bw.Write(f.slab)
+	_, err := f.bw.Write(slab)
 	return err
 }
 

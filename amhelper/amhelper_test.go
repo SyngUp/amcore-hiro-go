@@ -14,6 +14,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -28,6 +29,7 @@ import (
 	mp4ff "github.com/Eyevinn/mp4ff/mp4"
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
+	ammp4 "github.com/SyngUp/amcore-hiro-go/mp4"
 )
 
 func loadFairPlayGolden(t *testing.T) (fpKey *fairplay.Key, ct, pt []byte) {
@@ -831,5 +833,248 @@ func TestCLIBinaryStdinHandshakeAndCleanExit(t *testing.T) {
 	}
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("cmd/amhelper exit error: %v", err)
+	}
+}
+
+func buildDamagedALACEscapePacketForTest(t *testing.T, sampleBits, channels int, left, right []int32, tail4 []byte) []byte {
+	t.Helper()
+	n := len(left)
+	totalBits := 23 + n*channels*sampleBits + 3
+	pkt := make([]byte, (totalBits+7)/8)
+	writeBits := func(bitPos int, val uint32, width int) {
+		for i := 0; i < width; i++ {
+			if (val>>uint(width-1-i))&1 != 0 {
+				p := bitPos + i
+				pkt[p>>3] |= 1 << uint(7-(p&7))
+			}
+		}
+	}
+	elem := uint32(0)
+	if channels == 2 {
+		elem = 1
+	}
+	writeBits(0, (elem<<20)|1, 23)
+	mask := uint32((1 << uint(sampleBits)) - 1)
+	pos := 23
+	for i := 0; i < n; i++ {
+		writeBits(pos, uint32(left[i])&mask, sampleBits)
+		pos += sampleBits
+		if channels == 2 {
+			writeBits(pos, uint32(right[i])&mask, sampleBits)
+			pos += sampleBits
+		}
+	}
+	writeBits(pos, 0b111, 3)
+	if len(tail4) > 0 {
+		copy(pkt[len(pkt)-len(tail4):], tail4)
+	}
+	return pkt
+}
+
+func TestSongDefaultALACRepairConcealsDamagedEscape(t *testing.T) {
+	const fl = 4096
+	const rate = 44100
+	params := ammp4.ALACParams{
+		MaxSamplesPerFrame: fl,
+		SampleSize:         16,
+		RiceHistoryMult:    40,
+		RiceInitialHistory: 10,
+		RiceLimit:          14,
+		Channels:           2,
+	}
+
+	makeWave := func(startIdx int) (l, r []int32) {
+		l = make([]int32, fl)
+		r = make([]int32, fl)
+		amp := float64(1<<15) * 0.45
+		for i := 0; i < fl; i++ {
+			x := float64(startIdx + i)
+			l[i] = int32(math.Round(amp * (0.6*math.Sin(2*math.Pi*x/47.0) + 0.35*math.Cos(2*math.Pi*x/19.3))))
+			r[i] = int32(math.Round(amp * (0.55*math.Cos(2*math.Pi*x/53.0+0.4) + 0.4*math.Sin(2*math.Pi*x/23.7))))
+		}
+		return l, r
+	}
+
+	l0, r0 := makeWave(0)
+	l1, r1 := makeWave(fl)
+	pktDamaged := buildDamagedALACEscapePacketForTest(t, 16, 2, l0, r0, []byte{0x10, 0x40, 0x00, 0x00})
+	pktClean := buildDamagedALACEscapePacketForTest(t, 16, 2, l1, r1, nil)
+
+	wantConcealed := bytes.Clone(pktDamaged)
+	if !ammp4.ConcealALACEscapePacket(wantConcealed, pktClean, params) {
+		t.Fatalf("reference ConcealALACEscapePacket failed")
+	}
+
+	keyBytes := bytes.Repeat([]byte{0x3a}, 16)
+	ivBytes := bytes.Repeat([]byte{0x7c}, 16)
+	fpKey, err := fairplay.NewKey(keyBytes, ivBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encryptSample := func(plain []byte) []byte {
+		out := bytes.Clone(plain)
+		n := len(out) &^ (aes.BlockSize - 1)
+		blk, err := aes.NewCipher(keyBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cipher.NewCBCEncrypter(blk, ivBytes).CryptBlocks(out[:n], out[:n])
+		return out
+	}
+
+	// Build encrypted ALAC fMP4 with an AlacBox magic cookie.
+	init := mp4ff.CreateEmptyInit()
+	trak := init.AddEmptyTrack(rate, "audio", "und")
+	entry := mp4ff.NewAudioSampleEntryBox("enca")
+	entry.AddChild(&mp4ff.AlacBox{
+		FrameLength: fl,
+		BitDepth:    16,
+		Pb:          40,
+		Mb:          10,
+		Kb:          14,
+		NumChannels: 2,
+		MaxRun:      255,
+		SampleRate:  rate,
+	})
+	sinf := &mp4ff.SinfBox{}
+	sinf.AddChild(&mp4ff.FrmaBox{DataFormat: "alac"})
+	sinf.AddChild(&mp4ff.SchmBox{SchemeType: "cbcs", SchemeVersion: 0x00010000})
+	schi := &mp4ff.SchiBox{}
+	schi.AddChild(&mp4ff.TencBox{
+		Version:               1,
+		DefaultCryptByteBlock: 1,
+		DefaultIsProtected:    1,
+		DefaultKID:            make(mp4ff.UUID, 16),
+		DefaultConstantIV:     make([]byte, 16),
+	})
+	sinf.AddChild(schi)
+	entry.AddChild(sinf)
+	trak.Mdia.Minf.Stbl.Stsd.AddChild(entry)
+
+	var initBuf bytes.Buffer
+	if err := init.Encode(&initBuf); err != nil {
+		t.Fatal(err)
+	}
+	headLen := initBuf.Len()
+	var fullBuf bytes.Buffer
+	fullBuf.Write(initBuf.Bytes())
+	frag, err := mp4ff.CreateFragment(1, trak.Tkhd.TrackID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, pkt := range [][]byte{pktDamaged, pktClean} {
+		ct := encryptSample(pkt)
+		frag.AddFullSample(mp4ff.FullSample{
+			Sample:     mp4ff.NewSample(mp4ff.SyncSampleFlags, fl, uint32(len(ct)), 0),
+			DecodeTime: uint64(i) * fl,
+			Data:       ct,
+		})
+	}
+	if err := frag.Encode(&fullBuf); err != nil {
+		t.Fatal(err)
+	}
+	mp4Data := fullBuf.Bytes()
+
+	masterDevice := `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-44100-16",NAME="ALAC44",SAMPLE-RATE=44100,BIT-DEPTH=16
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1000000,BANDWIDTH=1100000,AUDIO="audio-alac-stereo-44100-16"
+alac44.m3u8
+`
+	mediaM3U8 := fmt.Sprintf(`#EXTM3U
+#EXT-X-TARGETDURATION:10
+#EXT-X-MAP:URI="song.mp4",BYTERANGE="%d@0"
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://itunes.apple.com/1720704575/c23",KEYFORMAT="com.apple.streamingkeydelivery"
+#EXTINF:0.19,
+#EXT-X-BYTERANGE:%d@%d
+song.mp4
+#EXT-X-ENDLIST
+`, headLen, len(mp4Data)-headLen, headLen)
+
+	mockCDN := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/master_device.m3u8":
+			_, _ = w.Write([]byte(masterDevice))
+		case "/alac44.m3u8":
+			_, _ = w.Write([]byte(mediaM3U8))
+		case "/song.mp4":
+			http.ServeContent(w, r, "song.mp4", time.Time{}, bytes.NewReader(mp4Data))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockCDN.Close()
+
+	fetchSamples := func(disableRepair bool) [][]byte {
+		eng := &fakeEngine{
+			ready:   true,
+			regions: []string{"us"},
+			m3u8URL: "https://aod.itunes.apple.com/master_device.m3u8",
+			fpKey:   fpKey,
+		}
+		srv, err := StartInProcess(Config{
+			Engine:            eng,
+			Apple:             mockCDN.URL,
+			DisableALACRepair: disableRepair,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+
+		client := &http.Client{Transport: srv.RoundTripper()}
+		res, err := client.Get(srv.BaseURL() + "/song/1720704575.m4a")
+		if err != nil || res.StatusCode != http.StatusOK {
+			t.Fatalf("GET /song (disableRepair=%v) = (%v, %v)", disableRepair, res, err)
+		}
+		body, err := io.ReadAll(res.Body)
+		res.Body.Close()
+		if err != nil {
+			t.Fatalf("read /song body: %v", err)
+		}
+		decoded, err := mp4ff.DecodeFile(bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("DecodeFile: %v", err)
+		}
+		var trex *mp4ff.TrexBox
+		if decoded.Init != nil && decoded.Init.Moov != nil && decoded.Init.Moov.Mvex != nil && len(decoded.Init.Moov.Mvex.Trexs) > 0 {
+			trex = decoded.Init.Moov.Mvex.Trexs[0]
+		}
+		var out [][]byte
+		for _, seg := range decoded.Segments {
+			for _, f := range seg.Fragments {
+				full, err := f.GetFullSamples(trex)
+				if err != nil {
+					t.Fatalf("GetFullSamples: %v", err)
+				}
+				for _, s := range full {
+					out = append(out, s.Data)
+				}
+			}
+		}
+		return out
+	}
+
+	// Default config: ALAC escape concealment is enabled automatically.
+	repaired := fetchSamples(false)
+	if len(repaired) != 2 {
+		t.Fatalf("repaired sample count = %d, want 2", len(repaired))
+	}
+	if !bytes.Equal(repaired[0], wantConcealed) {
+		t.Fatalf("amhelper default did not conceal damaged ALAC escape frame")
+	}
+	if !bytes.Equal(repaired[1], pktClean) {
+		t.Fatalf("amhelper default altered clean ALAC frame")
+	}
+	if !ammp4.InspectALACPacket(repaired[0], params).CleanTerminator() {
+		t.Fatalf("repaired packet lacks clean terminator")
+	}
+
+	// Explicit opt-out: DisableALACRepair leaves damaged frame untouched.
+	rawOut := fetchSamples(true)
+	if len(rawOut) != 2 {
+		t.Fatalf("raw sample count = %d, want 2", len(rawOut))
+	}
+	if !bytes.Equal(rawOut[0], pktDamaged) {
+		t.Fatalf("DisableALACRepair unexpectedly modified damaged frame")
 	}
 }

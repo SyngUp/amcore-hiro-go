@@ -42,12 +42,13 @@ var _ FairPlayEngine = (*amcore.Manager)(nil)
 type Config struct {
 	// Engine is an in-process native FairPlay engine (typically *amcore.Manager).
 	// When nil and StateDir is non-empty, Start opens an *amcore.Manager on StateDir.
-	Engine   FairPlayEngine `json:"-"`
-	StateDir string         `json:"stateDir,omitempty"` // Native amcore state directory (for out-of-process cmd/amhelper)
-	Cache    string         `json:"cache,omitempty"`    // Directory for tracks.json; empty disables disk cache
-	Covers   string         `json:"covers,omitempty"`   // Directory for playlist covers; empty disables /cover
-	Uploads  string         `json:"uploads,omitempty"`  // Directory for uploaded songs; empty keeps only temp files
-	Apple    string         `json:"apple,omitempty"`    // Optional test stand-in base URL for Apple CDN / blobstore requests
+	Engine            FairPlayEngine `json:"-"`
+	StateDir          string         `json:"stateDir,omitempty"`          // Native amcore state directory (for out-of-process cmd/amhelper)
+	Cache             string         `json:"cache,omitempty"`             // Directory for tracks.json; empty disables disk cache
+	Covers            string         `json:"covers,omitempty"`            // Directory for playlist covers; empty disables /cover
+	Uploads           string         `json:"uploads,omitempty"`           // Directory for uploaded songs; empty keeps only temp files
+	Apple             string         `json:"apple,omitempty"`             // Optional test stand-in base URL for Apple CDN / blobstore requests
+	DisableALACRepair bool           `json:"disableAlacRepair,omitempty"` // Disable inline ALAC damaged escape-frame concealment/repair (enabled by default)
 }
 
 // Server is a running local amhelper HTTP server (either bound to 127.0.0.1
@@ -122,15 +123,16 @@ func startServer(cfg Config, listenTCP bool) (*Server, error) {
 
 	ts := &trackStore{dir: cfg.Cache}
 	s := &server{
-		ctx:        ctx,
-		engine:     engine,
-		trackStore: ts,
-		cdn:        cdn,
-		covers:     newCovers(cfg.Covers, cdn.Transport),
-		uploads:    newUploads(ctx, cfg.Uploads, cdn),
-		tracks:     newLRU[cachedTrack](tracksKept),
-		prefixes:   newLRU[mediaPrefix](prefixesKept),
-		resolving:  map[string]*resolveCall{},
+		ctx:               ctx,
+		engine:            engine,
+		trackStore:        ts,
+		cdn:               cdn,
+		covers:            newCovers(cfg.Covers, cdn.Transport),
+		uploads:           newUploads(ctx, cfg.Uploads, cdn),
+		disableALACRepair: cfg.DisableALACRepair,
+		tracks:            newLRU[cachedTrack](tracksKept),
+		prefixes:          newLRU[mediaPrefix](prefixesKept),
+		resolving:         map[string]*resolveCall{},
 	}
 
 	for k, t := range ts.load() {
@@ -232,13 +234,14 @@ func (s *Server) Close() error {
 }
 
 type server struct {
-	ctx        context.Context
-	engineMu   sync.RWMutex
-	engine     FairPlayEngine
-	trackStore *trackStore
-	cdn        *http.Client
-	covers     *covers
-	uploads    *uploads
+	ctx               context.Context
+	engineMu          sync.RWMutex
+	engine            FairPlayEngine
+	trackStore        *trackStore
+	cdn               *http.Client
+	covers            *covers
+	uploads           *uploads
+	disableALACRepair bool
 
 	mu        sync.Mutex
 	tracks    *lru[cachedTrack]
@@ -579,6 +582,12 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 	headers := time.Since(start)
 	var firstAudio time.Duration
 
+	var alacReport ammp4.ALACRepairReport
+	alacRepairMode := ammp4.ALACRepairConceal
+	if s.disableALACRepair {
+		alacRepairMode = ammp4.ALACRepairNone
+	}
+
 	err = ammp4.DecryptStream(
 		ctx,
 		body,
@@ -602,6 +611,10 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 			Mode:            ammp4.OutputRefragment,
 			DurationSeconds: t.Seconds,
 			Check:           ammp4.PlausibilityChecker(t.Codec),
+			ALACRepair:      alacRepairMode,
+			OnALACRepair: func(r ammp4.ALACRepairReport) {
+				alacReport = r
+			},
 			OnFlush: func() {
 				if flusher != nil {
 					flusher.Flush()
@@ -620,8 +633,14 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 	}
 	if err == nil {
 		ms := func(d time.Duration) int64 { return d.Milliseconds() }
-		log.Printf("amhelper: song %s: %s; keys %dms, headers %dms, first audio %dms, total %dms",
-			id, t.describe(), ms(ready), ms(headers), ms(firstAudio), ms(time.Since(start)))
+		if alacReport.DamagedEscapeFrames > 0 || alacReport.PatchedPackets > 0 {
+			log.Printf("amhelper: song %s: %s; alac repair: concealed %d, patched %d, damaged %d/%d; keys %dms, headers %dms, first audio %dms, total %dms",
+				id, t.describe(), alacReport.ConcealedEscapeFrames, alacReport.PatchedPackets, alacReport.DamagedEscapeFrames, alacReport.TotalPackets,
+				ms(ready), ms(headers), ms(firstAudio), ms(time.Since(start)))
+		} else {
+			log.Printf("amhelper: song %s: %s; keys %dms, headers %dms, first audio %dms, total %dms",
+				id, t.describe(), ms(ready), ms(headers), ms(firstAudio), ms(time.Since(start)))
+		}
 	}
 }
 
