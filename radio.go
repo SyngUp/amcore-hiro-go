@@ -533,7 +533,7 @@ func (c *Client) FetchRadioKey(ctx context.Context, keyURI string, certDER []byt
 		if sf := account.ClassifySessionFailure(status, nil); sf != nil {
 			return nil, fmt.Errorf("%w: radio streaming-key-delivery %s", ErrSessionExpired, sf.Reason)
 		}
-		return nil, fmt.Errorf("amcore: radio streaming-key-delivery HTTP %d", status)
+		return nil, &storeStatusError{op: "radio streaming-key-delivery", status: status}
 	}
 	var rawDoc map[string]any
 	if err := json.Unmarshal(bytes.TrimSpace(respBody), &rawDoc); err != nil {
@@ -596,7 +596,8 @@ func (m *Manager) RadioPlayAsset(ctx context.Context, selector string, playParam
 }
 
 // RadioKey acquires a live-radio FairPlay AES-128-CBC key for keyURI, using the
-// manager's key cache and singleflight deduplication.
+// manager's key cache, singleflight deduplication, and same-region account
+// pool load balancing when routed by region or default selector.
 func (m *Manager) RadioKey(ctx context.Context, selector, keyURI, certURL, keyServerURL, event string) (*fairplay.Key, error) {
 	if !IsRadioKeyURI(keyURI) {
 		return nil, fmt.Errorf("amcore: radio key URI must start with %s", RadioKeyURIPrefix)
@@ -604,12 +605,15 @@ func (m *Manager) RadioKey(ctx context.Context, selector, keyURI, certURL, keySe
 	if k, ok := m.keys.Get(keyURI); ok {
 		return k, nil
 	}
-	cl, info, err := m.Account(selector)
+	if selector == "" {
+		selector = accountFromContext(ctx)
+	}
+	cands, scope, err := m.pickPlaybackPool(selector)
 	if err != nil {
 		return nil, err
 	}
 
-	flightKey := info.ID + "\x00" + keyURI
+	flightKey := scope + "\x00" + keyURI
 	m.flightMu.Lock()
 	if f, ok := m.flights[flightKey]; ok {
 		m.flightMu.Unlock()
@@ -624,24 +628,32 @@ func (m *Manager) RadioKey(ctx context.Context, selector, keyURI, certURL, keySe
 	m.flights[flightKey] = f
 	m.flightMu.Unlock()
 
-	defer func() {
+	go func() {
+		fetchCtx, cancel := detachedFlightContext(ctx, 30*time.Second)
+		defer cancel()
+		km, ferr := runWithPlaybackPool(fetchCtx, m, cands, func(a *managedAccount) (*KeyMaterial, error) {
+			certDER, cerr := a.client.RadioCertificate(fetchCtx, certURL)
+			if cerr != nil {
+				return nil, cerr
+			}
+			return a.client.FetchRadioKey(fetchCtx, keyURI, certDER, keyServerURL, event)
+		})
+		if ferr == nil {
+			f.key = km.Key
+			m.keys.Put(keyURI, km.Key)
+		} else {
+			f.err = ferr
+		}
 		m.flightMu.Lock()
 		delete(m.flights, flightKey)
 		m.flightMu.Unlock()
 		close(f.done)
 	}()
 
-	certDER, err := cl.RadioCertificate(ctx, certURL)
-	if err != nil {
-		f.err = err
-		return nil, err
+	select {
+	case <-f.done:
+		return f.key, f.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	km, err := cl.FetchRadioKey(ctx, keyURI, certDER, keyServerURL, event)
-	if err != nil {
-		f.err = err
-		return nil, err
-	}
-	m.keys.Put(keyURI, km.Key)
-	f.key = km.Key
-	return km.Key, nil
 }

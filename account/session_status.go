@@ -47,7 +47,9 @@ var sessionExpiredCodes = map[string]bool{
 var nonExpiredServiceCodes = map[string]bool{
 	"3046":   true, // item playback not permitted in current storefront/region
 	"3058":   true, // 10-device slot limit reached
+	"3076":   true, // song currently unavailable in current storefront/region
 	"3077":   true, // playback asset unavailable for storefront/account
+	"-1002":  true, // /music/fps key or adamId unavailable for storefront/track
 	"-29004": true,
 	"-22947": true,
 }
@@ -112,6 +114,10 @@ var serviceErrorHints = map[string][2]string{
 	"5113": {
 		"Subscription playback authorization refused",
 		"verify the account has an active subscription matching the target storefront or re-authenticate",
+	},
+	"3076": {
+		"Track is currently unavailable in this account's storefront or region",
+		"verify storefront availability for this track",
 	},
 	"3077": {
 		"Playback asset unavailable for this account or storefront",

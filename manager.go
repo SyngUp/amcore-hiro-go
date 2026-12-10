@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/account"
@@ -25,6 +26,7 @@ const (
 	maxManagedAccounts             = 10
 	defaultPendingLoginTTL         = 5 * time.Minute
 	defaultPendingLoginMaxFailures = 5
+	defaultAccountDegradeCooldown  = 60 * time.Second
 )
 
 type accountContextKey struct{}
@@ -90,12 +92,43 @@ type ManagerOptions struct {
 }
 
 type managedAccount struct {
-	id     string
-	name   string
-	dir    string
-	region string
-	dsid   string
-	client *Client
+	id            string
+	name          string
+	dir           string
+	region        string
+	dsid          string
+	client        *Client
+	degradedUntil atomic.Int64 // UnixNano deadline when marked degraded on account-level errors
+}
+
+func (a *managedAccount) isDegraded(now time.Time) bool {
+	if a == nil {
+		return false
+	}
+	until := a.degradedUntil.Load()
+	return until > 0 && now.UnixNano() < until
+}
+
+func (a *managedAccount) markDegraded(now time.Time, d time.Duration) {
+	if a == nil || d <= 0 {
+		return
+	}
+	until := now.Add(d).UnixNano()
+	for {
+		cur := a.degradedUntil.Load()
+		if cur >= until {
+			return
+		}
+		if a.degradedUntil.CompareAndSwap(cur, until) {
+			return
+		}
+	}
+}
+
+func (a *managedAccount) clearDegraded() {
+	if a != nil && a.degradedUntil.Load() != 0 {
+		a.degradedUntil.Store(0)
+	}
 }
 
 type pendingLogin struct {
@@ -174,6 +207,7 @@ type Manager struct {
 	leases       map[string]*LeaseState
 	leaseFlights map[string]*leaseFlight
 	leaseGen     map[string]uint64
+	lbCursor     atomic.Uint64
 }
 
 // Open opens (or initializes) a native Apple Music state directory, loading any
@@ -601,6 +635,191 @@ func (m *Manager) pick(selector string) (*managedAccount, error) {
 	return m.accounts[0], nil
 }
 
+func regionScopeKey(region string) string {
+	return "region:" + strings.ToLower(strings.TrimSpace(region))
+}
+
+// pickPlaybackPool resolves selector into the candidate accounts for stateless
+// playback content requests (Dispatch, M3U8, Key, RadioKey).
+//
+//   - An explicit account selector (ID, Apple ID, DSID, legacy UUID) routes
+//     strictly to that single account (no load balancing).
+//   - A region selector routes across all accounts in that region.
+//   - An empty selector routes across all accounts sharing the default
+//     account's region (never mixing different regions).
+func (m *Manager) pickPlaybackPool(selector string) (cands []*managedAccount, scope string, err error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(m.accounts) == 0 {
+		return nil, "", ErrNoAccount
+	}
+	sel := strings.TrimSpace(selector)
+	if sel != "" {
+		for _, a := range m.accounts {
+			if a.matches(sel) {
+				return []*managedAccount{a}, a.id, nil
+			}
+		}
+		for _, a := range m.accounts {
+			if strings.EqualFold(a.region, sel) {
+				cands = append(cands, a)
+			}
+		}
+		if len(cands) > 0 {
+			return cands, regionScopeKey(sel), nil
+		}
+		return nil, "", fmt.Errorf("%w: %s", ErrAccountNotFound, selector)
+	}
+
+	def := m.accounts[0]
+	if m.defaultAccount != "" {
+		for _, a := range m.accounts {
+			if a.matches(m.defaultAccount) {
+				def = a
+				break
+			}
+		}
+	}
+	if reg := strings.TrimSpace(def.region); reg != "" {
+		for _, a := range m.accounts {
+			if strings.EqualFold(a.region, reg) {
+				cands = append(cands, a)
+			}
+		}
+		if len(cands) > 0 {
+			return cands, regionScopeKey(reg), nil
+		}
+	}
+	return []*managedAccount{def}, def.id, nil
+}
+
+// selectPoolCandidate chooses the best untried candidate from cands using:
+//  1. Health tier: healthy (not degraded, not cooling down) > cooling down (shortest remaining) > degraded.
+//  2. Least current Store load (in-flight + queued requests).
+//  3. Atomic round-robin cursor for fair tie-breaking across equal-load peers.
+func (m *Manager) selectPoolCandidate(cands []*managedAccount, tried map[string]bool) *managedAccount {
+	if len(cands) == 0 {
+		return nil
+	}
+	if len(cands) == 1 {
+		if tried != nil && tried[cands[0].id] {
+			return nil
+		}
+		return cands[0]
+	}
+	now := m.now()
+	start := int((m.lbCursor.Add(1) - 1) % uint64(len(cands)))
+
+	var (
+		best         *managedAccount
+		bestTier     = 3
+		bestCooldown time.Duration
+		bestLoad     int
+	)
+	for offset := 0; offset < len(cands); offset++ {
+		a := cands[(start+offset)%len(cands)]
+		if a == nil || (tried != nil && tried[a.id]) {
+			continue
+		}
+		cooldown := a.client.storeCooldown()
+		load := a.client.storeLoad()
+		tier := 0
+		if a.isDegraded(now) {
+			tier = 2
+		} else if cooldown > 0 {
+			tier = 1
+		}
+		better := false
+		if best == nil || tier < bestTier {
+			better = true
+		} else if tier == bestTier {
+			switch tier {
+			case 1:
+				if cooldown < bestCooldown || (cooldown == bestCooldown && load < bestLoad) {
+					better = true
+				}
+			default:
+				if load < bestLoad {
+					better = true
+				}
+			}
+		}
+		if better {
+			best = a
+			bestTier = tier
+			bestCooldown = cooldown
+			bestLoad = load
+		}
+	}
+	return best
+}
+
+func isAccountDegradingError(err error) bool {
+	return errors.Is(err, ErrSessionExpired) ||
+		errors.Is(err, ErrDeviceLimitReached) ||
+		errors.Is(err, ErrSubscriptionInactive)
+}
+
+func isPoolFailoverError(ctx context.Context, err error) bool {
+	if err == nil || (ctx != nil && ctx.Err() != nil) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if isAccountDegradingError(err) {
+		return true
+	}
+	var se *storeStatusError
+	if errors.As(err, &se) {
+		return isRetryableStoreStatus(se.status)
+	}
+	return isRetryableStoreError(ctx, err)
+}
+
+// runWithPlaybackPool executes fn against the healthiest/least-loaded candidate
+// in cands, transparently failing over to untried same-region peers on
+// account-level or transient transport/429/5xx failures.
+func runWithPlaybackPool[T any](
+	ctx context.Context,
+	m *Manager,
+	cands []*managedAccount,
+	fn func(a *managedAccount) (T, error),
+) (T, error) {
+	var zero T
+	if len(cands) == 1 {
+		res, err := fn(cands[0])
+		if err == nil {
+			cands[0].clearDegraded()
+		} else if isAccountDegradingError(err) {
+			cands[0].markDegraded(m.now(), defaultAccountDegradeCooldown)
+		}
+		return res, err
+	}
+	tried := make(map[string]bool, len(cands))
+	var lastErr error
+	for len(tried) < len(cands) {
+		a := m.selectPoolCandidate(cands, tried)
+		if a == nil {
+			break
+		}
+		tried[a.id] = true
+		res, err := fn(a)
+		if err == nil {
+			a.clearDegraded()
+			return res, nil
+		}
+		lastErr = err
+		if isAccountDegradingError(err) {
+			a.markDegraded(m.now(), defaultAccountDegradeCooldown)
+		}
+		if !isPoolFailoverError(ctx, err) {
+			return zero, err
+		}
+	}
+	return zero, lastErr
+}
+
 // Account returns the underlying single-account [Client] and metadata matching
 // selector (account ID, Apple ID, DSID, or region; empty uses the default account).
 func (m *Manager) Account(selector string) (*Client, AccountInfo, error) {
@@ -996,6 +1215,18 @@ func (m *Manager) RemoveAccount(selector string) error {
 				_ = os.RemoveAll(a.dir)
 			}
 			m.m3u8.DeleteAccount(a.id)
+			if a.region != "" {
+				stillHasRegion := false
+				for _, rem := range m.accounts {
+					if strings.EqualFold(rem.region, a.region) {
+						stillHasRegion = true
+						break
+					}
+				}
+				if !stillHasRegion {
+					m.m3u8.DeleteAccount(regionScopeKey(a.region))
+				}
+			}
 			m.leaseMu.Lock()
 			if m.leaseGen == nil {
 				m.leaseGen = map[string]uint64{}
@@ -1033,36 +1264,41 @@ func detachedFlightContext(parent context.Context, timeout time.Duration) (conte
 	return context.WithTimeout(base, timeout)
 }
 
-// Dispatch posts subPlaybackDispatch for adamID using the context-selected (or default) account.
+// Dispatch posts subPlaybackDispatch for adamID using the context-selected
+// account or load-balanced across same-region accounts when routed by region
+// or default selector.
 func (m *Manager) Dispatch(ctx context.Context, adamID string) (*DispatchResult, error) {
-	a, err := m.pick(accountFromContext(ctx))
+	cands, scope, err := m.pickPlaybackPool(accountFromContext(ctx))
 	if err != nil {
 		return nil, err
 	}
-	res, err := a.client.Dispatch(ctx, adamID)
+	res, err := runWithPlaybackPool(ctx, m, cands, func(a *managedAccount) (*DispatchResult, error) {
+		return a.client.Dispatch(ctx, adamID)
+	})
 	if err == nil && res != nil && res.MasterURL != "" {
-		m.m3u8.Put(a.id, adamID, res.MasterURL)
+		m.m3u8.Put(scope, adamID, res.MasterURL)
 	}
 	return res, err
 }
 
 // M3U8 returns the device master HLS playlist URL for adamID, serving from the
-// bounded TTL cache and deduplicating concurrent requests per (account, adamID)
-// via singleflight.
+// bounded TTL cache, deduplicating concurrent requests via singleflight, and
+// load-balancing across same-region accounts when routed by region or default
+// selector.
 func (m *Manager) M3U8(ctx context.Context, adamID string) (string, error) {
 	adamID = strings.TrimSpace(adamID)
 	if adamID == "" {
 		return "", errors.New("amcore: empty adamID")
 	}
-	a, err := m.pick(accountFromContext(ctx))
+	cands, scope, err := m.pickPlaybackPool(accountFromContext(ctx))
 	if err != nil {
 		return "", err
 	}
-	if u, ok := m.m3u8.Get(a.id, adamID); ok {
+	if u, ok := m.m3u8.Get(scope, adamID); ok {
 		return u, nil
 	}
 
-	flightKey := m3u8CacheKey(a.id, adamID)
+	flightKey := m3u8CacheKey(scope, adamID)
 	m.m3u8FlightMu.Lock()
 	if f, ok := m.m3u8Flights[flightKey]; ok {
 		m.m3u8FlightMu.Unlock()
@@ -1082,10 +1318,12 @@ func (m *Manager) M3U8(ctx context.Context, adamID string) (string, error) {
 		// caller doesn't fail coalesced peers.
 		fetchCtx, cancel := detachedFlightContext(ctx, 30*time.Second)
 		defer cancel()
-		res, ferr := a.client.Dispatch(fetchCtx, adamID)
+		res, ferr := runWithPlaybackPool(fetchCtx, m, cands, func(a *managedAccount) (*DispatchResult, error) {
+			return a.client.Dispatch(fetchCtx, adamID)
+		})
 		if ferr == nil {
 			f.url = res.MasterURL
-			m.m3u8.Put(a.id, adamID, res.MasterURL)
+			m.m3u8.Put(scope, adamID, res.MasterURL)
 		} else {
 			f.err = ferr
 		}
@@ -1104,16 +1342,23 @@ func (m *Manager) M3U8(ctx context.Context, adamID string) (string, error) {
 }
 
 // InvalidateM3U8 evicts cached master playlist URLs for adamID. When ctx carries
-// an account selector via [WithAccount] that matches a loaded account, only that
-// account's entry is removed; otherwise entries across all accounts are removed.
+// an account or region selector via [WithAccount] that matches a loaded account
+// or region, only that scope's entries are removed; otherwise entries across all
+// scopes are removed.
 func (m *Manager) InvalidateM3U8(ctx context.Context, adamID string) {
 	adamID = strings.TrimSpace(adamID)
 	if adamID == "" {
 		return
 	}
 	if sel := accountFromContext(ctx); sel != "" {
-		if a, err := m.pick(sel); err == nil {
-			m.m3u8.Delete(a.id, adamID)
+		if cands, scope, err := m.pickPlaybackPool(sel); err == nil {
+			m.m3u8.Delete(scope, adamID)
+			for _, a := range cands {
+				m.m3u8.Delete(a.id, adamID)
+				if a.region != "" {
+					m.m3u8.Delete(regionScopeKey(a.region), adamID)
+				}
+			}
 			return
 		}
 	}
@@ -1121,8 +1366,9 @@ func (m *Manager) InvalidateM3U8(ctx context.Context, adamID string) {
 }
 
 // Key returns a hardware-accelerated *fairplay.Key for (adamID, keyURI),
-// serving from the in-memory/disk 32-byte key cache and deduplicating
-// concurrent requests per (account, keyURI) via singleflight.
+// serving from the in-memory/disk 32-byte key cache, deduplicating concurrent
+// requests via singleflight, and load-balancing across same-region accounts
+// when routed by region or default selector.
 func (m *Manager) Key(ctx context.Context, adamID, keyURI string) (*fairplay.Key, error) {
 	keyURI = strings.TrimSpace(keyURI)
 	if keyURI == "" {
@@ -1131,12 +1377,12 @@ func (m *Manager) Key(ctx context.Context, adamID, keyURI string) (*fairplay.Key
 	if k, ok := m.keys.Get(keyURI); ok {
 		return k, nil
 	}
-	a, err := m.pick(accountFromContext(ctx))
+	cands, scope, err := m.pickPlaybackPool(accountFromContext(ctx))
 	if err != nil {
 		return nil, err
 	}
 
-	flightKey := a.id + "\x00" + keyURI
+	flightKey := scope + "\x00" + keyURI
 	m.flightMu.Lock()
 	if f, ok := m.flights[flightKey]; ok {
 		m.flightMu.Unlock()
@@ -1160,10 +1406,13 @@ func (m *Manager) Key(ctx context.Context, adamID, keyURI string) (*fairplay.Key
 		if keyURI == PrefetchKeyURI {
 			reqAdam = PrefetchAdamID
 		}
-		km, ferr := a.client.FetchKey(fetchCtx, reqAdam, keyURI)
-		if ferr != nil && keyURI == PrefetchKeyURI && strings.TrimSpace(adamID) != "" && strings.TrimSpace(adamID) != PrefetchAdamID {
-			km, ferr = a.client.FetchKey(fetchCtx, strings.TrimSpace(adamID), keyURI)
-		}
+		km, ferr := runWithPlaybackPool(fetchCtx, m, cands, func(a *managedAccount) (*KeyMaterial, error) {
+			k, kerr := a.client.FetchKey(fetchCtx, reqAdam, keyURI)
+			if kerr != nil && keyURI == PrefetchKeyURI && strings.TrimSpace(adamID) != "" && strings.TrimSpace(adamID) != PrefetchAdamID {
+				k, kerr = a.client.FetchKey(fetchCtx, strings.TrimSpace(adamID), keyURI)
+			}
+			return k, kerr
+		})
 		if ferr == nil {
 			f.key = km.Key
 			m.keys.Put(keyURI, km.Key)

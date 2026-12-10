@@ -131,6 +131,17 @@ func NewSemaphore(limit int) *Semaphore {
 	return &Semaphore{limit: limit}
 }
 
+// Load returns the current number of active permits plus queued waiters.
+func (s *Semaphore) Load() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	n := s.inUse + s.waiters.Len()
+	s.mu.Unlock()
+	return n
+}
+
 // TryAcquire immediately takes one permit when capacity is free and no waiter
 // is already queued ahead of it. Otherwise it returns (nil, false) without
 // blocking.
@@ -239,6 +250,14 @@ func NewRequestGate(maxParallel, requestsPerSecond, burst int) *RequestGate {
 		limiter:       rate.NewLimiter(rate.Limit(requestsPerSecond), burst),
 		hostCooldowns: make(map[string]time.Time),
 	}
+}
+
+// InFlight returns the number of active plus queued requests at this gate.
+func (g *RequestGate) InFlight() int {
+	if g == nil || g.concurrency == nil {
+		return 0
+	}
+	return g.concurrency.Load()
 }
 
 // Acquire waits for any active 429 cooldown, a concurrency permit, and (when

@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/account"
@@ -79,16 +80,17 @@ type ClientOptions struct {
 // Client is a pure-Go Apple Music protocol client backed by a provisioned
 // Store DeviceProfile and authenticated StoreSession. Safe for concurrent use.
 type Client struct {
-	store        *account.StoreClient
-	session      *account.StoreSession
-	http         *http.Client
-	amp          *ampapi.Client
-	storeGate    *ampapi.RequestGate
-	retryBackoff func(attempt int) time.Duration
-	retryDelay   func(http.Header) time.Duration
-	stateDir     string
-	sessionPath  string
-	certPath     string
+	store         *account.StoreClient
+	session       *account.StoreSession
+	http          *http.Client
+	amp           *ampapi.Client
+	storeGate     *ampapi.RequestGate
+	retryBackoff  func(attempt int) time.Duration
+	retryDelay    func(http.Header) time.Duration
+	storeInFlight atomic.Int64
+	stateDir      string
+	sessionPath   string
+	certPath      string
 
 	certMu           sync.Mutex
 	certDER          []byte
@@ -423,6 +425,39 @@ func isRetryableStoreError(ctx context.Context, err error) bool {
 	return errors.As(err, &netErr)
 }
 
+type storeStatusError struct {
+	op     string
+	status int
+}
+
+func (e *storeStatusError) Error() string {
+	return fmt.Sprintf("amcore: %s HTTP %d", e.op, e.status)
+}
+
+func (c *Client) storeLoad() int {
+	if c == nil {
+		return 0
+	}
+	load := int(c.storeInFlight.Load())
+	if c.storeGate != nil {
+		if gateLoad := c.storeGate.InFlight(); gateLoad > load {
+			load = gateLoad
+		}
+	}
+	return load
+}
+
+func (c *Client) storeCooldown() time.Duration {
+	if c == nil || c.storeGate == nil {
+		return 0
+	}
+	d := c.storeGate.CooldownRemaining("")
+	if d < 0 {
+		return 0
+	}
+	return d
+}
+
 // doStoreRequest executes an authenticated Store/FPS request through the
 // client's StoreGate with bounded retries on HTTP 429 (shared cooldown),
 // transient 5xx/408 status codes, and transient transport drops.
@@ -433,6 +468,9 @@ func (c *Client) doStoreRequest(
 	body []byte,
 	opts account.RequestOptions,
 ) (int, http.Header, []byte, error) {
+	c.storeInFlight.Add(1)
+	defer c.storeInFlight.Add(-1)
+
 	backoffFn := c.retryBackoff
 	if backoffFn == nil {
 		backoffFn = defaultStoreRetryBackoff
@@ -552,7 +590,7 @@ func (c *Client) Dispatch(ctx context.Context, adamID string) (*DispatchResult, 
 			if sf := account.ClassifySessionFailure(status, nil); sf != nil {
 				return nil, fmt.Errorf("%w: subPlaybackDispatch %s", ErrSessionExpired, sf.Reason)
 			}
-			return nil, fmt.Errorf("amcore: subPlaybackDispatch HTTP %d", status)
+			return nil, &storeStatusError{op: "subPlaybackDispatch", status: status}
 		}
 		doc, err = plist.UnmarshalXMLDict(respBody)
 		if err != nil {
@@ -635,7 +673,7 @@ func (c *Client) FetchKey(ctx context.Context, adamID, keyURI string) (*KeyMater
 		if sf := account.ClassifySessionFailure(status, nil); sf != nil {
 			return nil, fmt.Errorf("%w: /music/fps %s", ErrSessionExpired, sf.Reason)
 		}
-		return nil, fmt.Errorf("amcore: /music/fps HTTP %d", status)
+		return nil, &storeStatusError{op: "/music/fps", status: status}
 	}
 	var rawDoc map[string]any
 	_ = json.Unmarshal(respBody, &rawDoc)
@@ -734,47 +772,58 @@ func (c *Client) MediaUserToken(ctx context.Context, forceRefresh bool) (token s
 	c.tokFlight = f
 	c.tokMu.Unlock()
 
-	defer func() {
-		c.tokMu.Lock()
-		if c.tokFlight == f {
-			c.tokFlight = nil
+	go func() {
+		defer func() {
+			c.tokMu.Lock()
+			if c.tokFlight == f {
+				c.tokFlight = nil
+			}
+			c.tokMu.Unlock()
+			close(f.done)
+		}()
+
+		fetchCtx, cancel := detachedFlightContext(ctx, 30*time.Second)
+		defer cancel()
+
+		tokens, ferr := c.store.AcquireAMPTokens(fetchCtx, c.session)
+		if ferr != nil {
+			f.err = ferr
+			return
 		}
+
+		now := time.Now()
+		if tokens.AcquiredAt > 0 {
+			now = time.UnixMilli(int64(tokens.AcquiredAt * 1000))
+		}
+		exp := now.Add(mediaTokenTTL)
+
+		c.tokMu.Lock()
+		c.mediaToken = tokens.MediaUserToken
+		c.apiToken = tokens.APIToken
+		c.apiTokenExp = tokens.APITokenExpiresAt
+		c.tokFetched = now
+		c.tokExpires = exp
+		c.session.MediaUserToken = tokens.MediaUserToken
+		c.session.APIToken = tokens.APIToken
+		c.session.APITokenExpiresAt = tokens.APITokenExpiresAt
+		c.session.MediaUserTokenAcquiredAt = tokens.AcquiredAt
+		sessPath := c.sessionPath
 		c.tokMu.Unlock()
-		close(f.done)
+
+		if sessPath != "" {
+			_ = account.UpdateSessionAMPTokens(sessPath, tokens)
+		}
+		f.token = tokens.MediaUserToken
+		f.refreshed = now
+		f.nextExpiry = exp
 	}()
 
-	tokens, err := c.store.AcquireAMPTokens(ctx, c.session)
-	if err != nil {
-		f.err = err
-		return "", time.Time{}, time.Time{}, err
+	select {
+	case <-f.done:
+		return f.token, f.refreshed, f.nextExpiry, f.err
+	case <-ctx.Done():
+		return "", time.Time{}, time.Time{}, ctx.Err()
 	}
-
-	now := time.Now()
-	if tokens.AcquiredAt > 0 {
-		now = time.UnixMilli(int64(tokens.AcquiredAt * 1000))
-	}
-	exp := now.Add(mediaTokenTTL)
-
-	c.tokMu.Lock()
-	c.mediaToken = tokens.MediaUserToken
-	c.apiToken = tokens.APIToken
-	c.apiTokenExp = tokens.APITokenExpiresAt
-	c.tokFetched = now
-	c.tokExpires = exp
-	c.session.MediaUserToken = tokens.MediaUserToken
-	c.session.APIToken = tokens.APIToken
-	c.session.APITokenExpiresAt = tokens.APITokenExpiresAt
-	c.session.MediaUserTokenAcquiredAt = tokens.AcquiredAt
-	sessPath := c.sessionPath
-	c.tokMu.Unlock()
-
-	if sessPath != "" {
-		_ = account.UpdateSessionAMPTokens(sessPath, tokens)
-	}
-	f.token = tokens.MediaUserToken
-	f.refreshed = now
-	f.nextExpiry = exp
-	return tokens.MediaUserToken, now, exp, nil
 }
 
 // SongLyrics fetches TTML lyrics for adamID via AMP API using this account's token,

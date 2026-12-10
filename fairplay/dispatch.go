@@ -92,6 +92,7 @@ type DispatchDiagnostics struct {
 var dispatchServiceHints = map[string]string{
 	"AMD-Action:subPlaybackDispatch:SM": "AMD device/OTP verification rejected on subPlaybackDispatch — check system clock synchronization (or stale CDN clock skew), verify the store profile, or re-authenticate.",
 	"5113":                              "Subscription playback authorization refused — verify that the account has an active subscription matching the target storefront, or refresh the session.",
+	"3076":                              "Track is currently unavailable for this account or storefront — verify storefront availability for this track.",
 	"3077":                              "Playback asset unavailable for this account or storefront — verify storefront availability for this track.",
 	"3046":                              "Item playback not permitted in the current storefront or region — verify that your account storefront matches the track region.",
 	"3006":                              "Account authorization refused for playback — refresh account credentials and verify subscription eligibility.",
