@@ -1,0 +1,232 @@
+package mp4
+
+import (
+	"bytes"
+	"encoding/binary"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+)
+
+func TestALACDecoderMatchesFFmpeg(t *testing.T) {
+	t.Parallel()
+	ffmpegPath, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not found on PATH; skipping reference ALAC comparison")
+	}
+
+	cases := []struct {
+		name       string
+		sampleRate int
+		channels   int
+		bitDepth   int
+		signal     string
+	}{
+		{"16bit_44k1_stereo_music_and_silence", 44100, 2, 16, "mixed"},
+		{"16bit_44k1_mono_sweep", 44100, 1, 16, "mixed"},
+		{"24bit_48k_stereo_mixed", 48000, 2, 24, "mixed"},
+		{"24bit_96k_stereo_mixed", 96000, 2, 24, "mixed"},
+		{"24bit_192k_stereo_noise_escape", 192000, 2, 24, "noise"},
+		{"16bit_44k1_stereo_noise_escape", 44100, 2, 16, "noise"},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			wavPath := filepath.Join(dir, "in.wav")
+			m4aPath := filepath.Join(dir, "out.m4a")
+
+			totalFrames := tc.sampleRate / 2 // 0.5s covers multiple 4096-sample packets + partial tail packet
+			if totalFrames < 5000 {
+				totalFrames = 5000
+			}
+			wantPCM := synthTestPCM(totalFrames, tc.channels, tc.bitDepth, tc.signal)
+			if err := writeTestWAV(wavPath, tc.sampleRate, tc.channels, tc.bitDepth, wantPCM); err != nil {
+				t.Fatalf("write test wav: %v", err)
+			}
+
+			sampleFmt := "s16p"
+			if tc.bitDepth == 24 {
+				sampleFmt = "s32p"
+			}
+			cmd := exec.Command(ffmpegPath,
+				"-v", "error", "-y",
+				"-i", wavPath,
+				"-c:a", "alac",
+				"-sample_fmt", sampleFmt,
+				m4aPath,
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("ffmpeg encode alac: %v (%s)", err, string(out))
+			}
+
+			f, err := os.Open(m4aPath)
+			if err != nil {
+				t.Fatalf("open m4a: %v", err)
+			}
+			defer f.Close()
+			st, err := f.Stat()
+			if err != nil {
+				t.Fatalf("stat m4a: %v", err)
+			}
+			layout, err := InspectMP4Layout(f, st.Size())
+			if err != nil {
+				t.Fatalf("InspectMP4Layout: %v", err)
+			}
+			if len(layout.Tracks) != 1 || layout.Tracks[0].ALAC == nil {
+				t.Fatalf("expected 1 ALAC track, got %+v", layout.Tracks)
+			}
+			tr := layout.Tracks[0]
+			if int(tr.ALAC.SampleRate) != tc.sampleRate {
+				t.Fatalf("ALACParams.SampleRate = %d, want %d", tr.ALAC.SampleRate, tc.sampleRate)
+			}
+			if int(tr.ALAC.SampleSize) != tc.bitDepth {
+				t.Fatalf("ALACParams.SampleSize = %d, want %d", tr.ALAC.SampleSize, tc.bitDepth)
+			}
+			if int(tr.ALAC.Channels) != tc.channels {
+				t.Fatalf("ALACParams.Channels = %d, want %d", tr.ALAC.Channels, tc.channels)
+			}
+
+			dec, err := NewALACDecoder(*tr.ALAC)
+			if err != nil {
+				t.Fatalf("NewALACDecoder: %v", err)
+			}
+
+			got := make([][]int32, tc.channels)
+			var pktBuf []byte
+			for i, loc := range tr.Samples {
+				if cap(pktBuf) < loc.Size {
+					pktBuf = make([]byte, loc.Size)
+				}
+				pkt := pktBuf[:loc.Size]
+				if _, err := f.ReadAt(pkt, loc.Offset); err != nil {
+					t.Fatalf("read sample %d: %v", i, err)
+				}
+				chans, n, err := dec.DecodePacket(pkt)
+				if err != nil {
+					t.Fatalf("DecodePacket(%d): %v", i, err)
+				}
+				if len(chans) != tc.channels {
+					t.Fatalf("packet %d channels = %d, want %d", i, len(chans), tc.channels)
+				}
+				for ch := 0; ch < tc.channels; ch++ {
+					got[ch] = append(got[ch], chans[ch][:n]...)
+				}
+			}
+
+			if len(got[0]) != totalFrames {
+				t.Fatalf("decoded %d frames, want %d", len(got[0]), totalFrames)
+			}
+			for ch := 0; ch < tc.channels; ch++ {
+				for i := 0; i < totalFrames; i++ {
+					if got[ch][i] != wantPCM[ch][i] {
+						t.Fatalf("sample mismatch ch=%d idx=%d: got %d, want %d", ch, i, got[ch][i], wantPCM[ch][i])
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestNewALACDecoderValidation(t *testing.T) {
+	t.Parallel()
+	if _, err := NewALACDecoder(ALACParams{}); err == nil {
+		t.Fatal("expected error for zero ALACParams")
+	}
+	dec, err := NewALACDecoder(ALACParams{
+		MaxSamplesPerFrame: 4096,
+		SampleSize:         16,
+		RiceHistoryMult:    40,
+		RiceInitialHistory: 10,
+		RiceLimit:          14,
+		Channels:           2,
+		SampleRate:         44100,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, _, err := dec.DecodePacket(nil); err == nil {
+		t.Fatal("expected error for empty packet")
+	}
+}
+
+func synthTestPCM(frames, channels, bitDepth int, mode string) [][]int32 {
+	out := make([][]int32, channels)
+	for ch := range out {
+		out[ch] = make([]int32, frames)
+	}
+	maxVal := float64((int64(1) << (bitDepth - 1)) - 2)
+	var rng uint64 = 0x9e3779b97f4a7c15
+	nextRand := func() int32 {
+		rng ^= rng >> 12
+		rng ^= rng << 25
+		rng ^= rng >> 27
+		v := uint32((rng * 0x2545f4914f6cdd1d) >> 32)
+		return alacSignExtend(int32(v>>(32-bitDepth)), bitDepth)
+	}
+	for i := 0; i < frames; i++ {
+		if mode == "noise" {
+			for ch := 0; ch < channels; ch++ {
+				out[ch][i] = nextRand()
+			}
+			continue
+		}
+		// Include silence blocks (triggers ALAC zero-run Rice coding),
+		// low-amplitude tones, and full-scale harmonic sweeps.
+		switch {
+		case i >= 1200 && i < 2400:
+			continue // exact zeros
+		case i >= 4100 && i < 4500:
+			for ch := 0; ch < channels; ch++ {
+				out[ch][i] = nextRand()
+			}
+		default:
+			t := float64(i) / 44100.0
+			for ch := 0; ch < channels; ch++ {
+				freq := 220.0 + float64(ch)*110.0 + 300.0*t
+				v := 0.75*math.Sin(2*math.Pi*freq*t) + 0.2*math.Cos(2*math.Pi*(freq*2.5)*t)
+				out[ch][i] = int32(math.Round(v * maxVal))
+			}
+		}
+	}
+	return out
+}
+
+func writeTestWAV(path string, sampleRate, channels, bitDepth int, pcm [][]int32) error {
+	bytesPerSample := bitDepth / 8
+	frames := len(pcm[0])
+	dataSize := frames * channels * bytesPerSample
+	var buf bytes.Buffer
+	buf.Grow(44 + dataSize)
+	buf.WriteString("RIFF")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(36+dataSize))
+	buf.WriteString("WAVEfmt ")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(16))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1)) // PCM
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(channels))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(sampleRate))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(sampleRate*channels*bytesPerSample))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(channels*bytesPerSample))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(bitDepth))
+	buf.WriteString("data")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(dataSize))
+	for i := 0; i < frames; i++ {
+		for ch := 0; ch < channels; ch++ {
+			v := pcm[ch][i]
+			switch bytesPerSample {
+			case 2:
+				buf.WriteByte(byte(v))
+				buf.WriteByte(byte(v >> 8))
+			case 3:
+				buf.WriteByte(byte(v))
+				buf.WriteByte(byte(v >> 8))
+				buf.WriteByte(byte(v >> 16))
+			}
+		}
+	}
+	return os.WriteFile(path, buf.Bytes(), 0o644)
+}

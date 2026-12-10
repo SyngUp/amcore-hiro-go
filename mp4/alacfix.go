@@ -24,6 +24,7 @@ type ALACParams struct {
 	RiceInitialHistory uint8
 	RiceLimit          uint8
 	Channels           uint8
+	SampleRate         uint32
 }
 
 // SampleLocation identifies a single MP4 media sample's byte offset and size.
@@ -1392,6 +1393,9 @@ func parseALACCookie(data []byte, cfg mp4Atom) (ALACParams, error) {
 		RiceInitialHistory: cookie[11],
 		RiceLimit:          cookie[12],
 		Channels:           cookie[13],
+	}
+	if len(cookie) >= 28 {
+		params.SampleRate = binary.BigEndian.Uint32(cookie[24:28])
 	}
 	if params.MaxSamplesPerFrame == 0 || params.SampleSize == 0 || params.Channels == 0 {
 		return ALACParams{}, errors.New("mp4: invalid ALAC config atom")
