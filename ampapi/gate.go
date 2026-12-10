@@ -3,6 +3,7 @@ package ampapi
 import (
 	"container/heap"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"math"
@@ -549,10 +550,11 @@ func (g *RequestGate) acquireHost(ctx context.Context, host string, rateLimited 
 
 	if rateLimited {
 		// Serialize rate-limited token pacing through a priority-ordered
-		// single-slot semaphore so only the highest-priority waiter waits on
-		// the token bucket at a time (eliminating Reserve->Cancel thundering
-		// herds) without holding concurrency slots away from non-rate-limited
-		// callers during token sleeps.
+		// single-slot semaphore so only the highest-priority waiter checks and
+		// waits on the token bucket at a time (eliminating Reserve->Cancel
+		// thundering herds), without pre-consuming tokens behind concurrency or
+		// holding concurrency slots away from non-rate-limited callers during
+		// token sleeps.
 		releaseRate, err := g.rateSem.Acquire(ctx)
 		if err != nil {
 			return nil, err
@@ -563,17 +565,33 @@ func (g *RequestGate) acquireHost(ctx context.Context, host string, rateLimited 
 			if err := g.waitCooldown(ctx, host); err != nil {
 				return nil, err
 			}
-			if err := g.limiter.Wait(ctx); err != nil {
-				return nil, err
-			}
-			if g.coolingDown(host) {
-				continue
-			}
 			releaseConc, err := g.concurrency.Acquire(ctx)
 			if err != nil {
 				return nil, err
 			}
 			if g.coolingDown(host) {
+				releaseConc()
+				continue
+			}
+			res := g.limiter.Reserve()
+			if !res.OK() {
+				releaseConc()
+				return nil, errors.New("ampapi: request rate limiter cannot admit request")
+			}
+			if delay := res.Delay(); delay > 0 {
+				res.Cancel()
+				releaseConc()
+				timer := time.NewTimer(delay)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, ctx.Err()
+				}
+				continue
+			}
+			if g.coolingDown(host) {
+				res.Cancel()
 				releaseConc()
 				continue
 			}
