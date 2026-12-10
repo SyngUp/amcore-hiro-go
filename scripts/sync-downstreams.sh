@@ -3,8 +3,8 @@
 # private downstream checkouts using released semver tags.
 #
 # Usage:
-#   ./scripts/sync-downstreams.sh --check [--root /path/to/Private/SyngUp]
-#   ./scripts/sync-downstreams.sh --apply [--root /path/to/Private/SyngUp]
+#   ./scripts/sync-downstreams.sh --check [--root /path/to/Projects]
+#   ./scripts/sync-downstreams.sh --apply [--root /path/to/Projects]
 set -euo pipefail
 
 MODE="check"

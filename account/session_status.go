@@ -186,7 +186,14 @@ func sanitizeSubscriptionStatus(raw any) map[string]any {
 	case int, int64, float64:
 		out["status"] = v
 	}
-	for _, key := range []string{"isSubscribed", "isActive", "active", "subscribed"} {
+	for _, key := range []string{
+		"isSubscribed",
+		"isActive",
+		"active",
+		"subscribed",
+		"isFamilySubscription",
+		"isPurchaser",
+	} {
 		if b, ok := m[key].(bool); ok {
 			out[key] = b
 		}
@@ -459,6 +466,7 @@ func EvaluateSubscriptionStatus(doc map[string]any, now time.Time, source string
 			if b, ok := flags[r.key].(bool); ok && b {
 				res.Active = boolPtr(false)
 				res.State = "restricted"
+				res.RawStatus = "restricted"
 				res.Reason = r.label
 				return res
 			}
@@ -510,7 +518,7 @@ func EvaluateSubscriptionStatus(doc map[string]any, now time.Time, source string
 			res.RawStatus = raw
 			switch {
 			case subActiveStates[norm]:
-				if res.ExpiresAt != nil && res.ExpiresAt.Before(now) {
+				if res.ExpiresAt != nil && !res.ExpiresAt.After(now) {
 					if trustActiveOverPastExpiry {
 						res.ExpiresAt = nil
 					} else {
@@ -538,7 +546,7 @@ func EvaluateSubscriptionStatus(doc map[string]any, now time.Time, source string
 		for _, bk := range []string{"isActive", "isSubscribed", "active", "subscribed"} {
 			if b, ok := m[bk].(bool); ok {
 				if b {
-					if res.ExpiresAt != nil && res.ExpiresAt.Before(now) {
+					if res.ExpiresAt != nil && !res.ExpiresAt.After(now) {
 						if trustActiveOverPastExpiry {
 							res.ExpiresAt = nil
 						} else {
@@ -632,6 +640,9 @@ func (c *StoreClient) SubscriptionStatus(ctx context.Context, session *StoreSess
 						session.Account = map[string]any{}
 					}
 					session.Account["accountFlags"] = flags
+				}
+				if staleLocal != nil {
+					return *staleLocal, nil
 				}
 				eval.State = "account_ok"
 				return eval, nil

@@ -87,8 +87,21 @@ func TestEvaluateSubscriptionStatus(t *testing.T) {
 	restricted := EvaluateSubscriptionStatus(map[string]any{
 		"accountFlags": map[string]any{"isDisabledAccount": true},
 	}, now, "test")
-	if restricted.Active == nil || *restricted.Active || restricted.State != "restricted" {
-		t.Fatalf("expected restricted account, got %+v", restricted)
+	if restricted.Active == nil || *restricted.Active || restricted.State != "restricted" || restricted.RawStatus != "restricted" {
+		t.Fatalf("expected restricted account with raw_status=restricted, got %+v", restricted)
+	}
+
+	sanitized := sanitizeSubscriptionStatus(map[string]any{
+		"status":               "Enabled",
+		"isFamilySubscription": true,
+		"isPurchaser":          false,
+		"secretToken":          "drop-me",
+	})
+	if sanitized["isFamilySubscription"] != true || sanitized["isPurchaser"] != false {
+		t.Fatalf("expected top-level family flags retained, got %+v", sanitized)
+	}
+	if _, exists := sanitized["secretToken"]; exists {
+		t.Fatalf("expected secretToken stripped, got %+v", sanitized)
 	}
 }
 
