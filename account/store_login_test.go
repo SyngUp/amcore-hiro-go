@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -687,6 +688,117 @@ func TestStoreLoginRetriesCrossStorefrontSetUserAndReset(t *testing.T) {
 	}
 	if sess.Storefront != "143480-2,31" || sess.PasswordToken != "tr-token" {
 		t.Fatalf("unexpected session: %+v", sess)
+	}
+}
+
+func TestStoreLoginExistingProfileSkipsSPReprovisioning(t *testing.T) {
+	provisionerCalled := false
+	sc, cleanup := newMockStoreClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "bag.xml"):
+			raw, _ := plist.MarshalXML(map[string]any{
+				"storeFrontId":             "143441",
+				"storefront-header-suffix": "-1,29",
+				"authenticateAccount":      "https://auth.example/native",
+			})
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(raw)
+		case r.URL.Path == "/native":
+			w.Header().Set("X-Apple-AMD-Action", "SP")
+			w.Header().Set("X-Apple-AMD-Data", base64.StdEncoding.EncodeToString([]byte("spim-payload")))
+			raw, _ := plist.MarshalXML(map[string]any{
+				"m-allowed":       false,
+				"customerMessage": "AMD-Action::SP",
+			})
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(raw)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	defer cleanup()
+
+	sc.SetProvisioner(func(context.Context, []byte, map[string]any, http.Header) (*DeviceProfile, error) {
+		provisionerCalled = true
+		return nil, errors.New("should not be called")
+	})
+
+	_, err := sc.Login(context.Background(), "user@example.com", "pw", "", nil)
+	if err == nil {
+		t.Fatal("expected SP rejection error when profile already has valid ADI")
+	}
+	if provisionerCalled {
+		t.Fatal("existing provisioned profile must not invoke SP login provisioner")
+	}
+}
+
+func TestStoreLoginPost2FASetUserAndResetClearsCode(t *testing.T) {
+	nativeCalls := 0
+	var seenPasswords []string
+
+	sc, cleanup := newMockStoreClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "bag.xml"):
+			raw, _ := plist.MarshalXML(map[string]any{
+				"storeFrontId":             "143441",
+				"storefront-header-suffix": "-1,29",
+				"authenticateAccount":      "https://auth.example/native",
+			})
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(raw)
+		case r.URL.Path == "/native":
+			nativeCalls++
+			var bodyBytes []byte
+			if r.Body != nil {
+				bodyBytes, _ = io.ReadAll(r.Body)
+			}
+			reqDoc, _ := plist.UnmarshalXMLDict(bodyBytes)
+			seenPasswords = append(seenPasswords, stringField(reqDoc, "password"))
+			if nativeCalls == 1 {
+				w.Header().Set("X-Set-Apple-Store-Front", "143480-2,31")
+				raw, _ := plist.MarshalXML(map[string]any{
+					"action":    map[string]any{"kind": "SetUserAndReset"},
+					"m-allowed": false,
+				})
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(raw)
+				return
+			}
+			raw, _ := plist.MarshalXML(map[string]any{
+				"action":        map[string]any{"kind": "SetUserAndReset"},
+				"m-allowed":     true,
+				"dsPersonId":    "17741610157",
+				"passwordToken": "tr-post-2fa",
+			})
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(raw)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	defer cleanup()
+
+	sess, err := sc.Login(context.Background(), "user@example.com", "pw", "654321", nil)
+	if err != nil {
+		t.Fatalf("Login failed: %v", err)
+	}
+	if nativeCalls != 2 || len(seenPasswords) != 2 {
+		t.Fatalf("nativeCalls=%d seenPasswords=%v", nativeCalls, seenPasswords)
+	}
+	if seenPasswords[0] != "pw654321" || seenPasswords[1] != "pw" {
+		t.Fatalf("expected consumed 2FA code cleared on retry, got %v", seenPasswords)
+	}
+	if sess.PasswordToken != "tr-post-2fa" {
+		t.Fatalf("unexpected token: %q", sess.PasswordToken)
+	}
+
+	// Verify UnmarshalStoreSession normalizes legacy dt!=66 User-Agent.
+	loaded, err := UnmarshalStoreSession([]byte(`{"guid":"G","userAgent":"Music/6.0 Android/13 model/Pixel 7 build/TQ3A.230805.001 (dt:65) ","storefront":"143480-2,31","dsid":"1","passwordToken":"tok"}`))
+	if err != nil {
+		t.Fatalf("UnmarshalStoreSession failed: %v", err)
+	}
+	if loaded.UserAgent != "Music/6.0 Android/13 model/Pixel 7 build/TQ3A.230805.001 (dt:66)" {
+		t.Fatalf("loaded.UserAgent = %q", loaded.UserAgent)
 	}
 }
 

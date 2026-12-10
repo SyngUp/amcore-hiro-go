@@ -50,7 +50,7 @@ func (p *DeviceProfile) UserAgent() string {
 	if p == nil {
 		return DefaultAgent
 	}
-	isAndroid := p.PlatformName == "" || p.PlatformName == "store" || p.PlatformName == "android"
+	isAndroid := p.PlatformName == "" || strings.EqualFold(p.PlatformName, "store") || strings.EqualFold(p.PlatformName, "android")
 	if strings.TrimSpace(p.Agent) != "" {
 		if isAndroid {
 			return fairplay.NormalizeAndroidUserAgent(p.Agent)

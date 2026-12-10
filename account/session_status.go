@@ -49,6 +49,7 @@ var nonExpiredServiceCodes = map[string]bool{
 	"3058":   true, // 10-device slot limit reached
 	"3076":   true, // song currently unavailable in current storefront/region
 	"3077":   true, // playback asset unavailable for storefront/account
+	"5113":   true, // FairPlay subscription keybag/sbsync refresh refused
 	"-1002":  true, // /music/fps key or adamId unavailable for storefront/track
 	"-29004": true,
 	"-22947": true,
@@ -112,8 +113,8 @@ var serviceErrorHints = map[string][2]string{
 		"check system clock synchronization, verify the store device profile, or re-authenticate",
 	},
 	"5113": {
-		"Subscription playback authorization refused",
-		"verify the account has an active subscription matching the target storefront or re-authenticate",
+		"FairPlay subscription keybag/sbsync refresh refused",
+		"verify the store device profile User-Agent carries (dt:66) and the account has an active subscription, then re-authenticate",
 	},
 	"3076": {
 		"Track is currently unavailable in this account's storefront or region",
@@ -366,28 +367,9 @@ func ClassifySessionFailure(httpStatus int, doc map[string]any) *SessionFailure 
 			}
 		}
 	}
-	hasNonZeroErr := errCode != "" && errCode != "0"
-	hasNonZeroStatus := docStatus != "" && docStatus != "0"
-	_, hasSongList := doc["songList"]
-	if (failure != "" || hasNonZeroErr || hasNonZeroStatus) && !hasSongList {
-		var parts []string
-		if failure != "" {
-			parts = append(parts, "failure="+failure)
-		}
-		if hasNonZeroErr {
-			parts = append(parts, "errorCode="+errCode)
-		}
-		if hasNonZeroStatus && len(parts) == 0 {
-			parts = append(parts, "status="+docStatus)
-		}
-		return &SessionFailure{
-			Expired:     true,
-			Reason:      "store rejected session (" + strings.Join(parts, ", ") + ")",
-			HTTPStatus:  httpStatus,
-			FailureType: failure,
-			ErrorCode:   errCode,
-		}
-	}
+	// Only an explicit sessionExpiredCodes hit (or HTTP 401/403 above) marks
+	// the session expired. Non-session playback/authorization refusals such as
+	// 5113 must surface as service errors rather than SessionExpired (Hiro 5b25dbe).
 	return nil
 }
 
@@ -603,7 +585,7 @@ func (c *StoreClient) SubscriptionStatus(ctx context.Context, session *StoreSess
 		return SubscriptionStatus{State: "unavailable", Reason: err.Error()}, nil
 	}
 
-	for _, ep := range []string{subscriptionStatusEndpoint, accountFlagsEndpoint} {
+	for _, ep := range []string{accountFlagsEndpoint} {
 		rawURL, _ := bag[ep].(string)
 		if !strings.HasPrefix(rawURL, "https://") {
 			continue

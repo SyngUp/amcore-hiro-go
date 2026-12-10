@@ -613,3 +613,32 @@ func TestConcealALACEscapePacket16BitStereoUsesCrossChannelAnchor(t *testing.T) 
 	t.Logf("16-bit correlated transient R recovery: indepAR err=%.1f LSB -> bilateral VAR err=%.1f LSB (trueL=%d gotL=%d trueR=%d gotR=%d)",
 		indepErrR, varErrR, trueL, gotL[fl-1], trueR, gotR[fl-1])
 }
+
+func TestExtractALACParamsQuickTimeV1V2(t *testing.T) {
+	cookie := make([]byte, 28)
+	binary.BigEndian.PutUint32(cookie[4:8], 4096)
+	cookie[9] = 24
+	cookie[10] = 40
+	cookie[11] = 10
+	cookie[12] = 14
+	cookie[13] = 2
+	binary.BigEndian.PutUint32(cookie[24:28], 48000)
+	alacAtom := make([]byte, 8+len(cookie))
+	binary.BigEndian.PutUint32(alacAtom[0:4], uint32(len(alacAtom)))
+	copy(alacAtom[4:8], "alac")
+	copy(alacAtom[8:], cookie)
+
+	for _, hdrSize := range []int{28, 44, 64} {
+		entry := make([]byte, 8+hdrSize+len(alacAtom))
+		binary.BigEndian.PutUint32(entry[0:4], uint32(len(entry)))
+		copy(entry[4:8], "alac")
+		copy(entry[8+hdrSize:], alacAtom)
+		params, err := extractALACParams(entry, mp4Atom{bodyOff: 8, endOff: len(entry)})
+		if err != nil {
+			t.Fatalf("hdrSize=%d: extractALACParams failed: %v", hdrSize, err)
+		}
+		if params.MaxSamplesPerFrame != 4096 || params.SampleSize != 24 || params.Channels != 2 {
+			t.Fatalf("hdrSize=%d: unexpected params %+v", hdrSize, params)
+		}
+	}
+}

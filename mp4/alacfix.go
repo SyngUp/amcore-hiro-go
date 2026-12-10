@@ -1306,8 +1306,66 @@ func findSoundTracks(data []byte) ([]soundTrack, error) {
 	return tracks, nil
 }
 
+func boxesFillExactly(data []byte, start, end int) bool {
+	if start+8 > end {
+		return false
+	}
+	offset := start
+	count := 0
+	for offset+8 <= end {
+		size := int(binary.BigEndian.Uint32(data[offset : offset+4]))
+		header := 8
+		if size == 1 {
+			if offset+16 > end {
+				return false
+			}
+			size64 := binary.BigEndian.Uint64(data[offset+8 : offset+16])
+			if size64 < 16 || size64 > uint64(end-offset) {
+				return false
+			}
+			size = int(size64)
+			header = 16
+		} else if size == 0 {
+			return false
+		}
+		if size < header || offset+size > end {
+			return false
+		}
+		for i := 4; i < 8; i++ {
+			b := data[offset+i]
+			if b < 0x20 || b > 0x7e {
+				return false
+			}
+		}
+		count++
+		offset += size
+	}
+	return offset == end && count > 0
+}
+
+// audioSampleEntryChildStart locates the start of child boxes inside an
+// AudioSampleEntry, supporting ISO v0 (28B), QuickTime SoundDescription v1
+// (44B) and v2 (64B), synthetic 8B fixtures, and a scan fallback (Hiro 83e7622).
+func audioSampleEntryChildStart(data []byte, payload, end int) int {
+	for _, skip := range []int{28, 44, 64, 8} {
+		pos := payload + skip
+		if pos+8 > end {
+			continue
+		}
+		if boxesFillExactly(data, pos, end) {
+			return pos
+		}
+	}
+	for pos := payload + 8; pos+8 <= end; pos++ {
+		if boxesFillExactly(data, pos, end) {
+			return pos
+		}
+	}
+	return payload + 28
+}
+
 func extractALACParams(data []byte, sampleEntry mp4Atom) (ALACParams, error) {
-	childStart := sampleEntry.bodyOff + 28
+	childStart := audioSampleEntryChildStart(data, sampleEntry.bodyOff, sampleEntry.endOff)
 	if childStart > sampleEntry.endOff {
 		return ALACParams{}, errors.New("mp4: ALAC sample entry too short")
 	}

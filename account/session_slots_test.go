@@ -13,8 +13,8 @@ func TestClassifySessionFailure(t *testing.T) {
 	if sf := ClassifySessionFailure(200, map[string]any{"failureType": "2042"}); sf == nil || !sf.Expired {
 		t.Fatalf("failureType 2042 should classify as expired: %+v", sf)
 	}
-	// Non-expired service codes (3058 device limit, -22947 2FA) must NOT classify as session expired.
-	for _, code := range []string{"3058", "-29004", "-22947"} {
+	// Non-expired service codes (3058, 5113, 3077, 3046, 3006, unknown 9999) must NOT classify as session expired.
+	for _, code := range []string{"3058", "-29004", "-22947", "5113", "3077", "3046", "3006", "9999"} {
 		if sf := ClassifySessionFailure(200, map[string]any{"failureType": code}); sf != nil {
 			t.Fatalf("code %s should not classify as expired: %+v", code, sf)
 		}

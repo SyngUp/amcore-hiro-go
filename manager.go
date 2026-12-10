@@ -952,7 +952,11 @@ func (m *Manager) StartLogin(ctx context.Context, username, password string) (Lo
 	if err != nil {
 		return LoginResult{}, err
 	}
-	m.attachLoginProvisioner(sc, devID, acctDir)
+	// An existing provisioned profile must NOT be given a login-time provisioner:
+	// an unexpected SP challenge would otherwise overwrite a working device.json (Hiro 5b25dbe).
+	if profile == nil {
+		m.attachLoginProvisioner(sc, devID, acctDir)
+	}
 
 	sess, err := sc.Login(ctx, user, password, "", nil)
 	if curProf := sc.Profile(); curProf != nil {
@@ -1151,6 +1155,11 @@ func (m *Manager) SubmitTwoFactor(ctx context.Context, loginID, code string) (Lo
 }
 
 func (m *Manager) finalizeAccount(ctx context.Context, id, username, dir string, profile *account.DeviceProfile, sess *account.StoreSession) (AccountInfo, error) {
+	if profile != nil && strings.TrimSpace(profile.Agent) != "" {
+		if profile.PlatformName == "" || strings.EqualFold(profile.PlatformName, "store") || strings.EqualFold(profile.PlatformName, "android") {
+			profile.Agent = fairplay.NormalizeAndroidUserAgent(profile.Agent)
+		}
+	}
 	if err := account.SaveProfile(filepath.Join(dir, "device.json"), profile); err != nil {
 		return AccountInfo{}, err
 	}

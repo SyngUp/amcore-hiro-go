@@ -102,9 +102,13 @@ var androidUADTRe = regexp.MustCompile(`^(Music/\S+\s+Android/.*)\(dt:(\d+)\)$`)
 // NormalizeAndroidUserAgent rewrites legacy persisted Android Music UAs carrying
 // a non-66 dt token back to (dt:66).
 func NormalizeAndroidUserAgent(ua string) string {
-	m := androidUADTRe.FindStringSubmatch(ua)
-	if len(m) != 3 || m[2] == "66" {
+	trimmed := strings.TrimSpace(ua)
+	if trimmed == "" {
 		return ua
+	}
+	m := androidUADTRe.FindStringSubmatch(trimmed)
+	if len(m) != 3 || m[2] == "66" {
+		return trimmed
 	}
 	return m[1] + "(dt:66)"
 }

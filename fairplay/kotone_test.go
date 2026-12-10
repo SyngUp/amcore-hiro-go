@@ -114,7 +114,7 @@ func TestIdentityParity(t *testing.T) {
 			t.Fatalf("AndroidDeviceModels entry %q has DT=%q, want \"66\"", entry.Model, entry.DT)
 		}
 	}
-	if got := NormalizeAndroidUserAgent("Music/6.0 Android/13 model/Pixel 7 build/TQ3A.230805.001 (dt:65)"); got != "Music/6.0 Android/13 model/Pixel 7 build/TQ3A.230805.001 (dt:66)" {
+	if got := NormalizeAndroidUserAgent("Music/6.0 Android/13 model/Pixel 7 build/TQ3A.230805.001 (dt:65) "); got != "Music/6.0 Android/13 model/Pixel 7 build/TQ3A.230805.001 (dt:66)" {
 		t.Fatalf("NormalizeAndroidUserAgent = %q", got)
 	}
 	if got := NormalizeAndroidUserAgent("CustomAgent/1.0 (dt:65)"); got != "CustomAgent/1.0 (dt:65)" {

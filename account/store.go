@@ -340,7 +340,7 @@ func UnmarshalStoreSession(raw []byte) (*StoreSession, error) {
 		}
 	}
 	s.GUID = stringField(doc, "guid")
-	s.UserAgent = firstNonEmpty(stringField(doc, "user_agent"), stringField(doc, "userAgent"), DefaultAgent)
+	s.UserAgent = fairplay.NormalizeAndroidUserAgent(firstNonEmpty(stringField(doc, "user_agent"), stringField(doc, "userAgent"), DefaultAgent))
 	s.MachineID = firstNonEmpty(stringField(doc, "machine_id"), stringField(doc, "machineId"))
 	s.Storefront = firstNonEmpty(stringField(doc, "storefront"), "143441")
 	s.DSID = firstNonEmpty(stringField(doc, "dsid"), stringField(s.Account, "dsPersonId"))
@@ -986,7 +986,12 @@ func (c *StoreClient) Login(ctx context.Context, email, password, twoFactorCode 
 	retried := false
 	storefrontSwitched := false
 	redirects := 0
-	provisioned := false
+	// A client that already carries a valid ADI must never bootstrap via SP:
+	// re-provisioning would overwrite a working device.json and can mint an
+	// identity the account was never authorized for (Hiro 5b25dbe).
+	c.mu.Lock()
+	provisioned := c.profile != nil && len(c.profile.State.ProfileData) > 0
+	c.mu.Unlock()
 
 	for {
 		guid, err := resolveGUID()
@@ -1125,6 +1130,9 @@ func (c *StoreClient) Login(ctx context.Context, email, password, twoFactorCode 
 			c.mu.Unlock()
 			if changed {
 				storefrontSwitched = true
+				// Clear any already-consumed 2FA code before retrying on the new
+				// storefront so Apple can either accept the cookies or issue a fresh challenge.
+				code = ""
 				continue
 			}
 		}
