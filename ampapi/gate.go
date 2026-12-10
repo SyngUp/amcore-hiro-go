@@ -131,6 +131,14 @@ func NewSemaphore(limit int) *Semaphore {
 	return &Semaphore{limit: limit}
 }
 
+// Limit returns the maximum number of concurrent permits allowed by s.
+func (s *Semaphore) Limit() int {
+	if s == nil {
+		return 0
+	}
+	return s.limit
+}
+
 // Load returns the current number of active permits plus queued waiters.
 func (s *Semaphore) Load() int {
 	if s == nil {
@@ -258,6 +266,33 @@ func (g *RequestGate) InFlight() int {
 		return 0
 	}
 	return g.concurrency.Load()
+}
+
+// MaxParallel returns the configured maximum concurrent requests for this gate.
+func (g *RequestGate) MaxParallel() int {
+	if g == nil || g.concurrency == nil {
+		return 0
+	}
+	return g.concurrency.Limit()
+}
+
+// Saturated reports whether another rate-limited request on this gate would
+// currently block waiting for a concurrency slot, a token-bucket slot, or an
+// active 429 cooldown.
+func (g *RequestGate) Saturated() bool {
+	if g == nil {
+		return false
+	}
+	if g.CooldownRemaining("") > 0 {
+		return true
+	}
+	if maxPar := g.MaxParallel(); maxPar > 0 && g.InFlight() >= maxPar {
+		return true
+	}
+	if g.limiter != nil && g.limiter.Tokens() < 1.0 {
+		return true
+	}
+	return false
 }
 
 // Acquire waits for any active 429 cooldown, a concurrency permit, and (when

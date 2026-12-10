@@ -608,12 +608,12 @@ func (m *Manager) RadioKey(ctx context.Context, selector, keyURI, certURL, keySe
 	if selector == "" {
 		selector = accountFromContext(ctx)
 	}
-	cands, scope, err := m.pickPlaybackPool(selector)
+	pool, err := m.pickPlaybackPool(selector, "", false)
 	if err != nil {
 		return nil, err
 	}
 
-	flightKey := scope + "\x00" + keyURI
+	flightKey := pool.scope + "\x00" + keyURI
 	m.flightMu.Lock()
 	if f, ok := m.flights[flightKey]; ok {
 		m.flightMu.Unlock()
@@ -631,7 +631,7 @@ func (m *Manager) RadioKey(ctx context.Context, selector, keyURI, certURL, keySe
 	go func() {
 		fetchCtx, cancel := detachedFlightContext(ctx, 30*time.Second)
 		defer cancel()
-		km, ferr := runWithPlaybackPool(fetchCtx, m, cands, func(a *managedAccount) (*KeyMaterial, error) {
+		km, ferr := runWithPlaybackPool(fetchCtx, m, pool, "", func(a *managedAccount) (*KeyMaterial, error) {
 			certDER, cerr := a.client.RadioCertificate(fetchCtx, certURL)
 			if cerr != nil {
 				return nil, cerr

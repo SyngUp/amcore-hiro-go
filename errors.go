@@ -34,6 +34,7 @@ var (
 	ErrDeviceLimitReached   = account.ErrDeviceLimitReached
 	ErrSubscriptionInactive = account.ErrSubscriptionInactive
 	ErrReauthRequired       = account.ErrReauthRequired
+	ErrRegionalUnavailable  = errors.New("amcore: track unavailable in storefront")
 )
 
 // SubscriptionStatus re-exports [account.SubscriptionStatus].

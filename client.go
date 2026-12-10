@@ -434,6 +434,36 @@ func (e *storeStatusError) Error() string {
 	return fmt.Sprintf("amcore: %s HTTP %d", e.op, e.status)
 }
 
+type regionalUnavailableError struct {
+	msg string
+}
+
+func (e *regionalUnavailableError) Error() string { return e.msg }
+
+func (e *regionalUnavailableError) Is(target error) bool {
+	return target == ErrRegionalUnavailable
+}
+
+func isRegionalRefusalDoc(doc map[string]any) bool {
+	if doc == nil {
+		return false
+	}
+	for _, k := range []string{"failureType", "errorCode", "status"} {
+		v, ok := doc[k]
+		if !ok || v == nil {
+			continue
+		}
+		if _, isBool := v.(bool); isBool {
+			continue
+		}
+		switch strings.TrimSpace(fmt.Sprint(v)) {
+		case "3076", "3077", "3046", "-1002":
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Client) storeLoad() int {
 	if c == nil {
 		return 0
@@ -445,6 +475,25 @@ func (c *Client) storeLoad() int {
 		}
 	}
 	return load
+}
+
+func (c *Client) storeParallelLimit() int {
+	if c == nil {
+		return 1
+	}
+	if c.storeGate != nil {
+		if n := c.storeGate.MaxParallel(); n > 0 {
+			return n
+		}
+	}
+	return 1
+}
+
+func (c *Client) storeTokenDepleted() bool {
+	if c == nil || c.storeGate == nil {
+		return false
+	}
+	return c.storeGate.Saturated()
 }
 
 func (c *Client) storeCooldown() time.Duration {
@@ -609,7 +658,11 @@ func (c *Client) Dispatch(ctx context.Context, adamID string) (*DispatchResult, 
 		if sf := account.ClassifySessionFailure(status, doc); sf != nil {
 			return nil, fmt.Errorf("%w: %s", ErrSessionExpired, fairplay.FormatDispatchFailure(doc, sf.Reason))
 		}
-		return nil, fmt.Errorf("amcore: %s", fairplay.FormatDispatchFailure(doc, err.Error()))
+		msg := fmt.Sprintf("amcore: %s", fairplay.FormatDispatchFailure(doc, err.Error()))
+		if isRegionalRefusalDoc(doc) {
+			return nil, &regionalUnavailableError{msg: msg}
+		}
+		return nil, errors.New(msg)
 	}
 	inlineCKC, _ := fairplay.DispatchCKC(doc)
 	return &DispatchResult{
@@ -692,7 +745,11 @@ func (c *Client) FetchKey(ctx context.Context, adamID, keyURI string) (*KeyMater
 		if sf := account.ClassifySessionFailure(status, rawDoc); sf != nil {
 			return nil, fmt.Errorf("%w: /music/fps %s", ErrSessionExpired, sf.Reason)
 		}
-		return nil, fmt.Errorf("amcore: /music/fps rejected SPC (status=%d errorCode=%v)", *reply.Status, reply.ErrorCode)
+		msg := fmt.Sprintf("amcore: /music/fps rejected SPC (status=%d errorCode=%v)", *reply.Status, reply.ErrorCode)
+		if *reply.Status == -1002 || isRegionalRefusalDoc(rawDoc) {
+			return nil, &regionalUnavailableError{msg: msg}
+		}
+		return nil, errors.New(msg)
 	}
 	if reply.CKC == "" {
 		return nil, errors.New("amcore: /music/fps reply missing ckc")
