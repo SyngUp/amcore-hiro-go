@@ -608,6 +608,88 @@ func TestProvisionStoreAndroidControlHeadersAndLUOverride(t *testing.T) {
 	}
 }
 
+func TestDeviceProfileNormalizesLegacyAndroidDTAndTurkeyStorefront(t *testing.T) {
+	p := &DeviceProfile{
+		AndroidID:    "4b83c5e60a33f2d6",
+		PlatformName: "store",
+		Agent:        "Music/6.0 Android/13 model/CPH2451 build/TP1A.220905.001 (dt:64)",
+	}
+	if got := p.UserAgent(); got != "Music/6.0 Android/13 model/CPH2451 build/TP1A.220905.001 (dt:66)" {
+		t.Fatalf("UserAgent() = %q", got)
+	}
+	loc, tz := StorefrontRegion("143480-2,31")
+	if loc != "tr_TR" || tz != "Europe/Istanbul" {
+		t.Fatalf("StorefrontRegion(143480-2,31) = (%q, %q), want (tr_TR, Europe/Istanbul)", loc, tz)
+	}
+}
+
+func TestStoreLoginRetriesCrossStorefrontSetUserAndReset(t *testing.T) {
+	var nativeCalls int
+	var seenStorefronts []string
+	var seenLangs []string
+	var seenCookies []string
+
+	sc, cleanup := newMockStoreClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "bag.xml"):
+			raw, _ := plist.MarshalXML(map[string]any{
+				"storeFrontId":             "143441",
+				"storefront-header-suffix": "-1,29",
+				"authenticateAccount":      "https://auth.example/native",
+			})
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(raw)
+		case r.URL.Path == "/native":
+			nativeCalls++
+			seenStorefronts = append(seenStorefronts, r.Header.Get("X-Apple-Store-Front"))
+			seenLangs = append(seenLangs, r.Header.Get("Accept-Language"))
+			seenCookies = append(seenCookies, r.Header.Get("Cookie"))
+			w.Header().Set("X-Set-Apple-Store-Front", "143480-2,31")
+			if nativeCalls == 1 {
+				w.Header().Add("Set-Cookie", "itspod=6; Path=/")
+				raw, _ := plist.MarshalXML(map[string]any{
+					"action":    map[string]any{"kind": "SetUserAndReset"},
+					"m-allowed": false,
+				})
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(raw)
+				return
+			}
+			raw, _ := plist.MarshalXML(map[string]any{
+				"action":        map[string]any{"kind": "SetUserAndReset"},
+				"m-allowed":     true,
+				"dsPersonId":    "17741610157",
+				"passwordToken": "tr-token",
+			})
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(raw)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	defer cleanup()
+
+	sess, err := sc.Login(context.Background(), "user@example.com", "pw", "", nil)
+	if err != nil {
+		t.Fatalf("Login failed: %v", err)
+	}
+	if nativeCalls != 2 {
+		t.Fatalf("nativeCalls = %d, want 2", nativeCalls)
+	}
+	if seenStorefronts[0] != "143441-1,29" || seenStorefronts[1] != "143480-2,31" {
+		t.Fatalf("seenStorefronts = %v", seenStorefronts)
+	}
+	if seenLangs[1] != "tr-TR" {
+		t.Fatalf("retry Accept-Language = %q, want tr-TR", seenLangs[1])
+	}
+	if !strings.Contains(seenCookies[1], "itspod=6") {
+		t.Fatalf("retry Cookie = %q, want itspod=6", seenCookies[1])
+	}
+	if sess.Storefront != "143480-2,31" || sess.PasswordToken != "tr-token" {
+		t.Fatalf("unexpected session: %+v", sess)
+	}
+}
+
 type bytesReadCloser struct{ *strings.Reader }
 
 func (bytesReadCloser) Close() error { return nil }

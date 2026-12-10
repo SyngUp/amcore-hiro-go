@@ -984,6 +984,7 @@ func (c *StoreClient) Login(ctx context.Context, email, password, twoFactorCode 
 		code = clean
 	}
 	retried := false
+	storefrontSwitched := false
 	redirects := 0
 	provisioned := false
 
@@ -1114,6 +1115,19 @@ func (c *StoreClient) Login(ctx context.Context, email, password, twoFactorCode 
 		errCode := stringField(res, "errorCode")
 		failure := stringField(res, "failureType")
 		custMsg := stringField(res, "customerMessage")
+		nextSF := strings.TrimSpace(respHdr.Get("X-Set-Apple-Store-Front"))
+		if !storefrontSwitched && actionKind == "SetUserAndReset" && failure == "" && errCode == "" && nextSF != "" {
+			c.mu.Lock()
+			changed := nextSF != c.storefront
+			if changed {
+				c.storefront = nextSF
+			}
+			c.mu.Unlock()
+			if changed {
+				storefrontSwitched = true
+				continue
+			}
+		}
 		if errCode == "-22947" || (failure == "" && custMsg == "MZFinance.BadLogin.Configurator_message") {
 			if code != "" {
 				if hint := ServiceErrorHint("-22947"); hint != "" {
@@ -1191,6 +1205,23 @@ func formatStoreRejection(res map[string]any, prefix string) string {
 	}
 	parts = append(parts, "customer "+firstNonEmpty(custMsg, "-"))
 	parts = append(parts, "action "+firstNonEmpty(actionKind, "-"))
+	if rawAllowed, hasAllowed := res["m-allowed"].(bool); hasAllowed && !rawAllowed {
+		parts = append(parts, "m-allowed false")
+	} else if actionKind == "SetUserAndReset" {
+		var missing []string
+		if allowed, _ := res["m-allowed"].(bool); !allowed {
+			missing = append(missing, "m-allowed")
+		}
+		if stringField(res, "dsPersonId") == "" {
+			missing = append(missing, "dsPersonId")
+		}
+		if stringField(res, "passwordToken") == "" {
+			missing = append(missing, "passwordToken")
+		}
+		if len(missing) > 0 {
+			parts = append(parts, "missing "+strings.Join(missing, "/"))
+		}
+	}
 	if statusStr != "" && statusStr != "0" {
 		parts = append(parts, "status "+statusStr)
 	}

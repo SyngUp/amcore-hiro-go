@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -77,21 +78,36 @@ type AndroidDeviceModel struct {
 }
 
 // AndroidDeviceModels is the rotating table of real Android handsets aligned
-// with Hiro's identity.ANDROID_DEVICE_MODELS.
+// with Hiro's identity.ANDROID_DEVICE_MODELS. All entries use Apple's AMS
+// Android Music device type (dt:66, matching 0x42 in sbsync TLV #2 and SAP
+// device_type=66) because non-66 tokens trigger HTTP 401 or 5113
+// (MZFairplay.subtoolRefreshBagError_message) on subPlaybackDispatch.
 var AndroidDeviceModels = []AndroidDeviceModel{
-	{Model: "Pixel 7", OSVersion: "13", Build: "TQ3A.230805.001", DT: "65"},
+	{Model: "Pixel 7", OSVersion: "13", Build: "TQ3A.230805.001", DT: "66"},
 	{Model: "Pixel 8", OSVersion: "14", Build: "UQ1A.240205.004", DT: "66"},
-	{Model: "Pixel 8 Pro", OSVersion: "14", Build: "UQ1A.240205.004", DT: "67"},
-	{Model: "SM-S918B", OSVersion: "14", Build: "UP1A.231005.007", DT: "67"},
+	{Model: "Pixel 8 Pro", OSVersion: "14", Build: "UQ1A.240205.004", DT: "66"},
+	{Model: "SM-S918B", OSVersion: "14", Build: "UP1A.231005.007", DT: "66"},
 	{Model: "SM-G991B", OSVersion: "13", Build: "TP1A.220624.014", DT: "66"},
-	{Model: "22081212C", OSVersion: "13", Build: "TP1A.220624.014", DT: "65"},
-	{Model: "V2134A", OSVersion: "13", Build: "TP1A.220624.014", DT: "64"},
+	{Model: "22081212C", OSVersion: "13", Build: "TP1A.220624.014", DT: "66"},
+	{Model: "V2134A", OSVersion: "13", Build: "TP1A.220624.014", DT: "66"},
 	{Model: "SM-A536B", OSVersion: "14", Build: "UP1A.231005.007", DT: "66"},
-	{Model: "moto g84 5G", OSVersion: "14", Build: "U1SMS34.102-13-6", DT: "65"},
-	{Model: "CPH2451", OSVersion: "13", Build: "TP1A.220905.001", DT: "64"},
+	{Model: "moto g84 5G", OSVersion: "14", Build: "U1SMS34.102-13-6", DT: "66"},
+	{Model: "CPH2451", OSVersion: "13", Build: "TP1A.220905.001", DT: "66"},
 }
 
 const androidUASalt = "hiro:ua-model:v1:"
+
+var androidUADTRe = regexp.MustCompile(`^(Music/\S+\s+Android/.*)\(dt:(\d+)\)$`)
+
+// NormalizeAndroidUserAgent rewrites legacy persisted Android Music UAs carrying
+// a non-66 dt token back to (dt:66).
+func NormalizeAndroidUserAgent(ua string) string {
+	m := androidUADTRe.FindStringSubmatch(ua)
+	if len(m) != 3 || m[2] == "66" {
+		return ua
+	}
+	return m[1] + "(dt:66)"
+}
 
 // AndroidDeviceModelFor deterministically selects an Android handset profile
 // for androidID using the exact big-endian SHA-1 modulo used by Hiro.

@@ -109,6 +109,17 @@ func TestIdentityParity(t *testing.T) {
 	}
 
 	// Verify deterministic per-device Android User-Agent and AuthKit Client-Info derivation.
+	for _, entry := range AndroidDeviceModels {
+		if entry.DT != "66" {
+			t.Fatalf("AndroidDeviceModels entry %q has DT=%q, want \"66\"", entry.Model, entry.DT)
+		}
+	}
+	if got := NormalizeAndroidUserAgent("Music/6.0 Android/13 model/Pixel 7 build/TQ3A.230805.001 (dt:65)"); got != "Music/6.0 Android/13 model/Pixel 7 build/TQ3A.230805.001 (dt:66)" {
+		t.Fatalf("NormalizeAndroidUserAgent = %q", got)
+	}
+	if got := NormalizeAndroidUserAgent("CustomAgent/1.0 (dt:65)"); got != "CustomAgent/1.0 (dt:65)" {
+		t.Fatalf("NormalizeAndroidUserAgent altered non-Android UA: %q", got)
+	}
 	m := AndroidDeviceModelFor("4b83c5e60a33f2d6")
 	ua := AndroidUserAgent("4b83c5e60a33f2d6")
 	ci := AndroidClientInfo("4b83c5e60a33f2d6")
