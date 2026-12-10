@@ -17,9 +17,14 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/internal/plist"
 )
 
-// ErrTwoFactorRequired is returned by StoreClient.Login when Apple challenges
-// with errorCode=-22947 and no two-factor callback/code was supplied.
-var ErrTwoFactorRequired = errors.New("auth: two-factor verification code required (-22947)")
+var (
+	// ErrTwoFactorRequired is returned by StoreClient.Login when Apple challenges
+	// with errorCode=-22947 and no two-factor callback/code was supplied.
+	ErrTwoFactorRequired = errors.New("auth: two-factor verification code required (-22947)")
+	// ErrTwoFactorCodeRejected is returned by StoreClient.Login when a supplied
+	// 6-digit verification code is rejected by Apple (attempt=2, errorCode=-22947).
+	ErrTwoFactorCodeRejected = errors.New("auth: store login verification code rejected (attempt=2, errorCode=-22947)")
+)
 
 // Cookie represents one persisted HTTP cookie in a StoreSession.
 type Cookie struct {
@@ -93,9 +98,8 @@ func (j *CookieJar) UpdateFromHeaders(rawURL string, hdr http.Header) {
 			case strings.HasPrefix(low, "path="):
 				c.Path = strings.TrimSpace(a[5:])
 			case strings.HasPrefix(low, "expires="):
-				if ts, err := http.ParseTime(strings.TrimSpace(a[8:])); err == nil {
-					f := float64(ts.Unix())
-					c.Expires = &f
+				if exp := parseCookieTime(strings.TrimSpace(a[8:])); exp != nil {
+					c.Expires = exp
 				}
 			case strings.HasPrefix(low, "max-age="):
 				if secs, err := strconv.Atoi(strings.TrimSpace(a[8:])); err == nil {
@@ -145,6 +149,106 @@ func (j *CookieJar) HeaderFor(rawURL string) string {
 		pairs[i] = c.Name + "=" + c.Value
 	}
 	return strings.Join(pairs, "; ")
+}
+
+// MergeBodyCookies merges cookies returned inside an Apple Store login plist/JSON
+// response body (`cookies: { name: { value, domain, path, expires } }`) into j.
+func (j *CookieJar) MergeBodyCookies(rawURL string, bodyCookies any) {
+	if j == nil {
+		return
+	}
+	dict, ok := bodyCookies.(map[string]any)
+	if !ok || len(dict) == 0 {
+		return
+	}
+	fallbackHost := ""
+	if u, err := url.Parse(rawURL); err == nil {
+		fallbackHost = u.Hostname()
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for cname, rawEntry := range dict {
+		if cname == "" {
+			continue
+		}
+		cdata, ok := rawEntry.(map[string]any)
+		if !ok {
+			continue
+		}
+		cvalue, ok := cdata["value"].(string)
+		if !ok || cvalue == "" {
+			continue
+		}
+		cdomain := strings.TrimSpace(stringField(cdata, "domain"))
+		if cdomain == "" {
+			cdomain = fallbackHost
+		}
+		cpath := strings.TrimSpace(stringField(cdata, "path"))
+		if cpath == "" {
+			cpath = "/"
+		}
+		expires := parseCookieTime(cdata["expires"])
+		filtered := j.cookies[:0]
+		for _, existing := range j.cookies {
+			if existing.Name != cname || existing.Domain != cdomain {
+				filtered = append(filtered, existing)
+			}
+		}
+		j.cookies = append(filtered, Cookie{
+			Name:    cname,
+			Value:   cvalue,
+			Domain:  cdomain,
+			Path:    cpath,
+			Expires: expires,
+		})
+	}
+}
+
+func parseCookieTime(raw any) *float64 {
+	if raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case time.Time:
+		if v.IsZero() {
+			return nil
+		}
+		f := float64(v.Unix())
+		return &f
+	case float64:
+		f := v
+		return &f
+	case int64:
+		f := float64(v)
+		return &f
+	case int:
+		f := float64(v)
+		return &f
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return nil
+		}
+		if ts, err := http.ParseTime(s); err == nil {
+			f := float64(ts.Unix())
+			return &f
+		}
+		for _, layout := range []string{
+			time.RFC1123Z,
+			time.RFC3339,
+			"Mon, 02-Jan-2006 15:04:05 MST",
+			"Mon, 02-Jan-2006 15:04:05 -0700",
+			"Monday, 02-Jan-06 15:04:05 MST",
+		} {
+			if ts, err := time.Parse(layout, s); err == nil {
+				f := float64(ts.Unix())
+				return &f
+			}
+		}
+		return nil
+	default:
+		return nil
+	}
 }
 
 // All returns a snapshot copy of all stored cookies.
@@ -211,6 +315,16 @@ func UnmarshalStoreSession(raw []byte) (*StoreSession, error) {
 	if acct, ok := doc["account"].(map[string]any); ok {
 		s.Account = acct
 	}
+	if sub, ok := doc["subscriptionStatus"].(map[string]any); ok {
+		if _, exists := s.Account["subscriptionStatus"]; !exists {
+			s.Account["subscriptionStatus"] = sub
+		}
+	}
+	if flags, ok := doc["accountFlags"].(map[string]any); ok {
+		if _, exists := s.Account["accountFlags"]; !exists {
+			s.Account["accountFlags"] = flags
+		}
+	}
 	s.GUID = stringField(doc, "guid")
 	s.UserAgent = firstNonEmpty(stringField(doc, "user_agent"), stringField(doc, "userAgent"), DefaultAgent)
 	s.MachineID = firstNonEmpty(stringField(doc, "machine_id"), stringField(doc, "machineId"))
@@ -252,6 +366,14 @@ func SaveRunSession(path string, s *StoreSession) error {
 	}
 	if s.MachineID != "" {
 		payload["machine_id"] = s.MachineID
+	}
+	if s.Account != nil {
+		if sub := sanitizeSubscriptionStatus(s.Account["subscriptionStatus"]); len(sub) > 0 {
+			payload["subscriptionStatus"] = sub
+		}
+		if flags := sanitizeAccountFlags(s.Account["accountFlags"]); len(flags) > 0 {
+			payload["accountFlags"] = flags
+		}
 	}
 	if tok := strings.TrimSpace(s.MediaUserToken); tok != "" {
 		payload["mediaUserToken"] = tok
@@ -718,7 +840,14 @@ func (c *StoreClient) Login(ctx context.Context, email, password, twoFactorCode 
 	}
 
 	jar := &CookieJar{}
-	code := strings.Join(strings.Fields(twoFactorCode), "")
+	code := ""
+	if strings.TrimSpace(twoFactorCode) != "" {
+		clean, err := cleanTwoFactorCode(twoFactorCode)
+		if err != nil {
+			return nil, err
+		}
+		code = clean
+	}
 	retried := false
 	redirects := 0
 
@@ -781,10 +910,15 @@ func (c *StoreClient) Login(ctx context.Context, email, password, twoFactorCode 
 		}
 
 		action, _ := res["action"].(map[string]any)
+		actionKind := stringField(action, "kind")
 		mAllowed, _ := res["m-allowed"].(bool)
 		dsid := stringField(res, "dsPersonId")
 		pwTok := stringField(res, "passwordToken")
-		if mAllowed && stringField(action, "kind") == "SetUserAndReset" && dsid != "" && pwTok != "" {
+		// Native endpoints may confirm a session directly (m-allowed +
+		// dsPersonId/passwordToken) without a SetUserAndReset action (Hiro d2c8a1a).
+		accepted := mAllowed && (actionKind == "SetUserAndReset" || len(action) == 0)
+		if accepted && dsid != "" && pwTok != "" {
+			jar.MergeBodyCookies(authURL, res["cookies"])
 			sf := firstNonEmpty(
 				respHdr.Get("X-Set-Apple-Store-Front"),
 				respHdr.Get("X-Apple-Store-Front"),
@@ -807,7 +941,10 @@ func (c *StoreClient) Login(ctx context.Context, email, password, twoFactorCode 
 		custMsg := stringField(res, "customerMessage")
 		if errCode == "-22947" || (failure == "" && custMsg == "MZFinance.BadLogin.Configurator_message") {
 			if code != "" {
-				return nil, errors.New("auth: verification code rejected (-22947)")
+				if hint := ServiceErrorHint("-22947"); hint != "" {
+					return nil, fmt.Errorf("%w — %s", ErrTwoFactorCodeRejected, hint)
+				}
+				return nil, ErrTwoFactorCodeRejected
 			}
 			if twoFactorFn == nil {
 				return nil, ErrTwoFactorRequired
@@ -816,9 +953,9 @@ func (c *StoreClient) Login(ctx context.Context, email, password, twoFactorCode 
 			if err != nil {
 				return nil, err
 			}
-			clean := strings.Join(strings.Fields(rawCode), "")
-			if len(clean) != 6 {
-				return nil, errors.New("auth: verification code must be 6 digits")
+			clean, err := cleanTwoFactorCode(rawCode)
+			if err != nil {
+				return nil, err
 			}
 			code = clean
 			continue
@@ -827,8 +964,79 @@ func (c *StoreClient) Login(ctx context.Context, email, password, twoFactorCode 
 			retried = true
 			continue
 		}
-		return nil, fmt.Errorf("auth: store login rejected (failure=%q errorCode=%q customer=%q)", failure, errCode, custMsg)
+		return nil, errors.New(formatStoreRejection(res, "auth: store authentication rejected"))
 	}
+}
+
+func cleanTwoFactorCode(raw string) (string, error) {
+	clean := strings.Join(strings.Fields(raw), "")
+	if len(clean) != 6 {
+		return "", errors.New("auth: verification code must be 6 digits")
+	}
+	for i := 0; i < len(clean); i++ {
+		if clean[i] < '0' || clean[i] > '9' {
+			return "", errors.New("auth: verification code must be 6 digits")
+		}
+	}
+	return clean, nil
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max])
+}
+
+func formatStoreRejection(res map[string]any, prefix string) string {
+	if prefix == "" {
+		prefix = "auth: store authentication rejected"
+	}
+	action, _ := res["action"].(map[string]any)
+	failure := cleanCode(res["failureType"])
+	errCode := cleanCode(res["errorCode"])
+	statusStr := cleanCode(res["status"])
+	custMsg := strings.TrimSpace(stringField(res, "customerMessage"))
+	actionKind := strings.TrimSpace(stringField(action, "kind"))
+
+	parts := []string{"failure " + firstNonEmpty(failure, "unknown")}
+	if errCode != "" {
+		parts = append(parts, "errorCode "+errCode)
+	}
+	parts = append(parts, "customer "+firstNonEmpty(custMsg, "-"))
+	parts = append(parts, "action "+firstNonEmpty(actionKind, "-"))
+	if statusStr != "" && statusStr != "0" {
+		parts = append(parts, "status "+statusStr)
+	}
+
+	// Surface dialog-style soft rejections (terms, account unlock, risk
+	// verification) that arrive as HTTP 200 with no failureType (Hiro a9bf05a).
+	switch dlg := res["dialog"].(type) {
+	case map[string]any:
+		kind := strings.TrimSpace(firstNonEmpty(stringField(dlg, "kind"), stringField(dlg, "type")))
+		if kind != "" {
+			parts = append(parts, "dialog "+kind)
+		}
+		for _, key := range []string{"message", "explanation", "title"} {
+			if txt, ok := dlg[key].(string); ok {
+				if trimmed := strings.TrimSpace(txt); trimmed != "" {
+					parts = append(parts, fmt.Sprintf("%s %q", key, truncateRunes(trimmed, 200)))
+					break
+				}
+			}
+		}
+	case string:
+		if trimmed := strings.TrimSpace(dlg); trimmed != "" {
+			parts = append(parts, fmt.Sprintf("dialog %q", truncateRunes(trimmed, 200)))
+		}
+	}
+
+	msg := fmt.Sprintf("%s (%s)", prefix, strings.Join(parts, ", "))
+	if hint := ServiceErrorHint(errCode, failure, statusStr, custMsg); hint != "" {
+		msg += " — " + hint
+	}
+	return msg
 }
 
 // RequestOptions customizes SAP action-signature behavior for StoreClient.RequestWithOptions.

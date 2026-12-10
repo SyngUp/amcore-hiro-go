@@ -65,7 +65,200 @@ var (
 		"not_subscribed": true, "notsubscribed": true, "unsubscribed": true,
 		"canceled": true, "cancelled": true, "revoked": true, "suspended": true,
 	}
+	safeAccountFlagKeys = []string{
+		"isDisabledAccount",
+		"isRestrictedAccount",
+		"isInBadCredit",
+		"isInRestrictedRegion",
+		"isManagedAccount",
+		"underThirteen",
+		"hasAgreedToTerms",
+		"isInFamily",
+		"hasSubscriptionFamilySharingEnabled",
+	}
+	safeMusicSubKeys = []string{
+		"status",
+		"reason",
+		"expirationDate",
+		"isAutoRenewEnabled",
+		"isInFreeTrial",
+		"isInFreePeriod",
+		"isFamilySubscription",
+		"isPurchaser",
+		"isActive",
+		"isSubscribed",
+		"active",
+		"subscribed",
+	}
 )
+
+var serviceErrorHints = map[string][2]string{
+	"-22947": {
+		"Two-factor authentication (2FA) code required",
+		"check your trusted device for the 6-digit code and submit it to complete sign-in",
+	},
+	"-29004": {
+		"Invalid device state",
+		"verify or reprovision the store device profile",
+	},
+	"3058": {
+		"Authorized device slot limit reached",
+		"remove an unused device slot to free capacity or reuse an already-enrolled device profile",
+	},
+	"AMD-Action:subPlaybackDispatch:SM": {
+		"AMD device/OTP verification rejected on subPlaybackDispatch",
+		"check system clock synchronization, verify the store device profile, or re-authenticate",
+	},
+	"5113": {
+		"Subscription playback authorization refused",
+		"verify the account has an active subscription matching the target storefront or re-authenticate",
+	},
+	"3077": {
+		"Playback asset unavailable for this account or storefront",
+		"verify storefront availability for this track",
+	},
+	"3046": {
+		"Item playback not permitted in the current storefront or region",
+		"verify that your account storefront matches the track region",
+	},
+	"3006": {
+		"Account authorization refused for playback",
+		"re-authenticate to refresh account credentials and verify subscription eligibility",
+	},
+}
+
+// ServiceErrorHint returns an actionable human-readable diagnosis for known
+// Apple Store service error codes, failure types, statuses, or customer messages.
+func ServiceErrorHint(codes ...any) string {
+	for _, raw := range codes {
+		key := cleanCode(raw)
+		if key == "" {
+			continue
+		}
+		if entry, ok := serviceErrorHints[key]; ok {
+			return fmt.Sprintf("[%s] %s. Next: %s", key, entry[0], entry[1])
+		}
+		if strings.HasPrefix(key, "AMD-Action:subPlaybackDispatch") {
+			entry := serviceErrorHints["AMD-Action:subPlaybackDispatch:SM"]
+			return fmt.Sprintf("[%s] %s. Next: %s", key, entry[0], entry[1])
+		}
+	}
+	return ""
+}
+
+func sanitizeAccountFlags(raw any) map[string]bool {
+	m, ok := raw.(map[string]any)
+	if !ok {
+		if bm, ok := raw.(map[string]bool); ok {
+			out := make(map[string]bool, len(bm))
+			for _, k := range safeAccountFlagKeys {
+				if v, exists := bm[k]; exists {
+					out[k] = v
+				}
+			}
+			return out
+		}
+		return nil
+	}
+	out := map[string]bool{}
+	for _, k := range safeAccountFlagKeys {
+		if b, ok := m[k].(bool); ok {
+			out[k] = b
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func sanitizeSubscriptionStatus(raw any) map[string]any {
+	m, ok := raw.(map[string]any)
+	if !ok || len(m) == 0 {
+		return nil
+	}
+	out := map[string]any{}
+	switch v := m["status"].(type) {
+	case string:
+		if strings.TrimSpace(v) != "" {
+			out["status"] = v
+		}
+	case int, int64, float64:
+		out["status"] = v
+	}
+	for _, key := range []string{"isSubscribed", "isActive", "active", "subscribed"} {
+		if b, ok := m[key].(bool); ok {
+			out[key] = b
+		}
+	}
+	if exp := parseEpochTime(m["expirationDate"]); exp != nil {
+		out["expirationDate"] = exp.UnixMilli()
+	}
+	if musicBlock, ok := m["music"].(map[string]any); ok {
+		cleanMusic := map[string]any{}
+		for _, key := range safeMusicSubKeys {
+			val, exists := musicBlock[key]
+			if !exists || val == nil {
+				continue
+			}
+			switch x := val.(type) {
+			case bool, int, int64, uint64, float64:
+				cleanMusic[key] = x
+			case string:
+				if len(x) <= 64 && !strings.Contains(x, "@") {
+					cleanMusic[key] = x
+				}
+			}
+		}
+		if len(cleanMusic) > 0 {
+			out["music"] = cleanMusic
+		}
+	}
+	if fam, ok := m["family"].(map[string]any); ok {
+		if hasFam, ok := fam["hasFamily"].(bool); ok {
+			out["family"] = map[string]any{"hasFamily": hasFam}
+		}
+	}
+	if terms, ok := m["terms"].([]any); ok {
+		var cleanTerms []map[string]any
+		limit := len(terms)
+		if limit > 4 {
+			limit = 4
+		}
+		for _, item := range terms[:limit] {
+			tm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			entry := map[string]any{}
+			if tp, ok := tm["type"].(string); ok && len(tp) <= 32 {
+				entry["type"] = tp
+			}
+			for _, numKey := range []string{"agreedToTerms", "latestTerms"} {
+				switch nv := tm[numKey].(type) {
+				case int:
+					entry[numKey] = nv
+				case int64:
+					entry[numKey] = nv
+				case float64:
+					if math.Trunc(nv) == nv {
+						entry[numKey] = int64(nv)
+					}
+				}
+			}
+			if len(entry) > 0 {
+				cleanTerms = append(cleanTerms, entry)
+			}
+		}
+		if len(cleanTerms) > 0 {
+			out["terms"] = cleanTerms
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
 
 // SessionFailure describes a classified store session expiry response.
 type SessionFailure struct {

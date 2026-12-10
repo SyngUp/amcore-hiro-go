@@ -21,7 +21,11 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 )
 
-const maxManagedAccounts = 10
+const (
+	maxManagedAccounts             = 10
+	defaultPendingLoginTTL         = 5 * time.Minute
+	defaultPendingLoginMaxFailures = 5
+)
 
 type accountContextKey struct{}
 
@@ -95,14 +99,30 @@ type managedAccount struct {
 }
 
 type pendingLogin struct {
-	id       string
-	username string
-	password string
-	dir      string
-	profile  *account.DeviceProfile
-	client   *account.StoreClient
-	busy     bool
-	created  time.Time
+	id        string
+	username  string
+	password  []byte
+	dir       string
+	profile   *account.DeviceProfile
+	client    *account.StoreClient
+	loginFn   func(ctx context.Context, username, password, code string) (*account.StoreSession, error)
+	busy      bool
+	cancelled bool
+	failures  int
+	created   time.Time
+}
+
+func (p *pendingLogin) wipe() {
+	if p == nil {
+		return
+	}
+	clear(p.password)
+	p.password = nil
+	p.username = ""
+	p.dir = ""
+	p.profile = nil
+	p.client = nil
+	p.loginFn = nil
 }
 
 type keyFlight struct {
@@ -137,10 +157,13 @@ type Manager struct {
 	storeRPS         int
 	storeBurst       int
 
-	mu             sync.RWMutex
-	accounts       []*managedAccount
-	defaultAccount string
-	logins         map[string]*pendingLogin
+	mu              sync.RWMutex
+	accounts        []*managedAccount
+	defaultAccount  string
+	logins          map[string]*pendingLogin
+	nowFn           func() time.Time
+	pendingLoginTTL time.Duration
+	pendingMaxFails int
 
 	flightMu     sync.Mutex
 	flights      map[string]*keyFlight
@@ -254,9 +277,22 @@ func (m *Manager) KeyStore() *KeyStore {
 	return m.keys
 }
 
-// Close releases resources held by m and stops all local playback leases.
+// Close releases resources held by m, clears pending login credentials, and
+// stops all local playback leases.
 func (m *Manager) Close() error {
-	now := time.Now()
+	now := m.now()
+	m.mu.Lock()
+	for id, p := range m.logins {
+		delete(m.logins, id)
+		if p != nil {
+			if p.busy {
+				p.cancelled = true
+			} else {
+				p.wipe()
+			}
+		}
+	}
+	m.mu.Unlock()
 	m.leaseMu.Lock()
 	for id, l := range m.leases {
 		if l != nil {
@@ -266,6 +302,69 @@ func (m *Manager) Close() error {
 	}
 	m.leaseMu.Unlock()
 	return nil
+}
+
+func (m *Manager) now() time.Time {
+	if m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now()
+}
+
+func (m *Manager) loginTTL() time.Duration {
+	if m.pendingLoginTTL > 0 {
+		return m.pendingLoginTTL
+	}
+	return defaultPendingLoginTTL
+}
+
+func (m *Manager) loginMaxFailures() int {
+	if m.pendingMaxFails > 0 {
+		return m.pendingMaxFails
+	}
+	return defaultPendingLoginMaxFailures
+}
+
+func (m *Manager) pruneExpiredLoginsLocked(now time.Time) {
+	ttl := m.loginTTL()
+	for id, p := range m.logins {
+		if p == nil {
+			delete(m.logins, id)
+			continue
+		}
+		if !p.busy && now.Sub(p.created) > ttl {
+			delete(m.logins, id)
+			p.wipe()
+		}
+	}
+}
+
+func (m *Manager) clearPendingLoginLocked(id string) {
+	p, ok := m.logins[id]
+	if !ok {
+		return
+	}
+	delete(m.logins, id)
+	if p != nil {
+		if p.busy {
+			p.cancelled = true
+		} else {
+			p.wipe()
+		}
+	}
+}
+
+func cleanSixDigitCode(raw string) (string, bool) {
+	clean := strings.Join(strings.Fields(raw), "")
+	if len(clean) != 6 {
+		return "", false
+	}
+	for i := 0; i < len(clean); i++ {
+		if clean[i] < '0' || clean[i] > '9' {
+			return "", false
+		}
+	}
+	return clean, true
 }
 
 // AccountID derives a deterministic account identifier for username.
@@ -522,6 +621,15 @@ func (m *Manager) StartLogin(ctx context.Context, username, password string) (Lo
 	acctDir := filepath.Join(m.stateDir, "accounts", id)
 
 	m.mu.Lock()
+	m.pruneExpiredLoginsLocked(m.now())
+	if cur := m.logins[id]; cur != nil {
+		if cur.busy {
+			m.mu.Unlock()
+			return LoginResult{}, ErrLoginSessionBusy
+		}
+		delete(m.logins, id)
+		cur.wipe()
+	}
 	existing := false
 	for _, a := range m.accounts {
 		if a.id == id {
@@ -554,15 +662,20 @@ func (m *Manager) StartLogin(ctx context.Context, username, password string) (Lo
 
 	sess, err := sc.Login(ctx, user, password, "", nil)
 	if errors.Is(err, account.ErrTwoFactorRequired) {
+		now := m.now()
 		m.mu.Lock()
+		m.pruneExpiredLoginsLocked(now)
+		if prev := m.logins[id]; prev != nil && !prev.busy {
+			prev.wipe()
+		}
 		m.logins[id] = &pendingLogin{
 			id:       id,
 			username: user,
-			password: password,
+			password: []byte(password),
 			dir:      acctDir,
 			profile:  profile,
 			client:   sc,
-			created:  time.Now(),
+			created:  now,
 		}
 		m.mu.Unlock()
 		return LoginResult{
@@ -584,19 +697,40 @@ func (m *Manager) StartLogin(ctx context.Context, username, password string) (Lo
 	}, nil
 }
 
+// CancelLogin aborts a pending two-factor authentication session and wipes its
+// in-memory credentials. Returns true if a pending login matched loginID.
+func (m *Manager) CancelLogin(loginID string) bool {
+	sel := strings.TrimSpace(loginID)
+	if sel == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pruneExpiredLoginsLocked(m.now())
+	pending := m.logins[sel]
+	if pending == nil {
+		pending = m.logins[AccountID(sel)]
+	}
+	if pending == nil {
+		return false
+	}
+	m.clearPendingLoginLocked(pending.id)
+	return true
+}
+
 // SubmitTwoFactor completes a pending two-factor authentication flow started by
-// [Manager.StartLogin].
+// [Manager.StartLogin]. Pending sessions expire after a short TTL and are wiped
+// immediately on cancellation, fatal failure, completion, or too many invalid
+// verification code attempts.
 func (m *Manager) SubmitTwoFactor(ctx context.Context, loginID, code string) (LoginResult, error) {
 	sel := strings.TrimSpace(loginID)
-	code = strings.TrimSpace(code)
 	if sel == "" {
 		return LoginResult{}, ErrLoginSessionNotFound
 	}
-	if code == "" {
-		return LoginResult{}, ErrInvalidTwoStepCode
-	}
 
 	m.mu.Lock()
+	now := m.now()
+	m.pruneExpiredLoginsLocked(now)
 	pending := m.logins[sel]
 	if pending == nil {
 		pending = m.logins[AccountID(sel)]
@@ -609,31 +743,84 @@ func (m *Manager) SubmitTwoFactor(ctx context.Context, loginID, code string) (Lo
 		m.mu.Unlock()
 		return LoginResult{}, ErrLoginSessionBusy
 	}
-	pending.busy = true
-	m.mu.Unlock()
-
-	defer func() {
-		m.mu.Lock()
-		if cur := m.logins[pending.id]; cur == pending {
-			cur.busy = false
+	cleanCode, validCode := cleanSixDigitCode(code)
+	if !validCode {
+		pending.failures++
+		if pending.failures >= m.loginMaxFailures() {
+			delete(m.logins, pending.id)
+			pending.wipe()
 		}
 		m.mu.Unlock()
-	}()
+		return LoginResult{}, ErrInvalidTwoStepCode
+	}
+	pending.busy = true
+	id := pending.id
+	username := pending.username
+	password := string(pending.password)
+	dir := pending.dir
+	profile := pending.profile
+	client := pending.client
+	loginFn := pending.loginFn
+	m.mu.Unlock()
 
-	sess, err := pending.client.Login(ctx, pending.username, pending.password, code, nil)
+	var (
+		sess *account.StoreSession
+		err  error
+	)
+	if loginFn != nil {
+		sess, err = loginFn(ctx, username, password, cleanCode)
+	} else {
+		sess, err = client.Login(ctx, username, password, cleanCode, nil)
+	}
+
+	m.mu.Lock()
+	doneNow := m.now()
+	cancelled := pending.cancelled
+	expired := doneNow.Sub(pending.created) > m.loginTTL()
+	pending.busy = false
 	if err != nil {
-		if errors.Is(err, account.ErrTwoFactorRequired) {
+		retryableCodeErr := !cancelled && ctx.Err() == nil &&
+			(errors.Is(err, account.ErrTwoFactorCodeRejected) || errors.Is(err, account.ErrTwoFactorRequired))
+		if retryableCodeErr {
+			pending.failures++
+			if expired || pending.failures >= m.loginMaxFailures() || m.logins[id] != pending {
+				if m.logins[id] == pending {
+					delete(m.logins, id)
+				}
+				pending.wipe()
+			}
+			m.mu.Unlock()
 			return LoginResult{}, ErrInvalidTwoStepCode
+		}
+		if m.logins[id] == pending {
+			delete(m.logins, id)
+		}
+		pending.wipe()
+		m.mu.Unlock()
+		if cancelled {
+			return LoginResult{}, ErrLoginSessionNotFound
+		}
+		if ctx.Err() != nil {
+			return LoginResult{}, ctx.Err()
 		}
 		return LoginResult{}, fmt.Errorf("%w: %v", ErrAuthenticationFailed, err)
 	}
-	info, err := m.finalizeAccount(ctx, pending.id, pending.username, pending.dir, pending.profile, sess)
+	if m.logins[id] == pending {
+		delete(m.logins, id)
+	}
+	pending.wipe()
+	m.mu.Unlock()
+
+	if cancelled || expired {
+		return LoginResult{}, ErrLoginSessionNotFound
+	}
+	info, err := m.finalizeAccount(ctx, id, username, dir, profile, sess)
 	if err != nil {
 		return LoginResult{}, err
 	}
 	return LoginResult{
 		Status:  LoginStatusLoggedIn,
-		LoginID: pending.id,
+		LoginID: id,
 		Account: &info,
 	}, nil
 }
@@ -669,7 +856,7 @@ func (m *Manager) finalizeAccount(ctx context.Context, id, username, dir string,
 	}
 
 	m.mu.Lock()
-	delete(m.logins, id)
+	m.clearPendingLoginLocked(id)
 	replaced := false
 	for i, a := range m.accounts {
 		if a.id == id {
@@ -697,6 +884,7 @@ func (m *Manager) RemoveAccount(selector string) error {
 	defer m.mu.Unlock()
 	for i, a := range m.accounts {
 		if a.matches(sel) {
+			m.clearPendingLoginLocked(a.id)
 			m.accounts = append(m.accounts[:i], m.accounts[i+1:]...)
 			if a.dir != m.stateDir {
 				_ = os.RemoveAll(a.dir)

@@ -314,3 +314,180 @@ func TestDefaultStoreHTTPClientUsesSystemRootsOnly(t *testing.T) {
 		t.Fatalf("defaultStoreHTTPClient should use system roots only, got non-nil RootCAs")
 	}
 }
+
+func assertBytesZeroed(t *testing.T, buf []byte) {
+	t.Helper()
+	for i, b := range buf {
+		if b != 0 {
+			t.Fatalf("password buffer byte %d was not zeroed (got 0x%02x)", i, b)
+		}
+	}
+}
+
+func TestManagerPendingLoginHardening(t *testing.T) {
+	t.Run("TTL expiry prunes and wipes password", func(t *testing.T) {
+		mgr, err := Open(t.TempDir(), ManagerOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Unix(1700000000, 0)
+		mgr.nowFn = func() time.Time { return now }
+		mgr.pendingLoginTTL = 2 * time.Minute
+
+		pw := []byte("super-secret-password")
+		id := AccountID("alice@example.com")
+		mgr.logins[id] = &pendingLogin{
+			id:       id,
+			username: "alice@example.com",
+			password: pw,
+			created:  now,
+		}
+
+		// Advance past TTL -> SubmitTwoFactor must fail with ErrLoginSessionNotFound and wipe pw.
+		now = now.Add(2*time.Minute + time.Second)
+		if _, err := mgr.SubmitTwoFactor(context.Background(), id, "123456"); !errors.Is(err, ErrLoginSessionNotFound) {
+			t.Fatalf("expected ErrLoginSessionNotFound after TTL, got %v", err)
+		}
+		assertBytesZeroed(t, pw)
+		if len(mgr.logins) != 0 {
+			t.Fatalf("expected pending logins map to be empty, got %d", len(mgr.logins))
+		}
+	})
+
+	t.Run("max 2FA failures revokes and wipes pending login", func(t *testing.T) {
+		mgr, err := Open(t.TempDir(), ManagerOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.pendingMaxFails = 3
+
+		pw := []byte("another-secret-pw")
+		id := AccountID("bob@example.com")
+		mgr.logins[id] = &pendingLogin{
+			id:       id,
+			username: "bob@example.com",
+			password: pw,
+			created:  time.Now(),
+			loginFn: func(context.Context, string, string, string) (*account.StoreSession, error) {
+				return nil, account.ErrTwoFactorCodeRejected
+			},
+		}
+
+		for i := 1; i <= 3; i++ {
+			if _, err := mgr.SubmitTwoFactor(context.Background(), id, "000000"); !errors.Is(err, ErrInvalidTwoStepCode) {
+				t.Fatalf("attempt %d: expected ErrInvalidTwoStepCode, got %v", i, err)
+			}
+		}
+		assertBytesZeroed(t, pw)
+		if _, err := mgr.SubmitTwoFactor(context.Background(), id, "123456"); !errors.Is(err, ErrLoginSessionNotFound) {
+			t.Fatalf("expected ErrLoginSessionNotFound after max failures, got %v", err)
+		}
+	})
+
+	t.Run("fatal auth failure wipes pending login immediately", func(t *testing.T) {
+		mgr, err := Open(t.TempDir(), ManagerOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		pw := []byte("fatal-secret-pw")
+		id := AccountID("carol@example.com")
+		mgr.logins[id] = &pendingLogin{
+			id:       id,
+			username: "carol@example.com",
+			password: pw,
+			created:  time.Now(),
+			loginFn: func(context.Context, string, string, string) (*account.StoreSession, error) {
+				return nil, errors.New("account locked")
+			},
+		}
+
+		if _, err := mgr.SubmitTwoFactor(context.Background(), id, "123456"); !errors.Is(err, ErrAuthenticationFailed) {
+			t.Fatalf("expected ErrAuthenticationFailed, got %v", err)
+		}
+		assertBytesZeroed(t, pw)
+		if len(mgr.logins) != 0 {
+			t.Fatalf("expected pending login removed on fatal error")
+		}
+	})
+
+	t.Run("CancelLogin wipes idle and in-flight pending login", func(t *testing.T) {
+		mgr, err := Open(t.TempDir(), ManagerOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Idle cancel
+		pwIdle := []byte("idle-secret-pw")
+		idIdle := AccountID("dave@example.com")
+		mgr.logins[idIdle] = &pendingLogin{
+			id:       idIdle,
+			username: "dave@example.com",
+			password: pwIdle,
+			created:  time.Now(),
+		}
+		if !mgr.CancelLogin(idIdle) {
+			t.Fatal("CancelLogin returned false for existing pending login")
+		}
+		assertBytesZeroed(t, pwIdle)
+		if mgr.CancelLogin(idIdle) {
+			t.Fatal("CancelLogin should return false on second call")
+		}
+
+		// In-flight cancel prevents finalization and wipes password on return
+		pwBusy := []byte("busy-secret-pw")
+		idBusy := AccountID("erin@example.com")
+		started := make(chan struct{})
+		release := make(chan struct{})
+		mgr.logins[idBusy] = &pendingLogin{
+			id:       idBusy,
+			username: "erin@example.com",
+			password: pwBusy,
+			created:  time.Now(),
+			loginFn: func(context.Context, string, string, string) (*account.StoreSession, error) {
+				close(started)
+				<-release
+				return &account.StoreSession{DSID: "1", PasswordToken: "tok"}, nil
+			},
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := mgr.SubmitTwoFactor(context.Background(), idBusy, "123456")
+			done <- err
+		}()
+		<-started
+		if !mgr.CancelLogin(idBusy) {
+			t.Fatal("CancelLogin returned false for in-flight login")
+		}
+		close(release)
+		if err := <-done; !errors.Is(err, ErrLoginSessionNotFound) {
+			t.Fatalf("expected ErrLoginSessionNotFound for cancelled in-flight login, got %v", err)
+		}
+		assertBytesZeroed(t, pwBusy)
+		if mgr.Ready() {
+			t.Fatal("cancelled in-flight login must not finalize account")
+		}
+	})
+
+	t.Run("Close wipes all pending logins", func(t *testing.T) {
+		mgr, err := Open(t.TempDir(), ManagerOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pw := []byte("close-secret-pw")
+		id := AccountID("frank@example.com")
+		mgr.logins[id] = &pendingLogin{
+			id:       id,
+			username: "frank@example.com",
+			password: pw,
+			created:  time.Now(),
+		}
+		if err := mgr.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		assertBytesZeroed(t, pw)
+		if len(mgr.logins) != 0 {
+			t.Fatalf("expected Close to clear pending logins")
+		}
+	})
+}
