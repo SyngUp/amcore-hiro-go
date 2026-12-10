@@ -924,9 +924,6 @@ func (m *Manager) notifyPlaybackRoute(ctx context.Context, op, adamID string, po
 		return
 	}
 	total := len(pool.primary) + len(pool.peers)
-	if total <= 1 && !crossRegion && !failover {
-		return
-	}
 	m.onPlaybackRoute(ctx, PlaybackRouteEvent{
 		Op:            op,
 		AdamID:        adamID,
@@ -967,6 +964,7 @@ func runWithPlaybackPool[T any](
 		if err == nil {
 			a.clearDegraded()
 			m.notifyAccountOutcome(a.id, nil)
+			m.notifyPlaybackRoute(callerCtx, op, adamID, pool, a, false, false)
 		} else if isAccountDegradingError(err) {
 			a.markDegraded(m.now(), defaultAccountDegradeCooldown)
 			m.notifyAccountOutcome(a.id, err)
@@ -1610,7 +1608,7 @@ func (m *Manager) Key(ctx context.Context, adamID, keyURI string) (*fairplay.Key
 	}
 
 	flightKey := pool.scope + "\x00" + keyURI
-	if !pool.explicit && (len(pool.peers) > 0 || keyURI == PrefetchKeyURI) {
+	if !pool.explicit {
 		flightKey = "global\x00" + keyURI
 	}
 	m.flightMu.Lock()
