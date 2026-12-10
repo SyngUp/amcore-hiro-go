@@ -1,5 +1,8 @@
 # amcore-hiro-go
 
+> [!NOTE]
+> The `main` branch rapidly tracks upstream [Hiro](https://github.com/SyngUp/Hiro) implementations and may introduce unexpected issues. It is recommended to use a [tagged stable version](https://github.com/SyngUp/amcore-hiro-go/tags) rather than `main`.
+
 `amcore-hiro-go` is a pure-Go (`CGO_ENABLED=0`) Apple Music core library, bringing native playback, download, and catalog capabilities into Go without external wrapper daemons, QEMU/VM guests, white-box templates, or CGo.
 
 Its original implementation comes from [Hiro](https://github.com/SyngUp/Hiro), from which the project also takes its name (after [Hiro Shinosawa (篠澤広)](https://bangumi.tv/character/153582)).
