@@ -37,15 +37,16 @@ const (
 	mediaTokenTTL = 12 * time.Hour
 
 	// Per-account Store/FPS request pacing defaults tuned for HTTP/2
-	// multiplexing against play.itunes.apple.com, paired with lightweight AIMD
-	// adaptive rate adjustment (3..12 req/s) so single-account albums achieve
-	// high throughput while automatically backing off on HTTP 429 or RTT spikes.
-	DefaultStoreMaxParallel       = 8
-	DefaultStoreRequestsPerSecond = 8
-	DefaultStoreRequestBurst      = 10
+	// multiplexing against play.itunes.apple.com, paired with conservative AIMD
+	// adaptive rate adjustment (2..6 req/s) so single-account albums achieve
+	// near-100% gate utilization while staying safely within Apple's normal
+	// client envelope (higher throughput scales linearly across multiple accounts).
+	DefaultStoreMaxParallel       = 4
+	DefaultStoreRequestsPerSecond = 5
+	DefaultStoreRequestBurst      = 6
 
-	defaultStoreAdaptiveMinRPS = 3
-	defaultStoreAdaptiveMaxRPS = 12
+	defaultStoreAdaptiveMinRPS = 2
+	defaultStoreAdaptiveMaxRPS = 6
 	storeSingleRequestTimeout  = 30 * time.Second
 
 	storeMaxRetries = 2
