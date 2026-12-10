@@ -36,12 +36,17 @@ const (
 
 	mediaTokenTTL = 12 * time.Hour
 
-	// Conservative per-account Store/FPS request pacing defaults to keep
-	// concurrent native subPlaybackDispatch and /music/fps traffic well within
-	// Apple's rate limits while eliminating legacy serial bottlenecks.
-	DefaultStoreMaxParallel       = 4
-	DefaultStoreRequestsPerSecond = 4
-	DefaultStoreRequestBurst      = 6
+	// Per-account Store/FPS request pacing defaults tuned for HTTP/2
+	// multiplexing against play.itunes.apple.com, paired with lightweight AIMD
+	// adaptive rate adjustment (3..12 req/s) so single-account albums achieve
+	// high throughput while automatically backing off on HTTP 429 or RTT spikes.
+	DefaultStoreMaxParallel       = 8
+	DefaultStoreRequestsPerSecond = 8
+	DefaultStoreRequestBurst      = 10
+
+	defaultStoreAdaptiveMinRPS = 3
+	defaultStoreAdaptiveMaxRPS = 12
+	storeSingleRequestTimeout  = 30 * time.Second
 
 	storeMaxRetries = 2
 )
@@ -147,6 +152,7 @@ func defaultStoreHTTPClient() *http.Client {
 	tr.MaxIdleConns = 64
 	tr.MaxIdleConnsPerHost = 16
 	tr.IdleConnTimeout = 90 * time.Second
+	tr.ForceAttemptHTTP2 = true
 	tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	return &http.Client{Transport: tr, Timeout: 30 * time.Second}
 }
@@ -171,6 +177,7 @@ func NewClient(profile *account.DeviceProfile, session *account.StoreSession, op
 	gate := opts.StoreGate
 	if gate == nil && !opts.DisableStoreGate {
 		gate = ampapi.NewRequestGate(DefaultStoreMaxParallel, DefaultStoreRequestsPerSecond, DefaultStoreRequestBurst)
+		gate.EnableAdaptiveRate(defaultStoreAdaptiveMinRPS, defaultStoreAdaptiveMaxRPS)
 	}
 	if session.GUID == "" && profile.GUID != "" {
 		session.GUID = profile.GUID
@@ -537,7 +544,14 @@ func (c *Client) doStoreRequest(
 				return 0, nil, nil, err
 			}
 		}
-		status, respHdr, respBody, err := c.store.RequestWithOptions(ctx, c.session, method, rawURL, extraHeaders, body, opts)
+		// Apply the single-request network timeout AFTER leaving StoreGate so
+		// low-priority queued prefetches on large albums do not time out while
+		// legitimately waiting in the local queue.
+		reqCtx, reqCancel := context.WithTimeout(ctx, storeSingleRequestTimeout)
+		reqStart := time.Now()
+		status, respHdr, respBody, err := c.store.RequestWithOptions(reqCtx, c.session, method, rawURL, extraHeaders, body, opts)
+		reqRTT := time.Since(reqStart)
+		reqCancel()
 		if release != nil {
 			release()
 		}
@@ -549,6 +563,9 @@ func (c *Client) doStoreRequest(
 				return 0, nil, nil, waitErr
 			}
 			continue
+		}
+		if status == http.StatusOK && c.storeGate != nil {
+			c.storeGate.ObserveSuccess(reqRTT)
 		}
 		if status == http.StatusTooManyRequests {
 			delay := delayFn(respHdr)

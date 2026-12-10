@@ -3,7 +3,6 @@ package ampapi
 import (
 	"container/heap"
 	"context"
-	"fmt"
 	"io"
 	"log/slog"
 	"math"
@@ -12,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -29,6 +29,7 @@ const BackgroundPriority int64 = math.MaxInt64 - 1
 
 type priorityKey struct{}
 type subpriorityKey struct{}
+type priorityPromoterKey struct{}
 
 // WithPriority tags ctx so contended RequestGate permits are granted to lower
 // priority values first (and untagged interactive contexts outrank all tagged jobs).
@@ -59,13 +60,111 @@ type contextRank struct {
 	subpriority int64
 }
 
+func (a contextRank) higherThan(b contextRank) bool {
+	if a.priority != b.priority {
+		return a.priority < b.priority
+	}
+	return a.subpriority < b.subpriority
+}
+
 func contextPriority(ctx context.Context) contextRank {
+	if p := promoterFromContext(ctx); p != nil {
+		return p.currentRank()
+	}
+	return rawContextPriority(ctx)
+}
+
+func rawContextPriority(ctx context.Context) contextRank {
+	if ctx == nil {
+		return contextRank{priority: math.MinInt64, subpriority: math.MinInt64}
+	}
 	p, ok := PriorityFromContext(ctx)
 	if !ok {
 		return contextRank{priority: math.MinInt64, subpriority: math.MinInt64}
 	}
 	sp, _ := SubpriorityFromContext(ctx)
 	return contextRank{priority: p, subpriority: sp}
+}
+
+// PriorityPromoter allows an in-flight singleflight operation queued inside
+// [Semaphore] / [RequestGate] to dynamically raise its priority when a
+// higher-priority caller coalesces onto it (e.g. a decrypt-ready PrepareKeys
+// call joining an earlier low-priority PrefetchKeys flight).
+type PriorityPromoter struct {
+	mu        sync.Mutex
+	rank      contextRank
+	nextID    uint64
+	listeners map[uint64]func(contextRank)
+}
+
+// NewPriorityPromoter wraps parent with a mutable priority cell initialized
+// from parent's current priority. Calling PromoteFromContext on the returned
+// promoter upgrades any Semaphore waiters waiting on the derived context.
+func NewPriorityPromoter(parent context.Context) (*PriorityPromoter, context.Context) {
+	p := &PriorityPromoter{
+		rank: rawContextPriority(parent),
+	}
+	return p, context.WithValue(parent, priorityPromoterKey{}, p)
+}
+
+func promoterFromContext(ctx context.Context) *PriorityPromoter {
+	if ctx == nil {
+		return nil
+	}
+	p, _ := ctx.Value(priorityPromoterKey{}).(*PriorityPromoter)
+	return p
+}
+
+func (p *PriorityPromoter) currentRank() contextRank {
+	p.mu.Lock()
+	r := p.rank
+	p.mu.Unlock()
+	return r
+}
+
+func (p *PriorityPromoter) addListener(fn func(contextRank)) (uint64, contextRank) {
+	p.mu.Lock()
+	p.nextID++
+	id := p.nextID
+	if p.listeners == nil {
+		p.listeners = make(map[uint64]func(contextRank), 2)
+	}
+	p.listeners[id] = fn
+	r := p.rank
+	p.mu.Unlock()
+	return id, r
+}
+
+func (p *PriorityPromoter) removeListener(id uint64) {
+	p.mu.Lock()
+	delete(p.listeners, id)
+	p.mu.Unlock()
+}
+
+// PromoteFromContext raises p's rank if ctx carries a strictly higher priority
+// (lower priority/subpriority tuple) and notifies any queued Semaphore waiters.
+func (p *PriorityPromoter) PromoteFromContext(ctx context.Context) {
+	if p == nil {
+		return
+	}
+	next := rawContextPriority(ctx)
+	p.mu.Lock()
+	if !next.higherThan(p.rank) {
+		p.mu.Unlock()
+		return
+	}
+	p.rank = next
+	var cbs []func(contextRank)
+	if len(p.listeners) > 0 {
+		cbs = make([]func(contextRank), 0, len(p.listeners))
+		for _, fn := range p.listeners {
+			cbs = append(cbs, fn)
+		}
+	}
+	p.mu.Unlock()
+	for _, fn := range cbs {
+		fn(next)
+	}
 }
 
 // Semaphore is a context-aware priority concurrency semaphore. Contended
@@ -186,6 +285,26 @@ func (s *Semaphore) Acquire(ctx context.Context) (func(), error) {
 	heap.Push(&s.waiters, w)
 	s.mu.Unlock()
 
+	if promoter := promoterFromContext(ctx); promoter != nil {
+		applyRank := func(r contextRank) {
+			s.mu.Lock()
+			if w.index >= 0 {
+				cur := contextRank{priority: w.priority, subpriority: w.subpriority}
+				if r.higherThan(cur) {
+					w.priority = r.priority
+					w.subpriority = r.subpriority
+					heap.Fix(&s.waiters, w.index)
+				}
+			}
+			s.mu.Unlock()
+		}
+		lid, curRank := promoter.addListener(applyRank)
+		defer promoter.removeListener(lid)
+		if curRank.higherThan(rank) {
+			applyRank(curRank)
+		}
+	}
+
 	select {
 	case <-w.ready:
 		if err := ctx.Err(); err != nil {
@@ -232,16 +351,28 @@ func (s *Semaphore) releaseLocked() {
 	close(w.ready)
 }
 
-// RequestGate combines a shared priority concurrency limit, a token bucket for
-// rate-limited API endpoints, and cooldowns (global and host-scoped) triggered
-// by HTTP 429. It is safe for concurrent use.
+// RequestGate combines a shared priority concurrency limit, a priority-ordered
+// token-bucket pacer for rate-limited API endpoints, optional AIMD adaptive
+// rate tuning, and cooldowns (global and host-scoped) triggered by HTTP 429.
+// It is safe for concurrent use.
 type RequestGate struct {
 	concurrency *Semaphore
+	rateSem     *Semaphore
 	limiter     *rate.Limiter
+	active      atomic.Int64
 
 	cooldownMu    sync.Mutex
 	cooldownUntil time.Time
 	hostCooldowns map[string]time.Time
+
+	adaptMu      sync.Mutex
+	adaptEnabled bool
+	minRPS       float64
+	maxRPS       float64
+	curRPS       float64
+	ewmaRTT      time.Duration
+	okStreak     int
+	slowStreak   int
 }
 
 // NewRequestGate returns a gate admitting maxParallel concurrent requests and,
@@ -255,17 +386,108 @@ func NewRequestGate(maxParallel, requestsPerSecond, burst int) *RequestGate {
 	}
 	return &RequestGate{
 		concurrency:   NewSemaphore(maxParallel),
+		rateSem:       NewSemaphore(1),
 		limiter:       rate.NewLimiter(rate.Limit(requestsPerSecond), burst),
 		hostCooldowns: make(map[string]time.Time),
+		curRPS:        float64(requestsPerSecond),
 	}
+}
+
+// EnableAdaptiveRate turns on lightweight AIMD (Additive Increase /
+// Multiplicative Decrease) pacing between minRPS and maxRPS. Sustained healthy
+// responses via [ObserveSuccess] gradually raise the rate up to maxRPS, while
+// HTTP 429 penalties or sustained RTT spikes back off multiplicatively.
+func (g *RequestGate) EnableAdaptiveRate(minRPS, maxRPS float64) {
+	if g == nil || g.limiter == nil {
+		return
+	}
+	if minRPS < 1 {
+		minRPS = 1
+	}
+	if maxRPS < minRPS {
+		maxRPS = minRPS
+	}
+	g.adaptMu.Lock()
+	g.adaptEnabled = true
+	g.minRPS = minRPS
+	g.maxRPS = maxRPS
+	if g.curRPS < minRPS {
+		g.curRPS = minRPS
+	}
+	if g.curRPS > maxRPS {
+		g.curRPS = maxRPS
+	}
+	g.limiter.SetLimit(rate.Limit(g.curRPS))
+	g.adaptMu.Unlock()
+}
+
+// CurrentRate returns the gate's active requests-per-second limit.
+func (g *RequestGate) CurrentRate() float64 {
+	if g == nil || g.limiter == nil {
+		return 0
+	}
+	return float64(g.limiter.Limit())
+}
+
+// ObserveSuccess records a successful upstream response latency for AIMD
+// adaptive rate control. No-op when adaptive rate is not enabled.
+func (g *RequestGate) ObserveSuccess(rtt time.Duration) {
+	if g == nil || rtt <= 0 {
+		return
+	}
+	g.adaptMu.Lock()
+	defer g.adaptMu.Unlock()
+	if !g.adaptEnabled {
+		return
+	}
+	if g.ewmaRTT == 0 {
+		g.ewmaRTT = rtt
+	} else {
+		slowThreshold := g.ewmaRTT * 5 / 2
+		if slowThreshold < 1500*time.Millisecond {
+			slowThreshold = 1500 * time.Millisecond
+		}
+		if rtt > slowThreshold {
+			g.slowStreak++
+			g.okStreak = 0
+			if g.slowStreak >= 3 && g.curRPS > g.minRPS {
+				g.curRPS = max(g.minRPS, g.curRPS*0.75)
+				g.limiter.SetLimit(rate.Limit(g.curRPS))
+				g.slowStreak = 0
+			}
+			return
+		}
+		g.ewmaRTT = (g.ewmaRTT*4 + rtt) / 5
+	}
+	g.slowStreak = 0
+	g.okStreak++
+	if g.okStreak >= 8 && g.curRPS < g.maxRPS {
+		g.curRPS = min(g.maxRPS, g.curRPS+0.5)
+		g.limiter.SetLimit(rate.Limit(g.curRPS))
+		g.okStreak = 0
+	}
+}
+
+func (g *RequestGate) backoffOn429() {
+	if g == nil {
+		return
+	}
+	g.adaptMu.Lock()
+	if g.adaptEnabled && g.curRPS > g.minRPS {
+		g.curRPS = max(g.minRPS, g.curRPS*0.5)
+		g.limiter.SetLimit(rate.Limit(g.curRPS))
+		g.okStreak = 0
+		g.slowStreak = 0
+	}
+	g.adaptMu.Unlock()
 }
 
 // InFlight returns the number of active plus queued requests at this gate.
 func (g *RequestGate) InFlight() int {
-	if g == nil || g.concurrency == nil {
+	if g == nil {
 		return 0
 	}
-	return g.concurrency.Load()
+	return int(g.active.Load())
 }
 
 // MaxParallel returns the configured maximum concurrent requests for this gate.
@@ -303,43 +525,77 @@ func (g *RequestGate) Acquire(ctx context.Context, rateLimited bool) (func(), er
 }
 
 func (g *RequestGate) acquireHost(ctx context.Context, host string, rateLimited bool) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	g.active.Add(1)
+	released := false
+	wrapRelease := func(inner func()) func() {
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				if inner != nil {
+					inner()
+				}
+				g.active.Add(-1)
+			})
+		}
+	}
+	defer func() {
+		if !released {
+			g.active.Add(-1)
+		}
+	}()
+
+	if rateLimited {
+		// Serialize rate-limited token pacing through a priority-ordered
+		// single-slot semaphore so only the highest-priority waiter waits on
+		// the token bucket at a time (eliminating Reserve->Cancel thundering
+		// herds) without holding concurrency slots away from non-rate-limited
+		// callers during token sleeps.
+		releaseRate, err := g.rateSem.Acquire(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer releaseRate()
+
+		for {
+			if err := g.waitCooldown(ctx, host); err != nil {
+				return nil, err
+			}
+			if err := g.limiter.Wait(ctx); err != nil {
+				return nil, err
+			}
+			if g.coolingDown(host) {
+				continue
+			}
+			releaseConc, err := g.concurrency.Acquire(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if g.coolingDown(host) {
+				releaseConc()
+				continue
+			}
+			released = true
+			return wrapRelease(releaseConc), nil
+		}
+	}
+
 	for {
 		if err := g.waitCooldown(ctx, host); err != nil {
 			return nil, err
 		}
-		release, err := g.concurrency.Acquire(ctx)
+		releaseConc, err := g.concurrency.Acquire(ctx)
 		if err != nil {
 			return nil, err
 		}
 		if g.coolingDown(host) {
-			release()
+			releaseConc()
 			continue
 		}
-		if rateLimited {
-			res := g.limiter.Reserve()
-			if !res.OK() {
-				release()
-				return nil, fmt.Errorf("ampapi: request rate limiter cannot admit request")
-			}
-			if delay := res.Delay(); delay > 0 {
-				res.Cancel()
-				release()
-				timer := time.NewTimer(delay)
-				select {
-				case <-timer.C:
-				case <-ctx.Done():
-					timer.Stop()
-					return nil, ctx.Err()
-				}
-				continue
-			}
-			if g.coolingDown(host) {
-				res.Cancel()
-				release()
-				continue
-			}
-		}
-		return release, nil
+		released = true
+		return wrapRelease(releaseConc), nil
 	}
 }
 
@@ -444,6 +700,7 @@ func (g *RequestGate) Penalize(delay time.Duration) {
 	if delay <= 0 {
 		return
 	}
+	g.backoffOn429()
 	if delay > MaxCooldown {
 		slog.Default().Warn("upstream retry delay exceeds cooldown cap; clamping",
 			"component", "ampapi", "requested", delay, "applied", MaxCooldown)
@@ -469,6 +726,7 @@ func (g *RequestGate) PenalizeHost(host string, delay time.Duration) {
 	if delay <= 0 {
 		return
 	}
+	g.backoffOn429()
 	if delay > MaxCooldown {
 		slog.Default().Warn("upstream retry delay exceeds cooldown cap; clamping",
 			"component", "ampapi", "host", host, "requested", delay, "applied", MaxCooldown)

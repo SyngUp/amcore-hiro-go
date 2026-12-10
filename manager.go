@@ -27,7 +27,24 @@ const (
 	defaultPendingLoginTTL         = 5 * time.Minute
 	defaultPendingLoginMaxFailures = 5
 	defaultAccountDegradeCooldown  = 60 * time.Second
+	detachedFlightTimeout          = 3 * time.Minute
 )
+
+// PlaybackRouteEvent describes which account served a pooled playback call
+// (Dispatch, M3U8, or Key), allowing callers to surface same-region load
+// balancing and cross-region spillover activity.
+type PlaybackRouteEvent struct {
+	Op            string // "dispatch", "m3u8", or "key"
+	AdamID        string
+	TargetRegion  string
+	AccountID     string
+	AccountName   string
+	AccountRegion string
+	PoolSize      int  // total eligible candidates (primary + verified peers)
+	PrimaryCount  int  // candidates in TargetRegion
+	CrossRegion   bool // true when served by a peer-storefront account
+	Failover      bool // true when an earlier candidate failed before success
+}
 
 type accountContextKey struct{}
 
@@ -98,6 +115,10 @@ type ManagerOptions struct {
 	// call succeeds (err == nil) or hits an account-level error
 	// (ErrSessionExpired, ErrDeviceLimitReached, ErrSubscriptionInactive).
 	OnAccountOutcome func(accountID string, err error)
+	// OnPlaybackRoute is an optional callback invoked after a pooled playback
+	// call (Dispatch, M3U8, or Key) succeeds, carrying caller ctx and routing
+	// details for same-region and cross-region load balancing observability.
+	OnPlaybackRoute func(ctx context.Context, ev PlaybackRouteEvent)
 }
 
 type managedAccount struct {
@@ -196,15 +217,17 @@ func (p *pendingLogin) wipe() {
 }
 
 type keyFlight struct {
-	done chan struct{}
-	key  *fairplay.Key
-	err  error
+	done     chan struct{}
+	promoter *ampapi.PriorityPromoter
+	key      *fairplay.Key
+	err      error
 }
 
 type m3u8Flight struct {
-	done chan struct{}
-	url  string
-	err  error
+	done     chan struct{}
+	promoter *ampapi.PriorityPromoter
+	url      string
+	err      error
 }
 
 type leaseFlight struct {
@@ -229,6 +252,7 @@ type Manager struct {
 	crossRegionMode  CrossRegionMode
 	crossRegion      *crossRegionCache
 	onAccountOutcome func(accountID string, err error)
+	onPlaybackRoute  func(ctx context.Context, ev PlaybackRouteEvent)
 
 	mu              sync.RWMutex
 	accounts        []*managedAccount
@@ -306,6 +330,7 @@ func Open(stateDir string, opts ManagerOptions) (*Manager, error) {
 		crossRegionMode:  opts.CrossRegionMode,
 		crossRegion:      newCrossRegionCache(),
 		onAccountOutcome: opts.OnAccountOutcome,
+		onPlaybackRoute:  opts.OnPlaybackRoute,
 		logins:           map[string]*pendingLogin{},
 		flights:          map[string]*keyFlight{},
 		m3u8Flights:      map[string]*m3u8Flight{},
@@ -338,7 +363,11 @@ func (m *Manager) clientOptions(stateDir string) ClientOptions {
 		if burst <= 0 {
 			burst = DefaultStoreRequestBurst
 		}
-		opts.StoreGate = ampapi.NewRequestGate(maxPar, rps, burst)
+		gate := ampapi.NewRequestGate(maxPar, rps, burst)
+		if m.storeRPS <= 0 {
+			gate.EnableAdaptiveRate(defaultStoreAdaptiveMinRPS, defaultStoreAdaptiveMaxRPS)
+		}
+		opts.StoreGate = gate
 	}
 	return opts
 }
@@ -890,13 +919,37 @@ func (m *Manager) notifyAccountOutcome(accountID string, err error) {
 	}
 }
 
+func (m *Manager) notifyPlaybackRoute(ctx context.Context, op, adamID string, pool playbackPool, a *managedAccount, crossRegion, failover bool) {
+	if m == nil || m.onPlaybackRoute == nil || a == nil || pool.explicit || op == "" {
+		return
+	}
+	total := len(pool.primary) + len(pool.peers)
+	if total <= 1 && !crossRegion && !failover {
+		return
+	}
+	m.onPlaybackRoute(ctx, PlaybackRouteEvent{
+		Op:            op,
+		AdamID:        adamID,
+		TargetRegion:  pool.region,
+		AccountID:     a.id,
+		AccountName:   a.name,
+		AccountRegion: a.region,
+		PoolSize:      total,
+		PrimaryCount:  len(pool.primary),
+		CrossRegion:   crossRegion,
+		Failover:      failover,
+	})
+}
+
 // runWithPlaybackPool executes fn against the healthiest/least-loaded candidate
 // in pool, transparently failing over to untried same-region or verified
 // peer-region candidates on account-level, transient, or peer regional-refusal
 // errors.
 func runWithPlaybackPool[T any](
 	ctx context.Context,
+	callerCtx context.Context,
 	m *Manager,
+	op string,
 	pool playbackPool,
 	adamID string,
 	fn func(a *managedAccount) (T, error),
@@ -945,6 +998,7 @@ func runWithPlaybackPool[T any](
 		if err == nil {
 			a.clearDegraded()
 			m.notifyAccountOutcome(a.id, nil)
+			m.notifyPlaybackRoute(callerCtx, op, adamID, pool, a, isPeer[a.id], len(tried) > 1)
 			return res, nil
 		}
 		lastErr = err
@@ -1437,7 +1491,7 @@ func (m *Manager) Dispatch(ctx context.Context, adamID string) (*DispatchResult,
 	if err != nil {
 		return nil, err
 	}
-	res, err := runWithPlaybackPool(ctx, m, pool, adamID, func(a *managedAccount) (*DispatchResult, error) {
+	res, err := runWithPlaybackPool(ctx, ctx, m, "dispatch", pool, adamID, func(a *managedAccount) (*DispatchResult, error) {
 		return a.client.Dispatch(ctx, adamID)
 	})
 	if err == nil && res != nil && res.MasterURL != "" {
@@ -1467,6 +1521,7 @@ func (m *Manager) M3U8(ctx context.Context, adamID string) (string, error) {
 	m.m3u8FlightMu.Lock()
 	if f, ok := m.m3u8Flights[flightKey]; ok {
 		m.m3u8FlightMu.Unlock()
+		f.promoter.PromoteFromContext(ctx)
 		select {
 		case <-f.done:
 			return f.url, f.err
@@ -1474,16 +1529,18 @@ func (m *Manager) M3U8(ctx context.Context, adamID string) (string, error) {
 			return "", ctx.Err()
 		}
 	}
-	f := &m3u8Flight{done: make(chan struct{})}
+	baseFetchCtx, cancel := detachedFlightContext(ctx, detachedFlightTimeout)
+	promoter, fetchCtx := ampapi.NewPriorityPromoter(baseFetchCtx)
+	f := &m3u8Flight{done: make(chan struct{}), promoter: promoter}
 	m.m3u8Flights[flightKey] = f
 	m.m3u8FlightMu.Unlock()
 
 	go func() {
-		// Use a detached timeout (preserving StoreGate priority) so one cancelled
-		// caller doesn't fail coalesced peers.
-		fetchCtx, cancel := detachedFlightContext(ctx, 30*time.Second)
+		// Use a detached queue ceiling (preserving StoreGate priority and
+		// allowing coalesced higher-priority callers to promote this flight)
+		// while Client.doStoreRequest enforces the per-attempt 30s HTTP timeout.
 		defer cancel()
-		res, ferr := runWithPlaybackPool(fetchCtx, m, pool, adamID, func(a *managedAccount) (*DispatchResult, error) {
+		res, ferr := runWithPlaybackPool(fetchCtx, ctx, m, "m3u8", pool, adamID, func(a *managedAccount) (*DispatchResult, error) {
 			return a.client.Dispatch(fetchCtx, adamID)
 		})
 		if ferr == nil {
@@ -1559,6 +1616,7 @@ func (m *Manager) Key(ctx context.Context, adamID, keyURI string) (*fairplay.Key
 	m.flightMu.Lock()
 	if f, ok := m.flights[flightKey]; ok {
 		m.flightMu.Unlock()
+		f.promoter.PromoteFromContext(ctx)
 		select {
 		case <-f.done:
 			return f.key, f.err
@@ -1566,16 +1624,19 @@ func (m *Manager) Key(ctx context.Context, adamID, keyURI string) (*fairplay.Key
 			return nil, ctx.Err()
 		}
 	}
-	f := &keyFlight{done: make(chan struct{})}
+	baseFetchCtx, cancel := detachedFlightContext(ctx, detachedFlightTimeout)
+	promoter, fetchCtx := ampapi.NewPriorityPromoter(baseFetchCtx)
+	f := &keyFlight{done: make(chan struct{}), promoter: promoter}
 	m.flights[flightKey] = f
 	m.flightMu.Unlock()
 
 	go func() {
-		// Use a detached timeout (preserving StoreGate priority) so one cancelled
-		// caller doesn't fail coalesced peers.
-		fetchCtx, cancel := detachedFlightContext(ctx, 30*time.Second)
+		// Use a detached queue ceiling (preserving StoreGate priority and
+		// allowing higher-priority decrypt callers to promote a queued
+		// prefetch flight) while Client.doStoreRequest enforces the per-attempt
+		// 30s network timeout after StoreGate admission.
 		defer cancel()
-		km, ferr := runWithPlaybackPool(fetchCtx, m, pool, reqAdam, func(a *managedAccount) (*KeyMaterial, error) {
+		km, ferr := runWithPlaybackPool(fetchCtx, ctx, m, "key", pool, reqAdam, func(a *managedAccount) (*KeyMaterial, error) {
 			k, kerr := a.client.FetchKey(fetchCtx, reqAdam, keyURI)
 			if kerr != nil && keyURI == PrefetchKeyURI && strings.TrimSpace(adamID) != "" && strings.TrimSpace(adamID) != PrefetchAdamID {
 				k, kerr = a.client.FetchKey(fetchCtx, strings.TrimSpace(adamID), keyURI)

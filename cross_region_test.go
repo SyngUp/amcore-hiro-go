@@ -548,3 +548,139 @@ func TestCrossRegionSpilloverConcurrentBurstWithStoreGate(t *testing.T) {
 		t.Fatalf("expected burst spillover across JP and CN, got jp=%d cn=%d", jpCount.Load(), cnCount.Load())
 	}
 }
+
+func TestRequestGatePriorityPromotionAndAIMD(t *testing.T) {
+	t.Parallel()
+	sem := ampapi.NewSemaphore(1)
+	relHold, err := sem.Acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	order := make(chan string, 3)
+
+	// Enqueue low-priority waiter with promoter, plus a medium-priority waiter.
+	lowBase := ampapi.WithPriority(context.Background(), 100)
+	promoter, lowCtx := ampapi.NewPriorityPromoter(lowBase)
+	go func() {
+		rel, err := sem.Acquire(lowCtx)
+		if err == nil {
+			order <- "promoted-low"
+			rel()
+		}
+	}()
+	// Wait until low waiter is queued.
+	for sem.Load() < 2 {
+		time.Sleep(time.Millisecond)
+	}
+
+	medCtx := ampapi.WithPriority(context.Background(), 50)
+	go func() {
+		rel, err := sem.Acquire(medCtx)
+		if err == nil {
+			order <- "medium"
+			rel()
+		}
+	}()
+	for sem.Load() < 3 {
+		time.Sleep(time.Millisecond)
+	}
+
+	// Promote low waiter to highest priority (10 < 50) before releasing holder.
+	promoter.PromoteFromContext(ampapi.WithPriority(context.Background(), 10))
+	relHold()
+
+	first := <-order
+	second := <-order
+	if first != "promoted-low" || second != "medium" {
+		t.Fatalf("acquire order = [%s, %s], want [promoted-low, medium]", first, second)
+	}
+
+	// Verify AIMD adaptive rate increase, slow-spike backoff, and 429 halving.
+	g := ampapi.NewRequestGate(4, 8, 10)
+	g.EnableAdaptiveRate(3, 12)
+	for range 8 {
+		g.ObserveSuccess(300 * time.Millisecond)
+	}
+	if r := g.CurrentRate(); r != 8.5 {
+		t.Fatalf("rate after 8 fast OKs = %v, want 8.5", r)
+	}
+	for range 3 {
+		g.ObserveSuccess(2 * time.Second)
+	}
+	if r := g.CurrentRate(); r >= 8.5 {
+		t.Fatalf("rate after 3 slow spikes = %v, want < 8.5", r)
+	}
+	before429 := g.CurrentRate()
+	g.Penalize(10 * time.Millisecond)
+	if r := g.CurrentRate(); r > before429*0.5+0.01 {
+		t.Fatalf("rate after 429 = %v, want <= %v", r, before429*0.5)
+	}
+}
+
+func TestOnPlaybackRouteReportsSameRegionAndCrossRegion(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	seedTestAccount(t, dir, "jp1@example.com", "143462-1,31", "20001")
+	seedTestAccount(t, dir, "jp2@example.com", "143462-1,31", "20002")
+	seedTestAccount(t, dir, "cn1@example.com", "143465-2,31", "30001")
+
+	baseHLS := "https://aod.itunes.apple.com/itunes-assets/HLSMusic221/v4/aa/bb/cc/uuid/P900_default.m3u8"
+	catalog := map[string]map[string]fakeCatalogSong{
+		"jp": {"9001": {ID: "9001", ISRC: "ISRC9001", DurationMs: 200000, AudioTraits: []string{"lossless"}, EnhancedHLS: baseHLS}},
+		"cn": {"9001": {ID: "9001", ISRC: "ISRC9001", DurationMs: 200000, AudioTraits: []string{"lossless"}, EnhancedHLS: baseHLS}},
+	}
+
+	var mu sync.Mutex
+	var events []PlaybackRouteEvent
+
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return plistMasterResponse("https://cdn.example/" + r.Header.Get("X-Dsid") + "/m.m3u8"), nil
+	})
+	mgr, err := Open(dir, ManagerOptions{
+		HTTPClient:       &http.Client{Transport: rt},
+		AMPClient:        makeAMPTestClient(t, catalog, nil),
+		DisableStoreGate: true,
+		CrossRegionMode:  CrossRegionSpillover,
+		OnPlaybackRoute: func(_ context.Context, ev PlaybackRouteEvent) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.WarmCrossRegionEligibility(context.Background(), "jp", []string{"9001"}); err != nil {
+		t.Fatal(err)
+	}
+
+	jpCtx := WithAccount(context.Background(), "jp")
+	// 1. Same-region pooled route (both JP accounts idle).
+	if _, err := mgr.M3U8(jpCtx, "9001"); err != nil {
+		t.Fatal(err)
+	}
+	// 2. Saturate both JP accounts -> spill over to CN.
+	for _, a := range mgr.accounts {
+		if a.region == "jp" {
+			a.poolInFlight.Add(1)
+			defer a.poolInFlight.Add(-1)
+		}
+	}
+	mgr.InvalidateM3U8(jpCtx, "9001")
+	if _, err := mgr.M3U8(jpCtx, "9001"); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != 2 {
+		t.Fatalf("events = %d, want 2: %+v", len(events), events)
+	}
+	if events[0].CrossRegion || events[0].PrimaryCount != 2 || events[0].AccountRegion != "jp" {
+		t.Fatalf("event[0] = %+v, want same-region JP pool", events[0])
+	}
+	if !events[1].CrossRegion || events[1].AccountRegion != "cn" || events[1].TargetRegion != "jp" {
+		t.Fatalf("event[1] = %+v, want cross-region CN spillover", events[1])
+	}
+}
