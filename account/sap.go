@@ -26,6 +26,10 @@ const (
 	sapProfileCertLen   = 256
 	sapMinBlob          = 448
 	sapMaxBlob          = 464
+
+	// xpRegisterURL is the best-effort registration probe real Android clients
+	// send before fetching the SAP setup certificate (Hiro 9bc4b00).
+	xpRegisterURL = "https://xp.mzstatic.com/register"
 )
 
 // sapEntropy carries random material for establishing a SAP session.
@@ -706,6 +710,12 @@ func openSAPSession(ctx context.Context, hc *http.Client, bag map[string]any, co
 	setupURL, _ := bag["sign-sap-setup"].(string)
 	if certURL == "" || setupURL == "" {
 		return nil, errors.New("auth: bag missing SAP setup endpoints")
+	}
+
+	if platform == "android" {
+		_, _, _, _ = doHTTP(ctx, hc, http.MethodGet, xpRegisterURL, map[string]string{
+			"User-Agent": commonHeaders["User-Agent"],
+		}, nil)
 	}
 
 	status, _, body, err := doHTTP(ctx, hc, http.MethodGet, certURL, commonHeaders, nil)

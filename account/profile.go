@@ -3,7 +3,10 @@ package account
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,8 +27,7 @@ const (
 	StoreBagURL       = "https://init.itunes.apple.com/bag.xml?ix=6"
 	DefaultAgent      = "Music/6.0 Android/14 model/Pixel 8 build/1447 (dt:66)"
 	DefaultStorefront = "143441-1,29"
-	controlAgent      = "akd/1.0"
-	macClientInfo     = "<MacBookPro18,3> <macOS;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+	androidControlUA  = "AppleMusic/6.0"
 )
 
 // DeviceProfile represents a provisioned Apple device profile (Hiro device.json compatible).
@@ -39,6 +41,22 @@ type DeviceProfile struct {
 	LocalUserHash string
 	RoutingInfo   string
 	PlatformName  string
+	Agent         string
+}
+
+// UserAgent returns this profile's User-Agent, deriving a deterministic
+// per-device Android User-Agent when Agent is unset (Hiro 17d59d3).
+func (p *DeviceProfile) UserAgent() string {
+	if p == nil {
+		return DefaultAgent
+	}
+	if strings.TrimSpace(p.Agent) != "" {
+		return p.Agent
+	}
+	if p.PlatformName == "" || p.PlatformName == "store" || p.PlatformName == "android" {
+		return fairplay.AndroidUserAgent(p.AndroidID)
+	}
+	return DefaultAgent
 }
 
 type deviceProfileJSON struct {
@@ -50,6 +68,7 @@ type deviceProfileJSON struct {
 	LocalUserHash string        `json:"local_user_hash"`
 	RoutingInfo   string        `json:"routing_info"`
 	PlatformName  string        `json:"platform_name"`
+	UserAgent     string        `json:"user_agent"`
 	State         stateBodyJSON `json:"state"`
 }
 
@@ -131,6 +150,7 @@ func (p DeviceProfile) MarshalJSON() ([]byte, error) {
 		LocalUserHash: p.LocalUserHash,
 		RoutingInfo:   p.RoutingInfo,
 		PlatformName:  p.PlatformName,
+		UserAgent:     p.Agent,
 		State:         p.State.ToJSON(),
 	}
 	return json.MarshalIndent(j, "", "  ")
@@ -164,6 +184,7 @@ func UnmarshalDeviceProfile(raw []byte) (*DeviceProfile, error) {
 		LocalUserHash: j.LocalUserHash,
 		RoutingInfo:   j.RoutingInfo,
 		PlatformName:  pn,
+		Agent:         j.UserAgent,
 	}, nil
 }
 
@@ -278,38 +299,66 @@ func doHTTP(ctx context.Context, hc *http.Client, method, rawURL string, headers
 	return resp.StatusCode, resp.Header, data, err
 }
 
-// ProvisionStore performs live Apple Store ADI provisioning (StartProvisioning ->
-// EndProvisioning) and returns a ready-to-use Store DeviceProfile.
+// ProvisionStoreOptions configures explicit GSA/GSD Store device provisioning.
+type ProvisionStoreOptions struct {
+	Storefront   string
+	StartURL     string
+	StartHeaders map[string]string
+	Now          time.Time
+}
+
+// ProvisionChallengeOptions configures login-triggered AMD-Action::SP provisioning.
+type ProvisionChallengeOptions struct {
+	Storefront string
+	FinishURL  string
+	UserAgent  string
+	Locale     string
+	Now        time.Time
+}
+
+// ProvisionStore performs explicit Apple Store ADI provisioning (Bag -> GSA/GSD
+// StartProvisioning -> amd-finish-provisioning) and returns a ready-to-use Store
+// DeviceProfile aligned with Hiro's per-device Android headers (37e8a30).
 func ProvisionStore(ctx context.Context, hc *http.Client, id fairplay.DeviceIdentity, storefront string) (*DeviceProfile, error) {
+	return ProvisionStoreWithOptions(ctx, hc, id, ProvisionStoreOptions{Storefront: storefront})
+}
+
+// ProvisionStoreWithOptions performs explicit Apple Store ADI provisioning with
+// optional StartURL and StartHeaders overrides (aligned with Hiro provision_store).
+func ProvisionStoreWithOptions(ctx context.Context, hc *http.Client, id fairplay.DeviceIdentity, opts ProvisionStoreOptions) (*DeviceProfile, error) {
+	storefront := opts.Storefront
 	if storefront == "" {
 		storefront = DefaultStorefront
 	}
-	hwHash, err := id.HardwareHash()
+	hwHash, storeGUID, deviceID, err := resolveStoreProvisionIdentity(id)
 	if err != nil {
 		return nil, err
 	}
-	storeGUID := fairplay.StoreGUIDFromAndroidID(id.AndroidID)
-	deviceID := id.DeviceID
-	if deviceID == "" {
-		deviceID = fairplay.DeviceIDFromAndroidID(id.AndroidID)
+	now := opts.Now.UTC()
+	if now.IsZero() {
+		now = time.Now().UTC()
 	}
-	now := time.Now().UTC()
+
+	storeAgent := fairplay.AndroidUserAgent(id.AndroidID)
+	locale, tzName := StorefrontRegion(storefront)
+	luSum := sha256.Sum256([]byte(deviceID))
+	localUserHash := hex.EncodeToString(luSum[:])
 
 	adiHeaders := map[string]string{
-		"User-Agent":      DefaultAgent,
+		"User-Agent":      storeAgent,
 		"Content-Type":    "application/x-apple-plist",
-		"Accept-Language": "en-US",
+		"Accept-Language": strings.ReplaceAll(locale, "_", "-"),
 	}
 	controlHeaders := map[string]string{
-		"User-Agent":              controlAgent,
+		"User-Agent":              androidControlUA,
 		"Content-Type":            "application/x-www-form-urlencoded",
 		"X-Mme-Device-Id":         deviceID,
-		"X-Apple-I-MD-LU":         base64.StdEncoding.EncodeToString([]byte(deviceID)),
-		"X-Apple-Client-App-Name": "akd",
+		"X-Apple-I-MD-LU":         localUserHash,
+		"X-Apple-Client-App-Name": "Music",
 		"X-Apple-I-Client-Time":   now.Format("2006-01-02T15:04:05Z"),
-		"X-Apple-I-TimeZone":      "UTC",
-		"X-Apple-Locale":          "en_US",
-		"X-MMe-Client-Info":       macClientInfo,
+		"X-Apple-I-TimeZone":      tzName,
+		"X-Apple-Locale":          locale,
+		"X-MMe-Client-Info":       fairplay.AndroidClientInfo(id.AndroidID),
 	}
 
 	status, _, body, err := doHTTP(ctx, hc, http.MethodGet, StoreBagURL, adiHeaders, nil)
@@ -330,29 +379,51 @@ func ProvisionStore(ctx context.Context, hc *http.Client, id fairplay.DeviceIden
 	if finishURL == "" {
 		return nil, errors.New("auth: bag missing amd-finish-provisioning")
 	}
+	if err := validateAppleHTTPSURL(finishURL, "amd-finish-provisioning"); err != nil {
+		return nil, err
+	}
 
 	gsaHC, cleanupGSA := httpClientForGSA(hc)
 	defer cleanupGSA()
 
-	status, _, body, err = doHTTP(ctx, gsaHC, http.MethodGet, GSALookupURL, controlHeaders, nil)
-	if err != nil {
-		return nil, fmt.Errorf("auth: GSA lookup: %w", annotateGSATLSError(err))
-	}
-	if status != http.StatusOK {
-		return nil, fmt.Errorf("auth: GSA lookup failed (HTTP %d)", status)
-	}
-	lookup, err := decodePlistOrJSON(body)
-	if err != nil {
-		return nil, fmt.Errorf("auth: decode GSA lookup: %w", err)
-	}
-	urls, _ := lookup["urls"].(map[string]any)
-	startURL, _ := urls["midStartProvisioning"].(string)
+	startURL := strings.TrimSpace(opts.StartURL)
 	if startURL == "" {
-		return nil, errors.New("auth: GSA lookup missing midStartProvisioning")
+		status, _, body, err = doHTTP(ctx, gsaHC, http.MethodGet, GSALookupURL, controlHeaders, nil)
+		if err != nil {
+			return nil, fmt.Errorf("auth: GSA lookup: %w", annotateGSATLSError(err))
+		}
+		if status != http.StatusOK {
+			return nil, fmt.Errorf("auth: GSA lookup failed (HTTP %d)", status)
+		}
+		lookup, err := decodePlistOrJSON(body)
+		if err != nil {
+			return nil, fmt.Errorf("auth: decode GSA lookup: %w", err)
+		}
+		urls, _ := lookup["urls"].(map[string]any)
+		startURL, _ = urls["midStartProvisioning"].(string)
+		if startURL == "" {
+			return nil, errors.New("auth: GSA lookup missing midStartProvisioning")
+		}
 	}
 	parsedStartURL, err := url.Parse(startURL)
 	if err != nil || !strings.EqualFold(parsedStartURL.Scheme, "https") || !isAppleHost(parsedStartURL.Hostname()) {
 		return nil, fmt.Errorf("auth: unexpected midStartProvisioning URL %q", startURL)
+	}
+
+	for k, v := range opts.StartHeaders {
+		for existing := range controlHeaders {
+			if strings.EqualFold(existing, k) {
+				delete(controlHeaders, existing)
+			}
+		}
+		controlHeaders[k] = v
+	}
+	effectiveLU := localUserHash
+	for k, v := range controlHeaders {
+		if strings.EqualFold(k, "x-apple-i-md-lu") {
+			effectiveLU = v
+			break
+		}
 	}
 
 	emptyReq, err := plist.MarshalXML(map[string]any{
@@ -395,6 +466,127 @@ func ProvisionStore(ctx context.Context, hc *http.Client, id fairplay.DeviceIden
 		return nil, err
 	}
 
+	sess, err := startStoreProvisioningSession(spim, hwHash, now)
+	if err != nil {
+		return nil, err
+	}
+	return finishStoreSession(ctx, hc, sess, finishURL, adiHeaders, storeGUID, id, storefront, deviceID, effectiveLU, storeAgent)
+}
+
+// ProvisionStoreFromChallenge provisions a Store DeviceProfile directly from an
+// AMD-Action::SP challenge (`X-Apple-AMD-Data` SPIM) received during native
+// Android Store login, using Android ADI headers only (aligned with Hiro 9bc4b00).
+func ProvisionStoreFromChallenge(ctx context.Context, hc *http.Client, id fairplay.DeviceIdentity, spim []byte, opts ProvisionChallengeOptions) (*DeviceProfile, error) {
+	if len(spim) == 0 {
+		return nil, errors.New("auth: empty SPIM challenge")
+	}
+	storefront := opts.Storefront
+	if storefront == "" {
+		storefront = DefaultStorefront
+	}
+	hwHash, storeGUID, deviceID, err := resolveStoreProvisionIdentity(id)
+	if err != nil {
+		return nil, err
+	}
+	now := opts.Now.UTC()
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	agent := strings.TrimSpace(opts.UserAgent)
+	if agent == "" {
+		if id.AndroidID != "" {
+			agent = fairplay.AndroidUserAgent(id.AndroidID)
+		} else {
+			agent = DefaultAgent
+		}
+	}
+	lang := strings.TrimSpace(opts.Locale)
+	if lang == "" {
+		loc, _ := StorefrontRegion(storefront)
+		lang = strings.ReplaceAll(loc, "_", "-")
+	} else {
+		lang = strings.ReplaceAll(lang, "_", "-")
+	}
+	adiHeaders := map[string]string{
+		"User-Agent":      agent,
+		"Content-Type":    "application/x-apple-plist",
+		"Accept-Language": lang,
+	}
+
+	finishURL := strings.TrimSpace(opts.FinishURL)
+	if finishURL == "" {
+		status, _, body, err := doHTTP(ctx, hc, http.MethodGet, StoreBagURL, adiHeaders, nil)
+		if err != nil {
+			return nil, fmt.Errorf("auth: bag request: %w", err)
+		}
+		if status != http.StatusOK {
+			return nil, fmt.Errorf("auth: bag request failed (HTTP %d)", status)
+		}
+		bag, err := decodePlistOrJSON(body)
+		if err != nil {
+			return nil, fmt.Errorf("auth: decode bag: %w", err)
+		}
+		if ub, ok := bag["urlBag"].(map[string]any); ok {
+			bag = ub
+		}
+		finishURL, _ = bag["amd-finish-provisioning"].(string)
+	}
+	if finishURL == "" {
+		return nil, errors.New("auth: store provisioning endpoint is missing")
+	}
+	if err := validateAppleHTTPSURL(finishURL, "amd-finish-provisioning"); err != nil {
+		return nil, err
+	}
+
+	sess, err := startStoreProvisioningSession(spim, hwHash, now)
+	if err != nil {
+		return nil, err
+	}
+	return finishStoreSession(ctx, hc, sess, finishURL, adiHeaders, storeGUID, id, storefront, deviceID, "", agent)
+}
+
+func validateAppleHTTPSURL(rawURL, label string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || !isAppleHost(u.Hostname()) {
+		return fmt.Errorf("auth: unexpected %s URL %q", label, rawURL)
+	}
+	return nil
+}
+
+func resolveStoreProvisionIdentity(id fairplay.DeviceIdentity) (hwHash []byte, storeGUID, deviceID string, err error) {
+	if id.AndroidID != "" {
+		hwHash, err = id.HardwareHash()
+		if err != nil {
+			return nil, "", "", err
+		}
+		storeGUID = fairplay.StoreGUIDFromAndroidID(id.AndroidID)
+		deviceID = id.DeviceID
+		if deviceID == "" {
+			deviceID = fairplay.DeviceIDFromAndroidID(id.AndroidID)
+		}
+		return hwHash, storeGUID, deviceID, nil
+	}
+	seed := firstNonEmpty(id.DeviceID, id.GUID)
+	if seed == "" {
+		return nil, "", "", errors.New("auth: store provisioning needs a device id or android id")
+	}
+	hwSum := sha1.Sum([]byte("hiro:hardware:v1:" + seed))
+	hwHash = hwSum[:]
+	if len(id.GUID) == 12 {
+		storeGUID = strings.ToUpper(id.GUID)
+	} else {
+		sgSum := sha1.Sum([]byte("hiro:store-guid:v1:" + seed))
+		storeGUID = strings.ToUpper(hex.EncodeToString(sgSum[:])[:12])
+	}
+	deviceID = id.DeviceID
+	if deviceID == "" {
+		return nil, "", "", errors.New("auth: store provisioning needs a device id or android id")
+	}
+	return hwHash, storeGUID, deviceID, nil
+}
+
+func startStoreProvisioningSession(spim, hwHash []byte, now time.Time) (*storeProvisioningSession, error) {
 	var selRand [64]byte
 	var sessRand [32]byte
 	var n1, n2 [20]byte
@@ -405,16 +597,27 @@ func ProvisionStore(ctx context.Context, hc *http.Client, id fairplay.DeviceIden
 			return nil, err
 		}
 	}
-	sess, err := newStoreProvisioningSession(spim, selRand[:], hwHash, bodyEntropy{
+	return newStoreProvisioningSession(spim, selRand[:], hwHash, bodyEntropy{
 		SessionRandom: sessRand[:],
 		FirstNonce:    n1[:],
 		SecondNonce:   n2[:],
 		Padding:       pad[:],
 	}, nonce[:], uint32(now.Unix()))
-	if err != nil {
-		return nil, err
-	}
+}
 
+func finishStoreSession(
+	ctx context.Context,
+	hc *http.Client,
+	sess *storeProvisioningSession,
+	finishURL string,
+	adiHeaders map[string]string,
+	storeGUID string,
+	id fairplay.DeviceIdentity,
+	storefront string,
+	deviceID string,
+	localUserHash string,
+	agent string,
+) (*DeviceProfile, error) {
 	finishReq, err := plist.MarshalXML(map[string]any{
 		"clientData": base64.StdEncoding.EncodeToString(sess.Request()),
 		"guid":       storeGUID,
@@ -422,7 +625,7 @@ func ProvisionStore(ctx context.Context, hc *http.Client, id fairplay.DeviceIden
 	if err != nil {
 		return nil, err
 	}
-	status, _, body, err = doHTTP(ctx, hc, http.MethodPost, finishURL, adiHeaders, finishReq)
+	status, _, body, err := doHTTP(ctx, hc, http.MethodPost, finishURL, adiHeaders, finishReq)
 	if err != nil {
 		return nil, fmt.Errorf("auth: finish provisioning: %w", err)
 	}
@@ -446,12 +649,14 @@ func ProvisionStore(ctx context.Context, hc *http.Client, id fairplay.DeviceIden
 		return nil, err
 	}
 	return &DeviceProfile{
-		AndroidID:    id.AndroidID,
-		GUID:         id.GUID,
-		State:        state,
-		Storefront:   storefront,
-		StoreGUID:    storeGUID,
-		DeviceID:     deviceID,
-		PlatformName: "store",
+		AndroidID:     id.AndroidID,
+		GUID:          id.GUID,
+		State:         state,
+		Storefront:    storefront,
+		StoreGUID:     storeGUID,
+		DeviceID:      deviceID,
+		LocalUserHash: localUserHash,
+		PlatformName:  "store",
+		Agent:         agent,
 	}, nil
 }

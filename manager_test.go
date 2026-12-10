@@ -491,3 +491,86 @@ func TestManagerPendingLoginHardening(t *testing.T) {
 		}
 	})
 }
+
+func TestResolveLoginIdentityPreservesLegacyF2AndFilePermissions(t *testing.T) {
+	dir := t.TempDir()
+	user := "alice@example.com"
+
+	// 1. Fresh account derives deterministic non-zero F2.
+	fresh, err := resolveLoginIdentity(dir, user, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshF2, ok := fairplay.GUIDF2(fresh.GUID)
+	if !ok || freshF2 == fairplay.DefaultF2 {
+		t.Fatalf("fresh identity should derive non-zero F2, got %q (guid=%s)", freshF2, fresh.GUID)
+	}
+
+	// 2. Existing device.json with legacy zero F2 must preserve zero F2.
+	legacy, err := fairplay.IdentityFromUsernameWithF2(user, fairplay.DefaultF2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyProf := &account.DeviceProfile{
+		AndroidID:  legacy.AndroidID,
+		GUID:       legacy.GUID,
+		DeviceID:   legacy.DeviceID,
+		Storefront: account.DefaultStorefront,
+		State: account.StateBody{
+			Profile:       account.ProfileStore,
+			ProfileData:   make([]byte, 60),
+			Secondary:     make([]byte, 272),
+			EncryptedSeed: make([]byte, 32),
+			ExtraData:     make([]byte, 8),
+		},
+	}
+	preservedFromProf, err := resolveLoginIdentity(dir, user, legacyProf)
+	if err != nil || preservedFromProf.GUID != legacy.GUID {
+		t.Fatalf("resolveLoginIdentity(existingProfile) = (%+v, %v), want legacy GUID %s", preservedFromProf, err, legacy.GUID)
+	}
+
+	// 3. Existing identity.json (without device.json) preserves its F2.
+	customF2 := "abcdef01234567"
+	customID, err := fairplay.IdentityFromUsernameWithF2(user, customF2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idBytes, _ := json.MarshalIndent(map[string]string{
+		"username":   user,
+		"android_id": customID.AndroidID,
+		"guid":       customID.GUID,
+		"device_id":  customID.DeviceID,
+	}, "", "  ")
+	idPath := filepath.Join(dir, "identity.json")
+	if err := writeAtomic(idPath, idBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	preservedFromID, err := resolveLoginIdentity(dir, user, nil)
+	if err != nil || preservedFromID.GUID != customID.GUID {
+		t.Fatalf("resolveLoginIdentity(identity.json) = (%+v, %v), want custom GUID %s", preservedFromID, err, customID.GUID)
+	}
+
+	// 4. Verify state files are persisted with 0600 permissions.
+	devPath := filepath.Join(dir, "device.json")
+	sessPath := filepath.Join(dir, "session.json")
+	if err := account.SaveProfile(devPath, legacyProf); err != nil {
+		t.Fatal(err)
+	}
+	if err := account.SaveRunSession(sessPath, &account.StoreSession{
+		DSID:          "10001",
+		PasswordToken: "tok",
+		Storefront:    account.DefaultStorefront,
+		GUID:          legacy.GUID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{devPath, idPath, sessPath} {
+		st, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mode := st.Mode().Perm(); mode != 0o600 {
+			t.Errorf("%s mode = %04o, want 0600", filepath.Base(p), mode)
+		}
+	}
+}

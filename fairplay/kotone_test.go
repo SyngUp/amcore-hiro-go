@@ -47,27 +47,76 @@ func TestGUIDAndF1Parity(t *testing.T) {
 
 func TestIdentityParity(t *testing.T) {
 	vectors := []struct {
-		user   string
-		aid    string
-		guid   string
-		devID  string
-		hwHash string
+		user       string
+		aid        string
+		f1         string
+		f4         string
+		devID      string
+		hwHash     string
+		legacyGUID string
 	}{
-		{"alice@example.com", "0eb37c145f84e3a8", "76263e599f02ef886032754b434efcafebfd.00000000000000.00000000000000.633f87b7520755.00000000000000.00000000000000", "10bf36e7-bc51-3d0b-53f4-6dc45a6bfaa1", "688c67e6d108e620ce9bb6575b733815b8c919fb"},
-		{"test-user", "a8191118ede3d7a1", "cef574988d2d119376bae97c2e2bccf5367b.00000000000000.00000000000000.e6d7cc314d98a1.00000000000000.00000000000000", "4ce9a6cd-163e-e465-ad3b-0ad749342c00", "b304eb5100c4e5d69a82bed523c3dca78290b15f"},
+		{
+			user:       "alice@example.com",
+			aid:        "0eb37c145f84e3a8",
+			f1:         "76263e599f02ef886032754b434efcafebfd",
+			f4:         "633f87b7520755",
+			devID:      "10bf36e7-bc51-3d0b-53f4-6dc45a6bfaa1",
+			hwHash:     "688c67e6d108e620ce9bb6575b733815b8c919fb",
+			legacyGUID: "76263e599f02ef886032754b434efcafebfd.00000000000000.00000000000000.633f87b7520755.00000000000000.00000000000000",
+		},
+		{
+			user:       "test-user",
+			aid:        "a8191118ede3d7a1",
+			f1:         "cef574988d2d119376bae97c2e2bccf5367b",
+			f4:         "e6d7cc314d98a1",
+			devID:      "4ce9a6cd-163e-e465-ad3b-0ad749342c00",
+			hwHash:     "b304eb5100c4e5d69a82bed523c3dca78290b15f",
+			legacyGUID: "cef574988d2d119376bae97c2e2bccf5367b.00000000000000.00000000000000.e6d7cc314d98a1.00000000000000.00000000000000",
+		},
 	}
+	seenF2 := map[string]bool{}
 	for _, v := range vectors {
 		id, err := IdentityFromUsername(v.user)
 		if err != nil {
 			t.Fatalf("IdentityFromUsername(%q): %v", v.user, err)
 		}
-		if id.AndroidID != v.aid || id.GUID != v.guid || id.DeviceID != v.devID {
-			t.Fatalf("IdentityFromUsername(%q) = %+v", v.user, id)
+		wantF2, err := F2FromAndroidID(v.aid)
+		if err != nil {
+			t.Fatalf("F2FromAndroidID(%q): %v", v.aid, err)
+		}
+		if wantF2 == DefaultF2 || len(wantF2) != 14 {
+			t.Fatalf("F2FromAndroidID(%q) = %q, want 14-hex non-zero", v.aid, wantF2)
+		}
+		seenF2[wantF2] = true
+		wantGUID := v.f1 + "." + wantF2 + ".00000000000000." + v.f4 + ".00000000000000.00000000000000"
+		if id.AndroidID != v.aid || id.GUID != wantGUID || id.DeviceID != v.devID {
+			t.Fatalf("IdentityFromUsername(%q) = %+v, want GUID %s", v.user, id, wantGUID)
+		}
+		if gotF2, ok := GUIDF2(id.GUID); !ok || gotF2 != wantF2 {
+			t.Fatalf("GUIDF2(%q) = (%q, %v), want (%q, true)", id.GUID, gotF2, ok, wantF2)
+		}
+		legacy, err := IdentityFromUsernameWithF2(v.user, DefaultF2)
+		if err != nil || legacy.GUID != v.legacyGUID {
+			t.Fatalf("IdentityFromUsernameWithF2(%q, DefaultF2) = (%+v, %v), want %s", v.user, legacy, err, v.legacyGUID)
 		}
 		hw, err := id.HardwareHash()
 		if err != nil || hex.EncodeToString(hw) != v.hwHash {
 			t.Fatalf("HardwareHash(%q) = %x, want %s", v.user, hw, v.hwHash)
 		}
+	}
+	if len(seenF2) != len(vectors) {
+		t.Fatalf("expected distinct per-device F2 segments, got %v", seenF2)
+	}
+
+	// Verify deterministic per-device Android User-Agent and AuthKit Client-Info derivation.
+	m := AndroidDeviceModelFor("4b83c5e60a33f2d6")
+	ua := AndroidUserAgent("4b83c5e60a33f2d6")
+	ci := AndroidClientInfo("4b83c5e60a33f2d6")
+	if ua != "Music/6.0 Android/"+m.OSVersion+" model/"+m.Model+" build/"+m.Build+" (dt:"+m.DT+")" {
+		t.Fatalf("unexpected AndroidUserAgent: %q", ua)
+	}
+	if ci != "<"+m.Model+"> <Android;"+m.OSVersion+";"+m.Build+"> <com.apple.AuthKit/1 (com.apple.android.music/6.0)>" {
+		t.Fatalf("unexpected AndroidClientInfo: %q", ci)
 	}
 }
 

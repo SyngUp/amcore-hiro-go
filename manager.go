@@ -103,6 +103,7 @@ type pendingLogin struct {
 	username  string
 	password  []byte
 	dir       string
+	devID     fairplay.DeviceIdentity
 	profile   *account.DeviceProfile
 	client    *account.StoreClient
 	loginFn   func(ctx context.Context, username, password, code string) (*account.StoreSession, error)
@@ -604,10 +605,69 @@ func (m *Manager) Account(selector string) (*Client, AccountInfo, error) {
 	return a.client, m.infoOf(a, def), nil
 }
 
-// StartLogin authenticates an Apple ID natively in pure Go, provisioning a
-// device profile automatically on first login. When Apple requests two-factor
-// verification, StartLogin returns LoginStatusNeedsTwoStep and a LoginID to pass
-// to [Manager.SubmitTwoFactor].
+func resolveLoginIdentity(acctDir, username string, existingProfile *account.DeviceProfile) (fairplay.DeviceIdentity, error) {
+	if existingProfile != nil && existingProfile.AndroidID != "" {
+		if f2, ok := fairplay.GUIDF2(existingProfile.GUID); ok {
+			return fairplay.BuildIdentity(existingProfile.AndroidID, f2, "stored")
+		}
+		return fairplay.BuildIdentity(existingProfile.AndroidID, "", "stored")
+	}
+
+	var storedID struct {
+		Username  string `json:"username"`
+		AndroidID string `json:"android_id"`
+		GUID      string `json:"guid"`
+	}
+	if raw, err := os.ReadFile(filepath.Join(acctDir, "identity.json")); err == nil {
+		_ = json.Unmarshal(raw, &storedID)
+	}
+	if storedID.AndroidID != "" {
+		if f2, ok := fairplay.GUIDF2(storedID.GUID); ok {
+			return fairplay.BuildIdentity(storedID.AndroidID, f2, "stored")
+		}
+		return fairplay.BuildIdentity(storedID.AndroidID, "", "stored")
+	}
+
+	expectedAID, err := fairplay.AndroidIDFromUsername(username)
+	if err != nil {
+		return fairplay.DeviceIdentity{}, err
+	}
+	f2 := ""
+	if existingProfile != nil && existingProfile.AndroidID == expectedAID {
+		if existingF2, ok := fairplay.GUIDF2(existingProfile.GUID); ok {
+			f2 = existingF2
+		}
+	}
+	return fairplay.IdentityFromUsernameWithF2(username, f2)
+}
+
+func (m *Manager) attachLoginProvisioner(sc *account.StoreClient, devID fairplay.DeviceIdentity, acctDir string) {
+	sc.SetProvisioner(func(ctx context.Context, spim []byte, _ map[string]any, _ http.Header) (*account.DeviceProfile, error) {
+		finishURL := ""
+		if bag, err := sc.LoadBag(ctx); err == nil {
+			finishURL, _ = bag["amd-finish-provisioning"].(string)
+		}
+		prof, err := account.ProvisionStoreFromChallenge(ctx, m.http, devID, spim, account.ProvisionChallengeOptions{
+			Storefront: account.DefaultStorefront,
+			FinishURL:  finishURL,
+			UserAgent:  sc.UserAgent(),
+		})
+		if err != nil {
+			return nil, err
+		}
+		if err := account.SaveProfile(filepath.Join(acctDir, "device.json"), prof); err != nil {
+			return nil, err
+		}
+		return prof, nil
+	})
+}
+
+// StartLogin authenticates an Apple ID natively in pure Go. For fresh accounts
+// without an existing device.json, StartLogin uses first-boot AMD-Action::SP
+// challenge provisioning during login (Hiro 9bc4b00) and persists device.json
+// atomically with 0600 permissions. When Apple requests two-factor verification,
+// StartLogin returns LoginStatusNeedsTwoStep and a LoginID to pass to
+// [Manager.SubmitTwoFactor].
 func (m *Manager) StartLogin(ctx context.Context, username, password string) (LoginResult, error) {
 	user := strings.TrimSpace(username)
 	if user == "" || password == "" {
@@ -643,24 +703,33 @@ func (m *Manager) StartLogin(ctx context.Context, username, password string) (Lo
 	}
 	m.mu.Unlock()
 
-	profile, err := account.LoadProfile(filepath.Join(acctDir, "device.json"))
-	if err != nil {
-		devID, idErr := fairplay.IdentityFromUsername(user)
-		if idErr != nil {
-			return LoginResult{}, fmt.Errorf("%w: %v", ErrAuthenticationFailed, idErr)
-		}
-		profile, err = account.ProvisionStore(ctx, m.http, devID, account.DefaultStorefront)
-		if err != nil {
-			return LoginResult{}, fmt.Errorf("amcore: provision device: %w", err)
-		}
-		_ = account.SaveProfile(filepath.Join(acctDir, "device.json"), profile)
+	profile, loadErr := account.LoadProfile(filepath.Join(acctDir, "device.json"))
+	if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
+		profile = nil
 	}
-	sc, err := account.NewStoreClient(m.http, profile)
+	devID, idErr := resolveLoginIdentity(acctDir, user, profile)
+	if idErr != nil {
+		return LoginResult{}, fmt.Errorf("%w: %v", ErrAuthenticationFailed, idErr)
+	}
+
+	var (
+		sc  *account.StoreClient
+		err error
+	)
+	if profile == nil {
+		sc, err = account.NewFirstBootStoreClient(m.http, devID, account.DefaultStorefront)
+	} else {
+		sc, err = account.NewStoreClient(m.http, profile)
+	}
 	if err != nil {
 		return LoginResult{}, err
 	}
+	m.attachLoginProvisioner(sc, devID, acctDir)
 
 	sess, err := sc.Login(ctx, user, password, "", nil)
+	if curProf := sc.Profile(); curProf != nil {
+		profile = curProf
+	}
 	if errors.Is(err, account.ErrTwoFactorRequired) {
 		now := m.now()
 		m.mu.Lock()
@@ -673,6 +742,7 @@ func (m *Manager) StartLogin(ctx context.Context, username, password string) (Lo
 			username: user,
 			password: []byte(password),
 			dir:      acctDir,
+			devID:    devID,
 			profile:  profile,
 			client:   sc,
 			created:  now,
@@ -685,6 +755,17 @@ func (m *Manager) StartLogin(ctx context.Context, username, password string) (Lo
 	}
 	if err != nil {
 		return LoginResult{}, fmt.Errorf("%w: %v", ErrAuthenticationFailed, err)
+	}
+	if profile == nil {
+		// Fallback to explicit GSA/GSD provisioning only if login succeeded
+		// without Apple issuing an AMD-Action::SP challenge.
+		profile, err = account.ProvisionStore(ctx, m.http, devID, sess.Storefront)
+		if err != nil {
+			return LoginResult{}, fmt.Errorf("amcore: provision device: %w", err)
+		}
+	}
+	if sess.Storefront != "" {
+		profile.Storefront = sess.Storefront
 	}
 	info, err := m.finalizeAccount(ctx, id, user, acctDir, profile, sess)
 	if err != nil {
@@ -758,6 +839,7 @@ func (m *Manager) SubmitTwoFactor(ctx context.Context, loginID, code string) (Lo
 	username := pending.username
 	password := string(pending.password)
 	dir := pending.dir
+	devID := pending.devID
 	profile := pending.profile
 	client := pending.client
 	loginFn := pending.loginFn
@@ -771,6 +853,9 @@ func (m *Manager) SubmitTwoFactor(ctx context.Context, loginID, code string) (Lo
 		sess, err = loginFn(ctx, username, password, cleanCode)
 	} else {
 		sess, err = client.Login(ctx, username, password, cleanCode, nil)
+		if curProf := client.Profile(); curProf != nil {
+			profile = curProf
+		}
 	}
 
 	m.mu.Lock()
@@ -778,6 +863,9 @@ func (m *Manager) SubmitTwoFactor(ctx context.Context, loginID, code string) (Lo
 	cancelled := pending.cancelled
 	expired := doneNow.Sub(pending.created) > m.loginTTL()
 	pending.busy = false
+	if profile != nil && m.logins[id] == pending {
+		pending.profile = profile
+	}
 	if err != nil {
 		retryableCodeErr := !cancelled && ctx.Err() == nil &&
 			(errors.Is(err, account.ErrTwoFactorCodeRejected) || errors.Is(err, account.ErrTwoFactorRequired))
@@ -813,6 +901,15 @@ func (m *Manager) SubmitTwoFactor(ctx context.Context, loginID, code string) (Lo
 
 	if cancelled || expired {
 		return LoginResult{}, ErrLoginSessionNotFound
+	}
+	if profile == nil {
+		profile, err = account.ProvisionStore(ctx, m.http, devID, sess.Storefront)
+		if err != nil {
+			return LoginResult{}, fmt.Errorf("amcore: provision device: %w", err)
+		}
+	}
+	if sess.Storefront != "" {
+		profile.Storefront = sess.Storefront
 	}
 	info, err := m.finalizeAccount(ctx, id, username, dir, profile, sess)
 	if err != nil {

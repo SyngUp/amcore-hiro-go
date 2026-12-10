@@ -192,8 +192,10 @@ func (c *StoreClient) ExchangeAPIToken(ctx context.Context, session *StoreSessio
 	if sf := firstNonEmpty(session.Storefront, clientSF); sf != "" {
 		signHeaders["X-Apple-Store-Front"] = sf
 	}
-	if mid := c.profile.MachineIDHeader(); mid != "" {
-		signHeaders["X-Apple-AMD-M"] = mid
+	if prof := c.Profile(); prof != nil {
+		if mid := prof.MachineIDHeader(); mid != "" {
+			signHeaders["X-Apple-AMD-M"] = mid
+		}
 	}
 	if session.DSID != "" {
 		signHeaders["X-Dsid"] = session.DSID
@@ -254,7 +256,11 @@ func (c *StoreClient) ExchangeMediaUserToken(ctx context.Context, session *Store
 			targetURL = u
 		}
 	}
-	guid := firstNonEmpty(session.GUID, c.profile.GUID)
+	profGUID := ""
+	if prof := c.Profile(); prof != nil {
+		profGUID = prof.GUID
+	}
+	guid := firstNonEmpty(session.GUID, profGUID)
 	body, err := json.Marshal(map[string]string{
 		"guid":                guid,
 		"assertion":           assertion,

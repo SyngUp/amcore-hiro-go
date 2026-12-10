@@ -67,6 +67,78 @@ func DeviceIDFromAndroidID(androidID string) string {
 	return hx[0:8] + "-" + hx[8:12] + "-" + hx[12:16] + "-" + hx[16:20] + "-" + hx[20:32]
 }
 
+// AndroidDeviceModel describes one realistic Android handset entry used to
+// derive deterministic per-device User-Agent and AuthKit Client-Info headers.
+type AndroidDeviceModel struct {
+	Model     string
+	OSVersion string
+	Build     string
+	DT        string
+}
+
+// AndroidDeviceModels is the rotating table of real Android handsets aligned
+// with Hiro's identity.ANDROID_DEVICE_MODELS.
+var AndroidDeviceModels = []AndroidDeviceModel{
+	{Model: "Pixel 7", OSVersion: "13", Build: "TQ3A.230805.001", DT: "65"},
+	{Model: "Pixel 8", OSVersion: "14", Build: "UQ1A.240205.004", DT: "66"},
+	{Model: "Pixel 8 Pro", OSVersion: "14", Build: "UQ1A.240205.004", DT: "67"},
+	{Model: "SM-S918B", OSVersion: "14", Build: "UP1A.231005.007", DT: "67"},
+	{Model: "SM-G991B", OSVersion: "13", Build: "TP1A.220624.014", DT: "66"},
+	{Model: "22081212C", OSVersion: "13", Build: "TP1A.220624.014", DT: "65"},
+	{Model: "V2134A", OSVersion: "13", Build: "TP1A.220624.014", DT: "64"},
+	{Model: "SM-A536B", OSVersion: "14", Build: "UP1A.231005.007", DT: "66"},
+	{Model: "moto g84 5G", OSVersion: "14", Build: "U1SMS34.102-13-6", DT: "65"},
+	{Model: "CPH2451", OSVersion: "13", Build: "TP1A.220905.001", DT: "64"},
+}
+
+const androidUASalt = "hiro:ua-model:v1:"
+
+// AndroidDeviceModelFor deterministically selects an Android handset profile
+// for androidID using the exact big-endian SHA-1 modulo used by Hiro.
+func AndroidDeviceModelFor(androidID string) AndroidDeviceModel {
+	sum := sha1.Sum([]byte(androidUASalt + androidID))
+	mod := 0
+	n := len(AndroidDeviceModels)
+	for _, b := range sum {
+		mod = (mod*256 + int(b)) % n
+	}
+	return AndroidDeviceModels[mod]
+}
+
+// AndroidUserAgent builds the per-device AMS Store User-Agent for androidID.
+func AndroidUserAgent(androidID string) string {
+	m := AndroidDeviceModelFor(androidID)
+	return "Music/6.0 Android/" + m.OSVersion + " model/" + m.Model + " build/" + m.Build + " (dt:" + m.DT + ")"
+}
+
+// AndroidClientInfo builds the per-device AuthKit X-MMe-Client-Info string for androidID.
+func AndroidClientInfo(androidID string) string {
+	m := AndroidDeviceModelFor(androidID)
+	return "<" + m.Model + "> <Android;" + m.OSVersion + ";" + m.Build + "> <com.apple.AuthKit/1 (com.apple.android.music/6.0)>"
+}
+
+// F2FromAndroidID derives a deterministic per-device 14-char lowercase hex F2
+// GUID segment from androidID (aligned with Hiro 37e8a30).
+func F2FromAndroidID(androidID string) (string, error) {
+	if androidID == "" {
+		return "", errors.New("kotone: android_id must not be empty")
+	}
+	sum := sha1.Sum([]byte("hiro:guid-f2:v1:" + androidID))
+	return hex.EncodeToString(sum[:])[:14], nil
+}
+
+// GUIDF2 extracts the 14-character F2 segment from a valid 111-character GUID.
+func GUIDF2(guid string) (string, bool) {
+	if len(guid) != 111 || strings.Count(guid, ".") != 5 {
+		return "", false
+	}
+	parts := strings.Split(guid, ".")
+	if len(parts) != 6 || len(parts[1]) != 14 {
+		return "", false
+	}
+	return parts[1], true
+}
+
 // HardwareHashFromAndroidID derives the 20-byte SHA-1 hardware hash.
 func HardwareHashFromAndroidID(androidID string) ([]byte, error) {
 	if androidID == "" {
@@ -109,11 +181,25 @@ func BuildIdentity(androidID, f2, origin string) (DeviceIdentity, error) {
 	}, nil
 }
 
-// IdentityFromUsername derives a full DeviceIdentity from an Apple ID username.
+// IdentityFromUsername derives a full DeviceIdentity from an Apple ID username,
+// generating a deterministic per-device non-zero F2 segment from android_id.
 func IdentityFromUsername(username string) (DeviceIdentity, error) {
+	return IdentityFromUsernameWithF2(username, "")
+}
+
+// IdentityFromUsernameWithF2 derives a full DeviceIdentity from username,
+// using f2 when non-empty (to preserve an existing device's F2 across
+// re-provisioning) or deriving a deterministic per-device F2 otherwise.
+func IdentityFromUsernameWithF2(username, f2 string) (DeviceIdentity, error) {
 	aid, err := AndroidIDFromUsername(username)
 	if err != nil {
 		return DeviceIdentity{}, err
 	}
-	return BuildIdentity(aid, DefaultF2, "username")
+	if f2 == "" {
+		f2, err = F2FromAndroidID(aid)
+		if err != nil {
+			return DeviceIdentity{}, err
+		}
+	}
+	return BuildIdentity(aid, f2, "username")
 }

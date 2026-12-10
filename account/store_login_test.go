@@ -2,6 +2,9 @@ package account
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -9,9 +12,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/internal/plist"
 )
 
@@ -291,4 +296,322 @@ func TestStoreClientLoginTwoFactorCodeRejectedSentinel(t *testing.T) {
 	if _, err := sc.Login(context.Background(), "user@example.com", "secret", "12ab56", nil); err == nil {
 		t.Fatal("expected non-digit verification code to fail validation")
 	}
+}
+
+func TestStoreClientAndroidUAStorefrontLocaleAndBagQuery(t *testing.T) {
+	t.Parallel()
+
+	prof := testStoreProfile()
+	prof.Storefront = "143462-1,29"
+	wantUA := fairplay.AndroidUserAgent(prof.AndroidID)
+	if got := prof.UserAgent(); got != wantUA {
+		t.Fatalf("profile.UserAgent() = %q, want %q", got, wantUA)
+	}
+
+	var seenBagURL, seenBagUA, seenAuthLang string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "bag.xml") {
+			seenBagURL = r.URL.RequestURI()
+			seenBagUA = r.Header.Get("User-Agent")
+			raw, _ := json.Marshal(map[string]any{
+				"urlBag": map[string]any{
+					"authenticateAccount": "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate",
+					"storeFrontId":        "143462",
+				},
+			})
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(raw)
+			return
+		}
+		seenAuthLang = r.Header.Get("Accept-Language")
+		raw, _ := plist.MarshalXML(map[string]any{
+			"m-allowed":     true,
+			"dsPersonId":    "555",
+			"passwordToken": "tok-jp",
+		})
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raw)
+	}))
+	defer srv.Close()
+
+	hc := srv.Client()
+	orig := hc.Transport
+	hc.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		clone := req.Clone(req.Context())
+		clone.URL.Scheme = "http"
+		clone.URL.Host = srv.Listener.Addr().String()
+		return orig.RoundTrip(clone)
+	})
+	sc, err := NewStoreClient(hc, prof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc.SetSAP(testReadySAP())
+
+	sess, err := sc.Login(context.Background(), "jp@example.com", "pw", "", nil)
+	if err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	if !strings.Contains(seenBagURL, "format=json&locale=ja-JP") {
+		t.Fatalf("bag request URI = %q, want format=json&locale=ja-JP", seenBagURL)
+	}
+	if seenBagUA != wantUA {
+		t.Fatalf("bag User-Agent = %q, want %q", seenBagUA, wantUA)
+	}
+	if seenAuthLang != "ja-JP" {
+		t.Fatalf("Accept-Language = %q, want ja-JP", seenAuthLang)
+	}
+	if sess.UserAgent != wantUA {
+		t.Fatalf("session.UserAgent = %q, want %q", sess.UserAgent, wantUA)
+	}
+
+	// DeviceProfile JSON round-trip preserves explicit user_agent.
+	prof.Agent = wantUA
+	rawProf, err := prof.MarshalJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := UnmarshalDeviceProfile(rawProf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Agent != wantUA {
+		t.Fatalf("reloaded.Agent = %q, want %q", reloaded.Agent, wantUA)
+	}
+}
+
+func TestFirstBootLoginSPChallengeProvisioning(t *testing.T) {
+	t.Parallel()
+
+	devID, err := fairplay.IdentityFromUsername("firstboot@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSPIM := []byte("SPIM-CHALLENGE-BYTES-347")
+	wantSPIMB64 := base64.StdEncoding.EncodeToString(wantSPIM)
+
+	var (
+		mu          sync.Mutex
+		authCalls   int
+		firstAMD    string
+		firstAMDM   string
+		secondAMD   string
+		secondAMDM  string
+		gotSPIM     []byte
+		provisioned bool
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "bag.xml") {
+			raw, _ := json.Marshal(map[string]any{
+				"urlBag": map[string]any{
+					"authenticateAccount":     "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate",
+					"amd-finish-provisioning": "https://auth.itunes.apple.com/auth/v1/otp/1.5/finish",
+				},
+			})
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(raw)
+			return
+		}
+		mu.Lock()
+		authCalls++
+		call := authCalls
+		mu.Unlock()
+
+		if call == 1 {
+			firstAMD = r.Header.Get("X-Apple-AMD")
+			firstAMDM = r.Header.Get("X-Apple-AMD-M")
+			w.Header().Set(AMDDataHeader, wantSPIMB64)
+			w.Header().Set(AMDActionHeader, "SP")
+			raw, _ := plist.MarshalXML(map[string]any{
+				"m-allowed":       false,
+				"customerMessage": "AMD-Action::SP",
+			})
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(raw)
+			return
+		}
+		secondAMD = r.Header.Get("X-Apple-AMD")
+		secondAMDM = r.Header.Get("X-Apple-AMD-M")
+		raw, _ := plist.MarshalXML(map[string]any{
+			"m-allowed":     true,
+			"dsPersonId":    "777888",
+			"passwordToken": "pt-after-sp",
+		})
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raw)
+	}))
+	defer srv.Close()
+
+	hc := srv.Client()
+	orig := hc.Transport
+	hc.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		clone := req.Clone(req.Context())
+		clone.URL.Scheme = "http"
+		clone.URL.Host = srv.Listener.Addr().String()
+		return orig.RoundTrip(clone)
+	})
+
+	sc, err := NewFirstBootStoreClient(hc, devID, "143465-2,29")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc.SetSAP(testReadySAP())
+	sc.SetProvisioner(func(ctx context.Context, spim []byte, _ map[string]any, _ http.Header) (*DeviceProfile, error) {
+		gotSPIM = append([]byte(nil), spim...)
+		provisioned = true
+		p := testStoreProfile()
+		p.AndroidID = devID.AndroidID
+		p.GUID = devID.GUID
+		p.DeviceID = devID.DeviceID
+		p.Storefront = "143465-2,29"
+		p.Agent = fairplay.AndroidUserAgent(devID.AndroidID)
+		return p, nil
+	})
+
+	sess, err := sc.Login(context.Background(), "firstboot@example.com", "secret", "", nil)
+	if err != nil {
+		t.Fatalf("first-boot Login failed: %v", err)
+	}
+	if !provisioned || string(gotSPIM) != string(wantSPIM) {
+		t.Fatalf("provisioned=%v gotSPIM=%q want=%q", provisioned, gotSPIM, wantSPIM)
+	}
+	if firstAMD != "" || firstAMDM != "" {
+		t.Fatalf("first-boot attempt 1 should omit AMD headers, got AMD=%q AMD-M=%q", firstAMD, firstAMDM)
+	}
+	if secondAMD == "" || secondAMDM == "" {
+		t.Fatalf("replayed login after SP should send AMD headers, got AMD=%q AMD-M=%q", secondAMD, secondAMDM)
+	}
+	if sess.DSID != "777888" || sess.PasswordToken != "pt-after-sp" || sess.MachineID == "" {
+		t.Fatalf("unexpected session after SP bootstrap: %+v", sess)
+	}
+	if sc.Profile() == nil || sc.Profile().GUID != devID.GUID {
+		t.Fatalf("StoreClient did not adopt provisioned profile")
+	}
+}
+
+func TestOpenSAPSessionSendsXPRegisterProbe(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu       sync.Mutex
+		seenURLs []string
+		seenUA   string
+	)
+	hc := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			mu.Lock()
+			seenURLs = append(seenURLs, req.URL.String())
+			if req.URL.String() == xpRegisterURL {
+				seenUA = req.Header.Get("User-Agent")
+			}
+			mu.Unlock()
+			if req.URL.String() == xpRegisterURL {
+				return nil, errors.New("probe network error should be ignored")
+			}
+			return nil, errors.New("stop at cert fetch")
+		}),
+	}
+	bag := map[string]any{
+		"sign-sap-setup-cert": "https://buy.itunes.apple.com/cert",
+		"sign-sap-setup":      "https://buy.itunes.apple.com/sap",
+	}
+	_, _ = openSAPSession(context.Background(), hc, bag, map[string]string{"User-Agent": "Music/6.0 test"}, "android")
+
+	if len(seenURLs) < 2 || seenURLs[0] != xpRegisterURL || seenURLs[1] != "https://buy.itunes.apple.com/cert" {
+		t.Fatalf("expected xp register probe before cert fetch, got %v", seenURLs)
+	}
+	if seenUA != "Music/6.0 test" {
+		t.Fatalf("xp register probe User-Agent = %q, want %q", seenUA, "Music/6.0 test")
+	}
+}
+
+func TestProvisionStoreAndroidControlHeadersAndLUOverride(t *testing.T) {
+	t.Parallel()
+
+	devID, err := fairplay.BuildIdentity("4b83c5e60a33f2d6", "", "derived")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantUA := fairplay.AndroidUserAgent(devID.AndroidID)
+	wantCI := fairplay.AndroidClientInfo(devID.AndroidID)
+	luSum := sha256.Sum256([]byte(devID.DeviceID))
+	wantLU := hex.EncodeToString(luSum[:])
+
+	var captured []struct {
+		url     string
+		headers http.Header
+	}
+	hc := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			captured = append(captured, struct {
+				url     string
+				headers http.Header
+			}{url: req.URL.String(), headers: req.Header.Clone()})
+
+			var payload map[string]any
+			switch {
+			case strings.Contains(req.URL.Path, "bag.xml"):
+				payload = map[string]any{
+					"urlBag": map[string]any{
+						"amd-finish-provisioning": "https://auth.itunes.apple.com/auth/v1/otp/1.5/finish",
+					},
+				}
+			case req.URL.Host == "gsa.apple.com":
+				payload = map[string]any{
+					"urls": map[string]any{
+						"midStartProvisioning": "https://gsd.apple.com/grandslam/MidService/startMachineProvisioning",
+					},
+				}
+			case req.URL.Host == "gsd.apple.com":
+				// Fail cleanly after capturing headers so we verify all control headers without needing a real SPIM.
+				return &http.Response{
+					StatusCode: http.StatusTeapot,
+					Header:     http.Header{},
+					Body:       http.NoBody,
+				}, nil
+			default:
+				return nil, errors.New("unexpected URL: " + req.URL.String())
+			}
+			raw, _ := plist.MarshalXML(payload)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{},
+				Body:       ioNopCloserBytes(raw),
+			}, nil
+		}),
+	}
+
+	_, err = ProvisionStoreWithOptions(context.Background(), hc, devID, ProvisionStoreOptions{
+		Storefront: "143465-2,29",
+	})
+	if err == nil || !strings.Contains(err.Error(), "HTTP 418") {
+		t.Fatalf("expected HTTP 418 stop at gsd start, got: %v", err)
+	}
+	if len(captured) != 3 {
+		t.Fatalf("captured %d requests, want 3", len(captured))
+	}
+	bagHdr := captured[0].headers
+	if bagHdr.Get("User-Agent") != wantUA || bagHdr.Get("Accept-Language") != "zh-CN" {
+		t.Fatalf("bag headers = UA:%q Lang:%q, want UA:%q Lang:zh-CN", bagHdr.Get("User-Agent"), bagHdr.Get("Accept-Language"), wantUA)
+	}
+	for idx, req := range captured[1:] {
+		h := req.headers
+		if h.Get("User-Agent") != "AppleMusic/6.0" ||
+			h.Get("X-Apple-Client-App-Name") != "Music" ||
+			h.Get("X-MMe-Client-Info") != wantCI ||
+			h.Get("X-Apple-I-MD-LU") != wantLU ||
+			h.Get("X-Apple-Locale") != "zh_CN" ||
+			h.Get("X-Apple-I-TimeZone") != "Asia/Shanghai" {
+			t.Fatalf("control req[%d] (%s) headers mismatch: %+v", idx, req.url, h)
+		}
+	}
+}
+
+type bytesReadCloser struct{ *strings.Reader }
+
+func (bytesReadCloser) Close() error { return nil }
+
+func ioNopCloserBytes(b []byte) bytesReadCloser {
+	return bytesReadCloser{strings.NewReader(string(b))}
 }

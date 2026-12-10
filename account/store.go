@@ -2,6 +2,7 @@ package account
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,8 +15,21 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/internal/plist"
 )
+
+const (
+	// AMDDataHeader carries the base64-encoded SPIM blob on AMD-Action::SP replies.
+	AMDDataHeader = "X-Apple-AMD-Data"
+	// AMDActionHeader carries the AMD action directive (e.g. "SP") on store replies.
+	AMDActionHeader = "X-Apple-AMD-Action"
+)
+
+// LoginProvisioner handles a login-triggered AMD-Action::SP provisioning challenge.
+// It receives the decoded SPIM bytes, decoded reply dict, and HTTP response headers,
+// provisions a fresh Store DeviceProfile, and returns it for StoreClient to adopt.
+type LoginProvisioner func(ctx context.Context, spim []byte, result map[string]any, respHdr http.Header) (*DeviceProfile, error)
 
 var (
 	// ErrTwoFactorRequired is returned by StoreClient.Login when Apple challenges
@@ -529,15 +543,18 @@ func parseCookiesAny(raw any) []Cookie {
 }
 
 // StoreClient performs authenticated Apple Store / Music API requests using a
-// provisioned Store DeviceProfile and optional SAPSession.
+// provisioned Store DeviceProfile (or first-boot DeviceIdentity prior to SP
+// provisioning) and optional SAPSession.
 type StoreClient struct {
 	http       *http.Client
 	noRedirect *http.Client
-	profile    *DeviceProfile
-	userAgent  string
 	bagURL     string
 
 	mu          sync.Mutex
+	profile     *DeviceProfile
+	guid        string
+	userAgent   string
+	provisioner LoginProvisioner
 	bag         map[string]any
 	bagFlight   *bagFlight
 	storefront  string
@@ -582,14 +599,88 @@ func NewStoreClient(hc *http.Client, profile *DeviceProfile) (*StoreClient, erro
 		http:       hc,
 		noRedirect: &noRedir,
 		profile:    profile,
-		userAgent:  DefaultAgent,
+		guid:       profile.GUID,
+		userAgent:  profile.UserAgent(),
 		bagURL:     StoreBagURL,
 		storefront: sf,
 	}, nil
 }
 
-// Profile returns the underlying DeviceProfile.
-func (c *StoreClient) Profile() *DeviceProfile { return c.profile }
+// NewFirstBootStoreClient creates a StoreClient with no provisioned ADI profile
+// yet, intended for first-boot native login that bootstraps its Store profile
+// from an Apple AMD-Action::SP challenge (Hiro 9bc4b00).
+func NewFirstBootStoreClient(hc *http.Client, id fairplay.DeviceIdentity, storefront string) (*StoreClient, error) {
+	if strings.TrimSpace(id.GUID) == "" && strings.TrimSpace(id.AndroidID) == "" {
+		return nil, errors.New("auth: first-boot StoreClient requires a device identity")
+	}
+	if hc == nil {
+		hc = &http.Client{Timeout: 30 * time.Second}
+	}
+	noRedir := *hc
+	noRedir.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	sf := storefront
+	if sf == "" {
+		sf = "143441"
+	}
+	ua := DefaultAgent
+	if id.AndroidID != "" {
+		ua = fairplay.AndroidUserAgent(id.AndroidID)
+	}
+	return &StoreClient{
+		http:       hc,
+		noRedirect: &noRedir,
+		guid:       id.GUID,
+		userAgent:  ua,
+		bagURL:     StoreBagURL,
+		storefront: sf,
+	}, nil
+}
+
+// Profile returns the underlying DeviceProfile (may be nil before first-boot SP provisioning).
+func (c *StoreClient) Profile() *DeviceProfile {
+	c.mu.Lock()
+	p := c.profile
+	c.mu.Unlock()
+	return p
+}
+
+// UserAgent returns the active User-Agent sent by StoreClient.
+func (c *StoreClient) UserAgent() string {
+	c.mu.Lock()
+	ua := c.userAgent
+	c.mu.Unlock()
+	return ua
+}
+
+// SetProvisioner installs a callback invoked when Login receives an AMD-Action::SP challenge.
+func (c *StoreClient) SetProvisioner(fn LoginProvisioner) {
+	c.mu.Lock()
+	c.provisioner = fn
+	c.mu.Unlock()
+}
+
+// AdoptProfile rebinds AMD proofs, GUID, and User-Agent from a freshly
+// provisioned Store DeviceProfile.
+func (c *StoreClient) AdoptProfile(profile *DeviceProfile) error {
+	if profile == nil {
+		return errors.New("auth: nil device profile")
+	}
+	if profile.State.Profile != ProfileStore {
+		return errors.New("auth: StoreClient requires a store device profile")
+	}
+	c.mu.Lock()
+	c.profile = profile
+	if profile.GUID != "" {
+		c.guid = profile.GUID
+	}
+	if ua := profile.UserAgent(); ua != "" {
+		c.userAgent = ua
+	}
+	c.mu.Unlock()
+	return nil
+}
 
 // SetSAP attaches a pre-established SAPSession.
 func (c *StoreClient) SetSAP(sap *SAPSession) {
@@ -700,14 +791,35 @@ func (c *StoreClient) LoadBag(ctx context.Context) (map[string]any, error) {
 	}
 }
 
+// BagRequestURL returns the Store URL bag endpoint augmented with the JSON and
+// storefront locale query parameters sent by native Android clients (Hiro 17d59d3).
+func (c *StoreClient) BagRequestURL() string {
+	if strings.Contains(c.bagURL, "format=json") {
+		return c.bagURL
+	}
+	c.mu.Lock()
+	sf := c.storefront
+	if c.profile != nil && c.profile.Storefront != "" {
+		sf = c.profile.Storefront
+	}
+	c.mu.Unlock()
+	locale, _ := StorefrontRegion(sf)
+	sep := "?"
+	if strings.Contains(c.bagURL, "?") {
+		sep = "&"
+	}
+	return c.bagURL + sep + "format=json&locale=" + strings.ReplaceAll(locale, "_", "-")
+}
+
 func (c *StoreClient) fetchBag(ctx context.Context) (map[string]any, error) {
-	status, respHdr, body, err := doHTTP(ctx, c.http, http.MethodGet, c.bagURL, map[string]string{
-		"User-Agent": c.userAgent,
+	bagURL := c.BagRequestURL()
+	status, respHdr, body, err := doHTTP(ctx, c.http, http.MethodGet, bagURL, map[string]string{
+		"User-Agent": c.UserAgent(),
 	}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("auth: load bag: %w", err)
 	}
-	c.SyncClockFromResponse(c.bagURL, respHdr)
+	c.SyncClockFromResponse(bagURL, respHdr)
 	if status != http.StatusOK {
 		return nil, fmt.Errorf("auth: load bag HTTP %d", status)
 	}
@@ -729,23 +841,36 @@ func storefrontFromBag(bag map[string]any) string {
 	return id + stringField(bag, "storefront-header-suffix")
 }
 
-// BaseHeaders returns the standard Store request headers including fresh AMD OTP.
+// BaseHeaders returns the standard Store request headers with storefront-matched
+// Accept-Language and fresh AMD OTP proofs (omitted on unprovisioned first-boot
+// clients so Apple issues an AMD-Action::SP challenge).
 func (c *StoreClient) BaseHeaders() (map[string]string, error) {
-	otp, err := c.profile.OTPHeader(c.ServerNow().Unix())
-	if err != nil {
-		return nil, err
-	}
 	c.mu.Lock()
 	sf := c.storefront
+	ua := c.userAgent
+	prof := c.profile
 	c.mu.Unlock()
-	return map[string]string{
-		"User-Agent":          c.userAgent,
+
+	locale, _ := StorefrontRegion(sf)
+	hdrs := map[string]string{
+		"User-Agent":          ua,
 		"Content-Type":        "application/x-apple-plist",
-		"Accept-Language":     "en-US",
+		"Accept-Language":     strings.ReplaceAll(locale, "_", "-"),
 		"X-Apple-Store-Front": sf,
-		"X-Apple-AMD-M":       c.profile.MachineIDHeader(),
-		"X-Apple-AMD":         otp,
-	}, nil
+	}
+	if prof != nil {
+		if mid := prof.MachineIDHeader(); mid != "" {
+			hdrs["X-Apple-AMD-M"] = mid
+		}
+		otp, err := prof.OTPHeader(c.ServerNow().Unix())
+		if err != nil {
+			return nil, err
+		}
+		if otp != "" {
+			hdrs["X-Apple-AMD"] = otp
+		}
+	}
+	return hdrs, nil
 }
 
 // EnsureSAP opens and caches a SAPSession if not already established,
@@ -831,12 +956,22 @@ func (c *StoreClient) Login(ctx context.Context, email, password, twoFactorCode 
 	if err != nil {
 		return nil, err
 	}
-	guid := c.profile.GUID
-	if guid == "" {
-		guid, err = c.profile.StoreID()
-		if err != nil {
-			return nil, err
+
+	resolveGUID := func() (string, error) {
+		c.mu.Lock()
+		prof := c.profile
+		g := c.guid
+		c.mu.Unlock()
+		if prof != nil {
+			if prof.GUID != "" {
+				return prof.GUID, nil
+			}
+			return prof.StoreID()
 		}
+		if g != "" {
+			return g, nil
+		}
+		return "", errors.New("auth: login requires a device GUID")
 	}
 
 	jar := &CookieJar{}
@@ -850,8 +985,13 @@ func (c *StoreClient) Login(ctx context.Context, email, password, twoFactorCode 
 	}
 	retried := false
 	redirects := 0
+	provisioned := false
 
 	for {
+		guid, err := resolveGUID()
+		if err != nil {
+			return nil, err
+		}
 		attempt := "1"
 		if code != "" || retried {
 			attempt = "2"
@@ -909,6 +1049,32 @@ func (c *StoreClient) Login(ctx context.Context, email, password, twoFactorCode 
 			return nil, fmt.Errorf("auth: decode store login reply: %w", err)
 		}
 
+		c.mu.Lock()
+		prov := c.provisioner
+		c.mu.Unlock()
+		if !provisioned && prov != nil && isSPChallenge(res, respHdr) {
+			blob := strings.TrimSpace(respHdr.Get(AMDDataHeader))
+			if blob == "" {
+				return nil, errors.New("auth: AMD provisioning challenge carried no amd-data header")
+			}
+			if rem := len(blob) % 4; rem != 0 {
+				blob += strings.Repeat("=", 4-rem)
+			}
+			spimBytes, err := base64.StdEncoding.DecodeString(blob)
+			if err != nil {
+				return nil, fmt.Errorf("auth: decode AMD SPIM header: %w", err)
+			}
+			newProfile, err := prov(ctx, spimBytes, res, respHdr)
+			if err != nil {
+				return nil, err
+			}
+			if err := c.AdoptProfile(newProfile); err != nil {
+				return nil, err
+			}
+			provisioned = true
+			continue
+		}
+
 		action, _ := res["action"].(map[string]any)
 		actionKind := stringField(action, "kind")
 		mAllowed, _ := res["m-allowed"].(bool)
@@ -919,15 +1085,24 @@ func (c *StoreClient) Login(ctx context.Context, email, password, twoFactorCode 
 		accepted := mAllowed && (actionKind == "SetUserAndReset" || len(action) == 0)
 		if accepted && dsid != "" && pwTok != "" {
 			jar.MergeBodyCookies(authURL, res["cookies"])
+			c.mu.Lock()
+			clientSF := c.storefront
+			clientUA := c.userAgent
+			prof := c.profile
+			c.mu.Unlock()
 			sf := firstNonEmpty(
 				respHdr.Get("X-Set-Apple-Store-Front"),
 				respHdr.Get("X-Apple-Store-Front"),
-				c.storefront,
+				clientSF,
 			)
+			mid := ""
+			if prof != nil {
+				mid = prof.MachineIDHeader()
+			}
 			return &StoreSession{
 				GUID:          guid,
-				UserAgent:     c.userAgent,
-				MachineID:     c.profile.MachineIDHeader(),
+				UserAgent:     clientUA,
+				MachineID:     mid,
 				Storefront:    sf,
 				DSID:          dsid,
 				PasswordToken: pwTok,
@@ -966,6 +1141,16 @@ func (c *StoreClient) Login(ctx context.Context, email, password, twoFactorCode 
 		}
 		return nil, errors.New(formatStoreRejection(res, "auth: store authentication rejected"))
 	}
+}
+
+func isSPChallenge(res map[string]any, hdr http.Header) bool {
+	if strings.HasPrefix(stringField(res, "customerMessage"), "AMD-Action::SP") {
+		return true
+	}
+	if hdr != nil && strings.EqualFold(strings.TrimSpace(hdr.Get(AMDActionHeader)), "SP") {
+		return true
+	}
+	return false
 }
 
 func cleanTwoFactorCode(raw string) (string, error) {

@@ -66,12 +66,17 @@ func TestIsAppleGSAHost(t *testing.T) {
 		{"gsa.apple.com", true},
 		{"GSA.APPLE.COM.", true},
 		{" gsas.apple.com ", true},
+		{"gsd.apple.com", true},
+		{"GSD.APPLE.COM.", true},
 		{"p01.gsa.apple.com", true},
+		{"p01.gsd.apple.com", true},
 		{"init.itunes.apple.com", false},
 		{"auth.itunes.apple.com", false},
 		{"amp-api.music.apple.com", false},
 		{"fakegsa.apple.com", false},
+		{"fakegsd.apple.com", false},
 		{"gsa.apple.com.evil.com", false},
+		{"gsd.apple.com.evil.com", false},
 		{"", false},
 	}
 	for _, tc := range cases {
@@ -184,14 +189,21 @@ func TestHTTPClientForGSA(t *testing.T) {
 		cl, cleanup := httpClientForGSA(nil)
 		defer cleanup()
 
-		okReq, _ := http.NewRequest(http.MethodGet, "https://gsas.apple.com/grandslam", nil)
-		if err := cl.CheckRedirect(okReq, nil); err != nil {
-			t.Fatalf("expected https://gsas.apple.com redirect to be allowed, got: %v", err)
+		for _, okRaw := range []string{
+			"https://gsas.apple.com/grandslam",
+			"https://gsd.apple.com/grandslam/MidService/startMachineProvisioning",
+			"https://p01.gsd.apple.com/grandslam",
+		} {
+			okReq, _ := http.NewRequest(http.MethodGet, okRaw, nil)
+			if err := cl.CheckRedirect(okReq, nil); err != nil {
+				t.Fatalf("expected %q redirect to be allowed, got: %v", okRaw, err)
+			}
 		}
 		for _, raw := range []string{
 			"https://example.com/hijack",
 			"https://auth.itunes.apple.com/other",
 			"http://gsa.apple.com/downgrade",
+			"http://gsd.apple.com/downgrade",
 		} {
 			badReq, _ := http.NewRequest(http.MethodGet, raw, nil)
 			if err := cl.CheckRedirect(badReq, nil); err == nil {

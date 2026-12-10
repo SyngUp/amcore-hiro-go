@@ -121,8 +121,8 @@ type tokenFlight struct {
 }
 
 // IsAppleGSAHost reports whether host is an Apple Grand Slam Authentication
-// (GSA) endpoint served under Apple's private Root CA (gsa.apple.com,
-// gsas.apple.com, or *.gsa.apple.com).
+// (GSA/GSD) endpoint served under Apple's private Root CAs (gsa.apple.com,
+// gsas.apple.com, gsd.apple.com, *.gsa.apple.com, or *.gsd.apple.com).
 func IsAppleGSAHost(host string) bool {
 	return account.IsAppleGSAHost(host)
 }
