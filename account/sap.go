@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/internal/plist"
 )
@@ -29,7 +30,8 @@ const (
 
 	// xpRegisterURL is the best-effort registration probe real Android clients
 	// send before fetching the SAP setup certificate (Hiro 9bc4b00).
-	xpRegisterURL = "https://xp.mzstatic.com/register"
+	xpRegisterURL     = "https://xp.apple.com/register"
+	xpRegisterTimeout = 3 * time.Second
 )
 
 // sapEntropy carries random material for establishing a SAP session.
@@ -713,9 +715,11 @@ func openSAPSession(ctx context.Context, hc *http.Client, bag map[string]any, co
 	}
 
 	if platform == "android" {
-		_, _, _, _ = doHTTP(ctx, hc, http.MethodGet, xpRegisterURL, map[string]string{
+		probeCtx, cancel := context.WithTimeout(ctx, xpRegisterTimeout)
+		_, _, _, _ = doHTTP(probeCtx, hc, http.MethodGet, xpRegisterURL, map[string]string{
 			"User-Agent": commonHeaders["User-Agent"],
 		}, nil)
+		cancel()
 	}
 
 	status, _, body, err := doHTTP(ctx, hc, http.MethodGet, certURL, commonHeaders, nil)
