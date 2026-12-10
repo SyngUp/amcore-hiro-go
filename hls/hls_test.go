@@ -535,3 +535,36 @@ other.mp4
 		}
 	}
 }
+
+func TestMasterSatisfiesALAC(t *testing.T) {
+	v44 := AudioVariant{Audio: "audio-alac-stereo-44100-16", Codecs: "alac", SampleRate: 44100, BitDepth: 16, Bandwidth: 900_000}
+	v48 := AudioVariant{Audio: "audio-alac-stereo-48000-24", Codecs: "alac", SampleRate: 48000, BitDepth: 24, Bandwidth: 1_800_000}
+	v96 := AudioVariant{Audio: "audio-alac-stereo-96000-24", Codecs: "alac", SampleRate: 96000, BitDepth: 24, Bandwidth: 3_600_000}
+	v192 := AudioVariant{Audio: "audio-alac-stereo-192000-24", Codecs: "alac", SampleRate: 192000, BitDepth: 24, Bandwidth: 7_800_000}
+	aac := AudioVariant{Audio: "audio-stereo-256", Codecs: "mp4a.40.2", Bandwidth: 256_000}
+
+	tests := []struct {
+		name     string
+		variants []AudioVariant
+		maxRate  int
+		maxBits  int
+		want     bool
+	}{
+		{"no ALAC", []AudioVariant{aac}, 48000, 24, false},
+		{"48k cap satisfied by 44.1/16", []AudioVariant{v44}, 48000, 24, true},
+		{"48k cap satisfied by 48/24", []AudioVariant{v48}, 48000, 24, true},
+		{"96k cap not satisfied by 48/24", []AudioVariant{v48}, 96000, 24, false},
+		{"96k cap satisfied by 96/24", []AudioVariant{v48, v96}, 96000, 24, true},
+		{"96k cap with 0 bit-depth requires 24-bit", []AudioVariant{{Audio: "audio-alac-stereo-96000-16", Codecs: "alac", SampleRate: 96000, BitDepth: 16, Bandwidth: 2_000_000}}, 96000, 0, false},
+		{"uncapped not satisfied by 48/24", []AudioVariant{v48}, 0, 0, false},
+		{"uncapped not satisfied by 96/24", []AudioVariant{v48, v96}, 0, 0, false},
+		{"uncapped satisfied by 192/24", []AudioVariant{v48, v96, v192}, 0, 0, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := MasterSatisfiesALAC(tt.variants, tt.maxRate, tt.maxBits); got != tt.want {
+				t.Fatalf("MasterSatisfiesALAC(%d, %d) = %v, want %v", tt.maxRate, tt.maxBits, got, tt.want)
+			}
+		})
+	}
+}

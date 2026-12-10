@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -91,6 +92,26 @@ func (l *LeaseState) Stop(now time.Time) {
 	l.StopMode = "local"
 	l.SubKeyBag = nil
 	l.Raw = nil
+}
+
+// Clone returns an isolated snapshot copy of l so callers cannot race with
+// concurrent renewals or local stops on shared slice/pointer/map fields.
+func (l *LeaseState) Clone() *LeaseState {
+	if l == nil {
+		return nil
+	}
+	cp := *l
+	if l.OfflineSlotAvailable != nil {
+		v := *l.OfflineSlotAvailable
+		cp.OfflineSlotAvailable = &v
+	}
+	if l.SubKeyBag != nil {
+		cp.SubKeyBag = bytes.Clone(l.SubKeyBag)
+	}
+	if l.Raw != nil {
+		cp.Raw = maps.Clone(l.Raw)
+	}
+	return &cp
 }
 
 // StartLease starts a subscription playback lease via subPlaybackDispatch

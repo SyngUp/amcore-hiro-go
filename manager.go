@@ -173,6 +173,7 @@ type Manager struct {
 	leaseMu      sync.Mutex
 	leases       map[string]*LeaseState
 	leaseFlights map[string]*leaseFlight
+	leaseGen     map[string]uint64
 }
 
 // Open opens (or initializes) a native Apple Music state directory, loading any
@@ -233,6 +234,7 @@ func Open(stateDir string, opts ManagerOptions) (*Manager, error) {
 		m3u8Flights:      map[string]*m3u8Flight{},
 		leases:           map[string]*LeaseState{},
 		leaseFlights:     map[string]*leaseFlight{},
+		leaseGen:         map[string]uint64{},
 	}
 	m.loadAccounts()
 	m.loadDefaultAccount()
@@ -295,11 +297,18 @@ func (m *Manager) Close() error {
 	}
 	m.mu.Unlock()
 	m.leaseMu.Lock()
+	if m.leaseGen == nil {
+		m.leaseGen = map[string]uint64{}
+	}
 	for id, l := range m.leases {
 		if l != nil {
 			l.Stop(now)
 		}
 		delete(m.leases, id)
+		m.leaseGen[id]++
+	}
+	for id := range m.leaseFlights {
+		m.leaseGen[id]++
 	}
 	m.leaseMu.Unlock()
 	return nil
@@ -987,6 +996,16 @@ func (m *Manager) RemoveAccount(selector string) error {
 				_ = os.RemoveAll(a.dir)
 			}
 			m.m3u8.DeleteAccount(a.id)
+			m.leaseMu.Lock()
+			if m.leaseGen == nil {
+				m.leaseGen = map[string]uint64{}
+			}
+			m.leaseGen[a.id]++
+			if l := m.leases[a.id]; l != nil {
+				l.Stop(m.now())
+			}
+			delete(m.leases, a.id)
+			m.leaseMu.Unlock()
 			if m.defaultAccount == a.id {
 				if len(m.accounts) > 0 {
 					m.defaultAccount = m.accounts[0].id
@@ -1259,13 +1278,22 @@ func (m *Manager) EnsurePlaybackLease(ctx context.Context, selector, adamID stri
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now()
+	now := m.now()
 	m.leaseMu.Lock()
+	if m.leases == nil {
+		m.leases = map[string]*LeaseState{}
+	}
+	if m.leaseFlights == nil {
+		m.leaseFlights = map[string]*leaseFlight{}
+	}
+	if m.leaseGen == nil {
+		m.leaseGen = map[string]uint64{}
+	}
 	existing := m.leases[a.id]
 	if existing != nil && !existing.IsExpired(now) && !existing.NeedsRenew(now, DefaultLeaseRenewBuffer) {
-		cp := *existing
+		cp := existing.Clone()
 		m.leaseMu.Unlock()
-		return &cp, nil
+		return cp, nil
 	}
 	if f, ok := m.leaseFlights[a.id]; ok {
 		m.leaseMu.Unlock()
@@ -1274,18 +1302,17 @@ func (m *Manager) EnsurePlaybackLease(ctx context.Context, selector, adamID stri
 			if f.lease == nil {
 				return nil, f.err
 			}
-			cp := *f.lease
-			return &cp, f.err
+			return f.lease.Clone(), f.err
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
 	}
 	f := &leaseFlight{done: make(chan struct{})}
 	m.leaseFlights[a.id] = f
+	gen := m.leaseGen[a.id]
 	var prevCopy *LeaseState
 	if existing != nil && !existing.IsExpired(now) {
-		c := *existing
-		prevCopy = &c
+		prevCopy = existing.Clone()
 	}
 	m.leaseMu.Unlock()
 
@@ -1303,13 +1330,22 @@ func (m *Manager) EnsurePlaybackLease(ctx context.Context, selector, adamID stri
 		}
 		m.leaseMu.Lock()
 		if lerr == nil && next != nil {
-			m.leases[a.id] = next
-			cp := *next
-			f.lease = &cp
+			if m.leaseGen[a.id] == gen {
+				m.leases[a.id] = next
+				f.lease = next.Clone()
+			} else {
+				// StopLease, RemoveAccount, or Close invalidated this account
+				// while the request was in flight; drop the stale lease rather
+				// than resurrecting it in cache.
+				next.Stop(m.now())
+				f.lease = next.Clone()
+			}
 		} else {
 			f.err = lerr
 		}
-		delete(m.leaseFlights, a.id)
+		if m.leaseFlights[a.id] == f {
+			delete(m.leaseFlights, a.id)
+		}
 		m.leaseMu.Unlock()
 		close(f.done)
 	}()
@@ -1319,8 +1355,7 @@ func (m *Manager) EnsurePlaybackLease(ctx context.Context, selector, adamID stri
 		if f.lease == nil {
 			return nil, f.err
 		}
-		cp := *f.lease
-		return &cp, f.err
+		return f.lease.Clone(), f.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -1332,8 +1367,12 @@ func (m *Manager) StopLease(selector string) {
 	if err != nil {
 		return
 	}
-	now := time.Now()
+	now := m.now()
 	m.leaseMu.Lock()
+	if m.leaseGen == nil {
+		m.leaseGen = map[string]uint64{}
+	}
+	m.leaseGen[a.id]++
 	if l := m.leases[a.id]; l != nil {
 		l.Stop(now)
 	}

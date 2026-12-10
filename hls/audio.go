@@ -194,3 +194,44 @@ func SelectAudioVariant(variants []AudioVariant, codec string, opts SelectOption
 	}
 	return AudioVariant{}, CodecNotFoundError{Codec: codec}
 }
+
+const (
+	webALACMaxSampleRate = 48000
+	topHiResSampleRate   = 192000
+	topHiResBitDepth     = 24
+)
+
+// MasterSatisfiesALAC reports whether a parsed HLS master playlist (such as a
+// catalog extendedAssetUrls.enhancedHls manifest) already advertises an ALAC
+// rendition that meets the caller's (maxSampleRate, maxBitDepth) ceiling
+// (0 = uncapped), allowing callers to skip a Store subPlaybackDispatch call.
+//
+// Specifically:
+//   - For caps <= 48000 Hz, any matching ALAC rendition suffices (web catalog
+//     enhancedHls matches device subPlaybackDispatch across <=48 kHz ALAC).
+//   - For caps > 48000 Hz, the best matching rendition must reach maxSampleRate
+//     and maxBitDepth (defaulting bit depth to 24 when uncapped).
+//   - When maxSampleRate <= 0 (uncapped Hi-Res), only a rendition reaching
+//     192 kHz / 24-bit is guaranteed not to have a higher tier omitted from
+//     the web catalog manifest.
+func MasterSatisfiesALAC(variants []AudioVariant, maxSampleRate, maxBitDepth int) bool {
+	best, err := SelectAudioVariant(variants, CodecALAC, SelectOptions{
+		MaxSampleRate: maxSampleRate,
+		MaxBitDepth:   maxBitDepth,
+	})
+	if err != nil {
+		return false
+	}
+	if maxSampleRate > 0 && maxSampleRate <= webALACMaxSampleRate {
+		return true
+	}
+	wantRate := maxSampleRate
+	if wantRate <= 0 {
+		wantRate = topHiResSampleRate
+	}
+	wantBits := maxBitDepth
+	if wantBits <= 0 {
+		wantBits = topHiResBitDepth
+	}
+	return best.SampleRate >= wantRate && best.BitDepth >= wantBits
+}

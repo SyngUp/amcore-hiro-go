@@ -181,3 +181,67 @@ func TestManagerEnsurePlaybackLeaseAndStop(t *testing.T) {
 		t.Fatalf("post-stop EnsurePlaybackLease = (%+v, %v) hits=%d, want 2", l3, err, hits)
 	}
 }
+
+func TestManagerStopLeasePreventsInFlightZombieWritebackAndClonesSnapshot(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var hits int
+	cl := testLeaseClient(t, func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if hits == 1 {
+			started <- struct{}{}
+			<-release
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"status":0,"leaseDurationInSeconds":600,"offlineSlotAvailable":true,"subKeyBag":"YWJjZA=="}`)
+	})
+	m := &Manager{
+		accounts: []*managedAccount{{
+			id:     "acct-1",
+			name:   "lease-test@example.com",
+			region: "us",
+			client: cl,
+		}},
+		defaultAccount: "acct-1",
+		leases:         map[string]*LeaseState{},
+		leaseFlights:   map[string]*leaseFlight{},
+	}
+
+	done := make(chan *LeaseState, 1)
+	go func() {
+		l, err := m.EnsurePlaybackLease(context.Background(), "acct-1", "1440857786")
+		if err != nil {
+			t.Errorf("EnsurePlaybackLease: %v", err)
+		}
+		done <- l
+	}()
+
+	<-started
+	// StopLease while the initial StartLease request is still in flight.
+	m.StopLease("acct-1")
+	close(release)
+
+	stale := <-done
+	if stale == nil || stale.Active || stale.StopMode != "local" {
+		t.Fatalf("expected stopped snapshot after concurrent StopLease, got %+v", stale)
+	}
+	m.leaseMu.Lock()
+	cached := m.leases["acct-1"]
+	m.leaseMu.Unlock()
+	if cached != nil {
+		t.Fatalf("in-flight lease resurrected cache after StopLease: %+v", cached)
+	}
+
+	// Next call starts a fresh lease and returns isolated clones.
+	fresh, err := m.EnsurePlaybackLease(context.Background(), "acct-1", "1440857786")
+	if err != nil || !fresh.Active || hits != 2 {
+		t.Fatalf("fresh EnsurePlaybackLease = (%+v, %v) hits=%d, want active hits=2", fresh, err, hits)
+	}
+	fresh.SubKeyBag[0] = 'X'
+	*fresh.OfflineSlotAvailable = false
+
+	second, err := m.EnsurePlaybackLease(context.Background(), "acct-1", "1440857786")
+	if err != nil || string(second.SubKeyBag) != "abcd" || second.OfflineSlotAvailable == nil || !*second.OfflineSlotAvailable {
+		t.Fatalf("cached lease mutated through caller snapshot: %+v", second)
+	}
+}
