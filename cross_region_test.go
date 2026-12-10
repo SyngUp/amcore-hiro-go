@@ -78,7 +78,7 @@ func makeAMPTestClient(t *testing.T, catalog map[string]map[string]fakeCatalogSo
 		}, nil
 	})
 	return ampapi.NewClient(ampapi.Config{
-		HTTPClient:             &http.Client{Transport: rt},
+		HTTPClient: &http.Client{Transport: rt},
 		DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) {
 			return "test-dev-token", time.Now().Add(time.Hour), nil
 		},
