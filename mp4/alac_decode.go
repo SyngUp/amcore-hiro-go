@@ -512,9 +512,10 @@ func decodeALACRiceInto(br *fastALACBitReader, out []int32, bps int, riceMult ui
 	sh64Bps := uint(64 - bps)
 
 	i := 0
-	// Hot path: guaranteed 64 bits ahead in buf so each sample decodes inline
-	// without function calls or per-byte bounds checks.
-	for i < totalSamples && pos <= fastBitLimit {
+	// Hot path: guaranteed >= 57 valid bits ahead in w (pos <= totalBits-64),
+	// which always covers both normal Rice samples (<= 9+32=41 bits) and escape
+	// samples (9+bps <= 41 bits) from the single in-bounds uint64 load.
+	for i < totalSamples && pos >= 0 && pos <= fastBitLimit {
 		k := bits.Len32((history>>9)+3) - 1
 		if k > limit {
 			k = limit
@@ -524,10 +525,8 @@ func decodeALACRiceInto(br *fastALACBitReader, out []int32, bps int, riceMult ui
 
 		var x uint32
 		if ones > 8 {
-			p2 := pos + 9
-			v2 := binary.BigEndian.Uint64(buf[p2>>3:])
-			x = uint32((v2 << (uint(p2) & 7)) >> sh64Bps)
-			pos = p2 + bps
+			x = uint32((w << 9) >> sh64Bps)
+			pos += 9 + bps
 		} else {
 			prefix := ones + 1
 			x = uint32(ones)

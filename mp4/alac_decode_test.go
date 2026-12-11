@@ -154,6 +154,53 @@ func TestNewALACDecoderValidation(t *testing.T) {
 	}
 }
 
+// Regression test for decodeALACRiceInto escape samples near packet end:
+// previously an escape code (ones > 8) at pos in (len*8-73, len*8-64] performed
+// a second Uint64 load at (pos+9)>>3 and panicked with index out of range.
+func TestALACRiceEscapeNearPacketEnd(t *testing.T) {
+	t.Parallel()
+	params := ALACParams{
+		MaxSamplesPerFrame: 64,
+		SampleSize:         16,
+		RiceHistoryMult:    40,
+		RiceInitialHistory: 10,
+		RiceLimit:          14,
+		Channels:           2,
+		SampleRate:         44100,
+	}
+	for _, bps := range []int{16, 17, 24, 25, 32} {
+		for startBit := 0; startBit <= 80; startBit++ {
+			buf := make([]byte, 16) // 128 bits -> fastBitLimit = 64
+			for i := range buf {
+				buf[i] = byte(0xA5 ^ (i * 17))
+			}
+			// Place an escape sample (9 ones + bps payload bits) at startBit.
+			if startBit+9+bps > len(buf)*8 {
+				continue
+			}
+			writeALACBits(buf, startBit, 0x1ff, 9)
+			payload := uint32(0x13579BDF) & uint32((uint64(1)<<uint(bps))-1)
+			writeALACBits(buf, startBit+9, payload, bps)
+
+			wantScalar, wantNext, err := decodeALACScalarExact(buf, startBit, len(buf)*8, 14, bps)
+			if err != nil {
+				t.Fatalf("bps=%d startBit=%d scalar err: %v", bps, startBit, err)
+			}
+			wantSigned := int32(wantScalar>>1) ^ -int32(wantScalar&1)
+
+			br := fastALACBitReader{buf: buf, totalBits: len(buf) * 8, pos: startBit}
+			out := make([]int32, 1)
+			if err := decodeALACRiceInto(&br, out, bps, 40, &params); err != nil {
+				t.Fatalf("bps=%d startBit=%d decodeALACRiceInto err: %v", bps, startBit, err)
+			}
+			if out[0] != wantSigned || br.pos != wantNext {
+				t.Fatalf("bps=%d startBit=%d: got (val=%d, pos=%d), want (val=%d, pos=%d)",
+					bps, startBit, out[0], br.pos, wantSigned, wantNext)
+			}
+		}
+	}
+}
+
 func BenchmarkALACDecoder(b *testing.B) {
 	ffmpegPath, err := exec.LookPath("ffmpeg")
 	if err != nil {

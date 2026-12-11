@@ -471,8 +471,10 @@ func (v *voice) playStereo1x1(out []float32) (int, bool) {
 			readCap := min(wantSamples, 2048*2)
 			if cap(v.in) < readCap {
 				v.in = make([]float32, readCap)
+			} else {
+				v.in = v.in[:readCap]
 			}
-			n, ended := v.src.read(v.in[:readCap])
+			n, ended := v.src.read(v.in)
 			v.inPos, v.inLen = 0, n*2
 			if n == 0 {
 				if !ended {

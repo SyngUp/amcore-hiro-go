@@ -90,7 +90,12 @@ func (s *stream) decode() {
 		kept = make([]float32, 2048*s.keep)
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			s.mu.Unlock()
+		}
+	}()
 	for {
 		for !s.closed && s.seekTo < 0 && !s.wrap && (s.atEOF && !s.loop || len(s.ring)-s.n < 2048*s.keep) {
 			s.cond.Wait()
@@ -109,9 +114,11 @@ func (s *stream) decode() {
 			}
 			s.seekTo, s.wrap = -1, false
 			gen := s.gen
+			locked = false
 			s.mu.Unlock()
 			err := s.d.SetPosition(to)
 			s.mu.Lock()
+			locked = true
 			if gen == s.gen {
 				// Where it cannot go, the stream ends.
 				s.atEOF = err != nil
@@ -121,6 +128,7 @@ func (s *stream) decode() {
 			continue
 		}
 		gen := s.gen
+		locked = false
 		s.mu.Unlock()
 		n, err := s.d.Read(buf)
 		n -= n % s.channels
@@ -133,6 +141,7 @@ func (s *stream) decode() {
 			samples = kept[:k]
 		}
 		s.mu.Lock()
+		locked = true
 		if gen != s.gen {
 			// Seeked meanwhile.
 			continue
