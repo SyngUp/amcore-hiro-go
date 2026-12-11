@@ -136,23 +136,52 @@ type RequestError struct {
 	Status     string
 	Path       string
 	Body       string
+	Detail     string
+	Title      string
+	Code       string
 	RetryAfter time.Duration
+}
+
+// As allows errors.As to match both RequestError and *RequestError regardless
+// of whether a value or pointer was returned.
+func (e RequestError) As(target any) bool {
+	switch t := target.(type) {
+	case *RequestError:
+		if t == nil {
+			return false
+		}
+		*t = e
+		return true
+	case **RequestError:
+		if t == nil {
+			return false
+		}
+		cp := e
+		*t = &cp
+		return true
+	default:
+		return false
+	}
 }
 
 func (e RequestError) Error() string {
 	resType, id, sf := parseCatalogPath(e.Path)
 	st := e.statusText()
+	suffix := ""
+	if msg := firstNonEmpty(e.Detail, e.Title); msg != "" {
+		suffix = ": " + msg
+	}
 	switch {
 	case id != "" && e.StatusCode == http.StatusNotFound:
-		return fmt.Sprintf("Apple Music has no %s %s in storefront %s (%d)", singularCatalogType(resType), id, sf, e.StatusCode)
+		return fmt.Sprintf("Apple Music has no %s %s in storefront %s (%d)%s", singularCatalogType(resType), id, sf, e.StatusCode, suffix)
 	case id != "":
-		return fmt.Sprintf("Apple Music request for %s %s in storefront %s failed: %s", singularCatalogType(resType), id, sf, st)
+		return fmt.Sprintf("Apple Music request for %s %s in storefront %s failed: %s%s", singularCatalogType(resType), id, sf, st, suffix)
 	case sf != "":
-		return fmt.Sprintf("Apple Music catalog %s request in storefront %s failed: %s", resType, sf, st)
+		return fmt.Sprintf("Apple Music catalog %s request in storefront %s failed: %s%s", resType, sf, st, suffix)
 	case e.Path != "":
-		return fmt.Sprintf("Apple Music request %s failed: %s", e.Path, st)
+		return fmt.Sprintf("Apple Music request %s failed: %s%s", e.Path, st, suffix)
 	default:
-		return fmt.Sprintf("Apple Music request failed: %s", st)
+		return fmt.Sprintf("Apple Music request failed: %s%s", st, suffix)
 	}
 }
 
@@ -271,33 +300,57 @@ func ReadLimited(r io.Reader, limit int64) ([]byte, error) {
 	return raw, nil
 }
 
-func decodeJSONLimited(r io.Reader, limit int64, out any) error {
-	raw, err := ReadLimited(r, limit)
-	if err != nil {
-		return err
+func newRequestError(resp *http.Response, body []byte) *RequestError {
+	reqPath := ""
+	if resp.Request != nil && resp.Request.URL != nil {
+		reqPath = resp.Request.URL.Path
 	}
-	return json.Unmarshal(raw, out)
+	trimmed := strings.TrimSpace(string(body))
+	re := &RequestError{
+		StatusCode: resp.StatusCode,
+		Status:     resp.Status,
+		Path:       reqPath,
+		Body:       trimmed,
+		RetryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
+	}
+	if len(body) > 0 {
+		var apiErr struct {
+			Errors []struct {
+				Detail string          `json:"detail"`
+				Title  string          `json:"title"`
+				Code   json.RawMessage `json:"code"`
+				Status json.RawMessage `json:"status"`
+			} `json:"errors"`
+		}
+		if json.Unmarshal(body, &apiErr) == nil && len(apiErr.Errors) > 0 {
+			first := apiErr.Errors[0]
+			re.Detail = strings.TrimSpace(first.Detail)
+			re.Title = strings.TrimSpace(first.Title)
+			re.Code = strings.Trim(strings.TrimSpace(string(first.Code)), `"`)
+			if re.Code == "null" {
+				re.Code = ""
+			}
+		}
+	}
+	return re
 }
 
 func decodeAPIResponse(resp *http.Response, out any) error {
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyExcerptBytes))
-		reqPath := ""
-		if resp.Request != nil && resp.Request.URL != nil {
-			reqPath = resp.Request.URL.Path
-		}
-		return RequestError{
-			StatusCode: resp.StatusCode,
-			Status:     resp.Status,
-			Path:       reqPath,
-			Body:       strings.TrimSpace(string(body)),
-			RetryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
-		}
+		return newRequestError(resp, body)
 	}
 	if out == nil {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxCatalogResponseBytes))
 		return nil
 	}
-	return decodeJSONLimited(resp.Body, maxCatalogResponseBytes, out)
+	raw, err := ReadLimited(resp.Body, maxCatalogResponseBytes)
+	if err != nil {
+		return err
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	return json.Unmarshal(raw, out)
 }

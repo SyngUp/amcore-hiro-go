@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -38,22 +39,26 @@ type PlaybackError struct {
 }
 
 func (e PlaybackError) Error() string {
+	ep := e.Endpoint
+	if ep == "" {
+		ep = "webPlayback"
+	}
 	switch e.FailureType {
 	case "2002":
 		if e.CustomerMessage != "" {
-			return fmt.Sprintf("Apple Music %s refused the media-user-token (failureType 2002: %s)", e.Endpoint, e.CustomerMessage)
+			return fmt.Sprintf("Apple Music %s refused the media-user-token (failureType 2002: %s)", ep, e.CustomerMessage)
 		}
-		return fmt.Sprintf("Apple Music %s refused the media-user-token (failureType 2002)", e.Endpoint)
+		return fmt.Sprintf("Apple Music %s refused the media-user-token (failureType 2002)", ep)
 	case "3076", "3077":
 		if e.CustomerMessage != "" {
-			return fmt.Sprintf("Apple Music %s track unavailable in region (failureType %s: %s)", e.Endpoint, e.FailureType, e.CustomerMessage)
+			return fmt.Sprintf("Apple Music %s track unavailable in region (failureType %s: %s)", ep, e.FailureType, e.CustomerMessage)
 		}
-		return fmt.Sprintf("Apple Music %s track unavailable in region (failureType %s)", e.Endpoint, e.FailureType)
+		return fmt.Sprintf("Apple Music %s track unavailable in region (failureType %s)", ep, e.FailureType)
 	default:
 		if e.CustomerMessage != "" {
-			return fmt.Sprintf("Apple Music %s rejected request (failureType %s: %s)", e.Endpoint, e.FailureType, e.CustomerMessage)
+			return fmt.Sprintf("Apple Music %s rejected request (failureType %s: %s)", ep, e.FailureType, e.CustomerMessage)
 		}
-		return fmt.Sprintf("Apple Music %s rejected request (failureType %s)", e.Endpoint, e.FailureType)
+		return fmt.Sprintf("Apple Music %s rejected request (failureType %s)", ep, e.FailureType)
 	}
 }
 
@@ -68,18 +73,88 @@ func (e PlaybackError) UnavailableInRegion() bool {
 	return e.FailureType == "3076" || e.FailureType == "3077"
 }
 
+// CheckPlaybackError inspects a webPlayback / license response's failureType
+// (which Apple may serialize as a JSON string, number, json.RawMessage, or null)
+// and returns a structured PlaybackError when non-empty.
+func CheckPlaybackError(rawFailureType any, customerMessage string) error {
+	ft := normalizeFailureType(rawFailureType)
+	if ft == "" {
+		return nil
+	}
+	return PlaybackError{
+		Endpoint:        "webPlayback",
+		FailureType:     ft,
+		CustomerMessage: strings.TrimSpace(customerMessage),
+	}
+}
+
+func normalizeFailureType(raw any) string {
+	switch v := raw.(type) {
+	case nil:
+		return ""
+	case json.RawMessage:
+		return parseFailureType(v)
+	case []byte:
+		return parseFailureType(json.RawMessage(v))
+	case string:
+		s := strings.Trim(strings.TrimSpace(v), `"`)
+		if s == "" || s == "null" {
+			return ""
+		}
+		return s
+	case json.Number:
+		return strings.TrimSpace(v.String())
+	case int:
+		if v == 0 {
+			return ""
+		}
+		return strconv.Itoa(v)
+	case int64:
+		if v == 0 {
+			return ""
+		}
+		return strconv.FormatInt(v, 10)
+	case uint64:
+		if v == 0 {
+			return ""
+		}
+		return strconv.FormatUint(v, 10)
+	case float64:
+		if v == 0 {
+			return ""
+		}
+		return strconv.FormatInt(int64(v), 10)
+	default:
+		s := strings.Trim(strings.TrimSpace(fmt.Sprint(v)), `"`)
+		if s == "" || s == "null" || s == "<nil>" {
+			return ""
+		}
+		return s
+	}
+}
+
+// PostWebPlayback sends an authenticated JSON POST to Apple's webPlayback or
+// Widevine license endpoint using X-Apple-Music-User-Token, reusing the
+// client's RequestGate, 429 retry with body rewind, redirect/host security,
+// and 401 developer token refresh. If endpoint is empty, Client's configured
+// WebPlaybackURL is used.
+func (c *Client) PostWebPlayback(ctx context.Context, endpoint, mediaUserToken string, payload, out any) error {
+	if strings.TrimSpace(endpoint) == "" {
+		endpoint = c.webPlaybackURL
+	}
+	return c.DoJSON(ctx, RequestOptions{
+		Method:          http.MethodPost,
+		PathOrURL:       endpoint,
+		Body:            payload,
+		MediaUserToken:  mediaUserToken,
+		UserTokenHeader: playUserHeader,
+	}, out)
+}
+
 // UploadAsset requests the unencrypted M4A asset URL of an uploaded library
 // song by its universalLibraryId. Apple answers a presigned blobstore URL,
 // normally valid for a day; matched DRM-protected M4P assets are ignored.
 func (c *Client) UploadAsset(ctx context.Context, mediaUserToken, libraryID string) (string, error) {
-	body, err := json.Marshal(map[string]any{
-		"universalLibraryId": libraryID,
-		"isLibrary":          true,
-		"language":           c.language,
-	})
-	if err != nil {
-		return "", err
-	}
 	var out struct {
 		FailureType     json.RawMessage `json:"failureType"`
 		CustomerMessage string          `json:"customerMessage"`
@@ -92,41 +167,28 @@ func (c *Client) UploadAsset(ctx context.Context, mediaUserToken, libraryID stri
 			} `json:"assets"`
 		} `json:"songList"`
 	}
-	if err := c.postPlayback(ctx, c.webPlaybackURL, mediaUserToken, body, &out); err != nil {
+	payload := map[string]any{
+		"universalLibraryId": libraryID,
+		"isLibrary":          true,
+		"language":           c.language,
+	}
+	if err := c.PostWebPlayback(ctx, c.webPlaybackURL, mediaUserToken, payload, &out); err != nil {
 		return "", fmt.Errorf("webPlayback upload: %w", err)
 	}
-	if ft := parseFailureType(out.FailureType); ft != "" {
-		return "", PlaybackError{
-			Endpoint:        "webPlayback",
-			FailureType:     ft,
-			CustomerMessage: strings.TrimSpace(out.CustomerMessage),
-		}
+	if err := CheckPlaybackError(out.FailureType, out.CustomerMessage); err != nil {
+		return "", err
 	}
 	for _, song := range out.SongList {
 		for _, asset := range song.Assets {
 			if asset.Metadata.FileExtension != "m4a" || asset.URL == "" {
 				continue
 			}
-			if u, err := url.Parse(asset.URL); err == nil && u.Scheme == "https" && strings.HasSuffix(u.Hostname(), ".blobstore.apple.com") || strings.HasSuffix(u.Hostname(), "-blobstore.apple.com") {
+			if u, err := url.Parse(asset.URL); err == nil && u.Scheme == "https" && (strings.HasSuffix(u.Hostname(), ".blobstore.apple.com") || strings.HasSuffix(u.Hostname(), "-blobstore.apple.com")) {
 				return asset.URL, nil
 			}
 		}
 	}
 	return "", NonRetryableError("Apple Music webPlayback returned no unencrypted upload asset")
-}
-
-func (c *Client) postPlayback(ctx context.Context, endpoint, mediaUserToken string, body []byte, out any) error {
-	resp, err := c.doWithWebAuth(ctx, appleRequest{
-		method:          http.MethodPost,
-		url:             endpoint,
-		body:            body,
-		mediaUserToken:  mediaUserToken,
-		userTokenHeader: playUserHeader,
-	})
-	if err != nil {
-		return err
-	}
-	return decodeAPIResponse(resp, out)
 }
 
 func parseFailureType(raw json.RawMessage) string {
@@ -137,20 +199,39 @@ func parseFailureType(raw json.RawMessage) string {
 	return v
 }
 
-// LyricsOptions controls language and transliteration script parameters for SongLyrics.
+// LyricsOptions controls language, transliteration script, and endpoint hint
+// parameters for SongLyrics and SongLyricsWithHint.
 type LyricsOptions struct {
-	// Language sets l[lyrics] (defaults to "en" when empty).
+	// Language sets l[lyrics]. When empty, the cached storefront
+	// DefaultLanguageTag (from AccountStorefront/Storefront) is preferred
+	// before falling back to "en".
 	Language string
 	// Script sets l[script] (e.g. "en-Latn", "ja-Latn"). When empty, l[script] is omitted.
 	Script string
+	// PlainOnly skips the guaranteed 404 on /syllable-lyrics and queries /lyrics
+	// directly when the caller already knows hasLyrics=true && hasTimeSyncedLyrics=false.
+	PlainOnly bool
 }
 
 // SongLyrics fetches a catalog song's TTML (or plain-text) lyrics directly from
-// amp-api using the account's storefront and mediaUserToken. It tries
-// /syllable-lyrics first and automatically falls back to /lyrics on HTTP 404
-// or an empty payload.
+// amp-api using the account's storefront and mediaUserToken. Unless opts.PlainOnly
+// is set, it tries /syllable-lyrics first and automatically falls back to /lyrics
+// on HTTP 404 or an empty payload.
 func (c *Client) SongLyrics(ctx context.Context, mediaUserToken, storefront, id string, opts LyricsOptions) (string, error) {
+	return c.SongLyricsWithHint(ctx, storefront, id, mediaUserToken, opts)
+}
+
+// SongLyricsWithHint fetches a catalog song's lyrics using opts (including
+// PlainOnly to skip /syllable-lyrics 404s and storefront-cached DefaultLanguageTag
+// when opts.Language is empty).
+func (c *Client) SongLyricsWithHint(ctx context.Context, storefront, songID, mediaUserToken string, opts LyricsOptions) (string, error) {
 	lang := strings.TrimSpace(opts.Language)
+	if lang == "" {
+		lang = c.cachedAccountLanguage(mediaUserToken)
+	}
+	if lang == "" {
+		lang = c.cachedStorefrontLanguage(storefront)
+	}
 	if lang == "" {
 		lang = "en"
 	}
@@ -162,12 +243,16 @@ func (c *Client) SongLyrics(ctx context.Context, mediaUserToken, storefront, id 
 		params.Set("l[script]", script)
 	}
 
-	doc, err := c.fetchSongLyricsEndpoint(ctx, mediaUserToken, storefront, id, "syllable-lyrics", params)
+	if opts.PlainOnly {
+		return c.fetchSongLyricsEndpoint(ctx, mediaUserToken, storefront, songID, "lyrics", params)
+	}
+
+	doc, err := c.fetchSongLyricsEndpoint(ctx, mediaUserToken, storefront, songID, "syllable-lyrics", params)
 	if err == nil {
 		return doc, nil
 	}
 	if IsNotFound(err) || errors.Is(err, ErrNoLyrics) {
-		fallback, fbErr := c.fetchSongLyricsEndpoint(ctx, mediaUserToken, storefront, id, "lyrics", params)
+		fallback, fbErr := c.fetchSongLyricsEndpoint(ctx, mediaUserToken, storefront, songID, "lyrics", params)
 		if fbErr == nil {
 			return fallback, nil
 		}
@@ -201,32 +286,104 @@ func (c *Client) fetchSongLyricsEndpoint(ctx context.Context, mediaUserToken, st
 	return "", ErrNoLyrics
 }
 
+// AccountStorefrontInfo holds the two-letter storefront code and default BCP-47
+// language tag returned by /v1/me/storefront for a media-user-token.
+type AccountStorefrontInfo struct {
+	ID                 string
+	DefaultLanguageTag string
+}
+
+func (c *Client) cachedAccountLanguage(mediaUserToken string) string {
+	if mediaUserToken == "" {
+		return ""
+	}
+	key := sha256.Sum256([]byte(mediaUserToken))
+	c.accountMu.RLock()
+	lang := c.accountStorefronts[key].DefaultLanguageTag
+	c.accountMu.RUnlock()
+	return lang
+}
+
+func (c *Client) cachedStorefrontLanguage(storefront string) string {
+	sf := strings.ToLower(strings.TrimSpace(storefront))
+	if sf == "" {
+		return ""
+	}
+	c.accountMu.RLock()
+	lang := c.storefrontLangs[sf]
+	c.accountMu.RUnlock()
+	return lang
+}
+
+// AccountStorefrontInfo returns the storefront ID and defaultLanguageTag of the
+// account associated with mediaUserToken, coalescing concurrent misses with a
+// waiter-isolated FlightGroup and caching results per SHA-256(mediaUserToken).
+func (c *Client) AccountStorefrontInfo(ctx context.Context, mediaUserToken string) (AccountStorefrontInfo, error) {
+	key := sha256.Sum256([]byte(mediaUserToken))
+	c.accountMu.RLock()
+	entry, ok := c.accountStorefronts[key]
+	flight := c.accountFlight
+	c.accountMu.RUnlock()
+	if ok && entry.ID != "" {
+		return entry, nil
+	}
+	if flight == nil {
+		c.accountMu.Lock()
+		if c.accountFlight == nil {
+			c.accountFlight = NewFlightGroup[[sha256.Size]byte, AccountStorefrontInfo]()
+		}
+		flight = c.accountFlight
+		c.accountMu.Unlock()
+	}
+
+	return flight.Do(ctx, key, func(fetchCtx context.Context) (AccountStorefrontInfo, error) {
+		c.accountMu.RLock()
+		cached, ok := c.accountStorefronts[key]
+		c.accountMu.RUnlock()
+		if ok && cached.ID != "" {
+			return cached, nil
+		}
+		var out struct {
+			Data []struct {
+				ID         string `json:"id"`
+				Attributes struct {
+					DefaultLanguageTag string `json:"defaultLanguageTag"`
+				} `json:"attributes"`
+			} `json:"data"`
+		}
+		if err := c.getWithUserToken(fetchCtx, c.apiBase+"/v1/me/storefront", nil, mediaUserToken, &out); err != nil {
+			return AccountStorefrontInfo{}, fmt.Errorf("read account storefront: %w", err)
+		}
+		if len(out.Data) == 0 || strings.TrimSpace(out.Data[0].ID) == "" {
+			return AccountStorefrontInfo{}, errors.New("read account storefront: Apple returned none")
+		}
+		info := AccountStorefrontInfo{
+			ID:                 strings.ToLower(strings.TrimSpace(out.Data[0].ID)),
+			DefaultLanguageTag: strings.TrimSpace(out.Data[0].Attributes.DefaultLanguageTag),
+		}
+		c.accountMu.Lock()
+		if c.accountStorefronts == nil {
+			c.accountStorefronts = make(map[[sha256.Size]byte]AccountStorefrontInfo)
+		}
+		c.accountStorefronts[key] = info
+		if info.DefaultLanguageTag != "" {
+			if c.storefrontLangs == nil {
+				c.storefrontLangs = make(map[string]string)
+			}
+			c.storefrontLangs[info.ID] = info.DefaultLanguageTag
+		}
+		c.accountMu.Unlock()
+		return info, nil
+	})
+}
+
 // AccountStorefront returns the two-letter storefront code of the account
 // associated with mediaUserToken, caching results per SHA-256(mediaUserToken)
 // so multi-account workloads never thrash a single slot.
 func (c *Client) AccountStorefront(ctx context.Context, mediaUserToken string) (string, error) {
-	key := sha256.Sum256([]byte(mediaUserToken))
-	c.accountMu.RLock()
-	sf, ok := c.accountStorefronts[key]
-	c.accountMu.RUnlock()
-	if ok && sf != "" {
-		return sf, nil
+	info, err := c.AccountStorefrontInfo(ctx, mediaUserToken)
+	if err != nil {
+		return "", err
 	}
-
-	var out struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
-	}
-	if err := c.getWithUserToken(ctx, c.apiBase+"/v1/me/storefront", nil, mediaUserToken, &out); err != nil {
-		return "", fmt.Errorf("read account storefront: %w", err)
-	}
-	if len(out.Data) == 0 || out.Data[0].ID == "" {
-		return "", errors.New("read account storefront: Apple returned none")
-	}
-	sf = strings.ToLower(strings.TrimSpace(out.Data[0].ID))
-	c.accountMu.Lock()
-	c.accountStorefronts[key] = sf
-	c.accountMu.Unlock()
-	return sf, nil
+	return info.ID, nil
 }

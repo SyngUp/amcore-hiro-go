@@ -30,7 +30,68 @@ type ParsedURL struct {
 	TrackID string `json:"track_id,omitempty"`
 }
 
-var storefrontPattern = regexp.MustCompile(`^[a-z]{2}$`)
+var (
+	storefrontPattern = regexp.MustCompile(`^[a-z]{2}$`)
+	catalogIDPattern  = regexp.MustCompile(`^[0-9]{1,20}$`)
+	isrcPattern       = regexp.MustCompile(`^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$`)
+)
+
+// IsCatalogID reports whether id is a numeric Apple Music catalog identifier.
+func IsCatalogID(id string) bool {
+	return catalogIDPattern.MatchString(id)
+}
+
+// IsLibrarySongID reports whether id is a personal Apple Music library song
+// identifier ("i.<...>").
+func IsLibrarySongID(id string) bool {
+	return strings.HasPrefix(id, "i.") && len(id) > 2
+}
+
+// ArtistIDFromURL returns the numeric Apple Music catalog artist ID carried by
+// an artist page URL (https://music.apple.com/{sf}/artist/{slug}/{id}), or "".
+func ArtistIDFromURL(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	u, err := ParseURL(raw, "album")
+	if err != nil || u.Type != TypeArtist || !catalogIDPattern.MatchString(u.ID) {
+		return ""
+	}
+	return u.ID
+}
+
+// ParseISRC parses an "isrc:<CODE>" or "isrc:<storefront>:<CODE>" expression
+// (case-insensitive prefix, optional hyphens in CODE) and validates the 12-char
+// ISO 3901 code (2 letters + 3 alphanumeric + 7 digits). Returns
+// (storefront, normalizedISRC, true) on a valid match, or ("", "", false).
+func ParseISRC(raw string) (storefront, isrc string, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) < len("isrc:") || !strings.EqualFold(trimmed[:len("isrc:")], "isrc:") {
+		return "", "", false
+	}
+	body := strings.TrimSpace(trimmed[len("isrc:"):])
+	if body == "" {
+		return "", "", false
+	}
+	var sf, code string
+	switch parts := strings.Split(body, ":"); len(parts) {
+	case 1:
+		code = parts[0]
+	case 2:
+		sf = strings.ToLower(strings.TrimSpace(parts[0]))
+		if !storefrontPattern.MatchString(sf) {
+			return "", "", false
+		}
+		code = parts[1]
+	default:
+		return "", "", false
+	}
+	normalized := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(code), "-", ""))
+	if !isrcPattern.MatchString(normalized) {
+		return "", "", false
+	}
+	return sf, normalized, true
+}
 
 const (
 	appleMusicHost          = "music.apple.com"
