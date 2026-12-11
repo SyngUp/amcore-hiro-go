@@ -204,6 +204,37 @@ type ALACRepairReport struct {
 	SamplesPerFrame uint32
 }
 
+// Timestamps returns up to limit human-readable track timestamps ("m:ss.d")
+// pointing to the end of each damaged frame (where the overwritten last sample
+// sits). When limit <= 0, all damaged frame indices are converted. Returns nil
+// when sampleRate <= 0 or no frame indices are recorded.
+func (r *ALACRepairReport) Timestamps(sampleRate, limit int) []string {
+	if r == nil || sampleRate <= 0 || len(r.DamagedFrameIndices) == 0 {
+		return nil
+	}
+	spf := int64(r.SamplesPerFrame)
+	if spf <= 0 {
+		spf = 4096
+	}
+	n := len(r.DamagedFrameIndices)
+	if limit > 0 && n > limit {
+		n = limit
+	}
+	out := make([]string, 0, n)
+	for _, idx := range r.DamagedFrameIndices[:n] {
+		if idx <= 0 {
+			continue
+		}
+		// Tenths of a second at the end of 1-based frame idx.
+		tenths := (int64(idx)*spf*10 + int64(sampleRate)/2) / int64(sampleRate)
+		mins := tenths / 600
+		secs := (tenths % 600) / 10
+		frac := tenths % 10
+		out = append(out, fmt.Sprintf("%d:%02d.%d", mins, secs, frac))
+	}
+	return out
+}
+
 // InspectALACPacket parses packet according to params and classifies its
 // bitstream terminator and escape-frame tail health with zero allocations.
 func InspectALACPacket(packet []byte, params ALACParams) ALACPacketInspection {

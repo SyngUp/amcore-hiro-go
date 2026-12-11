@@ -608,8 +608,12 @@ func TestPlausibilityAndWrongKeyRetry(t *testing.T) {
 	if PlausibleAAC([]byte{0x22}) || PlausibleAAC([]byte{0x80}) || PlausibleAAC(nil) {
 		t.Fatal("invalid AAC header accepted")
 	}
-	if PlausibilityChecker("ec-3") != nil {
-		t.Fatal("expected nil checker for ec-3")
+	if PlausibilityChecker("ec-3") == nil || PlausibilityChecker("ec3") == nil ||
+		PlausibilityChecker("ac-3") == nil || PlausibilityChecker("ac3") == nil {
+		t.Fatal("expected Dolby plausibility checker for ec-3/ec3/ac-3/ac3")
+	}
+	if PlausibilityChecker("unknown-codec") != nil {
+		t.Fatal("expected nil checker for unknown codec")
 	}
 
 	xorDec := func(mask byte) SampleDecrypter {
