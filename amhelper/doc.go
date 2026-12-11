@@ -18,6 +18,7 @@
 //	GET  <base>/prepare/<id>        resolves native HLS variant, loudness, and fetches keys
 //	GET  <base>/song/<id>.m4a       streams decrypted FairPlay audio (1s fMP4 chunks)
 //	GET  <base>/radio/<id>.m4a      streams decrypted live radio CMAF HLS (multi-key FairPlay)
+//	GET  <base>/cover/<name>        lazily fetches, downscales & serves a blobstore playlist cover
 //	POST <base>/cover/<name>        fetches & downscales a blobstore playlist cover
 //	POST <base>/upload/<id>         registers a blobstore uploaded song
 //	GET  <base>/upload/<id>.m4a     serves an uploaded song with Range & caching

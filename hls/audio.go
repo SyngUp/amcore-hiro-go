@@ -235,3 +235,89 @@ func MasterSatisfiesALAC(variants []AudioVariant, maxSampleRate, maxBitDepth int
 	}
 	return best.SampleRate >= wantRate && best.BitDepth >= wantBits
 }
+
+// codecKeySuffix returns the Apple FairPlay key URI suffix expected for codec
+// ("c23" for ALAC, "c22" for AAC/HE-AAC/xHE-AAC, "c24" for Atmos/AC-3/spatial),
+// or "" when codec has no codec-specific key suffix.
+func codecKeySuffix(codec string) string {
+	switch NormalizeAudioCodec(codec) {
+	case CodecALAC:
+		return "c23"
+	case CodecAAC, "aac-lc", CodecHE, "aac-he", CodecXHE:
+		return "c22"
+	case CodecEC3, CodecAC3, CodecAACBinaural, CodecAACDownmix, CodecHEBinaural, CodecHEDownmix:
+		return "c24"
+	default:
+		return ""
+	}
+}
+
+func hasKeySuffix(key, suffix string) bool {
+	if suffix == "" || !strings.HasSuffix(key, suffix) {
+		return false
+	}
+	if len(key) == len(suffix) {
+		return true
+	}
+	prev := key[len(key)-len(suffix)-1]
+	return prev == '/' || prev == '-' || prev == '_' || prev == '.' || prev == ':'
+}
+
+// FilterKeysForCodec filters a media playlist's FairPlay key list down to the
+// keys matching codec while preserving appearance order and removing duplicates.
+//
+// Apple Music media playlists sometimes list multiple skd:// keys for different
+// codecs. FilterKeysForCodec matches keys by suffix:
+//   - alac -> c23
+//   - aac, aac-lc, he, aac-he, xhe -> c22
+//   - ec3, ac3, atmos, binaural, downmix, aac-binaural, aac-downmix, he-binaural, he-downmix -> c24
+//
+// PrefetchKey (when present) is always retained. If no content key matches the
+// codec-specific suffix, FilterKeysForCodec falls back to keys ending in "c6";
+// if still no content key matches, the deduplicated original slice is returned.
+func FilterKeysForCodec(keys []string, codec string) []string {
+	if len(keys) == 0 {
+		return nil
+	}
+	dedup := make([]string, 0, len(keys))
+	seen := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		dedup = append(dedup, k)
+	}
+	if len(dedup) == 0 {
+		return nil
+	}
+
+	selectBySuffix := func(suffix string) ([]string, bool) {
+		out := make([]string, 0, len(dedup))
+		matchedContent := false
+		for _, k := range dedup {
+			if k == PrefetchKey {
+				out = append(out, k)
+				continue
+			}
+			if hasKeySuffix(strings.ToLower(k), suffix) {
+				out = append(out, k)
+				matchedContent = true
+			}
+		}
+		return out, matchedContent
+	}
+
+	if primary := codecKeySuffix(codec); primary != "" {
+		if out, ok := selectBySuffix(primary); ok {
+			return out
+		}
+	}
+	if out, ok := selectBySuffix("c6"); ok {
+		return out
+	}
+	return dedup
+}
