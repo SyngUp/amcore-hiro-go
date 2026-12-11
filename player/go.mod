@@ -1,6 +1,6 @@
 module github.com/SyngUp/amcore-hiro-go/player
 
-go 1.27.3
+go 1.27.5
 
 require (
 	github.com/SyngUp/amcore-hiro-go v1.0.0

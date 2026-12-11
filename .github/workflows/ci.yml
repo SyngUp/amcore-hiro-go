@@ -101,7 +101,7 @@ jobs:
           gowork=$(mktemp /tmp/ci-gowork.XXXXXX.work)
           trap 'rm -f "$gowork"' EXIT
           root_ver=$(awk '$1 == "github.com/SyngUp/amcore-hiro-go" { print $2; exit }' player/go.mod)
-          printf 'go 1.27.3\n\nuse (\n\t%s\n\t%s/player\n)\n\nreplace github.com/SyngUp/amcore-hiro-go %s => %s\n' "$PWD" "$PWD" "$root_ver" "$PWD" > "$gowork"
+          printf 'go 1.27.5\n\nuse (\n\t%s\n\t%s/player\n)\n\nreplace github.com/SyngUp/amcore-hiro-go %s => %s\n' "$PWD" "$PWD" "$root_ver" "$PWD" > "$gowork"
           export GOWORK="$gowork"
           for mod in . player; do
             echo "=== go vet ($mod) ==="
@@ -117,7 +117,7 @@ jobs:
           gowork=$(mktemp /tmp/ci-gowork.XXXXXX.work)
           trap 'rm -f "$gowork"' EXIT
           root_ver=$(awk '$1 == "github.com/SyngUp/amcore-hiro-go" { print $2; exit }' player/go.mod)
-          printf 'go 1.27.3\n\nuse (\n\t%s\n\t%s/player\n)\n\nreplace github.com/SyngUp/amcore-hiro-go %s => %s\n' "$PWD" "$PWD" "$root_ver" "$PWD" > "$gowork"
+          printf 'go 1.27.5\n\nuse (\n\t%s\n\t%s/player\n)\n\nreplace github.com/SyngUp/amcore-hiro-go %s => %s\n' "$PWD" "$PWD" "$root_ver" "$PWD" > "$gowork"
           export GOWORK="$gowork"
           (cd player && go test -tags noheaac ./...)
       - name: Cross-platform build check
@@ -126,7 +126,7 @@ jobs:
           gowork=$(mktemp /tmp/ci-gowork.XXXXXX.work)
           trap 'rm -f "$gowork"' EXIT
           root_ver=$(awk '$1 == "github.com/SyngUp/amcore-hiro-go" { print $2; exit }' player/go.mod)
-          printf 'go 1.27.3\n\nuse (\n\t%s\n\t%s/player\n)\n\nreplace github.com/SyngUp/amcore-hiro-go %s => %s\n' "$PWD" "$PWD" "$root_ver" "$PWD" > "$gowork"
+          printf 'go 1.27.5\n\nuse (\n\t%s\n\t%s/player\n)\n\nreplace github.com/SyngUp/amcore-hiro-go %s => %s\n' "$PWD" "$PWD" "$root_ver" "$PWD" > "$gowork"
           export GOWORK="$gowork"
           for target in linux/amd64 linux/arm64 darwin/arm64 darwin/amd64 windows/amd64 windows/arm64; do
             os="${target%/*}"
@@ -158,7 +158,7 @@ jobs:
           gowork="$tmp/go.work"
           trap 'rm -rf "$tmp"' EXIT
           root_ver=$(awk '$1 == "github.com/SyngUp/amcore-hiro-go" { print $2; exit }' player/go.mod)
-          printf 'go 1.27.3\n\nuse (\n\t%s\n\t%s/player\n)\n\nreplace github.com/SyngUp/amcore-hiro-go %s => %s\n' "$PWD" "$PWD" "$root_ver" "$PWD" > "$gowork"
+          printf 'go 1.27.5\n\nuse (\n\t%s\n\t%s/player\n)\n\nreplace github.com/SyngUp/amcore-hiro-go %s => %s\n' "$PWD" "$PWD" "$root_ver" "$PWD" > "$gowork"
           export GOWORK="$gowork"
           mods=(. player)
           pids=()

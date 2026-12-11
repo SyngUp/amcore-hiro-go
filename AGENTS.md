@@ -25,7 +25,7 @@ Always test with a temporary `GOWORK` so `player` builds and tests against the c
 GOWORK=$(mktemp /tmp/amcore-hiro-go.XXXXXX.work)
 trap 'rm -f "$GOWORK"' EXIT
 ROOT_VER=$(awk '$1 == "github.com/SyngUp/amcore-hiro-go" { print $2; exit }' player/go.mod)
-printf 'go 1.27.3\n\nuse (\n\t%s\n\t%s/player\n)\n\nreplace github.com/SyngUp/amcore-hiro-go %s => %s\n' "$PWD" "$PWD" "$ROOT_VER" "$PWD" > "$GOWORK"
+printf 'go 1.27.5\n\nuse (\n\t%s\n\t%s/player\n)\n\nreplace github.com/SyngUp/amcore-hiro-go %s => %s\n' "$PWD" "$PWD" "$ROOT_VER" "$PWD" > "$GOWORK"
 
 GOWORK="$GOWORK" CGO_ENABLED=0 go vet ./...
 (cd player && GOWORK="$GOWORK" CGO_ENABLED=0 go vet ./...)
