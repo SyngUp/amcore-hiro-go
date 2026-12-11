@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/player/audio"
@@ -187,7 +188,10 @@ func WithFades() EngineOption {
 // WithSpectrum makes the engine measure the frequency spectrum of what it
 // decodes, for visualizers. Without it that work isn't done.
 func WithSpectrum() EngineOption {
-	return func(e *Engine) { e.spectrum = true }
+	return func(e *Engine) {
+		e.spectrum = true
+		e.spectrumActive.Store(true)
+	}
 }
 
 type aheadSlot struct {
@@ -208,12 +212,13 @@ type Engine struct {
 	httpClient *http.Client
 	userAgent  string
 
-	cache      *Cache
-	fades      bool
-	spectrum   bool
-	events     Events
-	soundCheck bool
-	volume     float64 // the control value, 0..1; applied squared
+	cache          *Cache
+	fades          bool
+	spectrum       bool
+	spectrumActive atomic.Bool
+	events         Events
+	soundCheck     bool
+	volume         float64 // the control value, 0..1; applied squared
 
 	cur       *TrackHandle
 	curOffEnd func()
@@ -596,7 +601,7 @@ func (e *Engine) OpenTrack(ctx context.Context, req TrackRequest) (*TrackHandle,
 		}
 	}
 
-	dec, err := openMP4Stream(dl, measure)
+	dec, err := openMP4Stream(dl, measure, &e.spectrumActive)
 	if err != nil {
 		dl.Close()
 		return nil, err
@@ -957,9 +962,20 @@ func (e *Engine) Downloaded() (float64, bool) {
 	return dl.Progress(), true
 }
 
+// SetSpectrumActive toggles whether an engine configured with WithSpectrum
+// captures audio chunks and computes spectrum bands. Turning it off while all
+// visualizers are hidden eliminates spectrum capture work and buffer memory.
+func (e *Engine) SetSpectrumActive(active bool) {
+	e.spectrumActive.Store(active)
+}
+
 // Levels returns the spectrum of what plays now, or false where the engine
-// doesn't measure it or the chunk playing isn't measured yet.
+// doesn't measure it, spectrum is paused via SetSpectrumActive(false), or the
+// chunk playing isn't captured yet.
 func (e *Engine) Levels() ([Bands]float32, bool) {
+	if !e.spectrumActive.Load() {
+		return [Bands]float32{}, false
+	}
 	e.mu.Lock()
 	cur := e.cur
 	playing := e.playing
@@ -981,10 +997,14 @@ func (e *Engine) Levels() ([Bands]float32, bool) {
 }
 
 // monitorStarvation reports the track starting and stopping waiting for its
-// download. It polls: the blocked decode itself only knows how long it took
-// once it returns.
+// download. It polls only while the download is still in flight; once the
+// download finishes (or for cached tracks), the stream cannot starve on network
+// I/O so the monitor exits immediately.
 func (e *Engine) monitorStarvation(h *TrackHandle, token uint64) {
 	if e.events.Buffering == nil || h.done == nil {
+		return
+	}
+	if h.Download != nil && h.Download.Done() {
 		return
 	}
 	go func() {
@@ -1001,6 +1021,12 @@ func (e *Engine) monitorStarvation(h *TrackHandle, token uint64) {
 				finished := e.ended
 				e.mu.Unlock()
 				if !current || finished {
+					return
+				}
+				if h.Download != nil && h.Download.Done() {
+					if starving {
+						e.emitBuffering(BufferingEvent{TrackID: h.TrackID, Buffering: false})
+					}
 					return
 				}
 				now := starved(h)

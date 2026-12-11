@@ -173,7 +173,7 @@ func (s *stream) read(dst []float32) (int, bool) {
 		s.r = (s.r + c) % len(s.ring)
 		s.n -= c
 	}
-	if got > 0 {
+	if got > 0 && len(s.ring)-s.n >= 2048*s.keep {
 		s.cond.Signal()
 	}
 	ended := got < len(dst)/s.keep*s.keep && s.n == 0 && s.atEOF && !s.loop && s.seekTo < 0

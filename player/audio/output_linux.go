@@ -71,7 +71,10 @@ func appName() string {
 
 func openDevice(ahead time.Duration, rate int) (device, int, error) {
 	perWrite := rate / 100 // 10 ms
-	d, perr := openPulse(ahead, rate)
+	if ahead >= 160*time.Millisecond {
+		perWrite = rate / 25 // 40 ms for playback latency
+	}
+	d, perr := openPulse(ahead, rate, perWrite)
 	if perr == nil {
 		return d, perWrite, nil
 	}
@@ -84,7 +87,9 @@ func openDevice(ahead time.Duration, rate int) (device, int, error) {
 
 type pulseDevice struct{ s uintptr }
 
-func openPulse(ahead time.Duration, rate int) (device, error) {
+func (d *pulseDevice) smoothClock() bool { return true }
+
+func openPulse(ahead time.Duration, rate, perWrite int) (device, error) {
 	pulseLoad.Do(func() {
 		lib, err := purego.Dlopen("libpulse-simple.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
 		if err != nil {
@@ -106,7 +111,7 @@ func openPulse(ahead time.Duration, rate int) (device, error) {
 		maxLength: ^uint32(0),
 		tLength:   uint32(int64(ahead) * int64(rate) / int64(time.Second) * frame),
 		preBuf:    ^uint32(0),
-		minReq:    uint32(rate/100) * frame,
+		minReq:    uint32(perWrite) * frame,
 		fragSize:  ^uint32(0),
 	}
 	var code int32
@@ -129,6 +134,8 @@ func (d *pulseDevice) write(samples []float32) error {
 func (d *pulseDevice) close() { paSimpleFree(d.s) }
 
 type alsaDevice struct{ pcm uintptr }
+
+func (d *alsaDevice) smoothClock() bool { return true }
 
 func openALSA(ahead time.Duration, rate int) (device, error) {
 	alsaLoad.Do(func() {

@@ -5,6 +5,7 @@ import (
 	"io"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/egoist/mygo/audio/aac" // AAC in MP4
@@ -158,7 +159,7 @@ func defaultRebufferBPS(sampleRate int) int64 {
 
 // openDecoded opens dl with open, one of MyGo's decoders, which must decode to
 // mono or stereo. Its spectrum is measured only where measure asks for it.
-func openDecoded(dl *Download, open func(io.ReadSeeker) (audio.Decoder, error), measure bool) (*DecodedStream, error) {
+func openDecoded(dl *Download, open func(io.ReadSeeker) (audio.Decoder, error), measure bool, active *atomic.Bool) (*DecodedStream, error) {
 	f := &downloadFile{dl: dl}
 	d, err := open(f)
 	if err != nil {
@@ -169,7 +170,7 @@ func openDecoded(dl *Download, open func(io.ReadSeeker) (audio.Decoder, error), 
 	}
 	var spec *Spectrum
 	if measure {
-		spec = newSpectrum(d.SampleRate())
+		spec = newSpectrumGated(d.SampleRate(), active)
 	}
 	s := &DecodedStream{Decoder: d, dl: dl, file: f, ch: d.Channels(), spec: spec, drop: dl.Close}
 	f.rebufferBPS = defaultRebufferBPS(d.SampleRate())
@@ -197,27 +198,21 @@ func (s *DecodedStream) setStarved(fn func() bool) {
 
 // openMP4Stream opens an .m4a as OpenMP4Stream does, measuring its spectrum
 // only where measure asks for it.
-func openMP4Stream(dl *Download, measure bool) (*DecodedStream, error) {
-	return openDecoded(dl, func(r io.ReadSeeker) (audio.Decoder, error) { return mp4.NewDecoder(r) }, measure)
+func openMP4Stream(dl *Download, measure bool, active *atomic.Bool) (*DecodedStream, error) {
+	return openDecoded(dl, func(r io.ReadSeeker) (audio.Decoder, error) { return mp4.NewDecoder(r) }, measure, active)
 }
 
 // OpenMP4Stream opens an .m4a, of ALAC or AAC, HE-AAC among it, measuring the
 // spectrum of what it decodes. One cut into fragments, as a stream for DASH
 // is, plays as its fragments come, its length from its index.
 func OpenMP4Stream(dl *Download) (*DecodedStream, error) {
-	return openMP4Stream(dl, true)
+	return openMP4Stream(dl, true, nil)
 }
 
 func (s *DecodedStream) Read(dst []float32) (int, error) {
 	n, err := s.Decoder.Read(dst)
-	if s.ch == 1 {
-		stereo := make([]float32, n*2)
-		for i, v := range dst[:n] {
-			stereo[2*i], stereo[2*i+1] = v, v
-		}
-		s.spec.feed(s.pos, stereo)
-	} else {
-		s.spec.feed(s.pos, dst[:n])
+	if s.spec != nil && n > 0 {
+		s.spec.feedSamples(s.pos, dst[:n], s.ch)
 	}
 	s.pos += int64(n / s.ch)
 	return n, err

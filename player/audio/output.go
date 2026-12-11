@@ -34,10 +34,22 @@ type holder interface {
 	holds() (frames int64, sure bool)
 }
 
+// A smoothClocker is a real-time OS audio device whose playback position
+// advances steadily between write() calls, allowing Position() to interpolate
+// smoothly even with larger output buffers.
+type smoothClocker interface {
+	smoothClock() bool
+}
+
 // heldBy returns the frames a device holds ahead of what is heard, on
 // average, which holds frames after a write of n: the output mixes the
 // next n at once, and the device plays as many while that write waits.
-func heldBy(holds int64, n int) int64 { return holds + int64(n)/2 }
+func heldBy(holds int64, n int, smooth bool) int64 {
+	if smooth {
+		return holds + int64(n)
+	}
+	return holds + int64(n)/2
+}
 
 // idleClose is how long the output stays open with nothing playing.
 const idleClose = 5 * time.Second
@@ -195,20 +207,26 @@ func run() {
 			setErr(err)
 			dev, n = standIn(err != errUnsupported, opened), nullFrames(opened)
 			// It holds nothing: what it takes is heard as it takes it.
-			setHeld(0)
+			setHeld(0, false)
 		}
 		// What the device holds, as it says, or else as it was asked to;
 		// one not sure yet is asked again as it plays.
 		held, sure := int64(lat.ahead())*int64(opened)/int64(time.Second), true
 		h, _ := dev.(holder)
+		sc, _ := dev.(smoothClocker)
+		smooth := err == nil && sc != nil && sc.smoothClock()
 		if err == nil {
 			setErr(nil)
 			if h != nil {
 				var frames int64
 				frames, sure = h.holds()
-				held = heldBy(frames, n)
+				held = heldBy(frames, n, smooth)
+			} else if smooth {
+				held += int64(n)
 			}
-			setHeld(held)
+			setHeld(held, smooth)
+		} else {
+			setHeld(0, false)
 		}
 		buf := make([]float32, n*channels)
 		// written is the frames the device took, for one that fails.
@@ -285,8 +303,8 @@ func run() {
 			empty = false
 			if !sure {
 				var frames int64
-				if frames, sure = h.holds(); heldBy(frames, n) != held {
-					held = heldBy(frames, n)
+				if frames, sure = h.holds(); heldBy(frames, n, smooth) != held {
+					held = heldBy(frames, n, smooth)
 					changeHeld(held)
 				}
 			}

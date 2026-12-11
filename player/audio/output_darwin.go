@@ -40,8 +40,23 @@ type audioQueueBuffer struct {
 const (
 	kAudioFormatLinearPCM   = 0x6C70636D // 'lpcm'
 	kAudioFormatFlagIsFloat = 1
-	aqFrames                = 512 // per buffer: 10.7 ms, as many as hold ahead
+	aqMinFrames             = 512
 )
+
+// aqBufferFrames picks the per-buffer frame count for AudioQueue.
+// LatencyInteractive (~40 ms) keeps ~10 ms buffers for responsive starts;
+// LatencyPlayback (~250 ms) splits ahead into 4 larger buffers (~62.5 ms each,
+// ~16 callbacks/sec across all sample rates) to cut purego AQClient callback,
+// signal-stack, and context-switch overhead by 6x-24x.
+func aqBufferFrames(ahead time.Duration, rate int) int {
+	var target int
+	if ahead >= 160*time.Millisecond {
+		target = int((int64(ahead)*int64(rate)/int64(time.Second) + 3) / 4)
+	} else {
+		target = max(aqMinFrames, rate/100)
+	}
+	return max(aqMinFrames, (target+255)&^255)
+}
 
 var (
 	aqLoad sync.Once
@@ -82,11 +97,18 @@ func loadAudioToolbox() error {
 		purego.RegisterLibFunc(&audioQueueSetParameter, lib, "AudioQueueSetParameter")
 		purego.RegisterLibFunc(&audioQueueDispose, lib, "AudioQueueDispose")
 		// The queue's own thread calls it when it is done with a buffer.
-		aqCallback = purego.NewCallback(func(user, q uintptr, b *audioQueueBuffer) {
+		// Accept uintptr rather than *audioQueueBuffer so purego does not
+		// reflect-convert C memory addresses into Go pointer values.
+		aqCallback = purego.NewCallback(func(user, q, b uintptr) {
 			if d := aqCurrent.Load(); d != nil && d.q == q {
-				select {
-				case d.free <- b:
-				default:
+				for _, buf := range d.bufs {
+					if uintptr(unsafe.Pointer(buf)) == b {
+						select {
+						case d.free <- buf:
+						default:
+						}
+						return
+					}
 				}
 			}
 		})
@@ -95,11 +117,14 @@ func loadAudioToolbox() error {
 }
 
 type aqDevice struct {
-	q       uintptr
-	free    chan *audioQueueBuffer
-	buffers int
-	queued  int // buffers enqueued before the queue started
-	started bool
+	q         uintptr
+	free      chan *audioQueueBuffer
+	bufs      []*audioQueueBuffer
+	bufFrames int
+	buffers   int
+	queued    int // buffers enqueued before the queue started
+	started   bool
+	timer     *time.Timer
 
 	// latency is how long after the system's device is given a frame it
 	// is heard, as it reports (deviceLatency): past the queue's timeline.
@@ -108,13 +133,17 @@ type aqDevice struct {
 	// What it holds after a write, measured on the queue's own timeline
 	// (holds): the frames written, the writes since it started, the
 	// measures taken, and what they came to, once sure.
-	rate     int
-	sent     int64
-	writes   int
-	measures []int64
-	measured int64
-	sure     bool
+	rate         int
+	settle       int
+	measuresNeed int
+	sent         int64
+	writes       int
+	measures     []int64
+	measured     int64
+	sure         bool
 }
+
+func (d *aqDevice) smoothClock() bool { return true }
 
 // audioTimeStamp is Core Audio's AudioTimeStamp, of which only the sample
 // time is read.
@@ -134,11 +163,6 @@ type audioTimeStamp struct {
 // output's goroutine uses it.
 var aqPipeline float64 // seconds
 
-const (
-	aqSettle   = 8  // writes after the queue starts before it is measured
-	aqMeasures = 16 // measures taken, the middle one kept
-)
-
 // holds returns the frames written and not yet heard just after a write:
 // what the queue holds, its buffers and what it holds past them, as it
 // measured, or as the queue before did until it has; and what the device
@@ -148,25 +172,25 @@ func (d *aqDevice) holds() (int64, bool) {
 	if d.measured > 0 {
 		return d.measured + past, true
 	}
-	return int64(d.buffers*aqFrames) + int64(aqPipeline*float64(d.rate)) + past, d.sure
+	return int64(d.buffers*d.bufFrames) + int64(aqPipeline*float64(d.rate)) + past, d.sure
 }
 
 // measure notes, after a write, how many frames the queue holds: those
 // written less the one it plays, by its timeline, which starts at 0 with
 // the first written. After enough of them it is sure, of the middle one.
 func (d *aqDevice) measure() {
-	if d.writes++; d.writes <= aqSettle {
+	if d.writes++; d.writes <= d.settle {
 		return
 	}
 	var now audioTimeStamp
 	if audioQueueGetCurrentTime(d.q, 0, &now, nil) == 0 && now.sampleTime > 0 {
 		d.measures = append(d.measures, d.sent-int64(now.sampleTime))
 	}
-	if d.writes < aqSettle+aqMeasures {
+	if d.writes < d.settle+d.measuresNeed {
 		return
 	}
 	d.sure = true
-	full := int64(d.buffers * aqFrames)
+	full := int64(d.buffers * d.bufFrames)
 	if len(d.measures) == 0 {
 		return
 	}
@@ -193,8 +217,21 @@ func openDevice(ahead time.Duration, rate int) (device, int, error) {
 		channelsPerFrame: channels,
 		bitsPerChannel:   32,
 	}
-	n := max(2, int((int64(ahead)*int64(rate)/int64(time.Second)+aqFrames-1)/aqFrames))
-	d := &aqDevice{free: make(chan *audioQueueBuffer, n), buffers: n, rate: rate}
+	bufFrames := aqBufferFrames(ahead, rate)
+	n := max(2, int((int64(ahead)*int64(rate)/int64(time.Second)+int64(bufFrames)-1)/int64(bufFrames)))
+	bufDur := max(time.Duration(bufFrames)*time.Second/time.Duration(rate), time.Millisecond)
+	timer := time.NewTimer(time.Second)
+	timer.Stop()
+	d := &aqDevice{
+		free:         make(chan *audioQueueBuffer, n),
+		bufs:         make([]*audioQueueBuffer, 0, n),
+		bufFrames:    bufFrames,
+		buffers:      n,
+		rate:         rate,
+		settle:       max(2, int(80*time.Millisecond/bufDur)),
+		measuresNeed: max(5, int(160*time.Millisecond/bufDur)),
+		timer:        timer,
+	}
 	if loadCoreAudio() == nil {
 		// Of the device as it is now: the output opens again on another.
 		d.latency = deviceLatency(defaultOutput())
@@ -204,23 +241,30 @@ func openDevice(ahead time.Duration, rate int) (device, int, error) {
 	}
 	for range n {
 		var b *audioQueueBuffer
-		if st := audioQueueAllocateBuffer(d.q, aqFrames*channels*4, &b); st != 0 {
+		if st := audioQueueAllocateBuffer(d.q, uint32(bufFrames)*channels*4, &b); st != 0 {
 			audioQueueDispose(d.q, true)
 			return nil, 0, fmt.Errorf("audio: AudioQueueAllocateBuffer failed (OSStatus %d)", st)
 		}
+		d.bufs = append(d.bufs, b)
 		d.free <- b
 	}
 	aqCurrent.Store(d)
-	return d, aqFrames, nil
+	return d, bufFrames, nil
 }
 
 func (d *aqDevice) write(samples []float32) error {
 	var b *audioQueueBuffer
 	select {
 	case b = <-d.free:
-	case <-time.After(time.Second):
-		// The queue stopped taking buffers, as when its device went.
-		return fmt.Errorf("audio: the audio queue stopped")
+	default:
+		d.timer.Reset(time.Second)
+		select {
+		case b = <-d.free:
+			d.timer.Stop()
+		case <-d.timer.C:
+			// The queue stopped taking buffers, as when its device went.
+			return fmt.Errorf("audio: the audio queue stopped")
+		}
 	}
 	copy(unsafe.Slice((*float32)(b.audioData), len(samples)), samples)
 	b.audioDataByteSize = uint32(len(samples) * 4)
@@ -282,6 +326,9 @@ func (d *aqDevice) flush() (time.Duration, error) {
 
 func (d *aqDevice) close() {
 	aqCurrent.CompareAndSwap(d, nil)
+	if d.timer != nil {
+		d.timer.Stop()
+	}
 	audioQueueStop(d.q, true)
 	audioQueueDispose(d.q, true)
 }

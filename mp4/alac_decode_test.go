@@ -154,6 +154,81 @@ func TestNewALACDecoderValidation(t *testing.T) {
 	}
 }
 
+func BenchmarkALACDecoder(b *testing.B) {
+	ffmpegPath, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		b.Skip("ffmpeg not found on PATH")
+	}
+	cases := []struct {
+		name       string
+		sampleRate int
+		bitDepth   int
+	}{
+		{"44k1_16bit", 44100, 16},
+		{"48k_24bit", 48000, 24},
+		{"96k_24bit", 96000, 24},
+		{"192k_24bit", 192000, 24},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			dir := b.TempDir()
+			wavPath := filepath.Join(dir, "in.wav")
+			m4aPath := filepath.Join(dir, "out.m4a")
+			// 1 second of realistic stereo audio
+			pcm := synthTestPCM(tc.sampleRate, 2, tc.bitDepth, "mixed")
+			if err := writeTestWAV(wavPath, tc.sampleRate, 2, tc.bitDepth, pcm); err != nil {
+				b.Fatal(err)
+			}
+			sampleFmt := "s16p"
+			if tc.bitDepth == 24 {
+				sampleFmt = "s32p"
+			}
+			cmd := exec.Command(ffmpegPath, "-v", "error", "-y", "-i", wavPath, "-c:a", "alac", "-sample_fmt", sampleFmt, m4aPath)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				b.Fatalf("ffmpeg: %v (%s)", err, string(out))
+			}
+			f, err := os.Open(m4aPath)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer f.Close()
+			st, err := f.Stat()
+			if err != nil {
+				b.Fatal(err)
+			}
+			layout, err := InspectMP4Layout(f, st.Size())
+			if err != nil {
+				b.Fatal(err)
+			}
+			tr := layout.Tracks[0]
+			pkts := make([][]byte, len(tr.Samples))
+			var totalBytes int64
+			for i, loc := range tr.Samples {
+				buf := make([]byte, loc.Size)
+				if _, err := f.ReadAt(buf, loc.Offset); err != nil {
+					b.Fatal(err)
+				}
+				pkts[i] = buf
+				totalBytes += int64(loc.Size)
+			}
+			dec, err := NewALACDecoder(*tr.ALAC)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.SetBytes(totalBytes)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				for _, pkt := range pkts {
+					if _, _, err := dec.DecodePacket(pkt); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+}
+
 func synthTestPCM(frames, channels, bitDepth int, mode string) [][]int32 {
 	out := make([][]int32, channels)
 	for ch := range out {

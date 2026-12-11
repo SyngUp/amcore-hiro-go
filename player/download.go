@@ -244,6 +244,17 @@ func (d *Download) release() {
 	d.file, d.data, d.n, d.part = nil, nil, 0, ""
 }
 
+// Done reports whether the download has finished (completely, with an error, or closed).
+func (d *Download) Done() bool {
+	if d == nil {
+		return true
+	}
+	d.mu.Lock()
+	done := d.done
+	d.mu.Unlock()
+	return done
+}
+
 // Progress returns the share of the song downloaded so far.
 func (d *Download) Progress() float64 {
 	d.mu.Lock()

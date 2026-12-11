@@ -11,10 +11,15 @@ var voices []*voice
 
 // The output's clock, under mu: the frames mixed so far, how many of the
 // latest the device holds, not heard yet, and how many it holds at most.
+// When smoothClock is true (real OS audio output), mixAt and mixFrames
+// interpolate Position smoothly between writes.
 var (
-	mixed   int64
-	unheard int64
-	held    int64
+	mixed       int64
+	unheard     int64
+	held        int64
+	smoothClock bool
+	mixAt       time.Time
+	mixFrames   int64
 )
 
 // wanted is the rate the output was last to run at, under mu.
@@ -79,15 +84,17 @@ func rewindHeard(faded int64) {
 	clear(voices[n:])
 	voices = voices[:n]
 	unheard = 0
+	mixFrames = 0
 }
 
 // setHeld tells the mixer that a device opened which holds n frames ahead
 // of what is heard, and none of what was mixed before.
-func setHeld(n int64) {
+func setHeld(n int64, smooth bool) {
 	mu.Lock()
 	defer mu.Unlock()
 	if !testMode {
 		held, unheard = n, 0
+		smoothClock, mixFrames = smooth, 0
 	}
 }
 
@@ -108,7 +115,15 @@ func changeHeld(n int64) {
 
 // heard returns the output's frame heard now: the frames mixed before it
 // are.
-func heard() int64 { return mixed - unheard }
+func heard() int64 {
+	h := mixed - unheard
+	if smoothClock && unheard >= held && held > 0 && mixFrames > 0 {
+		elapsed := int64(time.Since(mixAt).Seconds() * float64(sampleRate))
+		elapsed = min(max(elapsed, 0), mixFrames)
+		h += elapsed
+	}
+	return h
+}
 
 // A source gives a voice its frames. Its methods run under mu and never
 // block.
@@ -374,7 +389,11 @@ func (v *voice) gains(master float64) [4]float32 {
 		return [4]float32{float32(g * math.Sqrt2 * math.Cos(x)), 0, 0, float32(g * math.Sqrt2 * math.Sin(x))}
 	}
 	// Web Audio's StereoPannerNode for stereo input.
-	if v.pan <= 0 {
+	if v.pan == 0 {
+		fg := float32(g)
+		return [4]float32{fg, 0, 0, fg}
+	}
+	if v.pan < 0 {
 		x := (v.pan + 1) * math.Pi / 2
 		return [4]float32{float32(g), 0, float32(g * math.Cos(x)), float32(g * math.Sin(x))}
 	}
@@ -432,6 +451,76 @@ func (v *voice) play(out []float32, master float64) (int, bool) {
 		// Stretched to the speed already.
 		step = v.rate / float64(sampleRate)
 	}
+	// Fast path for the common 1:1 stereo case: unity step, no resampling,
+	// no pan cross-mix, no active gain ramp or fade-in.
+	if step == 1 && !v.mono && v.st == nil && v.end < 0 &&
+		v.rampLeft == 0 && v.fadeFrames == 0 && v.playing &&
+		v.gain[1] == 0 && v.gain[2] == 0 && v.phase == 1 {
+		return v.playStereo1x1(out)
+	}
+	return v.playSlow(out, step)
+}
+
+func (v *voice) playStereo1x1(out []float32) (int, bool) {
+	g0, g3 := v.gain[0], v.gain[3]
+	i := 0
+	for i < len(out) {
+		avail := (v.inLen - v.inPos) / 2
+		if avail == 0 {
+			wantSamples := len(out) - i
+			readCap := min(wantSamples, 2048*2)
+			if cap(v.in) < readCap {
+				v.in = make([]float32, readCap)
+			}
+			n, ended := v.src.read(v.in[:readCap])
+			v.inPos, v.inLen = 0, n*2
+			if n == 0 {
+				if !ended {
+					return i / 2, true
+				}
+				v.end = v.idx + 3
+				v.shift(0, 0)
+				v.phase = 0
+				rem, ok := v.playSlow(out[i:], 1)
+				return i/2 + rem, ok
+			}
+			avail = n
+		}
+		want := (len(out) - i) / 2
+		m := min(want, avail)
+		if m < 4 {
+			rem, ok := v.playSlow(out[i:], 1)
+			return i/2 + rem, ok
+		}
+		in := v.in[v.inPos : v.inPos+m*2]
+		dst := out[i : i+m*2]
+		_ = in[m*2-1]
+		_ = dst[m*2-1]
+
+		dst[0] += v.hist[2][0] * g0
+		dst[1] += v.hist[2][1] * g3
+		dst[2] += v.hist[3][0] * g0
+		dst[3] += v.hist[3][1] * g3
+
+		body := (m - 2) * 2
+		for k := 0; k < body; k += 2 {
+			dst[k+4] += in[k] * g0
+			dst[k+5] += in[k+1] * g3
+		}
+
+		tail := (m - 4) * 2
+		v.hist[0] = [2]float32{in[tail], in[tail+1]}
+		v.hist[1] = [2]float32{in[tail+2], in[tail+3]}
+		v.hist[2] = [2]float32{in[tail+4], in[tail+5]}
+		v.hist[3] = [2]float32{in[tail+6], in[tail+7]}
+		v.inPos += m * 2
+		v.idx += int64(m)
+		i += m * 2
+	}
+	return len(out) / 2, true
+}
+
+func (v *voice) playSlow(out []float32, step float64) (int, bool) {
 	for i := 0; i < len(out); i += 2 {
 		for v.phase >= 1 {
 			if !v.next() {
@@ -477,15 +566,20 @@ func (v *voice) play(out []float32, master float64) (int, bool) {
 	return len(out) / 2, true
 }
 
+func catmullRom(t, p0, p1, p2, p3 float32) float32 {
+	return p1 + 0.5*t*(p2-p0+t*(2*p0-5*p1+4*p2-p3+t*(3*(p1-p2)+p3-p0)))
+}
+
 // sample interpolates between the second and third frames with a
 // Catmull-Rom spline.
 func (v *voice) sample() (l, r float32) {
 	t := float32(v.phase)
 	h := &v.hist
-	cr := func(p0, p1, p2, p3 float32) float32 {
-		return p1 + 0.5*t*(p2-p0+t*(2*p0-5*p1+4*p2-p3+t*(3*(p1-p2)+p3-p0)))
+	if t == 0 {
+		return h[1][0], h[1][1]
 	}
-	return cr(h[0][0], h[1][0], h[2][0], h[3][0]), cr(h[0][1], h[1][1], h[2][1], h[3][1])
+	return catmullRom(t, h[0][0], h[1][0], h[2][0], h[3][0]),
+		catmullRom(t, h[0][1], h[1][1], h[2][1], h[3][1])
 }
 
 // mix fills out, interleaved stereo, with the voices playing, and reports
@@ -546,6 +640,10 @@ func mixVoices(out []float32, fading bool) bool {
 	f := int64(len(out) / channels)
 	mixed += f
 	unheard = min(unheard+f, held)
+	if smoothClock {
+		mixAt = time.Now()
+		mixFrames = f
+	}
 	for i, s := range out {
 		out[i] = min(max(s, -1), 1)
 	}
