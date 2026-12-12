@@ -200,3 +200,21 @@ func TestNewInProcessRoundTripperAndWrapTransport(t *testing.T) {
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// An aborted chunked response must be distinguishable from a complete song.
+func TestInProcessAbortMatchesTruncatedHTTPStream(t *testing.T) {
+	t.Parallel()
+	client := &http.Client{Transport: NewInProcessRoundTripper(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "prefix")
+		panic(http.ErrAbortHandler)
+	}))}
+	res, err := client.Get("http://" + InProcessHost + "/audio")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	b, err := io.ReadAll(res.Body)
+	if string(b) != "prefix" || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("got %q, %v", b, err)
+	}
+}
