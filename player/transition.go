@@ -71,6 +71,7 @@ func (e *Engine) queueLocked(token uint64, s *aheadSlot, overlap time.Duration) 
 	if h.done == nil {
 		h.done = make(chan struct{})
 	}
+	e.dsp.attach(h.Player)
 	h.Player.SetVolume(e.gainLocked(h))
 	q := &queuedTransition{announced: make(chan struct{})}
 	// A very short successor can also finish within this device write. Deliver

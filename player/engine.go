@@ -212,6 +212,7 @@ type aheadSlot struct {
 // UI-agnostic: its methods are safe to call from any goroutine, and events
 // are callbacks the embedding app threads as it needs.
 type Engine struct {
+	dsp        DSPConfig
 	mu         sync.Mutex
 	httpClient *http.Client
 	userAgent  string
@@ -699,6 +700,7 @@ func (e *Engine) Activate(h *TrackHandle, req ActivationRequest) (Activation, er
 	e.seeking = false
 	e.atOnce = false
 	e.cur = h
+	e.dsp.attach(h.Player)
 	e.ended = false
 	e.playing = !req.Paused
 	if e.fades {

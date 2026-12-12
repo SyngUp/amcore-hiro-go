@@ -150,6 +150,7 @@ type source interface {
 // A voice is a player's state: its source, where it is, and how it
 // resamples to the output.
 type voice struct {
+	fx     *processing
 	src    source
 	rate   float64
 	mono   bool
@@ -217,6 +218,9 @@ type mark struct {
 // reset starts the voice over at frame f of its source, which the caller
 // has moved there.
 func (v *voice) reset(f int64) {
+	if v.fx != nil {
+		v.fx.processor.Reset()
+	}
 	v.hist = [4][2]float32{}
 	// Three frames come in before the first output: the second is f.
 	v.idx = f - 3

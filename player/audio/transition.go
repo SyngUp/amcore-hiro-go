@@ -103,7 +103,7 @@ func (v *voice) remaining() int64 {
 
 func (v *voice) render(out []float32, master float64, at, h int64) (int, bool) {
 	v.mark(at, h)
-	n, ok := v.play(out, master)
+	n, ok := v.process(out, master)
 	v.mark(at+int64(n), h)
 	return n, ok
 }
