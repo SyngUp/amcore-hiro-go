@@ -848,6 +848,10 @@ func (e *Engine) handleNaturalEnd(token uint64) {
 // prepared ahead is left alone: it may still be what plays next.
 func (e *Engine) Stop() TrackState {
 	e.mu.Lock()
+	// A manual next can still claim a scheduled prefetch after Stop.
+	if e.ahead != nil && e.ahead.cancel != nil {
+		e.ahead.unqueue()
+	}
 	queued := e.releaseQueuedLocked()
 	cur := e.cur
 	if e.directID != "" {

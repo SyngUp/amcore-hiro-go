@@ -52,7 +52,7 @@ func TestEngineTransitionOrdersEventsForShortRepeat(t *testing.T) {
 		return event{}
 	}
 	ev := take().switched
-	if ev == nil || ev.Previous.Token != a.Token || ev.Token != a.Token+1 || ev.Key != "repeat-2" || ev.Overlap != time.Millisecond || ev.Info.URL != "" {
+	if ev == nil || ev.Player != next.Player || ev.Previous.Token != a.Token || ev.Token != a.Token+1 || ev.Key != "repeat-2" || ev.Overlap != time.Millisecond || ev.Info.URL != "" {
 		t.Fatalf("switch: %+v", ev)
 	}
 	end := take().ended
@@ -128,5 +128,34 @@ func TestResumeNearEndKeepsPosition(t *testing.T) {
 	}
 	if st, err := e.Resume(); err != nil || st.Position < 1500*time.Millisecond {
 		t.Fatalf("resume %+v %v", st, err)
+	}
+}
+
+// A host that stops before opening the selected song can still reuse the
+// prepared decoder when the listener presses Next during a scheduled join.
+func TestEngineScheduledPrefetchClaimAfterStop(t *testing.T) {
+	e := NewEngine(Events{})
+	defer e.Close()
+	act, err := e.Activate(silentHandle("one", 48000), ActivationRequest{Paused: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := silentHandle("two", 48000)
+	if err := <-e.Prefetch(t.Context(), "two", func(context.Context) (*TrackHandle, error) { return h, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.QueueAhead(act.Token, "two", time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	e.Stop()
+	got := e.ClaimAhead(t.Context(), "two")
+	if got != h {
+		t.Fatalf("got %p, want %p", got, h)
+	}
+	defer h.Close()
+	select {
+	case <-h.done:
+		t.Fatal("prefetch closed before claim")
+	default:
 	}
 }

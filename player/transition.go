@@ -12,6 +12,8 @@ import (
 // identifies the outgoing activation. Token is the new activation, even on
 // repeat. The application can commit its own queue selection exactly once.
 type TransitionEvent struct {
+	// Player is borrowed for UI bindings and remains owned by the engine.
+	Player                      *audio.Player `json:"-"`
 	Previous                    EndedEvent
 	Token                       uint64
 	Key, TrackID                string
@@ -148,7 +150,7 @@ func (e *Engine) adoptLocked(previous EndedEvent) func() {
 		e.fade.Attach(h.Player, 1)
 		e.fade.SetGain(e.gainLocked(h))
 	}
-	ev := TransitionEvent{Previous: previous, Token: e.curToken, Key: h.Key, TrackID: h.TrackID,
+	ev := TransitionEvent{Player: h.Player, Previous: previous, Token: e.curToken, Key: h.Key, TrackID: h.TrackID,
 		Duration: durationOf(h), Position: positionOf(h), Overlap: overlap, Format: h.Format}
 	if h.Info != nil {
 		info := *h.Info
