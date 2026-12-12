@@ -118,19 +118,29 @@ func (c *Client) Session(ctx context.Context) (*Session, error) {
 			return nil, err
 		}
 	}
-	bound, err := c.manager.BindPlayback(info.ID)
-	if err != nil {
-		return nil, err
-	}
-	s, err := NewSession(SessionConfig{
-		Playback: playback.Config{Scope: scope, API: c.manager.AMPClient(), CacheDir: subdir(c.cache, "playback")},
-		Helper:   amhelper.Config{Engine: bound, Cache: subdir(c.cache, "tracks"), Covers: subdir(c.cache, "covers"), Uploads: subdir(c.cache, "uploads")},
-	})
+	s, err := c.openNativeSession(scope)
 	if err != nil {
 		return nil, err
 	}
 	c.sessions[key] = s
 	return s, nil
+}
+
+// Account selection and binding may straddle a replacement login. Never
+// apply an old storefront's scope to a newly selected account.
+func (c *Client) openNativeSession(scope playback.Scope) (*Session, error) {
+	bound, err := c.manager.BindPlayback(scope.AccountID)
+	if err != nil {
+		return nil, err
+	}
+	info, err := bound.Info()
+	if err != nil || scope.AccountID != info.ID || scope.Storefront != info.Region {
+		return nil, errors.Join(ErrStaleAccount, err)
+	}
+	return NewSession(SessionConfig{
+		Playback: playback.Config{Scope: scope, API: c.manager.AMPClient(), CacheDir: subdir(c.cache, "playback")},
+		Helper:   amhelper.Config{Engine: bound, Cache: subdir(c.cache, "tracks"), Covers: subdir(c.cache, "covers"), Uploads: subdir(c.cache, "uploads")},
+	})
 }
 
 // Resolve returns a stream for HTTPClient. Use amcore.WithAccount on ctx to

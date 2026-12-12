@@ -41,17 +41,16 @@ type SessionConfig struct {
 // Session owns a resolver, in-process host and HTTP transport for one account.
 // A session never closes the engine supplied in SessionConfig.Helper.
 type Session struct {
-	files       map[cache.Kind]diskCache
-	nativeCache cache.Store
-	resolver    *playback.Resolver
-	host        Host
-	http        *http.Client
-	scope       playback.Scope
-	ctx         context.Context
-	cancel      context.CancelFunc
-	once        sync.Once
-	closeErr    error
-	valid       func() bool
+	files    map[cache.Kind]diskCache
+	native   *amcore.PlaybackAccount
+	resolver *playback.Resolver
+	host     Host
+	http     *http.Client
+	scope    playback.Scope
+	ctx      context.Context
+	cancel   context.CancelFunc
+	once     sync.Once
+	closeErr error
 }
 
 // NewSession starts a single identity. Do not retarget token callbacks or
@@ -79,8 +78,7 @@ func NewSession(cfg SessionConfig) (*Session, error) {
 	s := &Session{ctx: ctx, cancel: cancel, host: host, scope: scope}
 	s.files = cacheFiles(scope.Dir(p.CacheDir), h.Cache, h.Covers, h.Uploads)
 	if b, ok := h.Engine.(*amcore.PlaybackAccount); ok {
-		s.nativeCache = b
-		s.valid = b.Ready
+		s.native = b
 	}
 	hc := http.Client{}
 	if p.HTTPClient != nil {
@@ -101,7 +99,7 @@ func (s *Session) check() error {
 	if s.ctx.Err() != nil {
 		return ErrClosed
 	}
-	if s.valid != nil && !s.valid() {
+	if s.native != nil && !s.native.Ready() {
 		return ErrStaleAccount
 	}
 	return nil

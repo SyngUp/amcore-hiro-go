@@ -61,8 +61,8 @@ func (s *Session) CacheStats(ctx context.Context) (cache.Report, error) {
 	}
 	out := cache.Report{}
 	var errs []error
-	if s.nativeCache != nil {
-		r, err := s.nativeCache.CacheStats(ctx)
+	if s.native != nil {
+		r, err := s.native.CacheStats(ctx)
 		if err != nil {
 			errs = append(errs, err)
 		}
@@ -106,8 +106,8 @@ func (s *Session) ClearCache(ctx context.Context, kinds ...cache.Kind) error {
 		return err
 	}
 	var errs []error
-	if s.nativeCache != nil {
-		if err := s.nativeCache.ClearCache(ctx, kinds...); err != nil {
+	if s.native != nil {
+		if err := s.native.ClearCache(ctx, kinds...); err != nil {
 			errs = append(errs, err)
 		}
 	}

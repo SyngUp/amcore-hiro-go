@@ -171,3 +171,25 @@ func TestSessionDownloadUsesItsResolverAndTransport(t *testing.T) {
 		t.Fatalf("%+v %v", res, err)
 	}
 }
+
+// Simulate a replacement login after selection but before binding. Neither a
+// cache namespace nor a helper may be created using the previous storefront.
+func TestClientRejectsChangedStorefrontDuringBind(t *testing.T) {
+	c := testClient(t)
+	wrong := playback.Scope{AccountID: "one", Storefront: "us"}
+	if s, err := c.openNativeSession(wrong); s != nil || !errors.Is(err, ErrStaleAccount) {
+		t.Fatalf("bound mismatched scope: %v", err)
+	}
+	ctx := amcore.WithAccount(t.Context(), "one")
+	s, err := c.Session(ctx)
+	if err != nil || s.Scope().Storefront != "jp" || !s.Ready() {
+		t.Fatalf("valid binding: %v", err)
+	}
+	if err := c.Manager().SetDefault("two"); err != nil {
+		t.Fatal(err)
+	}
+	bound, err := s.native.Info()
+	if err != nil || bound.ID != "one" || bound.Region != "jp" {
+		t.Fatalf("binding followed the default: %v", err)
+	}
+}

@@ -24,7 +24,7 @@ func (c *Client) SyncLibrary(ctx context.Context, opts library.SyncOptions, prev
 		if err := s.check(); err != nil {
 			return library.Changes{}, err
 		}
-		tok, err := c.manager.MediaUserToken(ctx, s.scope.AccountID, attempt > 0)
+		tok, err := s.native.MediaUserToken(ctx, s.scope.AccountID, attempt > 0)
 		if err != nil {
 			return library.Changes{}, err
 		}
