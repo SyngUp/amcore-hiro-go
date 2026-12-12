@@ -659,7 +659,12 @@ func (e *Engine) OpenTrack(ctx context.Context, req TrackRequest) (*TrackHandle,
 	opts := DownloadOptions{Client: client, Header: req.Headers, UserAgent: agent, Recovery: req.Recovery}
 
 	var dl *Download
-	if cache != nil && req.Quality != "" {
+	if st.Quality == "live" || req.Quality == "live" {
+		if st.URL == "" {
+			return nil, ErrCacheMiss
+		}
+		dl = startLiveDownload(ctx, st.URL, opts)
+	} else if cache != nil && req.Quality != "" {
 		if kept, keptInfo, ok := cache.Lookup(cacheID, req.Quality); ok {
 			dl, st = kept, keptInfo
 		} else if req.URL == "" && st.URL == "" {
@@ -756,6 +761,10 @@ func (e *Engine) Activate(h *TrackHandle, req ActivationRequest) (Activation, er
 	var out Activation
 	if h == nil || h.Player == nil {
 		return out, errors.New("player: no prepared track")
+	}
+	if h.liveStream() && req.Position > 0 {
+		h.Close()
+		return out, ErrLiveStream
 	}
 	if h.done == nil {
 		h.done = make(chan struct{})
@@ -1059,6 +1068,10 @@ func (e *Engine) Seek(position time.Duration) (TrackState, error) {
 	if cur == nil || cur.Player == nil {
 		e.mu.Unlock()
 		return out, errors.New("nothing loaded to seek")
+	}
+	if cur.liveStream() {
+		e.mu.Unlock()
+		return out, ErrLiveStream
 	}
 	out.TrackID = cur.TrackID
 	out.Duration = durationOf(cur)

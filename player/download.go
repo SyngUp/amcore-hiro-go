@@ -34,6 +34,7 @@ type Download struct {
 	cond   sync.Cond
 	file   *os.File // where the song is, or nil: then data
 	data   []byte
+	live   *liveStream
 	n      int64 // the bytes in so far
 	size   int64 // expected, or 0 if unknown
 	done   bool

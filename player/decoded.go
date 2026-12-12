@@ -202,6 +202,9 @@ func (s *DecodedStream) setStarved(fn func() bool) {
 // openMP4Stream opens an .m4a as OpenMP4Stream does, measuring its spectrum
 // only where measure asks for it.
 func openMP4Stream(dl *Download, measure bool, active *atomic.Bool) (*DecodedStream, error) {
+	if dl.live != nil {
+		return openLiveStream(dl, measure, active)
+	}
 	s, err := openDecoded(dl, func(r io.ReadSeeker) (audio.Decoder, error) { return mp4.NewDecoder(r) }, measure, active)
 	if err != nil {
 		return nil, err

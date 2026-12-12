@@ -68,6 +68,9 @@ func (e *Engine) queueLocked(token uint64, s *aheadSlot, overlap time.Duration) 
 	if h == nil || h == e.cur || h.Player == nil || h.Player == e.cur.Player || s.next != nil || overlap < 0 {
 		return errors.New("player: invalid queued track")
 	}
+	if h.liveStream() || e.cur.liveStream() {
+		return ErrLiveStream
+	}
 	if h.Download != nil && h.Download.Err() != nil {
 		return h.Download.Err()
 	}

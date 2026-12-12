@@ -166,6 +166,9 @@ func (d *Download) transfer(ctx context.Context, url string, opts DownloadOption
 		}
 		return e
 	}
+	if d.live != nil {
+		return d.live.receive(ctx, res.Body)
+	}
 	*etag = ""
 	if len(validator) >= 2 && validator[0] == '"' && validator[len(validator)-1] == '"' {
 		*etag = validator

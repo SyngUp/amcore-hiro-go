@@ -30,10 +30,11 @@ var aacWasm []byte
 
 // audio/aac registered "mp4a" as it was imported, before this runs.
 func init() {
-	mp4.RegisterCodec("mp4a", open)
+	mp4.RegisterCodec("mp4a", NewCodec)
 }
 
-func open(asc []byte) (mp4.Codec, error) {
+// NewCodec opens a packet decoder for AAC-LC or HE-AAC using the MP4 AudioSpecificConfig.
+func NewCodec(asc []byte) (mp4.Codec, error) {
 	cfg, ok := parseASC(asc)
 	if !ok || !cfg.sbr {
 		return aac.NewCodec(asc)

@@ -100,7 +100,7 @@ func TrackRequestFromStream(key, trackID string, st *playback.Stream) TrackReque
 			TrackID: trackID,
 		}
 	}
-	return TrackRequest{
+	req := TrackRequest{
 		Key:              key,
 		TrackID:          trackID,
 		CacheID:          playback.ScopedID(st.CacheScope, trackID),
@@ -115,6 +115,11 @@ func TrackRequestFromStream(key, trackID string, st *playback.Stream) TrackReque
 			BitDepth:   st.BitDepth,
 		},
 	}
+	if st.Quality == "live" {
+		req.Quality = ""
+		req.Recovery.Retries = -1
+	}
+	return req
 }
 
 // LoudnessInfo turns MP4 loudness metadata into the gain fields of a stream.
