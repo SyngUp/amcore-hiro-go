@@ -234,7 +234,7 @@ type Resolver struct {
 	storefront     StorefrontFunc
 	helperBase     HelperBaseFunc
 	cacheDir       string
-	scope          string
+	scope          Scope
 
 	mu        sync.Mutex
 	state     state
@@ -278,7 +278,7 @@ func New(cfg Config) (*Resolver, error) {
 		storefront:     cfg.Storefront,
 		helperBase:     cfg.HelperBase,
 		cacheDir:       cfg.Scope.Dir(cfg.CacheDir),
-		scope:          cfg.Scope.Key(),
+		scope:          cfg.Scope,
 		state: state{
 			Audio:   map[string]audioEntry{},
 			NoAudio: map[string]int64{},
@@ -321,7 +321,7 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) (*Stream, error) {
 	}
 	st, err := r.materialize(ctx, plan)
 	if err == nil {
-		st.CacheScope = r.scope + req.Policy.key()
+		st.CacheScope = r.scope.AudioKey(req.Policy)
 		st.RequestedQuality = plan.requested
 		st.FallbackReason = plan.reason
 	}

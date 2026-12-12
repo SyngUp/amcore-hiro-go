@@ -62,7 +62,7 @@ func TestInvalidateDuringPrepareCannotRepopulatePlan(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, err := r.Resolve(t.Context(), req)
-	if err != nil || st.Duration != 2*time.Second || st.CacheScope == "" || calls.Load() != 2 {
+	if err != nil || st.Duration != 2*time.Second || st.CacheScope != (Scope{"test", "jp"}).AudioKey(req.Policy) || calls.Load() != 2 {
 		t.Fatalf("stale plan %+v, %v", st, err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())

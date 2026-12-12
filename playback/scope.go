@@ -41,3 +41,10 @@ func ScopedID(scope, id string) string {
 	}
 	return scope + "/" + id
 }
+
+// AudioKey includes rendition constraints when probing a player's disk
+// cache before resolution. A policy-constrained open must use the same
+// namespace as the resolved stream.
+func (s Scope) AudioKey(policy QualityPolicy) string {
+	return s.Key() + policy.key()
+}
