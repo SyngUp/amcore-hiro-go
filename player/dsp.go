@@ -44,6 +44,9 @@ func (e *Engine) SetDSP(cfg DSPConfig) error {
 	cfg.Equalizer.Bands = slices.Clone(cfg.Equalizer.Bands)
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.directID != "" && cfg.active() {
+		return ErrBitPerfect
+	}
 	e.dsp = cfg
 	if e.cur != nil {
 		cfg.attach(e.cur.Player)

@@ -91,14 +91,16 @@ type TrackState struct {
 // TrackHandle is an opened, ready-to-play decoded stream, used for both the
 // active track and a prefetch-ahead slot.
 type TrackHandle struct {
-	Key      string
-	TrackID  string
-	Player   *audio.Player
-	Download *Download
-	Stream   Stream
-	Duration time.Duration
-	Info     *StreamInfo
-	Format   Format
+	source, decoded Format
+	verified        bool
+	Key             string
+	TrackID         string
+	Player          *audio.Player
+	Download        *Download
+	Stream          Stream
+	Duration        time.Duration
+	Info            *StreamInfo
+	Format          Format
 	// AlbumLoudness plays the track at its album's loudness rather than its
 	// own for Sound Check, as an album played in order does.
 	AlbumLoudness bool
@@ -212,6 +214,8 @@ type aheadSlot struct {
 // UI-agnostic: its methods are safe to call from any goroutine, and events
 // are callbacks the embedding app threads as it needs.
 type Engine struct {
+	output     audio.Output
+	directID   string
 	dsp        DSPConfig
 	mu         sync.Mutex
 	httpClient *http.Client
@@ -294,6 +298,10 @@ func (e *Engine) Configure(soundCheck, matchSampleRate bool) {
 // SetSoundCheck sets whether tracks play at their measured loudness.
 func (e *Engine) SetSoundCheck(on bool) {
 	e.mu.Lock()
+	if on && e.directID != "" {
+		e.mu.Unlock()
+		return
+	}
 	e.soundCheck = on
 	e.updateNextGainLocked()
 	cur := e.cur
@@ -303,12 +311,6 @@ func (e *Engine) SetSoundCheck(on bool) {
 
 // gain is the player gain of h: the perceptual volume curve, and Sound Check
 // where enabled.
-func (e *Engine) gain(h *TrackHandle) float64 {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.gainLocked(h)
-}
-
 func (e *Engine) gainLocked(h *TrackHandle) float64 {
 	volume, soundCheck := e.volume, e.soundCheck
 	g := volume * volume
@@ -328,11 +330,16 @@ func (e *Engine) applyGain(h *TrackHandle) {
 	if h == nil || h.Player == nil {
 		return
 	}
-	if e.fades {
-		e.fade.SetGain(e.gain(h))
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if h != e.cur || e.directID != "" {
 		return
 	}
-	h.Player.SetVolume(e.gain(h))
+	if e.fades {
+		e.fade.SetGain(e.gainLocked(h))
+		return
+	}
+	h.Player.SetVolume(e.gainLocked(h))
 }
 
 // SetVolume sets the volume control, 0 to 1, applied with a perceptual v²
@@ -340,6 +347,10 @@ func (e *Engine) applyGain(h *TrackHandle) {
 func (e *Engine) SetVolume(v float64) float64 {
 	v = min(max(v, 0), 1)
 	e.mu.Lock()
+	if e.directID != "" {
+		e.mu.Unlock()
+		return 1
+	}
 	e.volume = v
 	e.updateNextGainLocked()
 	cur := e.cur
@@ -392,6 +403,9 @@ func (e *Engine) State() Snapshot {
 		Volume:  e.volume,
 		Device:  "default",
 		Ended:   e.ended,
+	}
+	if id := audio.Status().DeviceID; id != "" {
+		snap.Device = id
 	}
 	if e.cur != nil {
 		snap.TrackID = e.cur.TrackID
@@ -635,21 +649,45 @@ func (e *Engine) OpenTrack(ctx context.Context, req TrackRequest) (*TrackHandle,
 	stream := Watch(dec, nil, nil)
 	dec.setStarved(stream.Starved)
 	p := audio.NewPlayer(stream)
-	format := req.Format
-	if format.SampleRate == 0 {
-		format.SampleRate = st.SampleRate
+	source := Format{Codec: st.Codec, SampleRate: st.SampleRate, BitDepth: st.BitDepth}
+	if source.Codec == "" {
+		source.Codec = req.Format.Codec
 	}
-	if format.SampleRate == 0 {
-		format.SampleRate = dec.SampleRate()
+	if source.SampleRate == 0 {
+		source.SampleRate = req.Format.SampleRate
 	}
-	if format.BitDepth == 0 {
-		format.BitDepth = st.BitDepth
+	if source.BitDepth == 0 {
+		source.BitDepth = req.Format.BitDepth
+	}
+	format := Format{Codec: source.Codec, SampleRate: dec.SampleRate(), Channels: dec.Channels()}
+	verified := dec.headerErr == nil && dec.header.Codec != ""
+	if verified {
+		switch dec.header.Codec {
+		case "alac":
+			format.Codec, format.BitDepth = "alac", dec.header.BitDepth
+			verified = dec.header.SampleRate == format.SampleRate && dec.header.Channels == format.Channels
+		case "mp4a":
+			format.Codec = "aac"
+		default:
+			format.Codec = dec.header.Codec
+		}
+		if source.Codec == "" {
+			source.Codec = format.Codec
+		}
+		if source.SampleRate == 0 {
+			source.SampleRate = dec.header.SampleRate
+		}
+		if source.BitDepth == 0 {
+			source.BitDepth = format.BitDepth
+		}
+		source.Channels = dec.header.Channels
 	}
 	dur := req.ExpectedDuration
 	if d := p.Duration(); d > 0 {
 		dur = d
 	}
 	return &TrackHandle{
+		source: source, decoded: format, verified: verified,
 		Key:      req.Key,
 		TrackID:  req.TrackID,
 		Player:   p,
@@ -684,6 +722,12 @@ func (e *Engine) Activate(h *TrackHandle, req ActivationRequest) (Activation, er
 		h.Close()
 		return out, context.Canceled
 	}
+	if err := e.prepareOutputLocked(h); err != nil {
+		e.mu.Unlock()
+		h.Close()
+		return out, err
+	}
+	fades := e.fades && e.directID == ""
 	queued := e.releaseQueuedLocked()
 	old := e.cur
 	oldOff := e.curOffEnd
@@ -703,7 +747,7 @@ func (e *Engine) Activate(h *TrackHandle, req ActivationRequest) (Activation, er
 	e.dsp.attach(h.Player)
 	e.ended = false
 	e.playing = !req.Paused
-	if e.fades {
+	if fades {
 		level := 1.0
 		if req.Position > 0 && req.Paused {
 			level = 0
@@ -726,10 +770,17 @@ func (e *Engine) Activate(h *TrackHandle, req ActivationRequest) (Activation, er
 		h.Player.Seek(req.Position)
 	}
 	if !req.Paused {
-		if e.fades && req.Position > 0 {
-			h.Player.PlayFadeIn(FadeIn)
-		} else {
-			h.Player.Play()
+		var fadeIn time.Duration
+		if fades && req.Position > 0 {
+			fadeIn = FadeIn
+		}
+		if err := h.Player.Start(fadeIn); err != nil {
+			e.mu.Lock()
+			if e.cur == h && e.curToken == token {
+				e.playing = false
+			}
+			e.mu.Unlock()
+			return out, err
 		}
 	}
 	out.Duration = durationOf(h)
@@ -799,6 +850,12 @@ func (e *Engine) Stop() TrackState {
 	e.mu.Lock()
 	queued := e.releaseQueuedLocked()
 	cur := e.cur
+	if e.directID != "" {
+		if cur != nil {
+			cur.Player.Pause()
+		}
+		e.output.Release()
+	}
 	off := e.curOffEnd
 	var out TrackState
 	out.WasPlaying = e.playing && !e.ended
@@ -847,6 +904,7 @@ func (e *Engine) Pause() TrackState {
 	e.playing = false
 	e.pauseGen++
 	gen := e.pauseGen
+	fades := e.fades && e.directID == ""
 	canAtOnce := !e.seeking
 	if cur != nil {
 		out.TrackID = cur.TrackID
@@ -858,7 +916,7 @@ func (e *Engine) Pause() TrackState {
 	if cur == nil || cur.Player == nil {
 		return out
 	}
-	if e.fades {
+	if fades {
 		if canAtOnce && pauseAtOnce(cur.Player) {
 			e.mu.Lock()
 			if e.cur == cur {
@@ -893,6 +951,11 @@ func (e *Engine) Resume() (TrackState, error) {
 		e.mu.Unlock()
 		return out, errors.New("nothing loaded to resume")
 	}
+	if !e.output.Available() {
+		e.mu.Unlock()
+		return out, audio.ErrExclusive
+	}
+	fades := e.fades && e.directID == ""
 	restart := e.ended
 	e.playing = true
 	e.ended = false
@@ -906,7 +969,7 @@ func (e *Engine) Resume() (TrackState, error) {
 	if restart {
 		cur.Player.Seek(0)
 	}
-	if e.fades {
+	if fades {
 		in := FadeIn
 		if atOnce {
 			in = FadeInAtOnce
@@ -959,7 +1022,7 @@ func (e *Engine) Seek(position time.Duration) (TrackState, error) {
 	e.ended = false
 	out.Position = target
 	if cur.Player.Playing() || e.seeking {
-		if !e.fades {
+		if !e.fades || e.directID != "" {
 			cur.Player.Seek(target)
 			e.mu.Unlock()
 			return out, nil
@@ -1119,6 +1182,12 @@ func (e *Engine) Close() {
 	e.closed = true
 	e.curToken++
 	cur := e.cur
+	if e.directID != "" {
+		if cur != nil {
+			cur.Player.Pause()
+		}
+		e.output.Release()
+	}
 	off := e.curOffEnd
 	ahead := e.ahead
 	ahead.unqueue()

@@ -11,22 +11,26 @@ import (
 // keeps beside a downloaded song and the loudness information the engine uses
 // for Sound Check; the network URL itself is never written to the cache.
 type StreamInfo struct {
-	URL        string  `json:"url"`
-	Type       string  `json:"type"` // m4a: ALAC or AAC in an MP4
-	Quality    string  `json:"quality,omitempty"`
-	NoAtmos    bool    `json:"noAtmos,omitempty"`
-	BitRate    int     `json:"bitRate,omitempty"`
-	SampleRate int     `json:"sampleRate,omitempty"`
-	BitDepth   int     `json:"bitDepth,omitempty"`
-	Size       int64   `json:"size,omitempty"`
-	Peak       float64 `json:"peak,omitempty"`
-	Gain       float64 `json:"gain,omitempty"`
-	AlbumPeak  float64 `json:"albumPeak,omitempty"`
-	AlbumGain  float64 `json:"albumGain,omitempty"`
+	Codec            string                  `json:"codec,omitempty"`
+	RequestedQuality string                  `json:"requestedQuality,omitempty"`
+	FallbackReason   playback.FallbackReason `json:"fallbackReason,omitempty"`
+	URL              string                  `json:"url"`
+	Type             string                  `json:"type"` // m4a: ALAC or AAC in an MP4
+	Quality          string                  `json:"quality,omitempty"`
+	NoAtmos          bool                    `json:"noAtmos,omitempty"`
+	BitRate          int                     `json:"bitRate,omitempty"`
+	SampleRate       int                     `json:"sampleRate,omitempty"`
+	BitDepth         int                     `json:"bitDepth,omitempty"`
+	Size             int64                   `json:"size,omitempty"`
+	Peak             float64                 `json:"peak,omitempty"`
+	Gain             float64                 `json:"gain,omitempty"`
+	AlbumPeak        float64                 `json:"albumPeak,omitempty"`
+	AlbumGain        float64                 `json:"albumGain,omitempty"`
 }
 
 // Format reports the decoded audio stream format.
 type Format struct {
+	Channels   int    `json:"channels,omitempty"`
 	Codec      string `json:"codec"`
 	SampleRate int    `json:"sampleRate"`
 	BitDepth   int    `json:"bitDepth"`
@@ -75,6 +79,7 @@ func StreamInfoFromPlayback(st *playback.Stream) *StreamInfo {
 		info = &StreamInfo{}
 	}
 	info.URL = st.URL
+	info.Codec, info.RequestedQuality, info.FallbackReason = st.Codec, st.RequestedQuality, st.FallbackReason
 	info.Type = st.Type
 	info.Quality = st.Quality
 	info.NoAtmos = st.NoAtmos

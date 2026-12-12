@@ -21,6 +21,7 @@ type TransitionEvent struct {
 }
 
 type queuedTransition struct {
+	overlap   time.Duration
 	link      *audio.Transition
 	off       func()
 	announced chan struct{}
@@ -71,9 +72,13 @@ func (e *Engine) queueLocked(token uint64, s *aheadSlot, overlap time.Duration) 
 	if h.done == nil {
 		h.done = make(chan struct{})
 	}
+	if e.directID != "" && (!h.directEligible() || h.decoded != e.cur.decoded || overlap != 0) {
+		return ErrBitPerfect
+	}
+	e.output.Bind(h.Player, h.decoded.BitDepth)
 	e.dsp.attach(h.Player)
 	h.Player.SetVolume(e.gainLocked(h))
-	q := &queuedTransition{announced: make(chan struct{})}
+	q := &queuedTransition{overlap: overlap, announced: make(chan struct{})}
 	// A very short successor can also finish within this device write. Deliver
 	// its end only after the host knows the new token.
 	q.off = h.Player.OnEnd(func() {
@@ -139,7 +144,7 @@ func (e *Engine) adoptLocked(previous EndedEvent) func() {
 	if !e.playing {
 		h.Player.Pause()
 	}
-	if e.fades {
+	if e.fades && e.directID == "" {
 		e.fade.Attach(h.Player, 1)
 		e.fade.SetGain(e.gainLocked(h))
 	}
