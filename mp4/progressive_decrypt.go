@@ -181,7 +181,7 @@ func DecryptToProgressiveM4A(
 // SampleStreamInfo describes the validated single-track audio stream parsed
 // from a fragmented MP4 init segment for [DecryptAudioSamples].
 type SampleStreamInfo struct {
-	Codec          string      // "alac", "mp4a", "ec-3", "ac-3"
+	Codec          string // "alac", "mp4a", "ec-3", "ac-3"
 	Encryption     InitEncryption
 	Timescale      uint32
 	ALAC           *ALACParams // non-nil when Codec == "alac"
