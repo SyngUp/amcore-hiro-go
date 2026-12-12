@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
 	"github.com/SyngUp/amcore-hiro-go/mp4"
 	"github.com/SyngUp/amcore-hiro-go/playback"
 )
@@ -148,7 +149,7 @@ func Stream(ctx context.Context, hc *http.Client, st *playback.Stream, dst File)
 		return ctx.Err()
 	})
 	if err != nil {
-		return Result{}, err
+		return Result{}, errtext.Media(err)
 	}
 	return Result{Path: dst.Path, Bytes: n, Selection: st.Selection()}, nil
 }
@@ -163,7 +164,7 @@ func ProgressiveM4A(ctx context.Context, r io.Reader, dst File, keyOf mp4.KeySou
 		return err
 	})
 	if err != nil {
-		return nil, err
+		return nil, errtext.Media(err)
 	}
 	return result, nil
 }

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
 )
 
 // Parallel HTTP Range prefetch settings for Apple CDN media files.
@@ -318,7 +320,7 @@ func (p *parallelRangeBody) fetchChunk(start, end int64) ([]byte, error) {
 		wait := resumeWaits[failed]
 		failed++
 		log.Printf("amhelper: song %s: range %d-%d broke at %d/%d bytes (%v); retrying (%d)",
-			p.id, start, end, start+int64(got), p.total, err, failed)
+			p.id, start, end, start+int64(got), p.total, errtext.Media(err), failed)
 		select {
 		case <-time.After(wait):
 		case <-p.ctx.Done():

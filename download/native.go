@@ -12,6 +12,7 @@ import (
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/hls"
+	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
 	"github.com/SyngUp/amcore-hiro-go/mp4"
 	"github.com/SyngUp/amcore-hiro-go/playback"
 )
@@ -19,7 +20,8 @@ import (
 // Native downloads a catalog song using a single authenticated client and
 // a concrete HLS codec (including ALAC, AC-3 or EC-3). Use amsdk.Download
 // for automatic tier selection, library uploads and account routing.
-func Native(ctx context.Context, c *amcore.Client, adamID, quality string, dst File) (*Result, error) {
+func Native(ctx context.Context, c *amcore.Client, adamID, quality string, dst File) (_ *Result, err error) {
+	defer func() { err = errtext.Media(err) }()
 	if quality == "" {
 		quality = "alac"
 	}

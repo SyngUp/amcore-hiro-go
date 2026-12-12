@@ -14,6 +14,7 @@ import (
 
 	"github.com/SyngUp/amcore-hiro-go/amhelper"
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
 )
 
 const maxCachedPlans = 512
@@ -310,14 +311,14 @@ func (r *Resolver) PreparedOrPreparing(req Request) bool {
 // of playback. It is the right primitive for browse-ahead warming.
 func (r *Resolver) Warm(ctx context.Context, req Request) error {
 	_, err := r.prepare(ctx, req)
-	return err
+	return errtext.Media(err)
 }
 
 // Resolve resolves req and returns the local amhelper stream a player opens.
 func (r *Resolver) Resolve(ctx context.Context, req Request) (*Stream, error) {
 	plan, err := r.prepare(ctx, req)
 	if err != nil {
-		return nil, err
+		return nil, errtext.Media(err)
 	}
 	st, err := r.materialize(ctx, plan)
 	if err == nil {
@@ -325,7 +326,7 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) (*Stream, error) {
 		st.RequestedQuality = plan.requested
 		st.FallbackReason = plan.reason
 	}
-	return st, err
+	return st, errtext.Media(err)
 }
 
 // Invalidate forgets a prepared request, including any in-flight result. It

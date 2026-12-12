@@ -21,6 +21,7 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/cdnhttp"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/hls"
+	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
 	ammp4 "github.com/SyngUp/amcore-hiro-go/mp4"
 )
 
@@ -634,7 +635,7 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 	)
 	if err != nil {
 		if ctx.Err() == nil {
-			log.Printf("amhelper: song %s: %v", id, err)
+			log.Printf("amhelper: song %s: %v", id, errtext.Media(err))
 		}
 		panic(http.ErrAbortHandler)
 	}
@@ -728,6 +729,10 @@ func fail(w http.ResponseWriter, err error) {
 }
 
 func reply(w http.ResponseWriter, status int, body any) {
+	if failure, ok := body.(errorBody); ok {
+		failure.Message = errtext.Message(failure.Message)
+		body = failure
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(body)

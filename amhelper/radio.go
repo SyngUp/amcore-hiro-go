@@ -16,6 +16,7 @@ import (
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/hls"
+	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
 	ammp4 "github.com/SyngUp/amcore-hiro-go/mp4"
 )
 
@@ -566,7 +567,7 @@ func (s *server) radio(eng FairPlayEngine, w http.ResponseWriter, r *http.Reques
 			return
 		}
 		if ctx.Err() == nil {
-			log.Printf("amhelper: radio %s: %v", stationID, err)
+			log.Printf("amhelper: radio %s: %v", stationID, errtext.Media(err))
 		}
 		panic(http.ErrAbortHandler)
 	}

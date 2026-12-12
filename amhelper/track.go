@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/hls"
+	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
 	ammp4 "github.com/SyngUp/amcore-hiro-go/mp4"
 )
 
@@ -167,7 +168,7 @@ func resolveTrack(
 	tr.Loudness, prefix, err = fetchLoudness(ctx, client, media.MediaURI, media.HeadLen, onPrefix != nil)
 	tm.Head = time.Since(start).Milliseconds()
 	if err != nil && ctx.Err() == nil {
-		log.Printf("amhelper: loudness probe for %s: %v", best.Audio, err)
+		log.Printf("amhelper: loudness probe for %s: %v", best.Audio, errtext.Media(err))
 	}
 	if prefix != nil && onPrefix != nil {
 		onPrefix(media.MediaURI, *prefix)
