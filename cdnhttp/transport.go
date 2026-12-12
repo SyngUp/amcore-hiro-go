@@ -127,6 +127,7 @@ type EdgeTransportOptions struct {
 type EdgeTransport struct {
 	transport      *http.Transport
 	hedgeTransport *http.Transport
+	borrowed       http.RoundTripper
 	baseDial       func(ctx context.Context, network, addr string) (net.Conn, error)
 	lookupIPAddr   func(ctx context.Context, host string) ([]net.IPAddr, error)
 	proxyURL       func() string
@@ -147,7 +148,9 @@ type EdgeTransport struct {
 	badIPs        map[string]time.Time // "host|ip" -> expiry
 }
 
-// NewEdgeTransport constructs an [EdgeTransport] from opts.
+// NewEdgeTransport constructs an [EdgeTransport] from opts. A wrapped
+// http.DefaultTransport owns its dialing, timeouts and connection pool.
+// Provide BaseTransport for custom routing or transport tuning in that case.
 func NewEdgeTransport(opts EdgeTransportOptions) *EdgeTransport {
 	maxPar := opts.MaxParallel
 	if maxPar <= 0 {
@@ -178,7 +181,19 @@ func NewEdgeTransport(opts EdgeTransportOptions) *EdgeTransport {
 	if opts.BaseTransport != nil {
 		transport = opts.BaseTransport.Clone()
 	} else {
-		transport = http.DefaultTransport.(*http.Transport).Clone()
+		base, ok := http.DefaultTransport.(*http.Transport)
+		if !ok {
+			et := &EdgeTransport{
+				proxyURL: opts.ProxyURL, now: time.Now,
+				badIPTTL: badIPTTL, badIPs: make(map[string]time.Time),
+			}
+			// Leave both transports unset if we cannot enforce the options.
+			if opts.DialContext == nil && opts.LookupIPAddr == nil && opts.PinnedIPs == nil && opts.DisableHTTP2 == nil {
+				et.borrowed = http.DefaultTransport
+			}
+			return et
+		}
+		transport = base.Clone()
 		transport.TLSHandshakeTimeout = tlsTimeout
 		transport.ResponseHeaderTimeout = headerTimeout
 		transport.MaxIdleConns = max(128, maxPar*4)
@@ -264,7 +279,7 @@ func (et *EdgeTransport) Client() *http.Client {
 }
 
 // HedgeTransport returns the non-keep-alive *http.Transport used for speculative
-// hedge dials.
+// hedge dials, or nil when borrowing a wrapped default transport.
 func (et *EdgeTransport) HedgeTransport() *http.Transport {
 	if et == nil {
 		return nil
@@ -359,6 +374,9 @@ func (et *EdgeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	proxy, err := et.syncProxy()
 	if err != nil {
 		return nil, err
+	}
+	if et.transport == nil {
+		return roundTripBorrowed(et.borrowed, req, proxy)
 	}
 	ctx := req.Context()
 	if proxy != nil {

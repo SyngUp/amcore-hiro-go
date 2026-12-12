@@ -34,6 +34,32 @@ func testClient(t *testing.T) *Client {
 	return c
 }
 
+func TestSessionWithWrappedDefaultTransport(t *testing.T) {
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	http.DefaultTransport = amhelper.NewInProcessRoundTripper(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	c := testClient(t)
+	s, err := c.Session(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for address, want := range map[string]int{
+		s.BaseURL() + "/health":   http.StatusOK,
+		"https://example.invalid": http.StatusForbidden,
+	} {
+		resp, err := c.HTTPClient().Get(address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("status %d, want %d", resp.StatusCode, want)
+		}
+	}
+}
+
 func TestConcurrentSessionRoutingAndRevocation(t *testing.T) {
 	c := testClient(t)
 	var wg sync.WaitGroup

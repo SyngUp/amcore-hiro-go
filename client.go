@@ -145,8 +145,13 @@ func WithAppleRootCAs(cfg *tls.Config) *tls.Config {
 }
 
 func defaultStoreHTTPClient() *http.Client {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		// The host owns the transport and its network policy.
+		return &http.Client{Transport: http.DefaultTransport, Timeout: 30 * time.Second}
+	}
 	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
-	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr := base.Clone()
 	tr.DialContext = dialer.DialContext
 	tr.TLSHandshakeTimeout = 15 * time.Second
 	tr.ResponseHeaderTimeout = 30 * time.Second

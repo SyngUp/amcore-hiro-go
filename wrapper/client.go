@@ -265,13 +265,15 @@ func NewClient(cfg Config, options ...ClientOption) (*Client, error) {
 	var baseTransport http.RoundTripper
 	if c.customHTTP != nil && c.customHTTP.Transport != nil {
 		baseTransport = c.customHTTP.Transport
-	} else {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
+	} else if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr := base.Clone()
 		tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 		tr.MaxConnsPerHost = connLimit
 		tr.MaxIdleConnsPerHost = connLimit
 		tr.IdleConnTimeout = DefaultIdleConnTimeout
 		baseTransport = tr
+	} else {
+		baseTransport = http.DefaultTransport
 	}
 	c.http = &http.Client{
 		Transport: tokenTransport{token: c.token, next: baseTransport},

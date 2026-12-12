@@ -123,6 +123,26 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestGSAPreservesWrappedDefaultTransport(t *testing.T) {
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	blocked := errors.New("blocked by host")
+	http.DefaultTransport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, blocked
+	})
+	for _, base := range []*http.Client{nil, {}} {
+		cl, cleanup := httpClientForGSA(base)
+		defer cleanup()
+		if _, err := cl.Get("https://gsa.apple.com/"); !errors.Is(err, blocked) {
+			t.Fatalf("transport lost: %v", err)
+		}
+		other, _ := http.NewRequest(http.MethodGet, "https://example.invalid", nil)
+		if cl.CheckRedirect == nil || cl.CheckRedirect(other, nil) == nil {
+			t.Fatal("accepted a redirect outside GSA")
+		}
+	}
+}
+
 func TestHTTPClientForGSA(t *testing.T) {
 	t.Parallel()
 

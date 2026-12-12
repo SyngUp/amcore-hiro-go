@@ -31,6 +31,7 @@ if err != nil {
 - `client.Resolve` and `client.Warm` select the session automatically. `session.Warm` prepares a plan. `session.Invalidate` drops a specific plan before renewal. Requests sharing a plan can cancel independently.
 - Open a returned URL with `session.HTTPClient()` or `client.HTTPClient()`. The latter routes multiple active sessions by their private URL prefixes. These addresses are process-local. Keep the client and session open until the response body or track closes. Never persist or log URLs, tokens, headers or raw account objects.
 - Apps with an existing identity provider can use `amsdk.NewSession`. Set `Playback.Scope` to a stable opaque account ID and storefront. The zero scope preserves the previous single-user layout. Bind callbacks to one immutable login and replace the whole session on account changes. The session owns its helper host and borrows the supplied engine.
+- If the host wraps `http.DefaultTransport`, the SDK preserves that transport for external requests. The wrapper owns the TLS policy, dialer, timeouts and connection pool. To configure CDN proxy routing, pinned addresses or custom dials, supply a concrete `BaseTransport` to `cdnhttp`. A wrapped transport cannot apply those options and returns an error before sending a request.
 
 ## Quality and diagnostics
 
