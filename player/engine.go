@@ -141,6 +141,7 @@ type TrackRequest struct {
 	Quality          string
 	URL              string
 	Headers          http.Header
+	Recovery         Recovery
 	ExpectedDuration time.Duration
 	Info             *StreamInfo
 	Format           Format
@@ -580,7 +581,7 @@ func (e *Engine) OpenTrack(ctx context.Context, req TrackRequest) (*TrackHandle,
 	if cacheID == "" {
 		cacheID = req.TrackID
 	}
-	opts := DownloadOptions{Client: client, Header: req.Headers, UserAgent: agent}
+	opts := DownloadOptions{Client: client, Header: req.Headers, UserAgent: agent, Recovery: req.Recovery}
 
 	var dl *Download
 	if cache != nil && req.Quality != "" {
