@@ -28,7 +28,7 @@ func (b *PlaybackAccount) CacheStats(ctx context.Context) (cache.Report, error) 
 	if m := b.manager.m3u8; m != nil {
 		m.mu.Lock()
 		for _, el := range m.items {
-			if el.Value.(*m3u8CacheItem).accountID == b.account.id {
+			if el.Value.(*m3u8CacheItem).accountID == b.account.playbackScope() {
 				manifests.Entries++
 			}
 		}
@@ -46,7 +46,7 @@ func (b *PlaybackAccount) ClearCache(ctx context.Context, kinds ...cache.Kind) e
 		return err
 	}
 	if cache.Includes(kinds, cache.Manifests) {
-		b.manager.m3u8.DeleteAccount(b.account.id)
+		b.manager.m3u8.DeleteAccount(b.account.playbackScope())
 	}
 	if cache.Includes(kinds, cache.Keys) {
 		b.keys.Clear()

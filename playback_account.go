@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"path/filepath"
+	"strings"
 
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 )
@@ -63,48 +65,46 @@ func (b *PlaybackAccount) Regions() []string {
 	return nil
 }
 func (b *PlaybackAccount) MediaUserToken(ctx context.Context, _ string, refresh bool) (Token, error) {
-	a, err := b.Info()
-	if err != nil {
+	if _, err := b.Info(); err != nil {
 		return Token{}, err
 	}
-	return b.manager.MediaUserToken(ctx, a.ID, refresh)
+	return b.account.mediaUserToken(ctx, refresh)
 }
 func (b *PlaybackAccount) M3U8(ctx context.Context, id string) (string, error) {
-	a, err := b.Info()
-	if err != nil {
+	if _, err := b.Info(); err != nil {
 		return "", err
 	}
-	return b.manager.M3U8(WithAccount(ctx, a.ID), id)
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return "", errors.New("amcore: empty adamID")
+	}
+	return b.manager.manifest(WithAccount(ctx, b.account.id), id, b.account.playbackPool())
 }
 func (b *PlaybackAccount) InvalidateM3U8(_ context.Context, id string) {
-	b.manager.m3u8.Delete(b.account.id, id)
+	b.manager.m3u8.Delete(b.account.playbackScope(), id)
 }
 func (b *PlaybackAccount) Key(ctx context.Context, id, uri string) (*fairplay.Key, error) {
-	a, err := b.Info()
-	if err != nil {
+	if _, err := b.Info(); err != nil {
 		return nil, err
 	}
-	return b.manager.key(WithAccount(ctx, a.ID), id, uri, b.keys)
+	return b.manager.key(WithAccount(ctx, b.account.id), id, uri, b.keys, b.account)
 }
 func (b *PlaybackAccount) InvalidateKey(uri string) { b.keys.Delete(uri) }
 func (b *PlaybackAccount) RadioStation(ctx context.Context, _, id, sf string) (*RadioStationInfo, error) {
-	a, err := b.Info()
-	if err != nil {
+	if _, err := b.Info(); err != nil {
 		return nil, err
 	}
-	return b.manager.RadioStation(ctx, a.ID, id, sf)
+	return b.account.client.RadioStation(ctx, id, sf)
 }
 func (b *PlaybackAccount) RadioPlayAsset(ctx context.Context, _ string, params map[string]any) (*RadioAsset, error) {
-	a, err := b.Info()
-	if err != nil {
+	if _, err := b.Info(); err != nil {
 		return nil, err
 	}
-	return b.manager.RadioPlayAsset(ctx, a.ID, params)
+	return b.account.client.RadioPlayAsset(ctx, params)
 }
 func (b *PlaybackAccount) RadioKey(ctx context.Context, _, uri, cert, server, event string) (*fairplay.Key, error) {
-	a, err := b.Info()
-	if err != nil {
+	if _, err := b.Info(); err != nil {
 		return nil, err
 	}
-	return b.manager.radioKey(ctx, a.ID, uri, cert, server, event, b.keys)
+	return b.manager.radioKey(ctx, b.account.id, uri, cert, server, event, b.keys, b.account)
 }

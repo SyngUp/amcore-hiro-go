@@ -2,9 +2,14 @@ package amcore
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 )
@@ -55,5 +60,93 @@ func TestPlaybackAccountKeepsIdentityAcrossDefaultChangesAndRemoval(t *testing.T
 	}
 	if _, err := a.Key(ctx, "42", "uri"); !errors.Is(err, ErrAccountNotFound) {
 		t.Fatalf("removed account still has key: %v", err)
+	}
+}
+
+// A replacement login must not reuse an old manifest, attach to a pending
+// dispatch, or let a late result replace the URL from the new account.
+func TestPlaybackAccountReplacementIsolatesManifest(t *testing.T) {
+	for _, sf := range []string{"143441-1,29", "143462-1,31"} {
+		t.Run(sf, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			const user = "a@example.com"
+			seedTestAccount(t, dir, user, "143462-1,31", "20001")
+			var calls atomic.Int32
+			entered, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			m, err := Open(dir, ManagerOptions{HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				n := calls.Add(1)
+				if n == 3 {
+					close(entered)
+					select {
+					case <-release:
+					case <-r.Context().Done():
+						return nil, r.Context().Err()
+					}
+				}
+				return plistMasterResponse(fmt.Sprintf("https://cdn.example/%d/master.m3u8", n)), nil
+			})}, DisableStoreGate: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			defer unblock()
+			bind := func() *PlaybackAccount {
+				a, err := m.BindPlayback(user)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return a
+			}
+			old := bind()
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			aURL, err := old.M3U8(ctx, "42")
+			if err != nil {
+				t.Fatal(err)
+			}
+			regionURL, err := m.M3U8(ctx, "42")
+			if err != nil {
+				t.Fatal(err)
+			}
+			late := make(chan struct{})
+			go func() { defer close(late); _, _ = old.M3U8(ctx, "43") }()
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			a := old.account
+			prof := *a.client.Profile()
+			sess := *a.client.Session()
+			prof.Storefront, sess.Storefront = sf, sf
+			if _, err := m.finalizeAccount(ctx, a.id, user, a.dir, &prof, &sess); err != nil {
+				t.Fatal(err)
+			}
+			if old.Ready() {
+				t.Fatal("replaced binding still ready")
+			}
+			fresh := bind()
+			if u, err := fresh.M3U8(ctx, "42"); err != nil || u == aURL {
+				t.Fatalf("cached account URL survived login: %q %v", u, err)
+			}
+			if u, err := m.M3U8(ctx, "42"); err != nil || u == regionURL {
+				t.Fatalf("cached region URL survived login: %q %v", u, err)
+			}
+			newURL, err := fresh.M3U8(ctx, "43")
+			if err != nil || newURL == "" {
+				t.Fatalf("joined old dispatch: %q %v", newURL, err)
+			}
+			unblock()
+			<-late
+			if u, err := fresh.M3U8(ctx, "43"); err != nil || u != newURL || calls.Load() != 6 {
+				t.Fatalf("late result replaced %q with %q: %v, %d calls", newURL, u, err, calls.Load())
+			}
+			fresh.InvalidateM3U8(ctx, "43")
+			if u, err := fresh.M3U8(ctx, "43"); err != nil || u == newURL {
+				t.Fatalf("invalidation retained %q: %v", u, err)
+			}
+		})
 	}
 }

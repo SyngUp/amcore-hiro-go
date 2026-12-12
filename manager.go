@@ -122,6 +122,7 @@ type ManagerOptions struct {
 }
 
 type managedAccount struct {
+	loginRevision uint64
 	id            string
 	name          string
 	dir           string
@@ -256,6 +257,7 @@ type Manager struct {
 
 	mu              sync.RWMutex
 	accounts        []*managedAccount
+	poolRevision    uint64 // changes whenever a login is added, replaced or removed
 	accountOrder    []string
 	defaultAccount  string
 	logins          map[string]*pendingLogin
@@ -758,8 +760,19 @@ func (m *Manager) pick(selector string) (*managedAccount, error) {
 	return m.accounts[0], nil
 }
 
-func regionScopeKey(region string) string {
-	return "region:" + strings.ToLower(strings.TrimSpace(region))
+// Cache and flight keys must change together. A dispatch that finishes
+// after another login can only populate its original, now retired scope.
+func (a *managedAccount) playbackScope() string {
+	return fmt.Sprintf("account:%d:%s:%s", a.loginRevision, a.region, a.id)
+}
+
+// regionScopeLocked identifies a snapshot of the load-balanced pool.
+func (m *Manager) regionScopeLocked(region string) string {
+	return fmt.Sprintf("region:%d:%s", m.poolRevision, normRegion(region))
+}
+
+func (a *managedAccount) playbackPool() playbackPool {
+	return playbackPool{primary: []*managedAccount{a}, scope: a.playbackScope(), explicit: true}
 }
 
 type playbackPool struct {
@@ -793,11 +806,7 @@ func (m *Manager) pickPlaybackPool(selector, adamID string, allowCrossRegion boo
 	if sel != "" {
 		for _, a := range m.accounts {
 			if a.matches(sel) {
-				return playbackPool{
-					primary:  []*managedAccount{a},
-					scope:    a.id,
-					explicit: true,
-				}, nil
+				return a.playbackPool(), nil
 			}
 		}
 		for _, a := range m.accounts {
@@ -830,14 +839,14 @@ func (m *Manager) pickPlaybackPool(selector, adamID string, allowCrossRegion boo
 		if len(primary) == 0 {
 			return playbackPool{
 				primary: []*managedAccount{def},
-				scope:   def.id,
+				scope:   def.playbackScope(),
 			}, nil
 		}
 	}
 
 	pool := playbackPool{
 		primary: primary,
-		scope:   regionScopeKey(targetRegion),
+		scope:   m.regionScopeLocked(targetRegion),
 		region:  targetRegion,
 	}
 	if !allowCrossRegion || m.crossRegionMode == CrossRegionOff || targetRegion == "" {
@@ -1448,9 +1457,12 @@ func (m *Manager) finalizeAccount(ctx context.Context, id, username, dir string,
 
 	m.mu.Lock()
 	m.clearPendingLoginLocked(id)
+	m.poolRevision++
+	ma.loginRevision = m.poolRevision
 	replaced := false
 	for i, a := range m.accounts {
 		if a.id == id {
+			m.m3u8.DeleteAccount(a.playbackScope())
 			m.accounts[i] = ma
 			replaced = true
 			break
@@ -1481,7 +1493,7 @@ func (m *Manager) RemoveAccount(selector string) error {
 			if a.dir != m.stateDir {
 				_ = os.RemoveAll(a.dir)
 			}
-			m.m3u8.DeleteAccount(a.id)
+			m.m3u8.DeleteAccount(a.playbackScope())
 			if a.region != "" {
 				stillHasRegion := false
 				for _, rem := range m.accounts {
@@ -1491,10 +1503,11 @@ func (m *Manager) RemoveAccount(selector string) error {
 					}
 				}
 				if !stillHasRegion {
-					m.m3u8.DeleteAccount(regionScopeKey(a.region))
+					m.m3u8.DeleteAccount(m.regionScopeLocked(a.region))
 					m.crossRegion.deleteRegion(a.region)
 				}
 			}
+			m.poolRevision++
 			m.leaseMu.Lock()
 			if m.leaseGen == nil {
 				m.leaseGen = map[string]uint64{}
@@ -1563,6 +1576,10 @@ func (m *Manager) M3U8(ctx context.Context, adamID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return m.manifest(ctx, adamID, pool)
+}
+
+func (m *Manager) manifest(ctx context.Context, adamID string, pool playbackPool) (string, error) {
 	if u, ok := m.m3u8.Get(pool.scope, adamID); ok {
 		return u, nil
 	}
@@ -1625,10 +1642,12 @@ func (m *Manager) InvalidateM3U8(ctx context.Context, adamID string) {
 	if sel := accountFromContext(ctx); sel != "" {
 		if pool, err := m.pickPlaybackPool(sel, "", false); err == nil {
 			m.m3u8.Delete(pool.scope, adamID)
+			m.mu.RLock()
+			defer m.mu.RUnlock()
 			for _, a := range pool.primary {
-				m.m3u8.Delete(a.id, adamID)
+				m.m3u8.Delete(a.playbackScope(), adamID)
 				if a.region != "" {
-					m.m3u8.Delete(regionScopeKey(a.region), adamID)
+					m.m3u8.Delete(m.regionScopeLocked(a.region), adamID)
 				}
 			}
 			return
@@ -1643,10 +1662,10 @@ func (m *Manager) InvalidateM3U8(ctx context.Context, adamID string) {
 // verified cross-region when enabled) accounts when routed by region or default
 // selector.
 func (m *Manager) Key(ctx context.Context, adamID, keyURI string) (*fairplay.Key, error) {
-	return m.key(ctx, adamID, keyURI, m.keys)
+	return m.key(ctx, adamID, keyURI, m.keys, nil)
 }
 
-func (m *Manager) key(ctx context.Context, adamID, keyURI string, keys *KeyStore) (*fairplay.Key, error) {
+func (m *Manager) key(ctx context.Context, adamID, keyURI string, keys *KeyStore, bound *managedAccount) (*fairplay.Key, error) {
 	keyURI = strings.TrimSpace(keyURI)
 	if keyURI == "" {
 		return nil, errors.New("amcore: empty keyURI")
@@ -1658,9 +1677,15 @@ func (m *Manager) key(ctx context.Context, adamID, keyURI string, keys *KeyStore
 	if keyURI == PrefetchKeyURI {
 		reqAdam = PrefetchAdamID
 	}
-	pool, err := m.pickPlaybackPool(accountFromContext(ctx), reqAdam, true)
-	if err != nil {
-		return nil, err
+	var pool playbackPool
+	if bound != nil {
+		pool = bound.playbackPool()
+	} else {
+		var err error
+		pool, err = m.pickPlaybackPool(accountFromContext(ctx), reqAdam, true)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	flightKey := pool.scope + "\x00" + keyURI
@@ -1852,6 +1877,10 @@ func (m *Manager) MediaUserToken(ctx context.Context, selector string, forceRefr
 	if err != nil {
 		return Token{}, err
 	}
+	return a.mediaUserToken(ctx, forceRefresh)
+}
+
+func (a *managedAccount) mediaUserToken(ctx context.Context, forceRefresh bool) (Token, error) {
 	tok, ref, exp, err := a.client.MediaUserToken(ctx, forceRefresh)
 	if err != nil {
 		return Token{}, err
