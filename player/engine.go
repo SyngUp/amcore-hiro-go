@@ -55,16 +55,18 @@ type FormatEvent struct {
 // Events are how the engine reports playback. They run on the goroutine that
 // produces them; a UI embedding the engine posts them to its own main thread.
 type Events struct {
-	Started   func(StartedEvent)
-	Buffering func(BufferingEvent)
-	Ended     func(EndedEvent)
-	Error     func(ErrorEvent)
-	Format    func(FormatEvent)
+	Started      func(StartedEvent)
+	Buffering    func(BufferingEvent)
+	Ended        func(EndedEvent)
+	Transitioned func(TransitionEvent)
+	Error        func(ErrorEvent)
+	Format       func(FormatEvent)
 }
 
 // Snapshot is the current playback state without mutating it. Volume is the
 // linear control value, 0 to 1, before its perceptual curve.
 type Snapshot struct {
+	Token    uint64        `json:"token,omitempty"`
 	Playing  bool          `json:"playing"`
 	TrackID  string        `json:"trackId,omitempty"`
 	Position time.Duration `json:"position"`
@@ -201,6 +203,7 @@ type aheadSlot struct {
 	cancel   context.CancelFunc
 	handle   *TrackHandle
 	complete bool
+	next     *queuedTransition
 }
 
 // Engine owns active playback, one track of prefetch-ahead, the disk cache,
@@ -291,6 +294,7 @@ func (e *Engine) Configure(soundCheck, matchSampleRate bool) {
 func (e *Engine) SetSoundCheck(on bool) {
 	e.mu.Lock()
 	e.soundCheck = on
+	e.updateNextGainLocked()
 	cur := e.cur
 	e.mu.Unlock()
 	e.applyGain(cur)
@@ -300,13 +304,23 @@ func (e *Engine) SetSoundCheck(on bool) {
 // where enabled.
 func (e *Engine) gain(h *TrackHandle) float64 {
 	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.gainLocked(h)
+}
+
+func (e *Engine) gainLocked(h *TrackHandle) float64 {
 	volume, soundCheck := e.volume, e.soundCheck
-	e.mu.Unlock()
 	g := volume * volume
 	if soundCheck && h != nil {
 		g *= StreamGain(h.Info, h.AlbumLoudness)
 	}
 	return g
+}
+
+func (e *Engine) updateNextGainLocked() {
+	if s := e.ahead; s != nil && s.next != nil {
+		s.handle.Player.SetVolume(e.gainLocked(s.handle))
+	}
 }
 
 func (e *Engine) applyGain(h *TrackHandle) {
@@ -326,6 +340,7 @@ func (e *Engine) SetVolume(v float64) float64 {
 	v = min(max(v, 0), 1)
 	e.mu.Lock()
 	e.volume = v
+	e.updateNextGainLocked()
 	cur := e.cur
 	e.mu.Unlock()
 	e.applyGain(cur)
@@ -371,6 +386,7 @@ func (e *Engine) State() Snapshot {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	snap := Snapshot{
+		Token:   e.curToken,
 		Playing: e.playing,
 		Volume:  e.volume,
 		Device:  "default",
@@ -428,7 +444,13 @@ func finishAheadLocked(slot *aheadSlot) {
 // was there. Its caller closes and cancels it outside the lock.
 func (e *Engine) replaceAhead(slot *aheadSlot) *aheadSlot {
 	e.mu.Lock()
+	if e.closed && slot != nil {
+		finishAheadLocked(slot)
+		e.mu.Unlock()
+		return slot
+	}
 	old := e.ahead
+	old.unqueue()
 	e.ahead = slot
 	if old != nil {
 		finishAheadLocked(old)
@@ -539,6 +561,7 @@ func (e *Engine) ClaimAhead(ctx context.Context, key string) *TrackHandle {
 		if slot.complete {
 			h := slot.handle
 			if h != nil {
+				slot.unqueue()
 				e.ahead = nil
 			}
 			e.mu.Unlock()
@@ -660,6 +683,7 @@ func (e *Engine) Activate(h *TrackHandle, req ActivationRequest) (Activation, er
 		h.Close()
 		return out, context.Canceled
 	}
+	queued := e.releaseQueuedLocked()
 	old := e.cur
 	oldOff := e.curOffEnd
 	if old != nil {
@@ -689,6 +713,7 @@ func (e *Engine) Activate(h *TrackHandle, req ActivationRequest) (Activation, er
 	})
 	e.mu.Unlock()
 
+	dropAheadSlot(queued)
 	if oldOff != nil {
 		oldOff()
 	}
@@ -741,11 +766,26 @@ func (e *Engine) handleNaturalEnd(token uint64) {
 	if p := positionOf(e.cur); p > 0 {
 		ev.Position = p
 	}
+	var transferErr error
+	if d := e.cur.Download; d != nil {
+		transferErr = d.Err()
+	}
+	if after := e.adoptLocked(ev); after != nil {
+		e.mu.Unlock()
+		after()
+		if transferErr != nil {
+			e.emitError(ErrorEvent{TrackID: ev.TrackID, Err: transferErr})
+		}
+		return
+	}
 	e.playing = false
 	e.ended = true
 	cb := e.events.Ended
 	e.mu.Unlock()
 
+	if transferErr != nil {
+		e.emitError(ErrorEvent{TrackID: ev.TrackID, Err: transferErr})
+	}
 	if cb != nil {
 		cb(ev)
 	}
@@ -755,6 +795,7 @@ func (e *Engine) handleNaturalEnd(token uint64) {
 // prepared ahead is left alone: it may still be what plays next.
 func (e *Engine) Stop() TrackState {
 	e.mu.Lock()
+	queued := e.releaseQueuedLocked()
 	cur := e.cur
 	off := e.curOffEnd
 	var out TrackState
@@ -782,6 +823,7 @@ func (e *Engine) Stop() TrackState {
 	}
 	e.mu.Unlock()
 
+	dropAheadSlot(queued)
 	if off != nil {
 		off()
 	}
@@ -849,6 +891,7 @@ func (e *Engine) Resume() (TrackState, error) {
 		e.mu.Unlock()
 		return out, errors.New("nothing loaded to resume")
 	}
+	restart := e.ended
 	e.playing = true
 	e.ended = false
 	e.pauseGen++
@@ -858,7 +901,7 @@ func (e *Engine) Resume() (TrackState, error) {
 	e.atOnce = false
 	e.mu.Unlock()
 
-	if out.Duration > 0 && cur.Player.Position() >= out.Duration-time.Second {
+	if restart {
 		cur.Player.Seek(0)
 	}
 	if e.fades {
@@ -1076,6 +1119,7 @@ func (e *Engine) Close() {
 	cur := e.cur
 	off := e.curOffEnd
 	ahead := e.ahead
+	ahead.unqueue()
 	e.cur = nil
 	e.curOffEnd = nil
 	e.ahead = nil
