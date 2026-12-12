@@ -62,6 +62,8 @@ const (
 	speakerFrontLeft              = 0x1
 	speakerFrontRight             = 0x2
 	audclntShareModeShared        = 0
+	audclntShareModeExclusive     = 1
+	audclntBufferSizeNotAligned   = 0x88890019
 	audclntStreamFlagsEventCB     = 0x00040000
 	audclntStreamFlagsNoPersist   = 0x00080000
 	audclntStreamFlagsAutoConvert = 0x80000000
@@ -178,8 +180,8 @@ func (d *wasapiDevice) open(ahead time.Duration, rate int) error {
 		return ErrDevice
 	}
 	d.id = id
-	if hr := comCall(dev, 3, uintptr(unsafe.Pointer(&iidIAudioClient)), clsctxAll, 0, uintptr(unsafe.Pointer(&d.client))); failed(hr) {
-		return hresult("IMMDevice.Activate", hr)
+	if err := d.activateClient(dev); err != nil {
+		return err
 	}
 	f := waveFormatExtensible{
 		formatTag:      waveFormatExtensibleTag,
@@ -202,10 +204,10 @@ func (d *wasapiDevice) open(ahead time.Duration, rate int) error {
 		if err != nil {
 			return err
 		}
-		flags, mode = 0, 1
+		flags, mode = 0, audclntShareModeExclusive
 	}
-	if hr := comCall(d.client, 3, mode, flags, duration, 0, uintptr(unsafe.Pointer(&f)), 0); failed(hr) {
-		return hresult("IAudioClient.Initialize", hr)
+	if err := d.initializeClient(dev, mode, flags, duration, &f); err != nil {
+		return err
 	}
 	if hr := comCall(d.client, 4, uintptr(unsafe.Pointer(&d.frames))); failed(hr) {
 		return hresult("IAudioClient.GetBufferSize", hr)
@@ -227,6 +229,45 @@ func (d *wasapiDevice) open(ahead time.Duration, rate int) error {
 		return hresult("IAudioClient.Start", hr)
 	}
 	d.checked = time.Now()
+	return nil
+}
+
+func (d *wasapiDevice) activateClient(dev uintptr) error {
+	if hr := comCall(dev, 3, uintptr(unsafe.Pointer(&iidIAudioClient)), clsctxAll, 0, uintptr(unsafe.Pointer(&d.client))); failed(hr) {
+		return hresult("IMMDevice.Activate", hr)
+	}
+	return nil
+}
+
+func (d *wasapiDevice) initializeClient(dev, mode, flags, duration uintptr, format *waveFormatExtensible) error {
+	// Timer-driven streams use the driver's default periodicity, even when
+	// the driver requires the buffer duration to be an aligned frame count.
+	init := func() uintptr {
+		return comCall(d.client, 3, mode, flags, duration, 0, uintptr(unsafe.Pointer(format)), 0)
+	}
+	hr := init()
+	if mode == audclntShareModeExclusive && uint32(hr) == audclntBufferSizeNotAligned {
+		var frames uint32
+		if sizeHR := comCall(d.client, 4, uintptr(unsafe.Pointer(&frames))); failed(sizeHR) {
+			return hresult("IAudioClient.GetBufferSize", sizeHR)
+		}
+		if frames == 0 || format.samplesPerSec == 0 {
+			return hresult("IAudioClient.Initialize", hr)
+		}
+		rate := uint64(format.samplesPerSec)
+		duration = uintptr((uint64(frames)*10_000_000 + rate/2) / rate)
+		// A failed Initialize may not be retried on the same client. The
+		// replacement must use the very same endpoint and exact PCM format.
+		release(d.client)
+		d.client = 0
+		if err := d.activateClient(dev); err != nil {
+			return err
+		}
+		hr = init()
+	}
+	if failed(hr) {
+		return hresult("IAudioClient.Initialize", hr)
+	}
 	return nil
 }
 

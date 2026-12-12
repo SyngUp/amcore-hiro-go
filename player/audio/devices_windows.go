@@ -120,8 +120,7 @@ func (d *wasapiDevice) exclusiveFormat(rate int) (waveFormatExtensible, error) {
 			avgBytesPerSec: uint32(rate * channels * width), blockAlign: uint16(channels * width), bitsPerSample: uint16(width * 8),
 			validBits: uint16(d.bits), size: 22, channelMask: speakerFrontLeft | speakerFrontRight, subFormat: pcm,
 		}
-		const exclusive = 1
-		if hr := comCall(d.client, 7, exclusive, uintptr(unsafe.Pointer(&f)), 0); hr == 0 {
+		if hr := comCall(d.client, 7, audclntShareModeExclusive, uintptr(unsafe.Pointer(&f)), 0); hr == 0 {
 			d.format = encoding
 			return f, nil
 		}
