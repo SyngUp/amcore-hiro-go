@@ -133,7 +133,7 @@ func (t *Transition) mix(out []float32, master float64, at, h int64) *voice {
 		block := out[:blockFrames*channels]
 		var count int
 		var more bool
-		if start < int64(blockFrames) && !b.atEnd {
+		if start < int64(blockFrames) && !b.atEnd && a.decodeError() == nil && b.decodeError() == nil {
 			x, y := t.scratch.a[:len(block)], t.scratch.b[:len(block)]
 			clear(x)
 			clear(y)
@@ -166,7 +166,8 @@ func (t *Transition) mix(out []float32, master float64, at, h int64) *voice {
 		out = out[count*channels:]
 		at += int64(count)
 		if !more {
-			if !a.atEnd || b.closed {
+			// A decoder that drained after an error cannot commit the queue.
+			if !a.atEnd || b.closed || a.decodeError() != nil || b.decodeError() != nil {
 				return nil
 			}
 			a.link, b.queued = nil, nil

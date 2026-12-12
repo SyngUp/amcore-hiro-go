@@ -67,6 +67,7 @@ type stream struct {
 	pos    int64 // the frame d decodes next
 	wrap   bool  // d decoded to the loop's end: it goes on from its start
 	atEOF  bool  // d reached its end
+	err    error // terminal decoder error, cleared by a seek
 	seekTo int64 // where to seek d next, or -1
 	gen    int   // counts seeks, to drop what was decoded before one
 	closed bool
@@ -122,6 +123,7 @@ func (s *stream) decode() {
 			if gen == s.gen {
 				// Where it cannot go, the stream ends.
 				s.atEOF = err != nil
+				s.err = err
 				s.loop = s.loop && err == nil
 				s.pos = to
 			}
@@ -162,7 +164,11 @@ func (s *stream) decode() {
 		if err != nil || n == 0 {
 			// The end, or an error, which ends the stream as well.
 			s.atEOF = true
-			if err != io.EOF && err != nil || n == 0 && err == nil {
+			if err != io.EOF {
+				if err == nil {
+					err = io.ErrNoProgress
+				}
+				s.err = err
 				// A decoder that fails or makes no progress loops no more.
 				s.loop = false
 			}
@@ -193,6 +199,7 @@ func (s *stream) seek(frame int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.seekTo = frame
+	s.err = nil
 	s.atEOF, s.wrap = false, false
 	s.r, s.n = 0, 0
 	s.gen++

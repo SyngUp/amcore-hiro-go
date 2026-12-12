@@ -39,11 +39,14 @@ type BufferingEvent struct {
 	Buffering bool
 }
 
-// ErrorEvent is an asynchronous playback error, as one preparing a track
-// ahead. Errors of opening or activating a track are returned instead.
+// ErrorEvent with a nonzero Token terminates that activation in place of
+// Ended or Transitioned. Open a fresh handle to retry at Position. A zero
+// Token reports a speculative prefetch error and does not stop playback.
 type ErrorEvent struct {
-	TrackID string
-	Err     error
+	TrackID            string
+	Err                error
+	Token              uint64
+	Position, Duration time.Duration
 }
 
 // FormatEvent is the decoded format of a track as it becomes active.
@@ -74,6 +77,7 @@ type Snapshot struct {
 	Volume   float64       `json:"volume"`
 	Device   string        `json:"device"`
 	Ended    bool          `json:"ended"`
+	Failed   bool          `json:"failed,omitempty"`
 	Starved  bool          `json:"starved,omitempty"`
 }
 
@@ -234,6 +238,7 @@ type Engine struct {
 	curToken  uint64
 	playing   bool
 	ended     bool
+	failed    error
 
 	generation int64
 	ahead      *aheadSlot
@@ -404,6 +409,7 @@ func (e *Engine) State() Snapshot {
 		Volume:  e.volume,
 		Device:  "default",
 		Ended:   e.ended,
+		Failed:  e.failed != nil,
 	}
 	if id := audio.Status().DeviceID; id != "" {
 		snap.Device = id
@@ -703,7 +709,6 @@ func (e *Engine) decodeTrack(ctx context.Context, req TrackRequest, dl *Download
 	dec.setRebufferBitRate(st.BitRate)
 	stream := Watch(dec, nil, nil)
 	dec.setStarved(stream.Starved)
-	p := audio.NewPlayer(stream)
 	source := Format{Codec: st.Codec, SampleRate: st.SampleRate, BitDepth: st.BitDepth}
 	if source.Codec == "" {
 		source.Codec = req.Format.Codec
@@ -737,6 +742,7 @@ func (e *Engine) decodeTrack(ctx context.Context, req TrackRequest, dl *Download
 		}
 		source.Channels = dec.header.Channels
 	}
+	p := audio.NewPlayer(stream)
 	dur := req.ExpectedDuration
 	if d := p.Duration(); d > 0 {
 		dur = d
@@ -805,6 +811,7 @@ func (e *Engine) Activate(h *TrackHandle, req ActivationRequest) (Activation, er
 	e.cur = h
 	e.dsp.attach(h.Player)
 	e.ended = false
+	e.failed = nil
 	e.playing = !req.Paused
 	if fades {
 		level := 1.0
@@ -814,7 +821,7 @@ func (e *Engine) Activate(h *TrackHandle, req ActivationRequest) (Activation, er
 		e.fade.Attach(h.Player, level)
 	}
 	e.curOffEnd = h.Player.OnEnd(func() {
-		e.handleNaturalEnd(token)
+		e.handleEnd(token)
 	})
 	e.mu.Unlock()
 
@@ -866,38 +873,46 @@ func stopHandle(h *TrackHandle) {
 	h.Close()
 }
 
-func (e *Engine) handleNaturalEnd(token uint64) {
+func (e *Engine) handleEnd(token uint64) {
 	e.mu.Lock()
-	if e.curToken != token || e.cur == nil {
+	if e.curToken != token || e.cur == nil || e.failed != nil {
 		e.mu.Unlock()
 		return
 	}
-	ev := EndedEvent{TrackID: e.cur.TrackID, Token: token}
-	ev.Duration = durationOf(e.cur)
-	ev.Position = ev.Duration
-	if p := positionOf(e.cur); p > 0 {
-		ev.Position = p
-	}
-	var transferErr error
+	ev := EndedEvent{TrackID: e.cur.TrackID, Token: token, Duration: durationOf(e.cur), Position: positionOf(e.cur)}
+	var cause error
 	if d := e.cur.Download; d != nil {
-		transferErr = d.Err()
+		cause = d.Err()
+	}
+	if cause == nil && e.cur.Player != nil {
+		cause = e.cur.Player.Err()
+	}
+	if cause != nil {
+		e.failed, e.playing, e.ended = cause, false, false
+		e.seekGen++
+		e.seeking = false
+		queued := e.releaseQueuedLocked()
+		e.mu.Unlock()
+		dropAheadSlot(queued)
+		e.emitError(ErrorEvent{TrackID: ev.TrackID, Token: token, Position: ev.Position, Duration: ev.Duration, Err: cause})
+		return
+	}
+	if ev.Position <= 0 {
+		ev.Position = ev.Duration
 	}
 	if after := e.adoptLocked(ev); after != nil {
 		e.mu.Unlock()
 		after()
-		if transferErr != nil {
-			e.emitError(ErrorEvent{TrackID: ev.TrackID, Err: transferErr})
-		}
 		return
 	}
+	// A failed successor was not promoted. Let the application open it
+	// afresh from the outgoing track's ordinary natural end.
+	queued := e.releaseQueuedLocked()
 	e.playing = false
 	e.ended = true
 	cb := e.events.Ended
 	e.mu.Unlock()
-
-	if transferErr != nil {
-		e.emitError(ErrorEvent{TrackID: ev.TrackID, Err: transferErr})
-	}
+	dropAheadSlot(queued)
 	if cb != nil {
 		cb(ev)
 	}
@@ -939,6 +954,7 @@ func (e *Engine) Stop() TrackState {
 	e.seeking = false
 	e.playing = false
 	e.ended = false
+	e.failed = nil
 	e.atOnce = false
 	if e.fades {
 		e.fade.Attach(nil, 1)
@@ -1010,6 +1026,9 @@ func (e *Engine) Resume() (TrackState, error) {
 	if cur == nil || cur.Player == nil {
 		return out, errors.New("nothing loaded to resume")
 	}
+	if e.failed != nil {
+		return out, e.failed
+	}
 	if !e.output.Available() {
 		return out, audio.ErrExclusive
 	}
@@ -1061,6 +1080,11 @@ func (e *Engine) Seek(position time.Duration) (TrackState, error) {
 	if cur == nil || cur.Player == nil {
 		e.mu.Unlock()
 		return out, errors.New("nothing loaded to seek")
+	}
+	if e.failed != nil {
+		err := e.failed
+		e.mu.Unlock()
+		return out, err
 	}
 	if cur.liveStream() {
 		e.mu.Unlock()
@@ -1186,7 +1210,7 @@ func (e *Engine) monitorStarvation(h *TrackHandle, token uint64) {
 			case <-tick.C:
 				e.mu.Lock()
 				current := e.cur == h && e.curToken == token
-				finished := e.ended
+				finished := e.ended || e.failed != nil
 				e.mu.Unlock()
 				if !current || finished {
 					return
@@ -1258,6 +1282,7 @@ func (e *Engine) Close() {
 	}
 	e.playing = false
 	e.ended = false
+	e.failed = nil
 	e.mu.Unlock()
 
 	if ahead != nil {

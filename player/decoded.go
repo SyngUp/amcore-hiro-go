@@ -224,6 +224,13 @@ func OpenMP4Stream(dl *Download) (*DecodedStream, error) {
 
 func (s *DecodedStream) Read(dst []float32) (int, error) {
 	n, err := s.Decoder.Read(dst)
+	// A decoder may turn a truncated final fragment into a clean EOF.
+	// Preserve the transfer failure before the mixer considers a handoff.
+	if (err != nil || n == 0) && s.dl != nil {
+		if cause := s.dl.Err(); cause != nil {
+			err = cause
+		}
+	}
 	if s.spec != nil && n > 0 {
 		s.spec.feedSamples(s.pos, dst[:n], s.ch)
 	}

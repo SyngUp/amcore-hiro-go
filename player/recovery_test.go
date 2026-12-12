@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/amhelper"
 	"github.com/SyngUp/amcore-hiro-go/playback"
@@ -178,5 +179,81 @@ func TestRecoveryHonorsCancellationAndServerCooldown(t *testing.T) {
 		if calls.Load() != 1 || long && playback.Diagnose(err).Status != 429 || !long && !errors.Is(err, context.Canceled) {
 			t.Fatalf("long=%v calls=%d err=%v", long, calls.Load(), err)
 		}
+	}
+}
+
+// A complete fragment followed by a permanently truncated response must not
+// commit a handoff, even when the decoder returns EOF at the fragment boundary.
+func TestRecoveryExhaustionStopsBeforeQueuedTrack(t *testing.T) {
+	data, err := os.ReadFile("testdata/seek-aac-frag.m4a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rest, ok := bytes.Cut(data, []byte("moof"))
+	nextFragment := bytes.Index(rest, []byte("moof"))
+	if !ok || nextFragment < 4 {
+		t.Fatal("fixture needs at least two fragments")
+	}
+	cut := len(data) - len(rest) + nextFragment - 4
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		_, _ = w.Write(data[:cut])
+	}))
+	defer srv.Close()
+	failed := make(chan ErrorEvent, 2)
+	advanced := make(chan string, 2)
+	e := NewEngine(Events{
+		Error:        func(ev ErrorEvent) { failed <- ev },
+		Ended:        func(EndedEvent) { advanced <- "ended" },
+		Transitioned: func(TransitionEvent) { advanced <- "transitioned" },
+	})
+	defer e.Close()
+	e.SetVolume(0)
+	h, err := e.OpenTrack(t.Context(), TrackRequest{TrackID: "interrupted", URL: srv.URL, Recovery: Recovery{Retries: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	act, err := e.Activate(h, ActivationRequest{Paused: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := silentHandle("next", 48000)
+	if err := e.QueueNext(act.Token, next, 250*time.Millisecond); err != nil {
+		next.Close()
+		t.Fatal(err)
+	}
+	if _, err := e.Resume(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev := <-failed:
+		if ev.Token != act.Token || ev.TrackID != h.TrackID || ev.Position <= 0 || ev.Position >= ev.Duration || !errors.Is(ev.Err, io.ErrUnexpectedEOF) || requests.Load() != 2 {
+			t.Fatalf("error %+v requests %d", ev, requests.Load())
+		}
+	case kind := <-advanced:
+		t.Fatalf("failure reported as %s", kind)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no terminal event")
+	}
+	if st := e.State(); !st.Failed || st.Ended || st.Playing || st.Token != act.Token || st.Position >= st.Duration || e.AheadKey() != "" || next.Player.Playing() {
+		t.Fatalf("unexpected state %+v ahead %q playing %v", st, e.AheadKey(), next.Player.Playing())
+	}
+
+	if _, err := e.Resume(); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("resume: %v", err)
+	}
+	if _, err := e.Seek(0); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("seek: %v", err)
+	}
+	select {
+	case kind := <-advanced:
+		t.Fatalf("also reported %s", kind)
+	default:
+	}
+	e.Stop()
+	if e.State().Failed {
+		t.Fatal("failed activation survived Stop")
 	}
 }

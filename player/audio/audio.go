@@ -256,9 +256,11 @@ type closingDecoder struct {
 // ahead. d is used by one goroutine at a time. Closing the player closes d
 // if d is an io.Closer.
 func NewPlayer(d Decoder) *Player {
-	ch := min(d.Channels(), 2)
+	// A fragmented decoder can revise Len while reading the final fragment.
+	// Snapshot all metadata before the decode goroutine owns the decoder.
+	rate, ch, length := d.SampleRate(), min(d.Channels(), 2), d.Len()
 	s := newStream(d)
-	p := newPlayer(s, d.SampleRate(), ch, d.Len())
+	p := newPlayer(s, rate, ch, length)
 	// A player dropped while paused would leave its decoder waiting; one
 	// dropped while playing plays to its end, as a sound's do.
 	runtime.AddCleanup(p, func(v *voice) {
@@ -422,6 +424,23 @@ func (p *Player) Playing() bool {
 	mu.Lock()
 	defer mu.Unlock()
 	return p.v.playing
+}
+
+// Err reports a terminal decoder error, including a failed seek. Samples
+// decoded before an error are still played. OnEnd runs once they drain.
+func (p *Player) Err() error {
+	mu.Lock()
+	defer mu.Unlock()
+	return p.v.decodeError()
+}
+
+func (v *voice) decodeError() error {
+	if s, ok := v.src.(*stream); ok {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.err
+	}
+	return nil
 }
 
 // endListener is a function OnEnd registered.

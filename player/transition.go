@@ -61,7 +61,7 @@ func (e *Engine) QueueNext(token uint64, h *TrackHandle, overlap time.Duration) 
 }
 
 func (e *Engine) queueLocked(token uint64, s *aheadSlot, overlap time.Duration) error {
-	if e.closed || e.cur == nil || e.curToken != token || e.ended {
+	if e.closed || e.cur == nil || e.curToken != token || e.ended || e.failed != nil {
 		return context.Canceled
 	}
 	h := s.handle
@@ -89,7 +89,7 @@ func (e *Engine) queueLocked(token uint64, s *aheadSlot, overlap time.Duration) 
 	q.off = h.Player.OnEnd(func() {
 		<-q.announced
 		if q.adopted {
-			e.handleNaturalEnd(token + 1)
+			e.handleEnd(token + 1)
 		}
 	})
 	link, err := e.cur.Player.QueueNext(h.Player, overlap)
