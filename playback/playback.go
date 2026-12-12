@@ -321,7 +321,7 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) (*Stream, error) {
 	}
 	st, err := r.materialize(ctx, plan)
 	if err == nil {
-		st.CacheScope = r.scope.AudioKey(req.Policy)
+		st.CacheScope = r.scope.AudioKey(req.Policy, req.Quality)
 		st.RequestedQuality = plan.requested
 		st.FallbackReason = plan.reason
 	}

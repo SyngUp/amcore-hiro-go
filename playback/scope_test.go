@@ -62,12 +62,25 @@ func TestInvalidateDuringPrepareCannotRepopulatePlan(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, err := r.Resolve(t.Context(), req)
-	if err != nil || st.Duration != 2*time.Second || st.CacheScope != (Scope{"test", "jp"}).AudioKey(req.Policy) || calls.Load() != 2 {
+	if err != nil || st.Duration != 2*time.Second || st.CacheScope != (Scope{"test", "jp"}).AudioKey(req.Policy, req.Quality) || calls.Load() != 2 {
 		t.Fatalf("stale plan %+v, %v", st, err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if _, err := r.Resolve(ctx, req); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cached resolve ignored cancellation: %v", err)
+	}
+}
+
+func TestConstrainedOfflineNamespaces(t *testing.T) {
+	s := Scope{"test", "jp"}
+	for _, policy := range []QualityPolicy{{Mode: Strict}, {Mode: PreferStability}, {MaxBitRate: 256000}} {
+		high := s.AudioKey(policy, "high")
+		if high != s.AudioKey(policy, "") || high == s.AudioKey(policy, "lossless") || high == s.Key() {
+			t.Fatalf("policy permits the wrong cached rendition: %+v", policy)
+		}
+	}
+	if s.AudioKey(QualityPolicy{}, "high") != s.AudioKey(QualityPolicy{}, "hires") {
+		t.Fatal("legacy higher quality reuse was lost")
 	}
 }

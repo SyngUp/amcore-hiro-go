@@ -23,10 +23,10 @@ const (
 // resolver behavior. Sample rate (Hz) and depth apply to lossless tracks.
 // MaxBitRate is in bits/s, using the advertised group rate or HLS bandwidth.
 type QualityPolicy struct {
-	Mode          QualityMode
-	MaxSampleRate int
-	MaxBitDepth   int
-	MaxBitRate    int
+	Mode          QualityMode `json:"mode,omitempty"`
+	MaxSampleRate int         `json:"maxSampleRate,omitempty"`
+	MaxBitDepth   int         `json:"maxBitDepth,omitempty"`
+	MaxBitRate    int         `json:"maxBitRate,omitempty"`
 }
 
 // FallbackReason explains a change from the caller's preferred rendition.

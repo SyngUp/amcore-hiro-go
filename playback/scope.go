@@ -45,6 +45,13 @@ func ScopedID(scope, id string) string {
 // AudioKey includes rendition constraints when probing a player's disk
 // cache before resolution. A policy-constrained open must use the same
 // namespace as the resolved stream.
-func (s Scope) AudioKey(policy QualityPolicy) string {
-	return s.Key() + policy.key()
+func (s Scope) AudioKey(policy QualityPolicy, quality string) string {
+	if policy == (QualityPolicy{}) {
+		return s.Key()
+	}
+	// A normal cache may serve a higher tier for a lower request. Under a
+	// policy, the higher tier may violate an exact or bandwidth preference.
+	req := Request{Quality: quality}
+	normalizeRequest(&req)
+	return s.Key() + policy.key() + "|" + req.Quality
 }
