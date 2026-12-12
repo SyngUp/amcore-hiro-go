@@ -236,7 +236,7 @@ func TestEngineOpensKeptSongWithoutURL(t *testing.T) {
 
 	h, err := e.OpenTrack(context.Background(), TrackRequest{
 		Key: "first", TrackID: "song", CacheID: "song", Quality: "high", URL: srv.URL + "/song.m4a",
-		Info: &StreamInfo{Type: "m4a", Quality: "high", Size: int64(len(b)), Gain: -3},
+		Info: &StreamInfo{Type: "m4a", Quality: "high", Size: int64(len(b)), Gain: -3, RequestedQuality: "hires", FallbackReason: "temporary"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -247,12 +247,25 @@ func TestEngineOpensKeptSongWithoutURL(t *testing.T) {
 	h.Close()
 
 	probe, err := e.OpenTrack(context.Background(), TrackRequest{
-		Key: "probe", TrackID: "song", CacheID: "song", Quality: "high",
+		Key: "probe", TrackID: "song", CacheID: "song", Quality: "efficient",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer probe.Close()
+	if _, err = e.Activate(probe, ActivationRequest{Paused: true}); err != nil {
+		t.Fatal(err)
+	}
+	if path := e.SignalPath(); !path.Cached || path.RequestedQuality != "efficient" || path.Quality != "high" || path.FallbackReason != "" {
+		t.Fatalf("stale cache selection %+v", path)
+	}
+	resolved, err := e.OpenTrack(t.Context(), TrackRequest{TrackID: "song", Quality: "high", Info: &StreamInfo{Quality: "high", RequestedQuality: "lossless", FallbackReason: "stability"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resolved.Close()
+	if st := resolved.Info; st.RequestedQuality != "lossless" || st.FallbackReason != "stability" {
+		t.Fatalf("lost current selection %+v", st)
+	}
 	if got := atomic.LoadInt32(requests); got != 1 {
 		t.Fatalf("downloaded %d times, want once", got)
 	}

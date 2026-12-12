@@ -97,6 +97,7 @@ type TrackState struct {
 type TrackHandle struct {
 	source, decoded Format
 	verified        bool
+	cached          bool
 	Key             string
 	TrackID         string
 	Player          *audio.Player
@@ -666,6 +667,7 @@ func (e *Engine) OpenTrack(ctx context.Context, req TrackRequest) (*TrackHandle,
 	opts := DownloadOptions{Client: client, Header: req.Headers, UserAgent: agent, Recovery: req.Recovery}
 
 	var dl *Download
+	cached := false
 	if st.Quality == "live" || req.Quality == "live" {
 		if st.URL == "" {
 			return nil, ErrCacheMiss
@@ -673,7 +675,13 @@ func (e *Engine) OpenTrack(ctx context.Context, req TrackRequest) (*TrackHandle,
 		dl = startLiveDownload(ctx, st.URL, opts)
 	} else if cache != nil && req.Quality != "" {
 		if kept, keptInfo, ok := cache.Lookup(cacheID, req.Quality); ok {
-			dl, st = kept, keptInfo
+			if st.RequestedQuality != "" {
+				keptInfo.RequestedQuality = st.RequestedQuality
+				if st.Quality == keptInfo.Quality {
+					keptInfo.FallbackReason = st.FallbackReason
+				}
+			}
+			dl, st, cached = kept, keptInfo, true
 		} else if req.URL == "" && st.URL == "" {
 			return nil, ErrCacheMiss
 		}
@@ -689,7 +697,11 @@ func (e *Engine) OpenTrack(ctx context.Context, req TrackRequest) (*TrackHandle,
 		}
 	}
 
-	return e.decodeTrack(ctx, req, dl, st, measure)
+	h, err := e.decodeTrack(ctx, req, dl, st, measure)
+	if h != nil {
+		h.cached = cached
+	}
+	return h, err
 }
 
 func (e *Engine) decodeTrack(ctx context.Context, req TrackRequest, dl *Download, st *StreamInfo, measure bool) (*TrackHandle, error) {

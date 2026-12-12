@@ -148,6 +148,7 @@ func (e *Engine) prepareOutputLocked(h *TrackHandle) error {
 // decoder clock and the device's native format. Unknown values stay zero.
 // No temporary URLs, authorization headers or account identities are included.
 type SignalPath struct {
+	Cached              bool                    `json:"cached,omitempty"`
 	TrackID             string                  `json:"trackId,omitempty"`
 	RequestedQuality    string                  `json:"requestedQuality,omitempty"`
 	Quality             string                  `json:"quality,omitempty"`
@@ -177,6 +178,7 @@ func (e *Engine) SignalPath() SignalPath {
 		return path
 	}
 	path.TrackID, path.Source, path.Decoded, path.Verified = h.TrackID, h.source, h.decoded, h.verified
+	path.Cached = h.cached
 	path.PCM = "float32"
 	if h.Info != nil {
 		path.RequestedQuality, path.Quality, path.FallbackReason = h.Info.RequestedQuality, h.Info.Quality, h.Info.FallbackReason
