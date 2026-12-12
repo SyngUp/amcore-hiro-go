@@ -58,7 +58,7 @@ Open an existing native account with [`amsdk.Open`](amsdk/example_test.go). Use 
 
 ## Development & Verification
 
-Because `player` is a nested Go module referencing the private root module, use a temporary Go workspace (`GOWORK`) when testing both modules together:
+Use a temporary Go workspace (`GOWORK`) so the nested `player` module tests against the root checkout:
 
 ```bash
 GOWORK=$(mktemp /tmp/amcore-hiro-go.XXXXXX.work)
