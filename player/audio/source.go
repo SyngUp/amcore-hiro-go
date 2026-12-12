@@ -61,6 +61,7 @@ type stream struct {
 	mu     sync.Mutex
 	cond   sync.Cond
 	ring   []float32 // frames of keep channels
+	target int       // samples requested for a scheduled crossfade
 	r, n   int       // where the next sample is read, and how many there are
 	loop   bool
 	start  int64 // the frames looped, end 0 for all
@@ -88,6 +89,21 @@ func newStream(d Decoder) *stream {
 	return s
 }
 
+// reserveTail asks the decoder to hold the overlap plus its usual read-ahead.
+// At 192 kHz stereo the 16 MiB bound still covers a nine-second fade. Longer
+// requests can use the duration estimate until the decoder reaches EOF.
+func (s *stream) reserveTail(frames float64) bool {
+	const maxSamples = (16 << 20) / 4
+	if frames > float64(maxSamples/s.keep) {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.target = max(s.target, int(frames)*s.keep)
+	s.cond.Signal()
+	return true
+}
+
 func (s *stream) decode() {
 	buf := make([]float32, 2048*s.channels)
 	var kept []float32
@@ -102,7 +118,7 @@ func (s *stream) decode() {
 		}
 	}()
 	for {
-		for !s.closed && s.seekTo < 0 && !s.wrap && (s.atEOF && !s.loop || len(s.ring)-s.n < 2048*s.keep) {
+		for !s.closed && s.target <= len(s.ring) && s.seekTo < 0 && !s.wrap && (s.atEOF && !s.loop || len(s.ring)-s.n < 2048*s.keep) {
 			s.cond.Wait()
 		}
 		if s.closed {
@@ -110,6 +126,20 @@ func (s *stream) decode() {
 				c.Close()
 			}
 			return
+		}
+		if s.target > len(s.ring) {
+			// Allocate off the mixer thread. Reads and seeks may change the
+			// ring's unread span while the lock is released.
+			size := s.target
+			locked = false
+			s.mu.Unlock()
+			ring := make([]float32, size)
+			s.mu.Lock()
+			locked = true
+			n := copy(ring[:s.n], s.ring[s.r:])
+			copy(ring[n:s.n], s.ring[:s.n-n])
+			s.ring, s.r = ring, 0
+			continue
 		}
 		if s.seekTo >= 0 || s.wrap || s.atEOF {
 			// A seek, or a loop back to its start.

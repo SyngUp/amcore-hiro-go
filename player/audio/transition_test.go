@@ -4,6 +4,7 @@ import (
 	"math"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -13,6 +14,81 @@ func constantTrack(rate, n int, sample float32) *Player {
 		data[i] = sample
 	}
 	return NewSound(rate, 2, data).NewPlayer()
+}
+
+type indexedDecoder struct {
+	genDecoder
+	indexFrames int64
+}
+
+func (d *indexedDecoder) Len() int64 { return d.indexFrames }
+
+// A fragmented file's segment index can round either way. Its final packet
+// determines the audible end, even for fades longer than the decode ring.
+func TestStreamCrossfadeUsesDecodedEnd(t *testing.T) {
+	const total, overlap = 4*defaultRate + 17, 3 * defaultRate
+	for _, estimate := range []int64{total - 2, total + 2, -1} {
+		synctest.Test(t, func(t *testing.T) {
+			setup(t)
+			p := NewPlayer(&indexedDecoder{genDecoder{ch: 1, length: total}, estimate})
+			q := constantTrack(defaultRate, total, -.25)
+			defer p.Close()
+			defer q.Close()
+			p.Play()
+			synctest.Wait()
+			// Let the decoder wrap its ring before the next song is ready.
+			const before = 26000
+			render(before)
+			synctest.Wait()
+			tr, err := p.QueueNext(q, 3*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := before; i < total+64; {
+				synctest.Wait()
+				chunk := render(min(8192, total+64-i))
+				for j := 0; j < len(chunk); j += channels {
+					k := min(max(i-(total-overlap)+1, 0), overlap)
+					w := float32(.5 - .5*math.Cos(math.Pi*float64(k)/overlap))
+					want := float32(i%1000)/1000*(1-w) - .25*w
+					if math.Abs(float64(chunk[j]-want)) > 1e-6 {
+						t.Fatalf("index %d, frame %d: got %g, want %g", estimate, i, chunk[j], want)
+					}
+					i++
+				}
+			}
+			if ok, d := tr.Promoted(); !ok || d != 3*time.Second || q.Position() != frames(overlap+64, defaultRate) {
+				t.Fatalf("index %d, promoted=%t overlap=%v position=%v", estimate, ok, d, q.Position())
+			}
+		})
+	}
+}
+
+// Gapless joins need no extra memory. A very long overlap still schedules
+// against the reported duration without reserving an entire song of PCM.
+func TestStreamTransitionBoundsReadAhead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		setup(t)
+		p := NewPlayer(&genDecoder{ch: 2, length: 10 * defaultRate})
+		q := constantTrack(defaultRate, 10000, .25)
+		defer p.Close()
+		defer q.Close()
+		s := p.v.src.(*stream)
+		for _, d := range []time.Duration{0, time.Hour} {
+			tr, err := p.QueueNext(q, d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			if len(s.ring) != 2*defaultRate || !tr.Cancel() {
+				t.Fatalf("unexpected reservation or cancellation for %v", d)
+			}
+		}
+		p.Play()
+		if got := render(8); !near(got[14], .007) {
+			t.Fatal("canceling the transition lost the outgoing samples")
+		}
+	})
 }
 
 // Includes a boundary at the first frame of a later write and two tracks

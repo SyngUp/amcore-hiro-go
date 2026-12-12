@@ -10,13 +10,14 @@ import (
 // safe to call while the device mixes. The outgoing player's OnEnd runs after
 // the mixer has committed the handoff.
 type Transition struct {
-	from     *voice
-	next     *Player // keep the player (and its decoder) alive while queued
-	overlap  time.Duration
-	played   int64
-	elapsed  time.Duration
-	promoted bool
-	scratch  *overlapBuffer
+	from        *voice
+	next        *Player // keep the player (and its decoder) alive while queued
+	overlap     time.Duration
+	played      int64
+	elapsed     time.Duration
+	promoted    bool
+	waitForTail bool
+	scratch     *overlapBuffer
 }
 
 const transitionBlock = 512
@@ -48,6 +49,10 @@ func (p *Player) QueueNext(next *Player, overlap time.Duration) (*Transition, er
 	if v.closed || !v.seekable() || !n.seekable() || v.loop || v.ended() || v.link != nil || v.queued != nil ||
 		n.closed || n.active || n.playing || n.loop || n.link != nil || n.queued != nil || n.at() != 0 {
 		return nil, errors.New("audio: players unavailable for transition")
+	}
+	if s, ok := v.src.(*stream); ok && overlap > 0 {
+		// A fragment index can be a few frames off in either direction.
+		t.waitForTail = s.reserveTail(math.Ceil(overlap.Seconds()*v.rate*v.speed) + max(v.rate, 4096))
 	}
 	v.link, n.queued = t, t
 	return t, nil
@@ -95,6 +100,8 @@ func (v *voice) remaining() int64 {
 		s.mu.Lock()
 		if s.atEOF && s.seekTo < 0 {
 			end = s.pos
+		} else if v.link != nil && v.link.waitForTail {
+			end = -1
 		}
 		s.mu.Unlock()
 	}
