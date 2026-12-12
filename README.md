@@ -8,6 +8,10 @@ Its original implementation comes from [Hiro](https://github.com/SyngUp/Hiro), f
 
 > **Usage notice:** This library is intended solely for accessing and saving authorized media within the scope of a personal, valid Apple Music subscription account. Users are responsible for complying with the Apple Terms of Service and all applicable laws.
 
+## Getting started
+
+Open an existing native account with [`amsdk.Open`](amsdk/example_test.go). Use the [SDK integration guide](docs/sdk.md) for scoped caches, quality policy, atomic downloads, library synchronization and error handling. Applications that play audio can add the [optional player module](player/example_test.go) for gapless joins, crossfades, recovery, EQ and device selection. The application's queue decides what plays next.
+
 ## Design Principles
 
 1. **Strict `CGO_ENABLED=0` across all platforms** — Native Go implementations for device provisioning, ADI/OTP, SAP signing, FairPlay SPC/CKC key acquisition, live radio linear FairPlay key delivery, hardware-accelerated AES-128-CBC decryption, HLS parsing, TTML lyrics, and streaming fMP4 decryption/re-fragmentation/ALAC repair.
@@ -25,6 +29,10 @@ Its original implementation comes from [Hiro](https://github.com/SyngUp/Hiro), f
 
 | Package | Third-Party Deps | Purpose |
 | :--- | :--- | :--- |
+| **`amsdk`** | Sibling root pkgs | High-level client, pinned sessions, in-process transport, scoped downloads and library sync. |
+| **`cache`** | None | Shared cache statistics and selective clearing by class. |
+| **`download`** | Sibling root pkgs | Atomic saving of finite streams, native HLS downloads and progressive M4A output. |
+| **`ampapi/library`** | Sibling root pkgs | Library operations, scoped snapshot reconciliation and bounded additions-only scans. |
 | **`amcore`** (root) | None (internal pkgs only) | Multi-account `Manager` (login/2FA, region/selector routing, single-flight `Key`/`M3U8`/`MediaUserToken`, subscription lease lifecycle, live radio `RadioStation`/`RadioPlayAsset`/`RadioKey`, `Check`, `SubscriptionStatus`, `ListDeviceSlots`/`RemoveDeviceSlot`), single-account `Client`, and memory+disk LRU `KeyStore` with mtime eviction. |
 | **`account`** | None (stdlib only) | Store device provisioning (`ProvisionStore`), ADI/OTP headers, SAP request signing, direct Apple ID + 2FA login (`StoreClient`), signed-actions `/apiToken` -> unsigned `createMusicToken` AMP token exchange & `session.json` caching, session failure classification, subscription checks, and remote device slot management. |
 | **`fairplay`** | None (stdlib only) | Device identity & 111-char GUID derivation, SPC v2 builder, CKC parser/unwrapper, 708-byte `sbsync` + `subPlaybackDispatch` helpers, and multi-block hardware assembly AES-128-CBC kernels (`amd64`: AES-NI / AVX2 VAES / AVX-512 VAES; `arm64`: ARMv8 Crypto; `-tags purego` portable fallback). |
@@ -42,8 +50,8 @@ Its original implementation comes from [Hiro](https://github.com/SyngUp/Hiro), f
 
 | Package | Purpose |
 | :--- | :--- |
-| **`player`** | Progressive fMP4 audio streaming engine with ring buffer, crossfade, spectrum analysis, rebuffer handling, and seeking. |
-| **`player/audio`** | Cross-platform audio output (`darwin`, `linux`, `windows`) and mixer. |
+| **`player`** | Progressive and local M4A playback, live radio, transfer recovery, tokenized transitions, signal path and DSP control. |
+| **`player/audio`** | Device enumeration and switching, frame-clock mixing, parametric EQ and optional direct integer PCM on supported endpoints. |
 | **`player/heaac`** | Embedded WASM HE-AAC decoder (`wazero`), optional via `-tags noheaac`. |
 
 ---
@@ -56,10 +64,15 @@ Because `player` is a nested Go module referencing the private root module, use 
 GOWORK=$(mktemp /tmp/amcore-hiro-go.XXXXXX.work)
 trap 'rm -f "$GOWORK"' EXIT
 ROOT_VER=$(awk '$1 == "github.com/SyngUp/amcore-hiro-go" { print $2; exit }' player/go.mod)
-printf 'go 1.27.3\n\nuse (\n\t%s\n\t%s/player\n)\n\nreplace github.com/SyngUp/amcore-hiro-go %s => %s\n' "$PWD" "$PWD" "$ROOT_VER" "$PWD" > "$GOWORK"
+printf 'go 1.27.5\n\nuse (\n\t%s\n\t%s/player\n)\n\nreplace github.com/SyngUp/amcore-hiro-go %s => %s\n' "$PWD" "$PWD" "$ROOT_VER" "$PWD" > "$GOWORK"
 
 GOWORK="$GOWORK" CGO_ENABLED=0 go vet ./...
 (cd player && GOWORK="$GOWORK" CGO_ENABLED=0 go vet ./...)
+unformatted=$(gofmt -l . | while IFS= read -r f; do head -n 5 "$f" | grep -qE '^// Code generated .* DO NOT EDIT\.$' || echo "$f"; done)
+test -z "$unformatted" || { echo "$unformatted" >&2; exit 1; }
 GOWORK="$GOWORK" go test -race ./...
 (cd player && GOWORK="$GOWORK" go test -race ./... && GOWORK="$GOWORK" go test -tags noheaac ./...)
 ```
+
+
+Before publishing a pair of module tags, verify the root first. Pin the nested module to the published root version, then build both modules with `GOWORK=off` and `-mod=readonly`. Repeat the independent build for consumers once both versions are available.
