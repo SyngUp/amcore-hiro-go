@@ -63,6 +63,7 @@ type Timings struct {
 }
 
 var errNoAudio = errors.New("the song has no such audio")
+var errAudioLimit = errors.New("audio rendition exceeds the requested limits")
 
 func normalizeKind(kind string) (string, bool) {
 	if kind == "" {
@@ -108,7 +109,7 @@ func resolveTrack(
 	ctx context.Context,
 	client *http.Client,
 	masterURL, hlsCodec string,
-	maxRate, maxBits int,
+	opts hls.SelectOptions,
 	tm *Timings,
 	onKeys func([]string),
 	onPrefix func(mediaURL string, p mediaPrefix),
@@ -120,12 +121,12 @@ func resolveTrack(
 		return Track{}, err
 	}
 	variants := hls.ParseAudioMaster(masterBody, masterURL)
-	best, err := hls.SelectAudioVariant(variants, hlsCodec, hls.SelectOptions{
-		MaxSampleRate: maxRate,
-		MaxBitDepth:   maxBits,
-	})
+	best, err := hls.SelectAudioVariant(variants, hlsCodec, opts)
 	if err != nil {
 		if errors.Is(err, hls.ErrCodecNotFound) {
+			if _, unlimitedErr := hls.SelectAudioVariant(variants, hlsCodec, hls.SelectOptions{}); unlimitedErr == nil {
+				return Track{}, errAudioLimit
+			}
 			return Track{}, errNoAudio
 		}
 		return Track{}, err

@@ -568,3 +568,21 @@ func TestMasterSatisfiesALAC(t *testing.T) {
 		})
 	}
 }
+
+func TestSelectBitRateUsesNominalGroupAndALACBandwidth(t *testing.T) {
+	variants := []AudioVariant{
+		{Audio: "audio-stereo-256", Bandwidth: 270000},
+		{Audio: "audio-stereo-128", Bandwidth: 132000},
+		{Audio: "audio-alac-stereo-48000-24", Bandwidth: 1200000},
+		{Audio: "audio-none", Codecs: "mp4a.40.42", Bandwidth: 100000},
+	}
+	got, err := SelectAudioVariant(variants, CodecAAC, SelectOptions{MaxBitRate: 128000})
+	if err != nil || got.BitRate() != 128000 {
+		t.Fatalf("got %+v: %v", got, err)
+	}
+	for _, codec := range []string{CodecALAC, CodecXHE} {
+		if _, err := SelectAudioVariant(variants, codec, SelectOptions{MaxBitRate: 64000}); !errors.Is(err, ErrCodecNotFound) {
+			t.Fatalf("%s ignored limit: %v", codec, err)
+		}
+	}
+}

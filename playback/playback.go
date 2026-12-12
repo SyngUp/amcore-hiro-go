@@ -44,6 +44,7 @@ type Request struct {
 	ID      string
 	Kind    Kind
 	Quality string
+	Policy  QualityPolicy
 	Ahead   bool
 }
 
@@ -52,15 +53,17 @@ type Request struct {
 // retained for players and tests that open a direct stream.
 type Stream struct {
 	// CacheScope is opaque. Prefix shared audio cache keys with ScopedID.
-	CacheScope string
-	URL        string
-	Headers    http.Header
-	Type       string
-	Duration   time.Duration
-	Codec      string
-	SampleRate int
-	BitDepth   int
-	BitRate    int
+	CacheScope       string
+	RequestedQuality string
+	FallbackReason   FallbackReason
+	URL              string
+	Headers          http.Header
+	Type             string
+	Duration         time.Duration
+	Codec            string
+	SampleRate       int
+	BitDepth         int
+	BitRate          int
 	// Atmos says the stream is one of the stereo Dolby Atmos renderings.
 	Atmos bool
 	// Quality is the quality actually supplied: the Atmos quality, the
@@ -288,7 +291,7 @@ func New(cfg Config) (*Resolver, error) {
 }
 
 func requestKey(req Request) string {
-	return string(req.Kind) + "|" + req.ID + "|" + strings.ToLower(strings.TrimSpace(req.Quality))
+	return string(req.Kind) + "|" + req.ID + "|" + strings.ToLower(strings.TrimSpace(req.Quality)) + req.Policy.key()
 }
 
 // PreparedOrPreparing reports whether a request was resolved successfully in
@@ -317,7 +320,9 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) (*Stream, error) {
 	}
 	st, err := r.materialize(ctx, plan)
 	if err == nil {
-		st.CacheScope = r.scope
+		st.CacheScope = r.scope + req.Policy.key()
+		st.RequestedQuality = plan.requested
+		st.FallbackReason = plan.reason
 	}
 	return st, err
 }
@@ -429,6 +434,9 @@ func normalizeRequest(req *Request) {
 }
 
 func validateRequest(req Request) error {
+	if err := req.Policy.validate(req.Quality); err != nil {
+		return err
+	}
 	if req.ID == "" {
 		return errorf("resolve", "unavailable", nil, "track id is required")
 	}

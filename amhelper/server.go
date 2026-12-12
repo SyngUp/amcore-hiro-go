@@ -343,10 +343,10 @@ func (s *server) token(eng FairPlayEngine, w http.ResponseWriter, r *http.Reques
 }
 
 type trackRequest struct {
-	id               string
-	ahead            bool
-	hlsCodec         string
-	maxRate, maxBits int
+	id                           string
+	ahead                        bool
+	hlsCodec                     string
+	maxRate, maxBits, maxBitRate int
 }
 
 func parseTrackRequest(r *http.Request, id string) (trackRequest, error) {
@@ -359,6 +359,7 @@ func parseTrackRequest(r *http.Request, id string) (trackRequest, error) {
 	}
 	req.maxRate, _ = strconv.Atoi(q.Get("maxRate"))
 	req.maxBits, _ = strconv.Atoi(q.Get("maxBits"))
+	req.maxBitRate, _ = strconv.Atoi(q.Get("maxBitRate"))
 	if !catalogID(id) {
 		return req, errors.New("not a catalog ID")
 	}
@@ -370,6 +371,9 @@ func parseTrackRequest(r *http.Request, id string) (trackRequest, error) {
 
 func (r trackRequest) cacheKey() string {
 	key := fmt.Sprintf("%s/%d/%d", r.id, r.maxRate, r.maxBits)
+	if r.maxBitRate > 0 {
+		key += "/bps" + strconv.Itoa(r.maxBitRate)
+	}
 	if r.hlsCodec != hls.CodecALAC {
 		key += "/" + r.hlsCodec
 	}
@@ -453,7 +457,7 @@ func (s *server) find(ctx context.Context, eng FairPlayEngine, req trackRequest,
 			s.mu.Unlock()
 		}
 	}
-	return resolveTrack(ctx, s.cdn, master, req.hlsCodec, req.maxRate, req.maxBits, tm, onKeys, onPrefix)
+	return resolveTrack(ctx, s.cdn, master, req.hlsCodec, hls.SelectOptions{MaxSampleRate: req.maxRate, MaxBitDepth: req.maxBits, MaxBitRate: req.maxBitRate}, tm, onKeys, onPrefix)
 }
 
 func (s *server) findOnly(eng FairPlayEngine, w http.ResponseWriter, r *http.Request) {
@@ -708,6 +712,8 @@ func fail(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, errAccount), errors.Is(err, amcore.ErrAccountNotFound), errors.Is(err, amcore.ErrNoAccount):
 		reply(w, http.StatusNotFound, errorBody{"account", strings.TrimPrefix(err.Error(), errAccount.Error()+": ")})
+	case errors.Is(err, errAudioLimit):
+		reply(w, http.StatusNotFound, errorBody{"audioLimit", err.Error()})
 	case errors.Is(err, errNoAudio), errors.Is(err, hls.ErrCodecNotFound):
 		reply(w, http.StatusNotFound, errorBody{"noAudio", err.Error()})
 	default:

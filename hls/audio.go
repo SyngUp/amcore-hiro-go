@@ -22,6 +22,7 @@ type AudioVariant struct {
 type SelectOptions struct {
 	MaxSampleRate int // Maximum ALAC sample rate in Hz (e.g. 48000 for standard Lossless)
 	MaxBitDepth   int // Maximum ALAC bit depth (e.g. 24)
+	MaxBitRate    int // Maximum advertised bit rate in bits/s, zero for unlimited
 }
 
 var alacGroupPattern = regexp.MustCompile(`^audio-alac-(?:stereo|mono)-(\d{5,6})-(\d{2})$`)
@@ -144,6 +145,25 @@ func ParseAudioMaster(body, baseURL string) []AudioVariant {
 	return out
 }
 
+// BitRate returns the nominal encoded rate of a group, falling back to
+// its advertised HLS bandwidth. ALAC group names end in the sample depth.
+func (v AudioVariant) BitRate() int {
+	if !alacGroupPattern.MatchString(v.Audio) {
+		if nominal := GroupBitRate(v.Audio); nominal > 0 {
+			return nominal
+		}
+	}
+	return v.Bandwidth
+}
+
+func (o SelectOptions) permits(v AudioVariant) bool {
+	if o.MaxBitRate <= 0 {
+		return true
+	}
+	rate := v.BitRate()
+	return rate > 0 && rate <= o.MaxBitRate
+}
+
 // SelectAudioVariant picks the highest-bandwidth variant matching codec within
 // opts. The input slice is never mutated. Returns CodecNotFoundError when no
 // matching variant exists.
@@ -156,7 +176,7 @@ func SelectAudioVariant(variants []AudioVariant, codec string, opts SelectOption
 	for _, pat := range patterns {
 		var filtered []AudioVariant
 		for _, v := range variants {
-			if !pat.MatchString(v.Audio) {
+			if !pat.MatchString(v.Audio) || !opts.permits(v) {
 				continue
 			}
 			if canonical == CodecALAC {
@@ -181,7 +201,7 @@ func SelectAudioVariant(variants []AudioVariant, codec string, opts SelectOption
 	if canonical == CodecXHE {
 		var filtered []AudioVariant
 		for _, v := range variants {
-			if strings.Contains(strings.ToLower(v.Codecs), "mp4a.40.42") {
+			if opts.permits(v) && strings.Contains(strings.ToLower(v.Codecs), "mp4a.40.42") {
 				filtered = append(filtered, v)
 			}
 		}

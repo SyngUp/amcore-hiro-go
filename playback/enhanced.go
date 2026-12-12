@@ -69,6 +69,8 @@ type EnhancedSelectOptions struct {
 	MaxSampleRate int
 	// MaxBitDepth caps ALAC variant selection in bits (0 = uncapped).
 	MaxBitDepth int
+	// MaxBitRate caps the advertised encoded bit rate (bits/s).
+	MaxBitRate int
 
 	// HTTPClient fetches master and media playlists when FetchText is nil.
 	// Defaults to http.DefaultClient when both FetchText and HTTPClient are nil.
@@ -131,6 +133,7 @@ func SelectEnhancedStream(ctx context.Context, opts EnhancedSelectOptions) (*Enh
 	selectOpts := hls.SelectOptions{
 		MaxSampleRate: opts.MaxSampleRate,
 		MaxBitDepth:   opts.MaxBitDepth,
+		MaxBitRate:    opts.MaxBitRate,
 	}
 
 	extractFromVariant := func(masterURL, source string, selected hls.AudioVariant) (*EnhancedSelection, error) {
