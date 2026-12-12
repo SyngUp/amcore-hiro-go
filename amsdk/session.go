@@ -107,6 +107,11 @@ func (s *Session) check() error {
 	return nil
 }
 
+// Ready reports whether a session is open and still bound to the same
+// native login. A successful replacement login can have the same Scope.
+// This check is local and does not verify subscription or token expiry.
+func (s *Session) Ready() bool { return s.check() == nil }
+
 // Scope is the identity bound to the session.
 func (s *Session) Scope() playback.Scope { return s.scope }
 

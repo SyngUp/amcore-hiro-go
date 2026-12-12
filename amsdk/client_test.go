@@ -74,8 +74,14 @@ func TestConcurrentSessionRoutingAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !s.Ready() {
+		t.Fatal("fresh session rejected")
+	}
 	if err := c.Manager().RemoveAccount("one"); err != nil {
 		t.Fatal(err)
+	}
+	if s.Ready() {
+		t.Fatal("revoked session still ready")
 	}
 	if _, err := c.HTTPClient().Get(s.BaseURL() + "/accounts"); !errors.Is(err, ErrStaleAccount) {
 		t.Fatalf("revoked URL: %v", err)
@@ -99,7 +105,7 @@ func TestClosedSessionAndClientLifetimes(t *testing.T) {
 		t.Fatal(err)
 	}
 	after, err := borrower.Session(t.Context())
-	if err != nil || s.BaseURL() == after.BaseURL() {
+	if err != nil || s.Ready() || !after.Ready() || s.BaseURL() == after.BaseURL() {
 		t.Fatal("did not replace closed session")
 	}
 	if err := borrower.Close(); err != nil {
