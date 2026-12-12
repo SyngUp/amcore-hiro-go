@@ -375,3 +375,32 @@ func TestPlayFadeInAfterIdleCloseAndDelayedOpen(t *testing.T) {
 		t.Fatalf("sample at 70ms = %v, want 1", got)
 	}
 }
+
+type forwardDecoder struct{ genDecoder }
+
+func (d *forwardDecoder) Seekable() bool { return false }
+
+// Reopening the output must leave live streams at the next available frame.
+func TestDeviceFlushPreservesForwardOnlyPCM(t *testing.T) {
+	setup(t)
+	hold(200)
+	p := NewPlayer(&forwardDecoder{genDecoder{ch: 1, length: 48000}})
+	defer p.Close()
+	waitDecoded(t, p)
+	p.Play()
+	render(800)
+	s := p.v.src.(*stream)
+	p.Seek(0)
+	p.SetLoop(true)
+	rewindHeard(0)
+	s.mu.Lock()
+	gen := s.gen
+	s.mu.Unlock()
+	if gen != 0 || p.Loop() || p.Position() != frames(800, defaultRate) {
+		t.Fatalf("rewound live decoder: gen=%d loop=%t position=%v", gen, p.Loop(), p.Position())
+	}
+	out := render(400)
+	if !near(out[2*399], .199) || !p.Playing() || p.Err() != nil {
+		t.Fatalf("lost live position or samples: %g playing=%t err=%v", out[2*399], p.Playing(), p.Err())
+	}
+}

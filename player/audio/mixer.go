@@ -65,7 +65,11 @@ func rewindHeard(faded int64) {
 	last := min(heard()+faded, mixed)
 	n := 0
 	for _, v := range voices {
-		if !v.closed {
+		if !v.closed && !v.seekable() {
+			// Dropped hardware frames cannot be recovered from live radio.
+			// Continue with the PCM still buffered in this voice and decoder.
+			v.marks = v.marks[:0]
+		} else if !v.closed {
 			if t := v.link; t != nil && t.played > 0 {
 				b := t.next.v
 				pos := int64(b.position(b.posAt(last)))

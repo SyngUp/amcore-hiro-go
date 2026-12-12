@@ -46,7 +46,7 @@ func TestLivePlaysBeforeEOF(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if s.Len() != -1 || s.SampleRate() != 44100 || s.Channels() != 2 {
+	if Watch(s, nil, nil).Seekable() || s.Len() != -1 || s.SampleRate() != 44100 || s.Channels() != 2 {
 		t.Fatalf("radio format %d %d %d", s.Len(), s.SampleRate(), s.Channels())
 	}
 	dst := make([]float32, 1500)

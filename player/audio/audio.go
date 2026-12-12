@@ -61,6 +61,8 @@ var mu sync.Mutex
 // A Decoder decodes audio as interleaved float32 samples in [-1, 1], one
 // per channel for each frame. Formats registered with RegisterFormat
 // return one; implement one to play sound an app generates itself.
+// Forward-only decoders can additionally implement Seekable() bool and
+// return false to disable seeks, rewinds and looping, even on a device flush.
 type Decoder interface {
 	// SampleRate returns the frames per second.
 	SampleRate() int
@@ -331,6 +333,9 @@ func (p *Player) Start(fadeIn time.Duration) error {
 		}
 	}
 	if v.ended() {
+		if !v.seekable() {
+			return errors.New("audio: cannot restart a forward-only stream")
+		}
 		v.pinnedRate = 0
 		v.src.seek(0)
 		v.reset(0)
@@ -414,8 +419,10 @@ func (p *Player) Stop() {
 		v.link.cancel()
 	}
 	v.pinnedRate = 0
-	v.src.seek(0)
-	v.reset(0)
+	if v.seekable() {
+		v.src.seek(0)
+		v.reset(0)
+	}
 }
 
 // Playing reports whether the player plays: false once paused, stopped,
@@ -466,12 +473,17 @@ func (p *Player) OnEnd(fn func()) (off func()) {
 	}
 }
 
-// Seek moves the player to t from the start.
+func (v *voice) seekable() bool {
+	s, ok := v.src.(*stream)
+	return !ok || !s.linear
+}
+
+// Seek moves the player to t from the start. Forward-only streams ignore it.
 func (p *Player) Seek(t time.Duration) {
 	mu.Lock()
 	defer mu.Unlock()
 	v := p.v
-	if v.closed {
+	if v.closed || !v.seekable() {
 		return
 	}
 	f := max(int64(math.Round(t.Seconds()*v.rate)), 0)
@@ -604,7 +616,7 @@ func (p *Player) PreservesPitch() bool {
 func (p *Player) SetLoop(loop bool) *Player {
 	mu.Lock()
 	defer mu.Unlock()
-	if !p.v.closed {
+	if !p.v.closed && p.v.seekable() {
 		p.v.loop = loop
 		p.v.src.setLoop(loop, p.v.loopStart, p.v.loopEnd)
 	}
@@ -619,7 +631,7 @@ func (p *Player) SetLoopRange(start, end time.Duration) *Player {
 	mu.Lock()
 	defer mu.Unlock()
 	v := p.v
-	if v.closed {
+	if v.closed || !v.seekable() {
 		return p
 	}
 	s := max(int64(math.Round(start.Seconds()*v.rate)), 0)

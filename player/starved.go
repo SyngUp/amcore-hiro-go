@@ -35,6 +35,13 @@ func (w *Watched) Read(dst []float32) (int, error) {
 	return w.Stream.Read(dst)
 }
 
+// Seekable lets the output distinguish a forward-only station from a
+// finite stream whose duration is still unknown.
+func (w *Watched) Seekable() bool {
+	d, _ := w.Source()
+	return d == nil || d.live == nil
+}
+
 func (w *Watched) SetPosition(frame int64) error {
 	defer w.begin()()
 	return w.Stream.SetPosition(frame)
