@@ -76,6 +76,12 @@ type ProgressiveDecryptOptions struct {
 	// AfterInput is called after all input fragments have been consumed and
 	// before [ProgressiveMuxer.Finalize] patches the container headers.
 	AfterInput func()
+	// SampleObserver, when non-nil in [DecryptToProgressiveM4A], receives
+	// decrypted, inline-verified, and optionally repaired/concealed sample
+	// batches in chronological order while sample bytes remain hot in cache.
+	// Sample slices passed to OnSamples remain valid only for the duration of
+	// the call.
+	SampleObserver SampleStreamHandler
 }
 
 // ProgressiveDecryptResult summarizes the progressive M4A written by
@@ -136,6 +142,7 @@ func DecryptToProgressiveM4A(
 		HeadReserveHint:    opts.HeadReserveHint,
 		DisableHeadReserve: opts.DisableHeadReserve,
 		Workers:            opts.Workers,
+		SampleObserver:     opts.SampleObserver,
 	})
 	defer func() { _ = mux.Close() }()
 
@@ -147,6 +154,7 @@ func DecryptToProgressiveM4A(
 		Workers:         opts.Workers,
 		OnInit: func(initSeg *mp4ff.InitSegment, enc InitEncryption) (InitDecision, error) {
 			encInfo = enc
+			mux.initEnc = enc
 			if err := mux.Init(initSeg); err != nil {
 				return InitDecision{}, err
 			}
@@ -163,7 +171,7 @@ func DecryptToProgressiveM4A(
 	if opts.AfterInput != nil {
 		opts.AfterInput()
 	}
-	muxRes, err := mux.Finalize()
+	muxRes, err := mux.finalizeWithContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -356,6 +364,11 @@ func (m *ProgressiveMuxer) WriteFragment(ctx context.Context, frag *FragmentInpu
 		m.sampleCount += writeCount
 		return nil
 	}
+	if m.opts.SampleObserver != nil {
+		if err := m.opts.SampleObserver.OnSamples(ctx, samples[:writeCount], m.sampleCount); err != nil {
+			return err
+		}
+	}
 
 	// Record chunk metadata and write decrypted (and possibly repaired) payload.
 	m.chunkOffsets = append(m.chunkOffsets, m.outMdatDataPos+m.outMdatWritten)
@@ -456,6 +469,11 @@ func (m *ProgressiveMuxer) flushPendingEscape(ctx context.Context, nextPkt []byt
 		}
 		m.sampleCount++
 		return nil
+	}
+	if m.opts.SampleObserver != nil && len(pe.pkt) > 0 {
+		if err := m.opts.SampleObserver.OnSamples(ctx, [][]byte{pe.pkt}, pe.sampleNum-1); err != nil {
+			return err
+		}
 	}
 
 	m.chunkOffsets = append(m.chunkOffsets, m.outMdatDataPos+m.outMdatWritten)

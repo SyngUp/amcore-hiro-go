@@ -599,14 +599,16 @@ func TestDecryptAudioSamples_ALAC_CrossFragmentConceal(t *testing.T) {
 	}
 	wire := inBuf.Bytes()
 
-	// 1. Reference progressive M4A output.
+	// 1. Reference progressive M4A output with SampleObserver attached.
 	var m4aBuf memWriteSeeker
+	obs := &recordingSampleHandler{}
 	m4aRes, err := DecryptToProgressiveM4A(context.Background(), bytes.NewReader(wire), &m4aBuf, func(int, bool) (SampleDecrypter, error) {
 		return dec, nil
 	}, ProgressiveDecryptOptions{
-		VerifyInline: true,
-		ALACRepair:   ALACRepairConceal,
-		Workers:      2,
+		VerifyInline:   true,
+		ALACRepair:     ALACRepairConceal,
+		Workers:        2,
+		SampleObserver: obs,
 	})
 	if err != nil {
 		t.Fatalf("DecryptToProgressiveM4A: %v", err)
@@ -614,6 +616,12 @@ func TestDecryptAudioSamples_ALAC_CrossFragmentConceal(t *testing.T) {
 	layout, err := InspectMP4Layout(bytes.NewReader(m4aBuf.Bytes()), int64(len(m4aBuf.Bytes())))
 	if err != nil {
 		t.Fatalf("InspectMP4Layout: %v", err)
+	}
+	if obs.initInfo.Codec != "alac" || obs.initInfo.ALAC == nil || obs.initInfo.ALACSampleRate != 96000 || obs.initInfo.Timescale != 96000 || obs.initInfo.Encryption.Scheme != "cbcs" {
+		t.Fatalf("unexpected SampleObserver initInfo: %+v", obs.initInfo)
+	}
+	if len(obs.samples) != 4 || !slices.Equal(obs.indices, []int{0, 1, 2, 3}) {
+		t.Fatalf("SampleObserver count/indices mismatch: len=%d indices=%v", len(obs.samples), obs.indices)
 	}
 
 	// 2. Direct sample stream via DecryptAudioSamples must match byte-for-byte.
@@ -649,9 +657,12 @@ func TestDecryptAudioSamples_ALAC_CrossFragmentConceal(t *testing.T) {
 		if !bytes.Equal(h.samples[i], want) {
 			t.Fatalf("sample %d differs from DecryptToProgressiveM4A output", i)
 		}
+		if !bytes.Equal(obs.samples[i], want) {
+			t.Fatalf("SampleObserver sample %d differs from DecryptToProgressiveM4A output", i)
+		}
 	}
 
-	// 3. Handler error propagation.
+	// 3. Handler and observer error propagation.
 	wantErr := errors.New("stop init")
 	if _, err := DecryptAudioSamples(context.Background(), bytes.NewReader(wire), func(int, bool) (SampleDecrypter, error) {
 		return dec, nil
@@ -663,6 +674,18 @@ func TestDecryptAudioSamples_ALAC_CrossFragmentConceal(t *testing.T) {
 		return dec, nil
 	}, ProgressiveDecryptOptions{}, &recordingSampleHandler{sampleErr: wantSampleErr}); !errors.Is(err, wantSampleErr) {
 		t.Fatalf("OnSamples error = %v, want %v", err, wantSampleErr)
+	}
+	var errBuf memWriteSeeker
+	if _, err := DecryptToProgressiveM4A(context.Background(), bytes.NewReader(wire), &errBuf, func(int, bool) (SampleDecrypter, error) {
+		return dec, nil
+	}, ProgressiveDecryptOptions{SampleObserver: &recordingSampleHandler{initErr: wantErr}}); !errors.Is(err, wantErr) {
+		t.Fatalf("SampleObserver OnInit error = %v, want %v", err, wantErr)
+	}
+	errBuf = memWriteSeeker{}
+	if _, err := DecryptToProgressiveM4A(context.Background(), bytes.NewReader(wire), &errBuf, func(int, bool) (SampleDecrypter, error) {
+		return dec, nil
+	}, ProgressiveDecryptOptions{SampleObserver: &recordingSampleHandler{sampleErr: wantSampleErr}}); !errors.Is(err, wantSampleErr) {
+		t.Fatalf("SampleObserver OnSamples error = %v, want %v", err, wantSampleErr)
 	}
 }
 

@@ -79,6 +79,12 @@ type ProgressiveMuxOptions struct {
 	// Workers bounds adaptive multi-core decrypt+verify parallelism per
 	// fragment. Values <= 0 default to GOMAXPROCS(0).
 	Workers int
+	// SampleObserver, when non-nil alongside a progressive M4A writer, receives
+	// decrypted, inline-verified, and optionally repaired/concealed sample
+	// batches in chronological order while sample bytes remain hot in cache.
+	// Sample slices passed to OnSamples remain valid only for the duration of
+	// the call.
+	SampleObserver SampleStreamHandler
 }
 
 // ProgressiveMuxResult summarizes a finalized progressive M4A produced by
@@ -763,24 +769,33 @@ func (m *ProgressiveMuxer) Init(initSeg *mp4ff.InitSegment) error {
 		m.loudness = l
 	}
 	if m.sampleHandler != nil {
-		streamInfo := SampleStreamInfo{
-			Codec:          info.codec,
-			Encryption:     m.initEnc,
-			Timescale:      m.initMoov.Traks[0].Mdia.Mdhd.Timescale,
-			ALACSampleRate: info.alacSampleRate,
-			Loudness:       m.loudness,
-		}
-		if info.codec == "alac" {
-			p := info.alacParams
-			streamInfo.ALAC = &p
-		}
-		if err := m.sampleHandler.OnInit(streamInfo); err != nil {
+		if err := m.sampleHandler.OnInit(m.buildSampleStreamInfo(info)); err != nil {
 			return err
 		}
 		m.started = true
 		return nil
 	}
+	if m.opts.SampleObserver != nil {
+		if err := m.opts.SampleObserver.OnInit(m.buildSampleStreamInfo(info)); err != nil {
+			return err
+		}
+	}
 	return m.beginOutput()
+}
+
+func (m *ProgressiveMuxer) buildSampleStreamInfo(info progressiveInitInfo) SampleStreamInfo {
+	streamInfo := SampleStreamInfo{
+		Codec:          info.codec,
+		Encryption:     m.initEnc,
+		Timescale:      m.initMoov.Traks[0].Mdia.Mdhd.Timescale,
+		ALACSampleRate: info.alacSampleRate,
+		Loudness:       m.loudness,
+	}
+	if info.codec == "alac" {
+		p := info.alacParams
+		streamInfo.ALAC = &p
+	}
+	return streamInfo
 }
 
 func (m *ProgressiveMuxer) beginOutput() error {
