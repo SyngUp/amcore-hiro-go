@@ -2,6 +2,7 @@ package playback
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"time"
@@ -19,11 +20,15 @@ func (r *Resolver) loadState() {
 	}
 	path := filepath.Join(r.cacheDir, stateFileName)
 	raw, err := os.ReadFile(path)
-	if err != nil || len(raw) == 0 {
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			r.cacheErr = err
+		}
 		return
 	}
 	var st state
-	if json.Unmarshal(raw, &st) != nil {
+	if err := json.Unmarshal(raw, &st); err != nil {
+		r.cacheErr = err
 		return
 	}
 	r.mu.Lock()
@@ -43,30 +48,41 @@ func (r *Resolver) loadState() {
 			}
 		}
 	}
-	r.statePath = path
+}
+
+// CacheError reports the most recent disk cache failure. A successful save
+// clears it. A cache failure never prevents playback.
+func (r *Resolver) CacheError() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cacheErr
 }
 
 func (r *Resolver) saveStateLocked() {
+	r.cacheErr = r.persistLocked()
+}
+
+func (r *Resolver) persistLocked() error {
 	if r.cacheDir == "" {
-		return
-	}
-	path := r.statePath
-	if path == "" {
-		path = filepath.Join(r.cacheDir, stateFileName)
-		r.statePath = path
+		return nil
 	}
 	raw, err := json.Marshal(r.state)
 	if err != nil {
-		return
+		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return
+	if err := os.MkdirAll(r.cacheDir, 0o700); err != nil {
+		return err
 	}
-	tmp := path + ".part"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return
+	f, err := os.CreateTemp(r.cacheDir, ".playback-*.part")
+	if err != nil {
+		return err
 	}
-	_ = os.Rename(tmp, path)
+	defer os.Remove(f.Name())
+	_, writeErr := f.Write(raw)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), filepath.Join(r.cacheDir, stateFileName))
 }
 
 type audioInfo struct {

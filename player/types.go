@@ -98,7 +98,7 @@ func TrackRequestFromStream(key, trackID string, st *playback.Stream) TrackReque
 	return TrackRequest{
 		Key:              key,
 		TrackID:          trackID,
-		CacheID:          trackID,
+		CacheID:          playback.ScopedID(st.CacheScope, trackID),
 		Quality:          st.Quality,
 		URL:              st.URL,
 		Headers:          st.Headers.Clone(),

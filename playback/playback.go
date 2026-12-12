@@ -51,6 +51,8 @@ type Request struct {
 // normally amhelper's loopback URL. Headers is nil for those URLs; it is
 // retained for players and tests that open a direct stream.
 type Stream struct {
+	// CacheScope is opaque. Prefix shared audio cache keys with ScopedID.
+	CacheScope string
 	URL        string
 	Headers    http.Header
 	Type       string
@@ -86,6 +88,7 @@ type HelperBaseFunc func(ctx context.Context) (string, error)
 
 // Config configures a Resolver.
 type Config struct {
+	Scope      Scope
 	HTTPClient *http.Client
 
 	// API may be a preconfigured ampapi client (useful in tests). Otherwise
@@ -152,7 +155,9 @@ func wrapError(op string, err error) error {
 	var pe *Error
 	if errors.As(err, &pe) {
 		if pe.Op == "" {
-			pe.Op = op
+			copy := *pe
+			copy.Op = op
+			return &copy
 		}
 		return pe
 	}
@@ -204,14 +209,16 @@ type audioEntry struct {
 }
 
 type prepareCall struct {
-	done chan struct{}
-	plan *streamPlan
-	err  error
+	canceled bool
+	done     chan struct{}
+	plan     *streamPlan
+	err      error
 }
 
 type cachedPlanEntry struct {
-	key  string
-	plan *streamPlan
+	key     string
+	plan    *streamPlan
+	expires time.Time
 }
 
 // Resolver resolves songs, live radio stations, and uploads to local playable
@@ -224,14 +231,14 @@ type Resolver struct {
 	storefront     StorefrontFunc
 	helperBase     HelperBaseFunc
 	cacheDir       string
+	scope          string
 
 	mu        sync.Mutex
 	state     state
 	calls     map[string]*prepareCall
-	prepared  map[string]bool
 	plans     map[string]*list.Element
 	planOrder *list.List
-	statePath string
+	cacheErr  error
 }
 
 // New returns a resolver. MediaUserToken and HelperBase are required.
@@ -257,19 +264,22 @@ func New(cfg Config) (*Resolver, error) {
 		}
 		api = ampapi.NewClient(acfg)
 	}
+	if sf := strings.ToLower(strings.TrimSpace(cfg.Scope.Storefront)); sf != "" {
+		cfg.Storefront = func(context.Context) (string, error) { return sf, nil }
+	}
 	r := &Resolver{
 		http:           hc,
 		api:            api,
 		mediaUserToken: cfg.MediaUserToken,
 		storefront:     cfg.Storefront,
 		helperBase:     cfg.HelperBase,
-		cacheDir:       cfg.CacheDir,
+		cacheDir:       cfg.Scope.Dir(cfg.CacheDir),
+		scope:          cfg.Scope.Key(),
 		state: state{
 			Audio:   map[string]audioEntry{},
 			NoAudio: map[string]int64{},
 		},
 		calls:     map[string]*prepareCall{},
-		prepared:  map[string]bool{},
 		plans:     map[string]*list.Element{},
 		planOrder: list.New(),
 	}
@@ -289,7 +299,7 @@ func (r *Resolver) PreparedOrPreparing(req Request) bool {
 	key := requestKey(req)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.prepared[key] || r.calls[key] != nil
+	return r.cachedPlanLocked(key) != nil || r.calls[key] != nil
 }
 
 // Warm resolves and prepares a song's native FairPlay playlist and keys ahead
@@ -305,7 +315,40 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) (*Stream, error) {
 	if err != nil {
 		return nil, err
 	}
-	return r.materialize(ctx, plan)
+	st, err := r.materialize(ctx, plan)
+	if err == nil {
+		st.CacheScope = r.scope
+	}
+	return st, err
+}
+
+// Invalidate forgets a prepared request, including any in-flight result. It
+// does not cancel a stream another caller is already playing.
+func (r *Resolver) Invalidate(req Request) {
+	normalizeRequest(&req)
+	key := requestKey(req)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.calls, key)
+	if el := r.plans[key]; el != nil {
+		r.planOrder.Remove(el)
+		delete(r.plans, key)
+	}
+}
+
+func (r *Resolver) cachedPlanLocked(key string) *streamPlan {
+	el := r.plans[key]
+	if el == nil {
+		return nil
+	}
+	entry := el.Value.(*cachedPlanEntry)
+	if !time.Now().Before(entry.expires) {
+		r.planOrder.Remove(el)
+		delete(r.plans, key)
+		return nil
+	}
+	r.planOrder.MoveToFront(el)
+	return entry.plan
 }
 
 func (r *Resolver) prepare(ctx context.Context, req Request) (*streamPlan, error) {
@@ -314,53 +357,57 @@ func (r *Resolver) prepare(ctx context.Context, req Request) (*streamPlan, error
 		return nil, err
 	}
 	key := requestKey(req)
-	r.mu.Lock()
-	if el := r.plans[key]; el != nil {
-		r.planOrder.MoveToFront(el)
-		plan := el.Value.(*cachedPlanEntry).plan
-		r.mu.Unlock()
-		return plan, nil
-	}
-	if call := r.calls[key]; call != nil {
-		r.mu.Unlock()
-		select {
-		case <-call.done:
-			return call.plan, call.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-	}
-	call := &prepareCall{done: make(chan struct{})}
-	r.calls[key] = call
-	r.mu.Unlock()
-
-	call.plan, call.err = r.executePrepare(ctx, req)
-
-	r.mu.Lock()
-	delete(r.calls, key)
-	if call.err == nil {
-		r.prepared[key] = true
-		if el, ok := r.plans[key]; ok {
-			el.Value.(*cachedPlanEntry).plan = call.plan
-			r.planOrder.MoveToFront(el)
-		} else {
-			el := r.planOrder.PushFront(&cachedPlanEntry{key: key, plan: call.plan})
-			r.plans[key] = el
-			for r.planOrder.Len() > maxCachedPlans {
-				back := r.planOrder.Back()
-				if back == nil {
-					break
+		r.mu.Lock()
+		if plan := r.cachedPlanLocked(key); plan != nil {
+			r.mu.Unlock()
+			return plan, nil
+		}
+		if call := r.calls[key]; call != nil {
+			r.mu.Unlock()
+			select {
+			case <-call.done:
+				// Canceling a speculative warm-up must not cancel a foreground
+				// listener who happened to join the same request.
+				if call.canceled {
+					continue
 				}
-				evicted := back.Value.(*cachedPlanEntry)
-				r.planOrder.Remove(back)
-				delete(r.plans, evicted.key)
-				delete(r.prepared, evicted.key)
+				return call.plan, call.err
+			case <-ctx.Done():
+				return nil, ctx.Err()
 			}
 		}
+		call := &prepareCall{done: make(chan struct{})}
+		r.calls[key] = call
+		r.mu.Unlock()
+
+		call.plan, call.err = r.executePrepare(ctx, req)
+		if err := ctx.Err(); err != nil {
+			call.plan, call.err, call.canceled = nil, err, true
+		}
+		r.mu.Lock()
+		if r.calls[key] == call {
+			delete(r.calls, key)
+			if call.err == nil {
+				ttl := 15 * time.Minute
+				if call.plan.kind == planUpload {
+					ttl = time.Minute
+				}
+				entry := &cachedPlanEntry{key: key, plan: call.plan, expires: time.Now().Add(ttl)}
+				r.plans[key] = r.planOrder.PushFront(entry)
+				if r.planOrder.Len() > maxCachedPlans {
+					evicted := r.planOrder.Remove(r.planOrder.Back()).(*cachedPlanEntry)
+					delete(r.plans, evicted.key)
+				}
+			}
+		}
+		r.mu.Unlock()
+		close(call.done)
+		return call.plan, call.err
 	}
-	r.mu.Unlock()
-	close(call.done)
-	return call.plan, call.err
 }
 
 func normalizeRequest(req *Request) {
