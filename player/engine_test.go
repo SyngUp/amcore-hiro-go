@@ -567,3 +567,46 @@ func TestEngineSpectrumIsOptIn(t *testing.T) {
 		t.Fatal("no spectrum measured with WithSpectrum")
 	}
 }
+
+// A canceled RPC interrupts a missing init segment while an accepted stream
+// stays attached to the account until its handle is closed.
+func TestPrepareTrackContextLifetime(t *testing.T) {
+	e := NewEngine(Events{})
+	defer e.Close()
+	started := make(chan struct{})
+	stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+	}))
+	defer stalled.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() { <-started; cancel() }()
+	if h, err := e.PrepareTrack(ctx, t.Context(), TrackRequest{TrackID: "slow", URL: stalled.URL}); h != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("slow init: %v %v", h, err)
+	}
+	_, data, _ := m4aServer(t)
+	send := make(chan struct{})
+	streaming := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b := *data
+		w.Write(b[:len(b)-1])
+		w.(http.Flusher).Flush()
+		select {
+		case <-send:
+			w.Write(b[len(b)-1:])
+		case <-r.Context().Done():
+		}
+	}))
+	defer streaming.Close()
+	init, finish := context.WithTimeout(t.Context(), 3*time.Second)
+	h, err := e.PrepareTrack(init, t.Context(), TrackRequest{TrackID: "ok", URL: streaming.URL})
+	finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	close(send)
+	waitFor(t, "remaining body", 2*time.Second, h.Download.Done)
+	if err := h.Download.Err(); err != nil {
+		t.Fatalf("RPC cancellation stopped playback: %v", err)
+	}
+}

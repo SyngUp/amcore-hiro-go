@@ -524,7 +524,11 @@ func (e *Engine) Prefetch(parent context.Context, key string, prepare func(conte
 		current := e.ahead == slot && !slot.complete
 		if current && err == nil {
 			h.Key = key
-			h.cancel = cancel
+			if cleanup := h.cancel; cleanup != nil {
+				h.cancel = func() { cancel(); cleanup() }
+			} else {
+				h.cancel = cancel
+			}
 			slot.handle = h
 		}
 		if current && err != nil {
@@ -590,6 +594,33 @@ func (e *Engine) ClaimAhead(ctx context.Context, key string) *TrackHandle {
 			return nil
 		}
 	}
+}
+
+// PrepareTrack bounds startup by ctx but keeps an accepted download attached
+// to lifetime. A short RPC deadline must not interrupt a song minutes later.
+// For one context spanning both phases, use OpenTrack.
+func (e *Engine) PrepareTrack(ctx, lifetime context.Context, req TrackRequest) (*TrackHandle, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	stream, cancel := context.WithCancel(lifetime)
+	stop := context.AfterFunc(ctx, cancel)
+	h, err := e.OpenTrack(stream, req)
+	stop()
+	if err != nil || ctx.Err() != nil || stream.Err() != nil {
+		if h != nil {
+			h.Close()
+		}
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		} else if stream.Err() != nil {
+			err = stream.Err()
+		}
+		cancel()
+		return nil, err
+	}
+	h.cancel = cancel
+	return h, nil
 }
 
 // OpenTrack opens a track's audio as soon as its MP4 init headers arrive.
