@@ -1,0 +1,171 @@
+package amsdk
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	amcore "github.com/SyngUp/amcore-hiro-go"
+	"github.com/SyngUp/amcore-hiro-go/amhelper"
+	"github.com/SyngUp/amcore-hiro-go/playback"
+)
+
+// ErrStaleAccount identifies a removed login or a URL from a closed session.
+var ErrStaleAccount = errors.New("amsdk: inactive playback account")
+
+// Config selects an existing Manager or a persistent native state directory.
+type Config struct {
+	StateDir       string
+	ManagerOptions amcore.ManagerOptions
+	// Manager is borrowed. When supplied, StateDir must be empty.
+	Manager *amcore.Manager
+	// CacheDir is dedicated to SDK data. Empty disables disk caches for the
+	// resolver, covers, uploads and manifests. Manager key settings are separate.
+	CacheDir string
+	// Account defaults to the manager's active account. An amcore.WithAccount
+	// selector on a request takes precedence.
+	Account string
+}
+
+// Client supports concurrent accounts without mutating the manager's default.
+type Client struct {
+	mu       sync.Mutex
+	manager  *amcore.Manager
+	owned    bool
+	account  string
+	cache    string
+	http     *http.Client
+	sessions map[string]*Session
+	closed   bool
+	closeErr error
+}
+
+// Open loads existing accounts. It never provisions a device or starts a login.
+func Open(cfg Config) (*Client, error) {
+	if cfg.Manager != nil && cfg.StateDir != "" {
+		return nil, errors.New("amsdk: supply either Manager or StateDir")
+	}
+	c := &Client{manager: cfg.Manager, cache: cfg.CacheDir, account: cfg.Account, sessions: make(map[string]*Session)}
+	if c.manager == nil {
+		m, err := amcore.Open(cfg.StateDir, cfg.ManagerOptions)
+		if err != nil {
+			return nil, err
+		}
+		c.manager, c.owned = m, true
+	}
+	c.http = &http.Client{Transport: RouteTransport(nil, c.route)}
+	return c, nil
+}
+
+// Manager gives access to native login, account and subscription operations.
+func (c *Client) Manager() *amcore.Manager { return c.manager }
+
+// HTTPClient opens streams for any active session on the client. Dispatch
+// follows the URL's private prefix, never the current default account.
+func (c *Client) HTTPClient() *http.Client { return c.http }
+
+func (c *Client) route(req *http.Request) (http.RoundTripper, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, ErrClosed
+	}
+	for _, s := range c.sessions {
+		if strings.HasPrefix(req.URL.Scheme+"://"+req.URL.Host+req.URL.EscapedPath(), s.BaseURL()+"/") {
+			return s.http.Transport, nil
+		}
+	}
+	return nil, ErrStaleAccount
+}
+
+func subdir(dir, kind string) string {
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, kind)
+}
+
+// Session returns the lazily opened playback session for the selected login.
+// Closing one session does not affect others. A later call reopens it.
+func (c *Client) Session(ctx context.Context) (*Session, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, ErrClosed
+	}
+	selector := amcore.AccountFromContext(ctx)
+	if selector == "" {
+		selector = c.account
+	}
+	_, info, err := c.manager.Account(selector)
+	if err != nil {
+		return nil, err
+	}
+	scope := playback.Scope{AccountID: info.ID, Storefront: info.Region}
+	key := scope.Key()
+	if s := c.sessions[key]; s != nil {
+		if s.check() == nil {
+			return s, nil
+		}
+		delete(c.sessions, key)
+		if err := s.Close(); err != nil {
+			return nil, err
+		}
+	}
+	bound, err := c.manager.BindPlayback(info.ID)
+	if err != nil {
+		return nil, err
+	}
+	s, err := NewSession(SessionConfig{
+		Playback: playback.Config{Scope: scope, API: c.manager.AMPClient(), CacheDir: subdir(c.cache, "playback")},
+		Helper:   amhelper.Config{Engine: bound, Cache: subdir(c.cache, "tracks"), Covers: subdir(c.cache, "covers"), Uploads: subdir(c.cache, "uploads")},
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.valid = bound.Ready
+	c.sessions[key] = s
+	return s, nil
+}
+
+// Resolve returns a stream for HTTPClient. Use amcore.WithAccount on ctx to
+// override the default without affecting other operations.
+func (c *Client) Resolve(ctx context.Context, req playback.Request) (*playback.Stream, error) {
+	s, err := c.Session(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.Resolve(ctx, req)
+}
+
+// Warm prepares playback ahead of time.
+func (c *Client) Warm(ctx context.Context, req playback.Request) error {
+	s, err := c.Session(ctx)
+	if err != nil {
+		return err
+	}
+	return s.Warm(ctx, req)
+}
+
+// Close closes sessions and any manager created by Open.
+func (c *Client) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.closed {
+		c.closed = true
+		for _, s := range c.sessions {
+			c.closeErr = errors.Join(c.closeErr, s.Close())
+		}
+		c.sessions = nil
+		if c.owned {
+			c.closeErr = errors.Join(c.closeErr, c.manager.Close())
+		}
+	}
+	return c.closeErr
+}

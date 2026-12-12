@@ -1,0 +1,148 @@
+package amsdk
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+
+	amcore "github.com/SyngUp/amcore-hiro-go"
+	"github.com/SyngUp/amcore-hiro-go/amhelper"
+	"github.com/SyngUp/amcore-hiro-go/internal/teststate"
+	"github.com/SyngUp/amcore-hiro-go/playback"
+)
+
+func testClient(t *testing.T) *Client {
+	t.Helper()
+	dir := t.TempDir()
+	teststate.Seed(t, dir, "one", "a@example.com", "143462-1,31", "1")
+	teststate.Seed(t, dir, "two", "b@example.com", "143441-1,29", "2")
+	c, err := Open(Config{StateDir: dir, CacheDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := c.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return c
+}
+
+func TestConcurrentSessionRoutingAndRevocation(t *testing.T) {
+	c := testClient(t)
+	var wg sync.WaitGroup
+	for i := range 24 {
+		id, sf := "one", "jp"
+		if i%2 != 0 {
+			id, sf = "two", "us"
+		}
+		wg.Go(func() {
+			ctx := amcore.WithAccount(t.Context(), id)
+			st, err := c.Resolve(ctx, playback.Request{ID: "ra.123"})
+			if err != nil || !strings.HasSuffix(st.URL, "storefront="+sf) {
+				t.Errorf("wrong scope for %s: %v", id, err)
+				return
+			}
+			s, err := c.Session(ctx)
+			if err != nil || st.CacheScope != s.Scope().Key() || !strings.HasPrefix(st.URL, s.BaseURL()+"/radio/") {
+				t.Errorf("wrong session for %s", id)
+				return
+			}
+			resp, err := c.HTTPClient().Get(s.BaseURL() + "/accounts")
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer resp.Body.Close()
+			b, err := io.ReadAll(resp.Body)
+			if err != nil || !strings.Contains(string(b), `"id":"`+id+`"`) || strings.Count(string(b), `"id"`) != 1 {
+				t.Errorf("wrong account exposed: %s", id)
+			}
+		})
+	}
+	wg.Wait()
+	if len(c.sessions) != 2 {
+		t.Fatalf("got %d sessions", len(c.sessions))
+	}
+	s, err := c.Session(amcore.WithAccount(t.Context(), "one"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Manager().RemoveAccount("one"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.HTTPClient().Get(s.BaseURL() + "/accounts"); !errors.Is(err, ErrStaleAccount) {
+		t.Fatalf("revoked URL: %v", err)
+	}
+	if _, err := s.Resolve(t.Context(), playback.Request{ID: "ra.123"}); !errors.Is(err, ErrStaleAccount) {
+		t.Fatalf("cached plan after removal: %v", err)
+	}
+}
+
+func TestClosedSessionAndClientLifetimes(t *testing.T) {
+	c := testClient(t)
+	borrower, err := Open(Config{Manager: c.Manager()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := borrower.Session(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	after, err := borrower.Session(t.Context())
+	if err != nil || s.BaseURL() == after.BaseURL() {
+		t.Fatal("did not replace closed session")
+	}
+	if err := borrower.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := after.Resolve(t.Context(), playback.Request{ID: "ra.1"}); !errors.Is(err, ErrClosed) {
+		t.Fatalf("resolve after close: %v", err)
+	}
+	if _, err := borrower.Session(t.Context()); !errors.Is(err, ErrClosed) {
+		t.Fatalf("session after close: %v", err)
+	}
+	if _, err := c.Session(t.Context()); err != nil {
+		t.Fatalf("owner: %v", err)
+	}
+}
+
+type testHost struct{ rt http.RoundTripper }
+
+func (h testHost) Base() string                                      { return "http://" + amhelper.InProcessHost + "/test" }
+func (h testHost) WrapTransport(http.RoundTripper) http.RoundTripper { return h.rt }
+func (h testHost) Close() error                                      { return nil }
+
+func sessionWithHandler(t *testing.T, handler http.HandlerFunc) *Session {
+	t.Helper()
+	s, err := NewSession(SessionConfig{Playback: playback.Config{MediaUserToken: func(context.Context, bool) (string, error) { return "test", nil }}, Start: func(amhelper.Config) (Host, error) { return testHost{amhelper.NewInProcessRoundTripper(handler)}, nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+func TestSessionCloseInterruptsActiveBodies(t *testing.T) {
+	s := sessionWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		<-r.Context().Done()
+	})
+	resp, err := s.HTTPClient().Get(s.BaseURL() + "/song")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = io.ReadAll(resp.Body); !errors.Is(err, context.Canceled) {
+		t.Fatalf("active response survived close: %v", err)
+	}
+}
