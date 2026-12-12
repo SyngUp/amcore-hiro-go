@@ -81,14 +81,16 @@ func plausiblePrefixEnd(samples [][]byte) int {
 }
 
 // PlausibilityChecker returns a batch plausibility checker for codec ("alac",
-// "aac", "mp4a", "aac-lc", "aac-he"), or nil when no plausibility heuristic
-// applies (for example Dolby Atmos "ec-3").
+// "aac", "mp4a", "aac-lc", "aac-he", "he-aac", "ec-3", "ec3", "ac-3", "ac3"),
+// or nil when no plausibility heuristic applies.
 func PlausibilityChecker(codec string) func([][]byte) bool {
 	switch strings.ToLower(strings.TrimSpace(codec)) {
 	case "alac":
 		return PlausibleSamples(PlausibleALAC)
 	case "aac", "mp4a", "aac-lc", "aac-he", "he-aac":
 		return PlausibleSamples(PlausibleAAC)
+	case "ec-3", "ec3", "ac-3", "ac3":
+		return PlausibleSamples(PlausibleDolby)
 	default:
 		return nil
 	}

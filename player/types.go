@@ -2,9 +2,9 @@ package player
 
 import (
 	"math"
-	"strings"
 
 	ammp4 "github.com/SyngUp/amcore-hiro-go/mp4"
+	"github.com/SyngUp/amcore-hiro-go/playback"
 )
 
 // StreamInfo describes a playable audio stream. It is the metadata the cache
@@ -33,44 +33,83 @@ type Format struct {
 }
 
 // Qualities are Apple Music's audio levels, worst first.
-var Qualities = []string{"efficient", "high", "lossless", "hires"}
+var Qualities = playback.Qualities
 
 // How a song that has a Dolby Atmos version plays, apart from the level.
 const (
-	AtmosOff        = ""
-	AtmosHeadphones = "headphones"
-	AtmosSpeakers   = "speakers"
+	AtmosOff        = playback.AtmosOff
+	AtmosHeadphones = playback.AtmosHeadphones
+	AtmosSpeakers   = playback.AtmosSpeakers
 )
 
 // AtmosQualities are the stream qualities of the two stereo Dolby Atmos
 // renderings, by the setting they were asked with.
-var AtmosQualities = map[string]string{
-	AtmosHeadphones: "atmos-binaural",
-	AtmosSpeakers:   "atmos-downmix",
-}
+var AtmosQualities = playback.AtmosQualities
 
 // IsAtmos reports whether quality is one of AtmosQualities.
 func IsAtmos(quality string) bool {
-	return quality == AtmosQualities[AtmosHeadphones] || quality == AtmosQualities[AtmosSpeakers]
+	return playback.IsAtmos(quality)
 }
 
 // Ask joins a level and an Atmos setting into the quality key a source is
 // asked for. SplitAsk takes one apart.
 func Ask(level, atmos string) string {
-	if atmos == AtmosOff {
-		return level
-	}
-	return level + "+" + atmos
+	return playback.Ask(level, atmos)
 }
 
 // SplitAsk is the level and the Dolby Atmos setting an Ask joined; an Atmos
 // setting it doesn't know is off.
 func SplitAsk(ask string) (level, atmos string) {
-	level, atmos, _ = strings.Cut(ask, "+")
-	if _, ok := AtmosQualities[atmos]; !ok {
-		atmos = AtmosOff
+	return playback.SplitAsk(ask)
+}
+
+// StreamInfoFromPlayback converts a resolved [playback.Stream] into the
+// player engine's [StreamInfo], preserving codec/quality and Sound Check
+// loudness metadata.
+func StreamInfoFromPlayback(st *playback.Stream) *StreamInfo {
+	if st == nil {
+		return nil
 	}
-	return level, atmos
+	info := LoudnessInfo(st.Loudness)
+	if info == nil {
+		info = &StreamInfo{}
+	}
+	info.URL = st.URL
+	info.Type = st.Type
+	info.Quality = st.Quality
+	info.NoAtmos = st.NoAtmos
+	info.BitRate = st.BitRate
+	info.SampleRate = st.SampleRate
+	info.BitDepth = st.BitDepth
+	info.Size = st.Size
+	return info
+}
+
+// TrackRequestFromStream builds a [TrackRequest] directly from a resolved
+// [playback.Stream]. Callers may adjust CacheID or Quality afterward if their
+// cache key differs from TrackID or st.Quality.
+func TrackRequestFromStream(key, trackID string, st *playback.Stream) TrackRequest {
+	if st == nil {
+		return TrackRequest{
+			Key:     key,
+			TrackID: trackID,
+		}
+	}
+	return TrackRequest{
+		Key:              key,
+		TrackID:          trackID,
+		CacheID:          trackID,
+		Quality:          st.Quality,
+		URL:              st.URL,
+		Headers:          st.Headers.Clone(),
+		ExpectedDuration: st.Duration,
+		Info:             StreamInfoFromPlayback(st),
+		Format: Format{
+			Codec:      st.Codec,
+			SampleRate: st.SampleRate,
+			BitDepth:   st.BitDepth,
+		},
+	}
 }
 
 // LoudnessInfo turns MP4 loudness metadata into the gain fields of a stream.

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -28,6 +29,41 @@ func (s *Server) Handler() http.Handler { return s.handler }
 // in-process when created with [StartInProcess] (and also works for TCP servers).
 func (s *Server) RoundTripper() http.RoundTripper { return s.rt }
 
+// WrapTransport returns an http.RoundTripper that dispatches requests whose
+// host equals [InProcessHost] directly to this server's in-process handler via
+// [Server.RoundTripper], and forwards all other requests to base (defaulting to
+// [http.DefaultTransport] when base is nil).
+func (s *Server) WrapTransport(base http.RoundTripper) http.RoundTripper {
+	if s == nil {
+		if base == nil {
+			return http.DefaultTransport
+		}
+		return base
+	}
+	return &hostDispatchTransport{
+		host: InProcessHost,
+		rt:   s.rt,
+		base: base,
+	}
+}
+
+type hostDispatchTransport struct {
+	host string
+	rt   http.RoundTripper
+	base http.RoundTripper
+}
+
+func (t *hostDispatchTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req != nil && req.URL != nil && strings.EqualFold(req.URL.Hostname(), t.host) && t.rt != nil {
+		return t.rt.RoundTrip(req)
+	}
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(req)
+}
+
 // inProcessRoundTripper streams http.Handler responses directly over an io.Pipe
 // without opening a loopback TCP connection. Closing resp.Body cancels the
 // handler's request context so long-lived streams (e.g. live radio) stop cleanly.
@@ -35,13 +71,24 @@ type inProcessRoundTripper struct {
 	handler http.Handler
 }
 
-func newInProcessRoundTripper(h http.Handler) http.RoundTripper {
+// NewInProcessRoundTripper wraps h as an http.RoundTripper that invokes h
+// directly in-process over an io.Pipe without opening a loopback TCP socket.
+// Closing the returned response's Body cancels the handler's request context so
+// long-lived streams stop cleanly.
+func NewInProcessRoundTripper(h http.Handler) http.RoundTripper {
 	return &inProcessRoundTripper{handler: h}
+}
+
+func newInProcessRoundTripper(h http.Handler) http.RoundTripper {
+	return NewInProcessRoundTripper(h)
 }
 
 func (rt *inProcessRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req == nil {
 		return nil, fmt.Errorf("amhelper: nil request")
+	}
+	if rt.handler == nil {
+		return nil, fmt.Errorf("amhelper: nil handler")
 	}
 	pr, pw := io.Pipe()
 	ctx, cancel := context.WithCancel(req.Context())

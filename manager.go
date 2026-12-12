@@ -256,6 +256,7 @@ type Manager struct {
 
 	mu              sync.RWMutex
 	accounts        []*managedAccount
+	accountOrder    []string
 	defaultAccount  string
 	logins          map[string]*pendingLogin
 	nowFn           func() time.Time
@@ -665,6 +666,56 @@ func (m *Manager) SetDefault(selector string) error {
 	m.defaultAccount = sel
 	_ = writeAtomic(m.defaultStatePath(), []byte(sel+"\n"), 0o600)
 	return nil
+}
+
+// SetAccountOrder arranges accounts in caller-specified priority order (by
+// account ID, Apple ID, DSID, or legacy UUID) for same-region pools, region
+// selection, and default fallback without altering an explicit [SetDefault]
+// choice. Accounts not listed in ids retain their relative order after listed
+// accounts. Safe for concurrent use.
+func (m *Manager) SetAccountOrder(ids []string) {
+	if m == nil {
+		return
+	}
+	order := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		key := strings.ToLower(id)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		order = append(order, id)
+	}
+	m.mu.Lock()
+	m.accountOrder = order
+	m.applyAccountOrderLocked()
+	m.mu.Unlock()
+	m.lbCursor.Store(0)
+}
+
+func (m *Manager) applyAccountOrderLocked() {
+	if len(m.accountOrder) == 0 || len(m.accounts) <= 1 {
+		return
+	}
+	rankOf := func(a *managedAccount) int {
+		if a == nil {
+			return len(m.accountOrder) + 1
+		}
+		for i, sel := range m.accountOrder {
+			if a.matches(sel) {
+				return i
+			}
+		}
+		return len(m.accountOrder)
+	}
+	slices.SortStableFunc(m.accounts, func(a, b *managedAccount) int {
+		return rankOf(a) - rankOf(b)
+	})
 }
 
 func (m *Manager) pick(selector string) (*managedAccount, error) {
@@ -1408,6 +1459,7 @@ func (m *Manager) finalizeAccount(ctx context.Context, id, username, dir string,
 	if !replaced {
 		m.accounts = append(m.accounts, ma)
 	}
+	m.applyAccountOrderLocked()
 	if m.defaultAccount == "" {
 		m.defaultAccount = id
 		_ = writeAtomic(m.defaultStatePath(), []byte(id+"\n"), 0o600)
@@ -1664,6 +1716,123 @@ func (m *Manager) Key(ctx context.Context, adamID, keyURI string) (*fairplay.Key
 // InvalidateKey evicts keyURI from memory and disk key caches.
 func (m *Manager) InvalidateKey(keyURI string) {
 	m.keys.Delete(strings.TrimSpace(keyURI))
+}
+
+func dedupeKeyURIs(keyURIs []string) []string {
+	if len(keyURIs) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(keyURIs))
+	uniq := make([]string, 0, len(keyURIs))
+	for _, raw := range keyURIs {
+		u := strings.TrimSpace(raw)
+		if u == "" {
+			continue
+		}
+		if _, dup := seen[u]; dup {
+			continue
+		}
+		seen[u] = struct{}{}
+		uniq = append(uniq, u)
+	}
+	return uniq
+}
+
+// PrepareKeys deduplicates keyURIs and concurrently fetches all FairPlay keys
+// for adamID using selector (or ctx's [WithAccount] / default account when
+// selector is empty).
+func (m *Manager) PrepareKeys(ctx context.Context, selector string, adamID string, keyURIs []string) (map[string]*fairplay.Key, error) {
+	if m == nil {
+		return nil, ErrNoAccount
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if sel := strings.TrimSpace(selector); sel != "" {
+		ctx = WithAccount(ctx, sel)
+	}
+	uniq := dedupeKeyURIs(keyURIs)
+	if len(uniq) == 0 {
+		return map[string]*fairplay.Key{}, nil
+	}
+	if len(uniq) == 1 {
+		k, err := m.Key(ctx, adamID, uniq[0])
+		if err != nil {
+			return nil, err
+		}
+		return map[string]*fairplay.Key{uniq[0]: k}, nil
+	}
+
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		out      = make(map[string]*fairplay.Key, len(uniq))
+		firstErr error
+	)
+	for _, uri := range uniq {
+		wg.Add(1)
+		go func(keyURI string) {
+			defer wg.Done()
+			k, err := m.Key(ctx, adamID, keyURI)
+			mu.Lock()
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+			} else {
+				out[keyURI] = k
+			}
+			mu.Unlock()
+		}(uri)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return out, nil
+}
+
+// PrefetchKeys asynchronously pre-warms keyURIs for adamID at
+// [ampapi.BackgroundPriority] so speculative warming never preempts foreground
+// decrypt key requests. Already-cached keys are skipped without spawning work.
+func (m *Manager) PrefetchKeys(ctx context.Context, selector string, adamID string, keyURIs []string) {
+	if m == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	uniq := dedupeKeyURIs(keyURIs)
+	if len(uniq) == 0 {
+		return
+	}
+	var uncached []string
+	for _, uri := range uniq {
+		if m.keys != nil {
+			if _, ok := m.keys.Get(uri); ok {
+				continue
+			}
+		}
+		uncached = append(uncached, uri)
+	}
+	if len(uncached) == 0 {
+		return
+	}
+	bgCtx := ampapi.WithPriority(ctx, ampapi.BackgroundPriority)
+	if sel := strings.TrimSpace(selector); sel != "" {
+		bgCtx = WithAccount(bgCtx, sel)
+	}
+	for _, uri := range uncached {
+		go func(keyURI string) {
+			if bgCtx.Err() != nil {
+				return
+			}
+			_, _ = m.Key(bgCtx, adamID, keyURI)
+		}(uri)
+	}
 }
 
 // MediaUserToken returns a cached or freshly minted media-user-token for the

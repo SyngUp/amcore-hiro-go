@@ -1,0 +1,322 @@
+package mp4
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+)
+
+// AudioStreamInfo summarizes container-level audio stream parameters extracted
+// via zero-load ReadAt box header walks (without reading udta/covr or mdat).
+type AudioStreamInfo struct {
+	Codec      string
+	BitDepth   int
+	SampleRate int
+	Channels   int
+}
+
+const (
+	maxCatalogIDAtomBytes     = 64
+	maxReadableLyricsAtomSize = 4 << 20
+)
+
+// ErrNoAudioTrack is returned by [ProbeAudioInfo] when an MP4 container has no
+// sound track sample entry.
+var ErrNoAudioTrack = errors.New("mp4: no audio sample entry")
+
+// ProbeAudioInfo walks only MP4 box headers (moov -> trak -> mdia ->
+// hdlr/minf -> stbl -> stsd -> AudioSampleEntry and ALAC magic cookie) via
+// ReadAt so large udta/covr artwork atoms and mdat payloads are never read into
+// memory.
+func ProbeAudioInfo(r io.ReaderAt, size int64) (AudioStreamInfo, error) {
+	entries, err := readAudioEntriesAt(r, size)
+	if err != nil {
+		return AudioStreamInfo{}, err
+	}
+	if len(entries) == 0 {
+		return AudioStreamInfo{}, ErrNoAudioTrack
+	}
+	return entries[0], nil
+}
+
+func readAudioEntriesAt(r io.ReaderAt, size int64) ([]AudioStreamInfo, error) {
+	boxes, err := readTopLevelMP4Boxes(r, size)
+	if err != nil {
+		return nil, fmt.Errorf("mp4: read boxes: %w", err)
+	}
+	var (
+		moov    topLevelMP4Box
+		hasMoov bool
+	)
+	for _, box := range boxes {
+		if box.typ == "moov" {
+			moov, hasMoov = box, true
+			break
+		}
+	}
+	if !hasMoov {
+		return nil, errors.New("mp4: missing moov box")
+	}
+
+	var entries []AudioStreamInfo
+	moovStart := moov.start + moov.headerSize
+	moovEnd := moov.start + moov.size
+	for off := moovStart; off < moovEnd; {
+		trakStart, trakEnd, trakHdr, ok, err := nextMP4BoxAt(r, off, moovEnd)
+		if err != nil {
+			return nil, fmt.Errorf("mp4: read boxes: %w", err)
+		}
+		if !ok {
+			break
+		}
+		off = trakEnd
+		var typ [4]byte
+		if _, err := r.ReadAt(typ[:], trakStart+4); err != nil {
+			return nil, fmt.Errorf("mp4: read boxes: %w", err)
+		}
+		if string(typ[:]) != "trak" {
+			continue
+		}
+		trakEntries, err := readTrakAudioEntriesAt(r, trakStart+trakHdr, trakEnd)
+		if err != nil {
+			return nil, fmt.Errorf("mp4: read boxes: %w", err)
+		}
+		entries = append(entries, trakEntries...)
+	}
+	return entries, nil
+}
+
+func readTrakAudioEntriesAt(r io.ReaderAt, start, end int64) ([]AudioStreamInfo, error) {
+	mdiaStart, mdiaEnd, mdiaHdr, ok, err := findMP4ChildBoxAt(r, start, end, "mdia")
+	if err != nil || !ok {
+		return nil, err
+	}
+	// Skip non-sound tracks (e.g. video, timed text, chapters).
+	if hdlrStart, hdlrEnd, hdlrHdr, hasHdlr, err := findMP4ChildBoxAt(r, mdiaStart+mdiaHdr, mdiaEnd, "hdlr"); err != nil {
+		return nil, err
+	} else if hasHdlr && hdlrStart+hdlrHdr+12 <= hdlrEnd {
+		var h [4]byte
+		if _, err := r.ReadAt(h[:], hdlrStart+hdlrHdr+8); err != nil {
+			return nil, err
+		}
+		if string(h[:]) != "soun" {
+			return nil, nil
+		}
+	}
+	minfStart, minfEnd, minfHdr, ok, err := findMP4ChildBoxAt(r, mdiaStart+mdiaHdr, mdiaEnd, "minf")
+	if err != nil || !ok {
+		return nil, err
+	}
+	stblStart, stblEnd, stblHdr, ok, err := findMP4ChildBoxAt(r, minfStart+minfHdr, minfEnd, "stbl")
+	if err != nil || !ok {
+		return nil, err
+	}
+	stsdStart, stsdEnd, stsdHdr, ok, err := findMP4ChildBoxAt(r, stblStart+stblHdr, stblEnd, "stsd")
+	if err != nil || !ok {
+		return nil, err
+	}
+	// FullBox header: 4 bytes version/flags + 4 bytes entry_count.
+	body := stsdStart + stsdHdr
+	if body+8 > stsdEnd {
+		return nil, errInvalidTopLevelMP4
+	}
+	var countBuf [4]byte
+	if _, err := r.ReadAt(countBuf[:], body+4); err != nil {
+		return nil, err
+	}
+	count := binary.BigEndian.Uint32(countBuf[:])
+	var out []AudioStreamInfo
+	off := body + 8
+	for i := uint32(0); i < count && off < stsdEnd; i++ {
+		eStart, eEnd, eHdr, ok, err := nextMP4BoxAt(r, off, stsdEnd)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			break
+		}
+		off = eEnd
+		var typ [4]byte
+		if _, err := r.ReadAt(typ[:], eStart+4); err != nil {
+			return nil, err
+		}
+		info := AudioStreamInfo{Codec: string(typ[:])}
+		// AudioSampleEntry fixed body (28 bytes after box header):
+		//   16..18: channelcount (uint16)
+		//   18..20: samplesize / bit depth (uint16)
+		//   24..28: samplerate (16.16 fixed-point)
+		if eStart+eHdr+28 <= eEnd {
+			var fixed [12]byte
+			if _, err := r.ReadAt(fixed[:], eStart+eHdr+16); err != nil {
+				return nil, err
+			}
+			info.Channels = int(binary.BigEndian.Uint16(fixed[0:2]))
+			info.BitDepth = int(binary.BigEndian.Uint16(fixed[2:4]))
+			info.SampleRate = int(binary.BigEndian.Uint16(fixed[8:10]))
+		}
+		// ALAC stores its exact bit depth, channel count, and 32-bit sample
+		// rate (needed for 88.2/96/192 kHz where the 16-bit AudioSampleEntry
+		// field overflows) inside the child "alac" magic cookie box.
+		if info.Codec == "alac" && eStart+eHdr+28 < eEnd {
+			if bd, sr, ch, ok := readALACCookieAt(r, eStart+eHdr+28, eEnd); ok {
+				info.BitDepth = bd
+				info.SampleRate = sr
+				if ch > 0 {
+					info.Channels = ch
+				}
+			}
+		}
+		out = append(out, info)
+	}
+	return out, nil
+}
+
+func readALACCookieAt(r io.ReaderAt, start, end int64) (bitDepth, sampleRate, channels int, ok bool) {
+	for _, base := range []int64{start, start + 16} {
+		if base >= end {
+			continue
+		}
+		cStart, cEnd, cHdr, found, err := findMP4ChildBoxAt(r, base, end, "alac")
+		if err != nil || !found {
+			// Also check QuickTime wave container if alac box is nested inside wave.
+			if wStart, wEnd, wHdr, hasWave, wErr := findMP4ChildBoxAt(r, base, end, "wave"); wErr == nil && hasWave {
+				cStart, cEnd, cHdr, found, err = findMP4ChildBoxAt(r, wStart+wHdr, wEnd, "alac")
+			}
+		}
+		if err != nil || !found {
+			continue
+		}
+		// FullBox (4 bytes version/flags) + 24-byte ALACSpecificConfig:
+		// bitDepth at payload+9, channels at payload+13, sampleRate (uint32) at payload+24..28.
+		payload := cStart + cHdr
+		if payload+28 > cEnd {
+			continue
+		}
+		var cfg [28]byte
+		if _, err := r.ReadAt(cfg[:], payload); err != nil {
+			continue
+		}
+		bd := int(cfg[9])
+		ch := int(cfg[13])
+		sr := int(binary.BigEndian.Uint32(cfg[24:28]))
+		if bd > 0 && sr > 0 {
+			return bd, sr, ch, true
+		}
+	}
+	return 0, 0, 0, false
+}
+
+// locateIlstBoxAt walks top-level boxes -> moov -> udta -> meta -> ilst using
+// ReadAt header reads only, returning the byte bounds [ilstStart, ilstEnd) and
+// header size of the ilst box.
+func locateIlstBoxAt(r io.ReaderAt, size int64) (ilstStart, ilstEnd, ilstHdr int64, found bool, err error) {
+	boxes, err := readTopLevelMP4Boxes(r, size)
+	if err != nil {
+		return 0, 0, 0, false, err
+	}
+	var (
+		moov    topLevelMP4Box
+		hasMoov bool
+	)
+	for _, box := range boxes {
+		if box.typ == "moov" {
+			moov, hasMoov = box, true
+			break
+		}
+	}
+	if !hasMoov {
+		return 0, 0, 0, false, errors.New("mp4: missing moov box")
+	}
+	udtaStart, udtaEnd, udtaHdr, ok, err := findMP4ChildBoxAt(r, moov.start+moov.headerSize, moov.start+moov.size, "udta")
+	if err != nil || !ok {
+		return 0, 0, 0, false, err
+	}
+	metaStart, metaEnd, metaHdr, ok, err := findMP4ChildBoxAt(r, udtaStart+udtaHdr, udtaEnd, "meta")
+	if err != nil || !ok {
+		return 0, 0, 0, false, err
+	}
+	if metaStart+metaHdr+4 > metaEnd {
+		return 0, 0, 0, false, errInvalidTopLevelMP4
+	}
+	iStart, iEnd, iHdr, ok, err := findMP4ChildBoxAt(r, metaStart+metaHdr+4, metaEnd, "ilst")
+	if err != nil || !ok {
+		return 0, 0, 0, false, err
+	}
+	return iStart, iEnd, iHdr, true, nil
+}
+
+// ReadLyrics reads the embedded iTunes lyrics atom (moov.udta.meta.ilst.©lyr)
+// directly via ReadAt without loading the full moov box or embedded artwork.
+// Returns ("", nil) when the MP4 container is valid but contains no ©lyr atom.
+func ReadLyrics(r io.ReaderAt, size int64) (string, error) {
+	ilstStart, ilstEnd, ilstHdr, found, err := locateIlstBoxAt(r, size)
+	if err != nil || !found {
+		return "", err
+	}
+	// iTunes lyrics atom type is ISO-8859-1 "©lyr" (0xA9, 'l', 'y', 'r').
+	lyrStart, lyrEnd, lyrHdr, ok, err := findMP4ChildBoxAt(r, ilstStart+ilstHdr, ilstEnd, "\xa9lyr")
+	if err != nil || !ok {
+		return "", err
+	}
+	dataStart, dataEnd, dataHdr, ok, err := findMP4ChildBoxAt(r, lyrStart+lyrHdr, lyrEnd, "data")
+	if err != nil || !ok {
+		return "", err
+	}
+	payloadStart := dataStart + dataHdr + 8
+	if payloadStart > dataEnd {
+		return "", errInvalidTopLevelMP4
+	}
+	payloadLen := dataEnd - payloadStart
+	if payloadLen > maxReadableLyricsAtomSize {
+		return "", fmt.Errorf("mp4: lyrics atom too large (%d bytes)", payloadLen)
+	}
+	var typeBuf [4]byte
+	if _, err := r.ReadAt(typeBuf[:], dataStart+dataHdr); err != nil {
+		return "", err
+	}
+	if binary.BigEndian.Uint32(typeBuf[:]) != itunesDataTypeUTF8 {
+		return "", fmt.Errorf("mp4: unsupported lyrics data type 0x%x", binary.BigEndian.Uint32(typeBuf[:]))
+	}
+	buf := make([]byte, payloadLen)
+	if _, err := io.ReadFull(io.NewSectionReader(r, payloadStart, payloadLen), buf); err != nil {
+		return "", err
+	}
+	return string(buf), nil
+}
+
+// ReadCatalogID reads the iTunes catalog track ID atom (moov.udta.meta.ilst.cnID)
+// directly via ReadAt without loading moov or embedded artwork. Both 32-bit and
+// 64-bit cnID payloads are supported. Returns (0, false, nil) when the MP4 is
+// valid but has no positive cnID atom.
+func ReadCatalogID(r io.ReaderAt, size int64) (int64, bool, error) {
+	ilstStart, ilstEnd, ilstHdr, found, err := locateIlstBoxAt(r, size)
+	if err != nil || !found {
+		return 0, false, err
+	}
+	cnStart, cnEnd, cnHdr, ok, err := findMP4ChildBoxAt(r, ilstStart+ilstHdr, ilstEnd, "cnID")
+	if err != nil || !ok {
+		return 0, false, err
+	}
+	cnSize := cnEnd - cnStart
+	if cnSize < 8 || cnSize > maxCatalogIDAtomBytes {
+		return 0, false, nil
+	}
+	dataStart, dataEnd, dataHdr, ok, err := findMP4ChildBoxAt(r, cnStart+cnHdr, cnEnd, "data")
+	if err != nil || !ok || dataStart+dataHdr+8 > dataEnd {
+		return 0, false, err
+	}
+	payloadLen := dataEnd - (dataStart + dataHdr + 8)
+	if payloadLen != 4 && payloadLen != 8 {
+		return 0, false, nil
+	}
+	var buf [8]byte
+	if _, err := io.ReadFull(io.NewSectionReader(r, dataStart+dataHdr+8, payloadLen), buf[:payloadLen]); err != nil {
+		return 0, false, err
+	}
+	id := decodeBigEndianInt64(buf[:payloadLen])
+	if id <= 0 {
+		return 0, false, nil
+	}
+	return id, true, nil
+}

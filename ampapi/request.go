@@ -1,0 +1,317 @@
+package ampapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+)
+
+const (
+	minMediaUserTokenLen = 16
+	maxMediaUserTokenLen = 4096
+)
+
+// ErrInvalidMediaUserToken indicates a value is not a syntactically valid
+// Apple Music media-user-token. Returned errors never include the raw token.
+var ErrInvalidMediaUserToken = errors.New("ampapi: invalid media-user-token")
+
+// ValidateMediaUserToken verifies that token (after trimming surrounding
+// whitespace) is 16..4096 bytes of base64/base64url characters. Returned errors
+// never include the token value.
+func ValidateMediaUserToken(token string) error {
+	v := strings.TrimSpace(token)
+	if len(v) < minMediaUserTokenLen || len(v) > maxMediaUserTokenLen {
+		return fmt.Errorf("%w: length %d, want %d to %d", ErrInvalidMediaUserToken, len(v), minMediaUserTokenLen, maxMediaUserTokenLen)
+	}
+	for i := 0; i < len(v); i++ {
+		if !isMediaUserTokenByte(v[i]) {
+			return fmt.Errorf("%w: invalid character at byte %d", ErrInvalidMediaUserToken, i)
+		}
+	}
+	return nil
+}
+
+func isMediaUserTokenByte(c byte) bool {
+	return ('A' <= c && c <= 'Z') ||
+		('a' <= c && c <= 'z') ||
+		('0' <= c && c <= '9') ||
+		c == '+' || c == '/' || c == '=' || c == '-' || c == '_'
+}
+
+// ParseMediaUserToken extracts a media-user-token from a bare value, a quoted
+// string, or a Cookie header / semicolon-separated cookie string containing
+// "media-user-token=...". Percent-encoded characters (e.g. %2B, %2F, %3D) are
+// decoded without turning literal '+' into space.
+func ParseMediaUserToken(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	cookie := s
+	if len(cookie) >= len("cookie:") && strings.EqualFold(cookie[:len("cookie:")], "cookie:") {
+		cookie = strings.TrimSpace(cookie[len("cookie:"):])
+	}
+	if extracted, ok := extractCookieParam(cookie, "media-user-token"); ok {
+		s = extracted
+	}
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 {
+		if (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'') {
+			s = strings.TrimSpace(s[1 : len(s)-1])
+		}
+	}
+	return s
+}
+
+func extractCookieParam(cookie, name string) (string, bool) {
+	for _, part := range strings.Split(cookie, ";") {
+		k, v, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(k), name) {
+			val := strings.TrimSpace(v)
+			if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+				val = val[1 : len(val)-1]
+			}
+			if decoded, err := url.PathUnescape(val); err == nil {
+				return strings.TrimSpace(decoded), true
+			}
+			return strings.TrimSpace(val), true
+		}
+	}
+	return "", false
+}
+
+// RequestOptions configures an authenticated request executed by Client.DoRaw
+// or Client.DoJSON.
+type RequestOptions struct {
+	// Method is the HTTP verb (GET, POST, PUT, PATCH, DELETE). Defaults to GET.
+	Method string
+	// PathOrURL is either a path relative to Client.APIBase (e.g. "/v1/me/library/songs")
+	// or a full URL on an allowed Apple API host.
+	PathOrURL string
+	// Query appends/overrides query parameters on the resolved URL.
+	Query url.Values
+	// Body is an optional request body. []byte and json.RawMessage are sent as-is;
+	// any other non-nil value is JSON-marshaled.
+	Body any
+	// MediaUserToken is the optional user token sent in UserTokenHeader
+	// (defaulting to "Media-User-Token").
+	MediaUserToken string
+	// UserTokenHeader overrides the header carrying MediaUserToken (for example
+	// "X-Apple-Music-User-Token" for webPlayback). Defaults to "Media-User-Token".
+	UserTokenHeader string
+	// OnUserTokenRejected is invoked at most once when Apple rejects
+	// MediaUserToken with HTTP 401 or 403 (after developer token refresh).
+	// Returning a non-empty replacement token retries the request once.
+	OnUserTokenRejected func(ctx context.Context, rejected string) (string, error)
+	// Headers specifies additional HTTP headers to include on the request.
+	Headers http.Header
+	// AllowAnonymousFallback retries the request once without MediaUserToken
+	// when an authenticated call fails with HTTP 401 or 403 (after any
+	// OnUserTokenRejected attempt).
+	AllowAnonymousFallback bool
+}
+
+func (c *Client) resolveRequestURL(pathOrURL string, query url.Values) (string, error) {
+	raw := strings.TrimSpace(pathOrURL)
+	if raw == "" {
+		return "", fmt.Errorf("%w: empty request URL", ErrDisallowedURL)
+	}
+	var full string
+	switch {
+	case strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://"):
+		full = raw
+	case strings.HasPrefix(raw, "//"):
+		return "", fmt.Errorf("%w: scheme-relative URL %q", ErrDisallowedURL, raw)
+	case strings.HasPrefix(raw, "/"):
+		full = c.apiBase + raw
+	default:
+		full = c.apiBase + "/" + raw
+	}
+	u, err := url.Parse(full)
+	if err != nil {
+		return "", err
+	}
+	if err := validateAuthURL(u, c.allowedHosts, c.allowInsecureHTTP); err != nil {
+		return "", err
+	}
+	if len(query) > 0 {
+		q := u.Query()
+		for k, vals := range query {
+			if len(vals) == 0 {
+				continue
+			}
+			q.Del(k)
+			for _, v := range vals {
+				q.Add(k, v)
+			}
+		}
+		u.RawQuery = q.Encode()
+	}
+	return u.String(), nil
+}
+
+func marshalRequestBody(body any) ([]byte, error) {
+	if body == nil {
+		return nil, nil
+	}
+	switch v := body.(type) {
+	case []byte:
+		return v, nil
+	case json.RawMessage:
+		return []byte(v), nil
+	default:
+		return json.Marshal(body)
+	}
+}
+
+// DoRaw executes an authenticated Apple Music API request with host allowlist
+// enforcement, redirect protection, rate limiting + 429 retry, automatic 401
+// developer token refresh, optional 401/403 user token refresh callback, and
+// optional anonymous fallback. Non-2xx responses return a structured *RequestError.
+func (c *Client) DoRaw(ctx context.Context, opts RequestOptions) ([]byte, http.Header, error) {
+	method := strings.ToUpper(strings.TrimSpace(opts.Method))
+	if method == "" {
+		method = http.MethodGet
+	}
+	targetURL, err := c.resolveRequestURL(opts.PathOrURL, opts.Query)
+	if err != nil {
+		return nil, nil, err
+	}
+	payload, err := marshalRequestBody(opts.Body)
+	if err != nil {
+		return nil, nil, err
+	}
+	userHdr := strings.TrimSpace(opts.UserTokenHeader)
+	if userHdr == "" {
+		userHdr = "Media-User-Token"
+	}
+
+	devToken, err := c.webToken.get(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	userToken := opts.MediaUserToken
+	refreshedDev := false
+	refreshedUser := false
+	fellBackAnon := false
+
+	send := func(devTok, uTok string) (*http.Response, error) {
+		var body io.Reader
+		if payload != nil {
+			body = bytes.NewReader(payload)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, targetURL, body)
+		if err != nil {
+			return nil, err
+		}
+		if payload != nil {
+			buf := payload
+			req.GetBody = func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(buf)), nil
+			}
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("Authorization", "Bearer "+devTok)
+		if uTok != "" {
+			req.Header.Set(userHdr, uTok)
+		}
+		req.Header.Set("Origin", c.webPlayerBase)
+		req.Header.Set("Referer", c.webPlayerBase+"/")
+		req.Header.Set("User-Agent", defaultUserAgent)
+		req.Header.Set("Accept", "application/json")
+		for k, vals := range opts.Headers {
+			if len(vals) == 0 {
+				continue
+			}
+			req.Header.Del(k)
+			for _, v := range vals {
+				req.Header.Add(k, v)
+			}
+		}
+		return c.doAppleRequest(ctx, req, true)
+	}
+
+	for {
+		resp, err := send(devToken, userToken)
+		if err != nil {
+			return nil, nil, err
+		}
+		if resp.StatusCode == http.StatusUnauthorized && !refreshedDev {
+			_, _ = io.CopyN(io.Discard, resp.Body, maxErrorBodyExcerptBytes)
+			_ = resp.Body.Close()
+			refreshedDev = true
+			freshDev, ferr := c.webToken.forceRefresh(ctx, devToken)
+			if ferr != nil {
+				return nil, nil, ferr
+			}
+			devToken = freshDev
+			continue
+		}
+		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && userToken != "" {
+			if opts.OnUserTokenRejected != nil && !refreshedUser {
+				excerpt, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyExcerptBytes))
+				_ = resp.Body.Close()
+				refreshedUser = true
+				freshUser, uerr := opts.OnUserTokenRejected(ctx, userToken)
+				if uerr == nil && strings.TrimSpace(freshUser) != "" && freshUser != userToken {
+					userToken = freshUser
+					continue
+				}
+				if opts.AllowAnonymousFallback && !fellBackAnon {
+					fellBackAnon = true
+					userToken = ""
+					continue
+				}
+				if uerr != nil {
+					return nil, nil, uerr
+				}
+				return nil, resp.Header, newRequestError(resp, excerpt)
+			}
+			if opts.AllowAnonymousFallback && !fellBackAnon {
+				_, _ = io.CopyN(io.Discard, resp.Body, maxErrorBodyExcerptBytes)
+				_ = resp.Body.Close()
+				fellBackAnon = true
+				userToken = ""
+				continue
+			}
+		}
+		if resp.StatusCode >= 300 {
+			excerpt, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyExcerptBytes))
+			_ = resp.Body.Close()
+			return nil, resp.Header, newRequestError(resp, excerpt)
+		}
+		if resp.StatusCode == http.StatusNoContent {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxCatalogResponseBytes))
+			_ = resp.Body.Close()
+			return nil, resp.Header, nil
+		}
+		raw, rerr := ReadLimited(resp.Body, maxCatalogResponseBytes)
+		_ = resp.Body.Close()
+		if rerr != nil {
+			return nil, resp.Header, rerr
+		}
+		if len(bytes.TrimSpace(raw)) == 0 {
+			return nil, resp.Header, nil
+		}
+		return raw, resp.Header, nil
+	}
+}
+
+// DoJSON executes DoRaw and unmarshals non-empty JSON responses into out.
+// When out is nil or the server returns 204/202/empty body, out is untouched.
+func (c *Client) DoJSON(ctx context.Context, opts RequestOptions, out any) error {
+	raw, _, err := c.DoRaw(ctx, opts)
+	if err != nil || out == nil || len(raw) == 0 {
+		return err
+	}
+	return json.Unmarshal(raw, out)
+}

@@ -65,9 +65,13 @@ type Client struct {
 	buildMu  sync.RWMutex
 	webBuild string
 
-	// Multi-account AccountStorefront cache keyed by SHA-256(mediaUserToken).
+	// Multi-account AccountStorefront & storefront metadata caches.
 	accountMu          sync.RWMutex
-	accountStorefronts map[[sha256.Size]byte]string
+	accountStorefronts map[[sha256.Size]byte]AccountStorefrontInfo
+	accountFlight      *FlightGroup[[sha256.Size]byte, AccountStorefrontInfo]
+	storefronts        map[string]StorefrontInfo
+	storefrontFlight   *FlightGroup[string, StorefrontInfo]
+	storefrontLangs    map[string]string
 }
 
 // NewClient constructs a Client with strict redirect protection, shared
@@ -147,10 +151,24 @@ func NewClient(cfg Config) *Client {
 		webPlaybackURL:     playbackURL,
 		allowedHosts:       allowedHosts,
 		allowInsecureHTTP:  cfg.AllowInsecureHTTP,
-		accountStorefronts: make(map[[sha256.Size]byte]string),
+		accountStorefronts: make(map[[sha256.Size]byte]AccountStorefrontInfo),
+		accountFlight:      NewFlightGroup[[sha256.Size]byte, AccountStorefrontInfo](),
+		storefronts:        make(map[string]StorefrontInfo),
+		storefrontFlight:   NewFlightGroup[string, StorefrontInfo](),
+		storefrontLangs:    make(map[string]string),
 	}
 	c.webToken.fetch = c.fetchWebToken
 	return c
+}
+
+// APIBase returns the configured Apple Music API base URL (without trailing slash).
+func (c *Client) APIBase() string {
+	return c.apiBase
+}
+
+// Language returns the client's default catalog language tag (e.g. "en-US").
+func (c *Client) Language() string {
+	return c.language
 }
 
 // RequestGate returns the client's shared Apple request gate so callers fetching

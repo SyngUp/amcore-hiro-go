@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -110,3 +111,92 @@ func TestInProcessCancelReturnsErrorNotEOF(t *testing.T) {
 		t.Fatalf("Read after cancel returned err = %v, want context.Canceled (never io.EOF)", err)
 	}
 }
+
+func TestNewInProcessRoundTripperAndWrapTransport(t *testing.T) {
+	// Exported NewInProcessRoundTripper handles custom handlers and nil guards.
+	rt := NewInProcessRoundTripper(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Direct", "yes")
+		_, _ = w.Write([]byte("hello-inprocess"))
+	}))
+	client := &http.Client{Transport: rt}
+	resp, err := client.Get("http://" + InProcessHost + "/ping")
+	if err != nil {
+		t.Fatalf("GET /ping: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Direct") != "yes" || string(body) != "hello-inprocess" {
+		t.Fatalf("unexpected response: status=%d header=%q body=%q", resp.StatusCode, resp.Header.Get("X-Direct"), string(body))
+	}
+	if _, err := NewInProcessRoundTripper(nil).RoundTrip(httptest.NewRequest(http.MethodGet, "http://"+InProcessHost+"/", nil)); err == nil {
+		t.Fatal("expected error for nil handler")
+	}
+
+	// Server.WrapTransport routes InProcessHost in-process and forwards external hosts to base.
+	srv, err := StartInProcess(Config{Cache: t.TempDir()})
+	if err != nil {
+		t.Fatalf("StartInProcess: %v", err)
+	}
+	defer srv.Close()
+
+	extHits := 0
+	ext := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		extHits++
+		_, _ = w.Write([]byte("external-ok"))
+	}))
+	defer ext.Close()
+
+	wrappedDefault := &http.Client{Transport: srv.WrapTransport(nil)}
+	// Case-insensitive InProcessHost check.
+	healthURL := strings.Replace(srv.Base()+"/health", InProcessHost, strings.ToUpper(InProcessHost), 1)
+	hResp, err := wrappedDefault.Get(healthURL)
+	if err != nil {
+		t.Fatalf("wrapped GET /health: %v", err)
+	}
+	_ = hResp.Body.Close()
+	if hResp.StatusCode != http.StatusOK {
+		t.Fatalf("wrapped GET /health status = %d, want 200", hResp.StatusCode)
+	}
+
+	// Non-InProcessHost passes through to default transport (ext server).
+	eResp, err := wrappedDefault.Get(ext.URL + "/item")
+	if err != nil {
+		t.Fatalf("wrapped GET external: %v", err)
+	}
+	eBody, _ := io.ReadAll(eResp.Body)
+	_ = eResp.Body.Close()
+	if string(eBody) != "external-ok" || extHits != 1 {
+		t.Fatalf("external response = %q (hits=%d), want external-ok (1)", string(eBody), extHits)
+	}
+
+	// Custom base RoundTripper receives non-InProcessHost requests.
+	baseCalled := false
+	customBase := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		baseCalled = true
+		return &http.Response{
+			StatusCode: http.StatusTeapot,
+			Body:       io.NopCloser(strings.NewReader("custom-base")),
+			Header:     make(http.Header),
+			Request:    req,
+		}, nil
+	})
+	wrappedCustom := &http.Client{Transport: srv.WrapTransport(customBase)}
+	cResp, err := wrappedCustom.Get("https://example.com/other")
+	if err != nil {
+		t.Fatalf("wrapped custom GET: %v", err)
+	}
+	_ = cResp.Body.Close()
+	if !baseCalled || cResp.StatusCode != http.StatusTeapot {
+		t.Fatalf("custom base called=%v status=%d, want true / 418", baseCalled, cResp.StatusCode)
+	}
+
+	// Nil Server.WrapTransport falls back gracefully.
+	var nilSrv *Server
+	if nilSrv.WrapTransport(nil) != http.DefaultTransport {
+		t.Fatal("nil Server.WrapTransport(nil) should return http.DefaultTransport")
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

@@ -16,26 +16,67 @@ const (
 
 	LoginStatusLoggedIn     = "logged_in"
 	LoginStatusNeedsTwoStep = "needs_2fa"
+
+	// ErrorCategorySignIn, ErrorCategorySetup, and ErrorCategoryUnavailable are
+	// UI-decoupled semantic categories returned by [ErrorCategory].
+	ErrorCategorySignIn      = "signIn"
+	ErrorCategorySetup       = "setup"
+	ErrorCategoryUnavailable = "unavailable"
 )
 
 var (
-	ErrNoAccount            = errors.New("amcore: no logged-in account")
-	ErrAccountNotFound      = errors.New("amcore: account not found")
-	ErrAlreadyLoggedIn      = errors.New("amcore: account already logged in")
-	ErrAccountLimit         = errors.New("amcore: account limit reached")
-	ErrAuthenticationFailed = errors.New("amcore: authentication failed")
-	ErrInvalidTwoStepCode   = errors.New("amcore: invalid two-step verification code")
-	ErrLoginSessionNotFound = errors.New("amcore: login session not found")
-	ErrLoginPending         = errors.New("amcore: login already pending for this account")
-	ErrLoginSessionBusy     = errors.New("amcore: login session is busy")
-	ErrCredentialsUnusable  = errors.New("amcore: credentials contain invalid characters")
-	ErrUnauthorized         = errors.New("amcore: unauthorized")
-	ErrSessionExpired       = account.ErrSessionExpired
-	ErrDeviceLimitReached   = account.ErrDeviceLimitReached
-	ErrSubscriptionInactive = account.ErrSubscriptionInactive
-	ErrReauthRequired       = account.ErrReauthRequired
-	ErrRegionalUnavailable  = errors.New("amcore: track unavailable in storefront")
+	ErrNoAccount             = errors.New("amcore: no logged-in account")
+	ErrAccountNotFound       = errors.New("amcore: account not found")
+	ErrAlreadyLoggedIn       = errors.New("amcore: account already logged in")
+	ErrAccountLimit          = errors.New("amcore: account limit reached")
+	ErrAuthenticationFailed  = errors.New("amcore: authentication failed")
+	ErrInvalidTwoStepCode    = errors.New("amcore: invalid two-step verification code")
+	ErrTwoFactorRequired     = account.ErrTwoFactorRequired
+	ErrTwoFactorCodeRejected = account.ErrTwoFactorCodeRejected
+	ErrLoginSessionNotFound  = errors.New("amcore: login session not found")
+	ErrLoginPending          = errors.New("amcore: login already pending for this account")
+	ErrLoginSessionBusy      = errors.New("amcore: login session is busy")
+	ErrCredentialsUnusable   = errors.New("amcore: credentials contain invalid characters")
+	ErrUnauthorized          = errors.New("amcore: unauthorized")
+	ErrSessionExpired        = account.ErrSessionExpired
+	ErrDeviceLimitReached    = account.ErrDeviceLimitReached
+	ErrSubscriptionInactive  = account.ErrSubscriptionInactive
+	ErrReauthRequired        = account.ErrReauthRequired
+	ErrRegionalUnavailable   = errors.New("amcore: track unavailable in storefront")
 )
+
+// ErrorCategory classifies err into a UI-agnostic semantic category:
+//   - "signIn": account authentication, session expiry, or 2FA action required
+//   - "setup": account configuration or subscription/device-limit issue
+//   - "unavailable": track or content unavailable in the selected storefront
+//   - "": unclassified / transient / unknown error
+func ErrorCategory(err error) string {
+	if err == nil {
+		return ""
+	}
+	switch {
+	case errors.Is(err, ErrDeviceLimitReached),
+		errors.Is(err, ErrSubscriptionInactive),
+		errors.Is(err, ErrCredentialsUnusable),
+		errors.Is(err, ErrAccountLimit):
+		return ErrorCategorySetup
+	case errors.Is(err, ErrRegionalUnavailable):
+		return ErrorCategoryUnavailable
+	case errors.Is(err, ErrSessionExpired),
+		errors.Is(err, ErrReauthRequired),
+		errors.Is(err, ErrUnauthorized),
+		errors.Is(err, ErrNoAccount),
+		errors.Is(err, ErrAccountNotFound),
+		errors.Is(err, ErrInvalidTwoStepCode),
+		errors.Is(err, ErrTwoFactorRequired),
+		errors.Is(err, ErrTwoFactorCodeRejected),
+		errors.Is(err, ErrLoginSessionNotFound),
+		errors.Is(err, ErrAuthenticationFailed):
+		return ErrorCategorySignIn
+	default:
+		return ""
+	}
+}
 
 // SubscriptionStatus re-exports [account.SubscriptionStatus].
 type SubscriptionStatus = account.SubscriptionStatus

@@ -1,0 +1,503 @@
+package mp4
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	mp4ff "github.com/Eyevinn/mp4ff/mp4"
+	"github.com/SyngUp/amcore-hiro-go/fairplay"
+)
+
+// memWriteSeeker is an in-memory io.WriteSeeker (and io.ReaderAt) that behaves
+// like *os.File: seeking past EOF zero-fills gaps on write.
+type memWriteSeeker struct {
+	buf []byte
+	pos int64
+}
+
+func (m *memWriteSeeker) Write(p []byte) (int, error) {
+	end := m.pos + int64(len(p))
+	if end > int64(len(m.buf)) {
+		grown := make([]byte, end)
+		copy(grown, m.buf)
+		m.buf = grown
+	}
+	copy(m.buf[m.pos:end], p)
+	m.pos = end
+	return len(p), nil
+}
+
+func (m *memWriteSeeker) WriteAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, errors.New("negative WriteAt offset")
+	}
+	end := off + int64(len(p))
+	if end > int64(len(m.buf)) {
+		grown := make([]byte, end)
+		copy(grown, m.buf)
+		m.buf = grown
+	}
+	copy(m.buf[off:end], p)
+	return len(p), nil
+}
+
+func (m *memWriteSeeker) Seek(offset int64, whence int) (int64, error) {
+	var next int64
+	switch whence {
+	case io.SeekStart:
+		next = offset
+	case io.SeekCurrent:
+		next = m.pos + offset
+	case io.SeekEnd:
+		next = int64(len(m.buf)) + offset
+	default:
+		return 0, errors.New("invalid whence")
+	}
+	if next < 0 {
+		return 0, errors.New("negative seek position")
+	}
+	m.pos = next
+	return m.pos, nil
+}
+
+func (m *memWriteSeeker) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 || off >= int64(len(m.buf)) {
+		return 0, io.EOF
+	}
+	n := copy(p, m.buf[off:])
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (m *memWriteSeeker) Bytes() []byte { return m.buf }
+
+func buildFragmentedAudioStream(
+	t *testing.T,
+	timescale uint32,
+	sampleEntry mp4ff.Box,
+	sampleDur uint32,
+	fragSamples [][][]byte,
+	xorMask byte,
+	withRollGroups bool,
+) []byte {
+	t.Helper()
+	init := mp4ff.CreateEmptyInit()
+	init.Moov.Mvhd.Timescale = 1000 // coarse movie timescale to test priming adoption
+	trak := init.AddEmptyTrack(timescale, "audio", "und")
+	trak.Mdia.Minf.Stbl.Stsd.AddChild(sampleEntry)
+
+	// Add a seig sample group to init to confirm it gets stripped.
+	seig := &mp4ff.SgpdBox{Version: 1, GroupingType: "seig"}
+	trak.Mdia.Minf.Stbl.AddChild(seig)
+
+	var out bytes.Buffer
+	if err := init.Encode(&out); err != nil {
+		t.Fatal(err)
+	}
+
+	var decodeTime uint64
+	for fi, samples := range fragSamples {
+		frag, err := mp4ff.CreateFragment(uint32(fi+1), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for si, s := range samples {
+			enc := slices.Clone(s)
+			if xorMask != 0 {
+				for i := range len(enc) {
+					enc[i] ^= xorMask
+				}
+			}
+			var cto int32
+			if si%2 == 1 {
+				cto = 512
+			}
+			frag.AddFullSample(mp4ff.FullSample{
+				Sample: mp4ff.Sample{
+					Flags:                 0x02000000,
+					Dur:                   sampleDur,
+					Size:                  uint32(len(enc)),
+					CompositionTimeOffset: cto,
+				},
+				DecodeTime: decodeTime,
+				Data:       enc,
+			})
+			decodeTime += uint64(sampleDur)
+		}
+		if withRollGroups && len(samples) > 0 {
+			// Fragment-local roll sgpd + sbgp referencing 0x10001 (65537).
+			sgpd := &mp4ff.SgpdBox{
+				Version:            1,
+				GroupingType:       "roll",
+				DefaultLength:      2,
+				SampleGroupEntries: []mp4ff.SampleGroupEntry{&mp4ff.RollSampleGroupEntry{RollDistance: -1}},
+			}
+			sbgp := &mp4ff.SbgpBox{
+				Version:                 0,
+				GroupingType:            "roll",
+				SampleCounts:            []uint32{uint32(len(samples))},
+				GroupDescriptionIndices: []uint32{sbgpFragmentIndexBase + 1},
+			}
+			frag.Moof.Traf.AddChild(sgpd)
+			frag.Moof.Traf.AddChild(sbgp)
+		}
+		if err := frag.Encode(&out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return out.Bytes()
+}
+
+func makeALACSampleEntry(name string, params ALACParams, sampleRate uint32) *mp4ff.AudioSampleEntryBox {
+	entry := mp4ff.NewAudioSampleEntryBox(name)
+	entry.ChannelCount = uint16(params.Channels)
+	entry.SampleSize = 16 // intentionally 16 like Apple fragmented init
+	if sampleRate > 65535 {
+		entry.SampleRate = 1 // intentionally 1 Hz like Apple Hi-Res init
+	} else {
+		entry.SampleRate = uint16(sampleRate)
+	}
+	entry.AddChild(&mp4ff.AlacBox{
+		FrameLength: params.MaxSamplesPerFrame,
+		BitDepth:    params.SampleSize,
+		Pb:          params.RiceHistoryMult,
+		Mb:          params.RiceInitialHistory,
+		Kb:          params.RiceLimit,
+		NumChannels: params.Channels,
+		MaxRun:      255,
+		SampleRate:  sampleRate,
+	})
+	return entry
+}
+
+func TestDecryptToProgressiveM4A_ALAC_HiRes_CrossFragmentConceal(t *testing.T) {
+	t.Parallel()
+	params := ALACParams{
+		MaxSamplesPerFrame: 64,
+		SampleSize:         24,
+		RiceHistoryMult:    40,
+		RiceInitialHistory: 10,
+		RiceLimit:          14,
+		Channels:           2,
+		SampleRate:         96000,
+	}
+	keyBytes := bytes.Repeat([]byte{0x42}, 16)
+	ivBytes := bytes.Repeat([]byte{0x24}, 16)
+	fpKey, err := fairplay.NewKey(keyBytes, ivBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := NewFairPlayDecrypter(fpKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build 4 smooth stereo escape packets; packet 1 (last sample of fragment 0)
+	// has a clobbered 4-byte tail, testing cross-fragment pendingEscapeSample lookahead!
+	var pkts [][]byte
+	for i := range 4 {
+		l, r := makeSmoothWave(64, 24, i*64)
+		var tail []byte
+		if i == 1 {
+			tail = []byte{0xde, 0xad, 0xbe, 0xef}
+		}
+		pkts = append(pkts, buildTestEscapePacket(t, 24, 2, l, r, tail))
+	}
+
+	// Build 2-fragment encrypted FairPlay ALAC stream (2 samples per fragment).
+	init := mp4ff.CreateEmptyInit()
+	trak := init.AddEmptyTrack(96000, "audio", "und")
+	alacEntry := makeALACSampleEntry("enca", params, 96000)
+	sinf := &mp4ff.SinfBox{}
+	sinf.AddChild(&mp4ff.FrmaBox{DataFormat: "alac"})
+	sinf.AddChild(&mp4ff.SchmBox{SchemeType: "cbcs", SchemeVersion: 0x00010000})
+	schi := &mp4ff.SchiBox{}
+	schi.AddChild(&mp4ff.TencBox{
+		DefaultIsProtected: 1,
+		DefaultKID:         bytes.Repeat([]byte{0xaa}, 16),
+		DefaultConstantIV:  ivBytes,
+	})
+	sinf.AddChild(schi)
+	alacEntry.AddChild(sinf)
+	trak.Mdia.Minf.Stbl.Stsd.AddChild(alacEntry)
+
+	var inBuf bytes.Buffer
+	if err := init.Encode(&inBuf); err != nil {
+		t.Fatal(err)
+	}
+	var decodeTime uint64
+	for fi := range 2 {
+		frag, err := mp4ff.CreateFragment(uint32(fi+1), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, plain := range pkts[fi*2 : fi*2+2] {
+			enc := encryptFairPlaySample(t, keyBytes, ivBytes, plain)
+			frag.AddFullSample(mp4ff.FullSample{
+				Sample:     mp4ff.Sample{Flags: 0x02000000, Dur: 64, Size: uint32(len(enc))},
+				DecodeTime: decodeTime,
+				Data:       enc,
+			})
+			decodeTime += 64
+		}
+		if err := frag.Encode(&inBuf); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	outPath := filepath.Join(t.TempDir(), "alac-96k.m4a")
+	f, err := os.Create(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := DecryptToProgressiveM4A(context.Background(), bytes.NewReader(inBuf.Bytes()), f, func(int, bool) (SampleDecrypter, error) {
+		return dec, nil
+	}, ProgressiveDecryptOptions{
+		VerifyInline: true,
+		ALACRepair:   ALACRepairConceal,
+		HeadReserveHint: &HeadReserveHint{
+			DurationMS: 5000,
+		},
+		Workers: 2,
+	})
+	if closeErr := f.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if err != nil {
+		t.Fatalf("DecryptToProgressiveM4A failed: %v", err)
+	}
+
+	if res.Codec != "alac" || res.SampleCount != 4 || !res.HeadFaststart {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if !res.InlineVerify.Verified || res.InlineVerify.Err != nil {
+		t.Fatalf("InlineVerify = %+v, want clean verified", res.InlineVerify)
+	}
+	rep := res.InlineVerify.ALACReport
+	if rep == nil || rep.DamagedEscapeFrames != 1 || rep.ConcealedEscapeFrames != 1 || !slices.Equal(rep.DamagedFrameIndices, []int{2}) {
+		t.Fatalf("ALACReport = %+v, want 1 damaged & 1 concealed at frame 2", rep)
+	}
+
+	// Verify output file is faststart compliant, passes ScanALACPackets, and
+	// normalizes AudioSampleEntry + exposes 24-bit/96000 Hz via ProbeAudioInfo.
+	fs, err := ProbeFaststart(outPath)
+	if err != nil || !fs.Compliant() {
+		t.Fatalf("ProbeFaststart = (%+v, %v), want compliant", fs, err)
+	}
+	rf, err := os.Open(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rf.Close()
+	st, err := rf.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyMP4Layout(context.Background(), rf, st.Size()); err != nil {
+		t.Fatalf("VerifyMP4Layout failed: %v", err)
+	}
+	layout, err := InspectMP4Layout(rf, st.Size())
+	if err != nil {
+		t.Fatalf("InspectMP4Layout failed: %v", err)
+	}
+	if err := ScanALACPackets(context.Background(), rf, st.Size(), *layout.Tracks[0].ALAC, layout.Tracks[0].Samples); err != nil {
+		t.Fatalf("ScanALACPackets failed after concealment: %v", err)
+	}
+	audioInfo, err := ProbeAudioInfo(rf, st.Size())
+	if err != nil {
+		t.Fatalf("ProbeAudioInfo failed: %v", err)
+	}
+	if audioInfo.Codec != "alac" || audioInfo.BitDepth != 24 || audioInfo.SampleRate != 96000 || audioInfo.Channels != 2 {
+		t.Fatalf("ProbeAudioInfo = %+v, want alac 24-bit/96000Hz/2ch", audioInfo)
+	}
+	// Check normalized sample entry header (24-bit, 48000 Hz halved from 96000 Hz).
+	decoded, err := mp4ff.DecodeFile(rf)
+	if err != nil {
+		t.Fatalf("mp4ff.DecodeFile: %v", err)
+	}
+	ase := decoded.Moov.Trak.Mdia.Minf.Stbl.Stsd.Children[0].(*mp4ff.AudioSampleEntryBox)
+	if ase.SampleSize != 24 || ase.SampleRate != 48000 {
+		t.Fatalf("normalized ALAC sample entry = (%d-bit, %d Hz), want (24-bit, 48000 Hz)", ase.SampleSize, ase.SampleRate)
+	}
+}
+
+func TestDecryptToProgressiveM4A_AAC_Priming_SampleGroups_And_Overflow(t *testing.T) {
+	t.Parallel()
+	const xorKey byte = 0x5a
+	aacEntry := mp4ff.NewAudioSampleEntryBox("enca")
+	aacEntry.ChannelCount = 2
+	aacEntry.SampleRate = 48000
+	aacEntry.AddChild(mp4ff.CreateEsdsBox([]byte{0x11, 0x90}))
+	sinf := &mp4ff.SinfBox{}
+	sinf.AddChild(&mp4ff.FrmaBox{DataFormat: "mp4a"})
+	sinf.AddChild(&mp4ff.SchmBox{SchemeType: "cbcs", SchemeVersion: 0x00010000})
+	sinf.AddChild(&mp4ff.SchiBox{})
+	aacEntry.AddChild(sinf)
+
+	frag0 := make([][]byte, 16)
+	frag1 := make([][]byte, 16)
+	for i := range 16 {
+		frag0[i] = makeValidAACPacket(48, byte(i))
+		frag1[i] = makeValidAACPacket(48, byte(i+16))
+	}
+	stream := buildFragmentedAudioStream(t, 48000, aacEntry, 1024, [][][]byte{frag0, frag1}, xorKey, true)
+
+	xorDec := func(mask byte) SampleDecrypter {
+		return SampleDecrypterFunc(func(s []byte, _ SampleEncryption) error {
+			for i := range s {
+				s[i] ^= mask
+			}
+			return nil
+		})
+	}
+	encStream := bytes.NewBuffer(stream)
+
+	keyCalls := 0
+	var out memWriteSeeker
+	res, err := DecryptToProgressiveM4A(context.Background(), bytes.NewReader(encStream.Bytes()), &out, func(_ int, fresh bool) (SampleDecrypter, error) {
+		keyCalls++
+		if !fresh {
+			return xorDec(0x00), nil // stale key -> fails AAC plausibility
+		}
+		return xorDec(xorKey), nil // fresh key -> clean AAC
+	}, ProgressiveDecryptOptions{
+		PrimingSamples: AACPrimingSamples,
+		VerifyInline:   true,
+		HeadReserve:    32 << 10,
+		ForceCo64:      true,
+	})
+	if err != nil {
+		t.Fatalf("DecryptToProgressiveM4A AAC failed: %v", err)
+	}
+	if keyCalls != 2 {
+		t.Fatalf("keyCalls = %d, want 2 (stale key refresh)", keyCalls)
+	}
+	if res.Codec != "mp4a" || res.SampleCount != 32 || !res.HeadFaststart {
+		t.Fatalf("unexpected AAC result: %+v", res)
+	}
+	if !res.InlineVerify.Verified || res.InlineVerify.Err != nil {
+		t.Fatalf("AAC InlineVerify = %+v", res.InlineVerify)
+	}
+
+	// Verify co64, ctts v1, edts/elst exact timescale, merged roll sgpd/sbgp, and stripped seig.
+	raw := out.Bytes()
+	if err := ScanNonALACPackets(context.Background(), bytes.NewReader(raw), int64(len(raw)), "aac", AACAudioConfig{}); err != nil {
+		t.Fatalf("ScanNonALACPackets on output failed: %v", err)
+	}
+	parsed, err := mp4ff.DecodeFile(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("DecodeFile output: %v", err)
+	}
+	moov := parsed.Moov
+	if moov.Mvhd.Timescale != 48000 {
+		t.Fatalf("mvhd.Timescale = %d, want 48000 (adopted from mdhd for exact priming)", moov.Mvhd.Timescale)
+	}
+	wantDur := uint64(32*1024) - AACPrimingSamples
+	if moov.Mvhd.Duration != wantDur {
+		t.Fatalf("mvhd.Duration = %d, want %d", moov.Mvhd.Duration, wantDur)
+	}
+	stbl := moov.Trak.Mdia.Minf.Stbl
+	if stbl.Co64 == nil || stbl.Stco != nil {
+		t.Fatalf("expected co64 (ForceCo64=true), got stco=%v co64=%v", stbl.Stco, stbl.Co64)
+	}
+	if stbl.Ctts == nil || stbl.Ctts.Version != 1 {
+		t.Fatalf("expected ctts v1, got %v", stbl.Ctts)
+	}
+	foundRollSgpd, foundRollSbgp := false, false
+	for _, ch := range stbl.Children {
+		switch b := ch.(type) {
+		case *mp4ff.SgpdBox:
+			if b.GroupingType == "seig" || b.GroupingType == "seam" {
+				t.Fatalf("encryption sgpd %q leaked into output", b.GroupingType)
+			}
+			if b.GroupingType == "roll" && len(b.SampleGroupEntries) == 1 {
+				foundRollSgpd = true
+			}
+		case *mp4ff.SbgpBox:
+			if b.GroupingType == "roll" && len(b.SampleCounts) == 1 && b.SampleCounts[0] == 32 && b.GroupDescriptionIndices[0] == 1 {
+				foundRollSbgp = true
+			}
+		}
+	}
+	if !foundRollSgpd || !foundRollSbgp {
+		t.Fatalf("merged roll sample groups missing: sgpd=%v sbgp=%v", foundRollSgpd, foundRollSbgp)
+	}
+
+	// Test tiny head reserve overflow -> graceful tail moov fallback.
+	var tailOut memWriteSeeker
+	tailRes, err := DecryptToProgressiveM4A(context.Background(), bytes.NewReader(encStream.Bytes()), &tailOut, func(int, bool) (SampleDecrypter, error) {
+		return xorDec(xorKey), nil
+	}, ProgressiveDecryptOptions{
+		HeadReserve: 64, // far too small for moov -> falls back to tail moov
+	})
+	if err != nil {
+		t.Fatalf("overflow fallback failed: %v", err)
+	}
+	if tailRes.HeadFaststart {
+		t.Fatal("expected HeadFaststart=false when HeadReserve overflows")
+	}
+	if err := VerifyMP4Layout(context.Background(), bytes.NewReader(tailOut.Bytes()), int64(len(tailOut.Bytes()))); err != nil {
+		t.Fatalf("VerifyMP4Layout on tail fallback failed: %v", err)
+	}
+}
+
+func TestDecryptToProgressiveM4A_EAC3_InlineCorruptDetection(t *testing.T) {
+	t.Parallel()
+	dec3Entry := mp4ff.NewAudioSampleEntryBox("ec-3")
+	dec3Entry.ChannelCount = 6
+	dec3Entry.SampleRate = 48000
+	dec3Box, err := mp4ff.DecodeBox(0, bytes.NewReader(makeRawMP4Box("dec3", make([]byte, 5))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec3Entry.AddChild(dec3Box)
+
+	frag := make([][]byte, 70) // >= dolbyMinPacketsPerWorker*2 to exercise multi-core parallel verify!
+	for i := range frag {
+		frag[i] = makeValidEAC3Frame(192, byte(i))
+	}
+	// Clean stream passes.
+	cleanStream := buildFragmentedAudioStream(t, 48000, dec3Entry, 1536, [][][]byte{frag}, 0, false)
+	var cleanOut memWriteSeeker
+	res, err := DecryptToProgressiveM4A(context.Background(), bytes.NewReader(cleanStream), &cleanOut, func(int, bool) (SampleDecrypter, error) {
+		return SampleDecrypterFunc(func([]byte, SampleEncryption) error { return nil }), nil
+	}, ProgressiveDecryptOptions{
+		VerifyInline: true,
+		Workers:      4,
+	})
+	if err != nil {
+		t.Fatalf("clean E-AC-3 progressive mux failed: %v", err)
+	}
+	if !res.InlineVerify.Verified || res.InlineVerify.Err != nil || res.SampleCount != 70 {
+		t.Fatalf("clean E-AC-3 result = %+v", res)
+	}
+
+	// Corrupt packet 50 -> caught inline by parallel multi-core verifier.
+	corruptFrag := make([][]byte, len(frag))
+	for i := range frag {
+		corruptFrag[i] = slices.Clone(frag[i])
+	}
+	corruptFrag[50][40] ^= 0x04
+	corruptStream := buildFragmentedAudioStream(t, 48000, dec3Entry, 1536, [][][]byte{corruptFrag}, 0, false)
+	var badOut memWriteSeeker
+	badRes, err := DecryptToProgressiveM4A(context.Background(), bytes.NewReader(corruptStream), &badOut, func(int, bool) (SampleDecrypter, error) {
+		return SampleDecrypterFunc(func([]byte, SampleEncryption) error { return nil }), nil
+	}, ProgressiveDecryptOptions{
+		VerifyInline: true,
+		Workers:      4,
+	})
+	if err != nil {
+		t.Fatalf("corrupt E-AC-3 mux returned hard error: %v", err)
+	}
+	if !badRes.InlineVerify.Verified || badRes.InlineVerify.Err == nil {
+		t.Fatalf("corrupt E-AC-3 InlineVerify = %+v, want non-nil Err", badRes.InlineVerify)
+	}
+}

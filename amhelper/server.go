@@ -3,7 +3,6 @@ package amhelper
 import (
 	"context"
 	"crypto/rand"
-	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,6 +18,7 @@ import (
 	"time"
 
 	amcore "github.com/SyngUp/amcore-hiro-go"
+	"github.com/SyngUp/amcore-hiro-go/cdnhttp"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/hls"
 	ammp4 "github.com/SyngUp/amcore-hiro-go/mp4"
@@ -42,13 +42,14 @@ var _ FairPlayEngine = (*amcore.Manager)(nil)
 type Config struct {
 	// Engine is an in-process native FairPlay engine (typically *amcore.Manager).
 	// When nil and StateDir is non-empty, Start opens an *amcore.Manager on StateDir.
-	Engine            FairPlayEngine `json:"-"`
-	StateDir          string         `json:"stateDir,omitempty"`          // Native amcore state directory (for out-of-process cmd/amhelper)
-	Cache             string         `json:"cache,omitempty"`             // Directory for tracks.json; empty disables disk cache
-	Covers            string         `json:"covers,omitempty"`            // Directory for playlist covers; empty disables /cover
-	Uploads           string         `json:"uploads,omitempty"`           // Directory for uploaded songs; empty keeps only temp files
-	Apple             string         `json:"apple,omitempty"`             // Optional test stand-in base URL for Apple CDN / blobstore requests
-	DisableALACRepair bool           `json:"disableAlacRepair,omitempty"` // Disable inline ALAC damaged escape-frame concealment/repair (enabled by default)
+	Engine            FairPlayEngine         `json:"-"`
+	StateDir          string                 `json:"stateDir,omitempty"`          // Native amcore state directory (for out-of-process cmd/amhelper)
+	Cache             string                 `json:"cache,omitempty"`             // Directory for tracks.json; empty disables disk cache
+	Covers            string                 `json:"covers,omitempty"`            // Directory for playlist covers; empty disables /cover
+	Uploads           string                 `json:"uploads,omitempty"`           // Directory for uploaded songs; empty keeps only temp files
+	Apple             string                 `json:"apple,omitempty"`             // Optional test stand-in base URL for Apple CDN / blobstore requests
+	CDNTransport      *cdnhttp.EdgeTransport `json:"-"`                           // Optional shared Apple CDN edge transport (defaults to HTTP/1.1 + Bad-IP deprioritization)
+	DisableALACRepair bool                   `json:"disableAlacRepair,omitempty"` // Disable inline ALAC damaged escape-frame concealment/repair (enabled by default)
 }
 
 // Server is a running local amhelper HTTP server (either bound to 127.0.0.1
@@ -86,7 +87,7 @@ func startServer(cfg Config, listenTCP bool) (*Server, error) {
 		owned = mgr
 	}
 
-	cdn, err := cdnClient(cfg.Apple)
+	cdn, err := cdnClientWithEdge(cfg.Apple, cfg.CDNTransport)
 	if err != nil {
 		if owned != nil {
 			_ = owned.Close()
@@ -121,13 +122,14 @@ func startServer(cfg Config, listenTCP bool) (*Server, error) {
 	secretHex := hex.EncodeToString(secretBytes[:])
 	prefix := "/" + secretHex
 
+	coverClient := &http.Client{Timeout: coverTime, Transport: cdn.Transport}
 	ts := &trackStore{dir: cfg.Cache}
 	s := &server{
 		ctx:               ctx,
 		engine:            engine,
 		trackStore:        ts,
 		cdn:               cdn,
-		covers:            newCovers(cfg.Covers, cdn.Transport),
+		covers:            newCovers(ctx, cfg.Covers, coverClient),
 		uploads:           newUploads(ctx, cfg.Uploads, cdn),
 		disableALACRepair: cfg.DisableALACRepair,
 		tracks:            newLRU[cachedTrack](tracksKept),
@@ -141,7 +143,8 @@ func startServer(cfg Config, listenTCP bool) (*Server, error) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+prefix+"/health", s.health)
-	mux.HandleFunc("POST "+prefix+"/cover/{name}", s.cover)
+	mux.HandleFunc("GET "+prefix+"/cover/{name}", s.covers.handleGet)
+	mux.HandleFunc("POST "+prefix+"/cover/{name}", s.covers.handlePost)
 	mux.HandleFunc("POST "+prefix+"/upload/{id}", s.uploadRegister)
 	mux.HandleFunc("GET "+prefix+"/upload/{file}", s.uploadFile)
 
@@ -163,7 +166,7 @@ func startServer(cfg Config, listenTCP bool) (*Server, error) {
 	mux.HandleFunc("GET "+prefix+"/song/{file}", needsEngine(s.song))
 	mux.HandleFunc("GET "+prefix+"/radio/{file}", needsEngine(s.radio))
 
-	rt := newInProcessRoundTripper(mux)
+	rt := NewInProcessRoundTripper(mux)
 	if !listenTCP {
 		return &Server{
 			handler:     mux,
@@ -650,24 +653,25 @@ func appleURL(raw string) bool {
 }
 
 func cdnClient(stand string) (*http.Client, error) {
-	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.DialContext = dialer.DialContext
-	tr.TLSHandshakeTimeout = 15 * time.Second
-	tr.ResponseHeaderTimeout = 30 * time.Second
-	tr.IdleConnTimeout = 90 * time.Second
-	tr.MaxIdleConnsPerHost = 8
-	tr.ForceAttemptHTTP2 = false
-	tr.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
-	tr.TLSClientConfig = &tls.Config{NextProtos: []string{"http/1.1"}}
+	return cdnClientWithEdge(stand, nil)
+}
+
+func cdnClientWithEdge(stand string, edge *cdnhttp.EdgeTransport) (*http.Client, error) {
+	if edge == nil {
+		edge = cdnhttp.NewEdgeTransport(cdnhttp.EdgeTransportOptions{
+			DialTimeout:           30 * time.Second,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+		})
+	}
 	if stand == "" {
-		return &http.Client{Transport: tr}, nil
+		return edge.Client(), nil
 	}
 	base, err := url.Parse(stand)
 	if err != nil || base.Host == "" {
 		return nil, fmt.Errorf("amhelper: invalid Config.Apple URL %q", stand)
 	}
-	return &http.Client{Transport: standInTransport{base: base, next: tr}}, nil
+	return &http.Client{Transport: standInTransport{base: base, next: edge}}, nil
 }
 
 type standInTransport struct {

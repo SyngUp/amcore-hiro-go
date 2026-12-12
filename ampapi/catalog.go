@@ -5,12 +5,16 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 const (
 	maxSongBatchSize        = 300
+	maxAlbumBatchSize       = 12
 	defaultStationNextLimit = 10
 )
 
@@ -25,41 +29,56 @@ type ArtworkColors struct {
 
 // Song holds normalized catalog song metadata.
 type Song struct {
-	ID                    string
-	Name                  string
-	ArtistName            string
-	AlbumName             string
-	ComposerName          string
-	GenreNames            []string
-	ReleaseDate           string
-	TrackNumber           int
-	DiscNumber            int
-	TrackCount            int
-	DiscCount             int
-	DurationInMillis      int
-	ISRC                  string
-	ContentRating         string
-	HasLyrics             bool
-	AppleDigitalMaster    bool
-	ArtworkURL            string
-	AlbumArtworkURL       string
-	ArtistArtworkURL      string
-	ArtworkColors         ArtworkColors
-	AlbumArtworkColors    ArtworkColors
-	EnhancedHLS           string
-	AlbumID               string
-	AlbumArtist           string
-	AlbumArtistID         string
-	AlbumArtistArtworkURL string
-	AlbumRelease          string
-	Copyright             string
-	RecordLabel           string
-	UPC                   string
-	ArtistID              string
-	ArtistURL             string
-	HiResLossless         bool
-	AudioTraits           []string
-	URL                   string
+	ID                        string
+	Name                      string
+	ArtistName                string
+	Artists                   []string
+	AlbumName                 string
+	ComposerName              string
+	GenreNames                []string
+	PrimaryGenre              string
+	ReleaseDate               string
+	TrackNumber               int
+	DiscNumber                int
+	TrackCount                int
+	DiscTrackCount            int
+	DiscCount                 int
+	DurationInMillis          int
+	ISRC                      string
+	ContentRating             string
+	HasLyrics                 bool
+	PlainLyricsOnly           bool
+	AppleDigitalMaster        bool
+	ArtworkURL                string
+	AlbumArtworkURL           string
+	ArtistArtworkURL          string
+	ArtworkColors             ArtworkColors
+	AlbumArtworkColors        ArtworkColors
+	EnhancedHLS               string
+	ExtendedAssetURLsResolved bool
+	AlbumID                   string
+	AlbumArtist               string
+	AlbumArtists              []string
+	AlbumArtistID             string
+	AlbumArtistArtworkURL     string
+	AlbumRelease              string
+	Copyright                 string
+	RecordLabel               string
+	UPC                       string
+	ArtistID                  string
+	ArtistURL                 string
+	HiResLossless             bool
+	AudioTraits               []string
+	URL                       string
+}
+
+// DisplayArtwork returns the song's own artwork and palette, or its album's
+// artwork and palette when the song carries none.
+func (s Song) DisplayArtwork() (string, ArtworkColors) {
+	if s.ArtworkURL != "" {
+		return s.ArtworkURL, s.ArtworkColors
+	}
+	return s.AlbumArtworkURL, s.AlbumArtworkColors
 }
 
 // Collection represents a catalog album, playlist, or station track listing.
@@ -68,6 +87,7 @@ type Collection struct {
 	Type               URLType
 	Name               string
 	Artist             string
+	Artists            []string
 	ArtworkURL         string
 	ArtworkColors      ArtworkColors
 	ArtistID           string
@@ -75,12 +95,14 @@ type Collection struct {
 	ArtistURL          string
 	ReleaseDate        string
 	GenreNames         []string
+	PrimaryGenre       string
 	ContentRating      string
 	AppleDigitalMaster bool
 	URL                string
 	TrackCount         int
 	AudioTraits        []string
 	IsSingle           bool
+	ReleaseKind        string
 	Tracks             []Song
 }
 
@@ -92,6 +114,90 @@ type Artist struct {
 	GenreNames    []string
 	ArtworkURL    string
 	ArtworkColors ArtworkColors
+}
+
+// AlbumPage is one page of an artist's catalog albums.
+// NextOffset is 0 when this page is the last.
+type AlbumPage struct {
+	Albums     []Collection
+	NextOffset int
+}
+
+// ArtistAlbums holds a catalog artist and all pages of their albums.
+type ArtistAlbums struct {
+	Artist
+	Albums []Collection
+}
+
+// ArtistView names one of Apple Music's native artist catalog views.
+type ArtistView string
+
+const (
+	ArtistViewFullAlbums        ArtistView = "full-albums"
+	ArtistViewSingles           ArtistView = "singles"
+	ArtistViewLiveAlbums        ArtistView = "live-albums"
+	ArtistViewCompilationAlbums ArtistView = "compilation-albums"
+	ArtistViewAppearsOnAlbums   ArtistView = "appears-on-albums"
+)
+
+// DefaultArtistDiscographyViews lists Apple Music's five native discography shelves.
+var DefaultArtistDiscographyViews = []ArtistView{
+	ArtistViewFullAlbums,
+	ArtistViewSingles,
+	ArtistViewLiveAlbums,
+	ArtistViewCompilationAlbums,
+	ArtistViewAppearsOnAlbums,
+}
+
+// ArtistSection holds one non-empty native shelf on an artist's discography.
+type ArtistSection struct {
+	// ID is the normalized shelf key: albums, singles, live, compilations, or appears_on.
+	ID     string
+	View   ArtistView
+	Albums []Collection
+}
+
+// ArtistDiscography holds an artist and its releases grouped by native views.
+type ArtistDiscography struct {
+	Artist
+	Sections []ArtistSection
+}
+
+// AlbumsFor returns the releases for include ("albums", "singles", "live",
+// "compilations", "appears_on"), or for ""/"all" the deduplicated union of the
+// four primary shelves (excluding appears_on) ordered newest-first.
+func (d ArtistDiscography) AlbumsFor(include string) []Collection {
+	if include != "" && include != "all" {
+		for _, sec := range d.Sections {
+			if sec.ID == include || string(sec.View) == include {
+				return append([]Collection(nil), sec.Albums...)
+			}
+		}
+		return nil
+	}
+	var out []Collection
+	seen := make(map[string]struct{})
+	for _, sec := range d.Sections {
+		if sec.ID == "appears_on" || sec.View == ArtistViewAppearsOnAlbums {
+			continue
+		}
+		for _, al := range sec.Albums {
+			if _, ok := seen[al.ID]; ok {
+				continue
+			}
+			seen[al.ID] = struct{}{}
+			out = append(out, al)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].ReleaseDate > out[j].ReleaseDate
+	})
+	return out
+}
+
+// PrimaryCount returns the deduplicated release count across the four primary shelves.
+func (d ArtistDiscography) PrimaryCount() int {
+	return len(d.AlbumsFor("all"))
 }
 
 // StationInfo holds catalog metadata for an Apple Music radio station.
@@ -107,12 +213,26 @@ type StationInfo struct {
 // Downloadable reports whether the station resolves to a finite track list.
 func (s StationInfo) Downloadable() bool { return s.Format == "tracks" }
 
-// MotionArtwork holds an album's animated cover HLS master playlist URLs and palettes.
+// MotionArtwork holds an album's or playlist's animated cover HLS master playlist URLs and palettes.
 type MotionArtwork struct {
 	Square       string
 	Tall         string
 	SquareColors ArtworkColors
 	TallColors   ArtworkColors
+}
+
+// IsZero reports whether neither a square nor a tall motion loop URL is present.
+func (m MotionArtwork) IsZero() bool { return m.Square == "" && m.Tall == "" }
+
+// PrimaryGenre picks the display genre from Apple's genreNames list: the first
+// entry that is not the generic "Music" umbrella genre.
+func PrimaryGenre(names []string) string {
+	for _, name := range names {
+		if name != "" && name != "Music" {
+			return name
+		}
+	}
+	return ""
 }
 
 // --- Raw JSON decoding structs ---
@@ -144,6 +264,15 @@ type rawArtist struct {
 		GenreNames []string   `json:"genreNames"`
 		Artwork    rawArtwork `json:"artwork"`
 	} `json:"attributes"`
+	Relationships struct {
+		Albums rawAlbumPage `json:"albums"`
+	} `json:"relationships"`
+	Views map[string]rawAlbumPage `json:"views"`
+}
+
+type rawAlbumPage struct {
+	Data []rawAlbum `json:"data"`
+	Next string     `json:"next"`
 }
 
 type rawAlbum struct {
@@ -163,6 +292,7 @@ type rawAlbum struct {
 		ContentRating       string     `json:"contentRating"`
 		IsMasteredForItunes bool       `json:"isMasteredForItunes"`
 		IsSingle            bool       `json:"isSingle"`
+		IsCompilation       bool       `json:"isCompilation"`
 		URL                 string     `json:"url"`
 		AudioTraits         []string   `json:"audioTraits"`
 	} `json:"attributes"`
@@ -191,9 +321,14 @@ type rawSong struct {
 		ContentRating        string     `json:"contentRating"`
 		IsAppleDigitalMaster bool       `json:"isAppleDigitalMaster"`
 		HasLyrics            bool       `json:"hasLyrics"`
-		HasTimeSyncedLyrics  bool       `json:"hasTimeSyncedLyrics"`
+		HasTimeSyncedLyrics  *bool      `json:"hasTimeSyncedLyrics"`
 		Artwork              rawArtwork `json:"artwork"`
-		ExtendedAssetUrls    struct {
+		PlayParams           *struct {
+			ID          string     `json:"id"`
+			CatalogID   FlexString `json:"catalogId"`
+			ReportingID string     `json:"reportingId"`
+		} `json:"playParams"`
+		ExtendedAssetUrls struct {
 			EnhancedHLS string `json:"enhancedHls"`
 		} `json:"extendedAssetUrls"`
 		AudioTraits []string `json:"audioTraits"`
@@ -242,34 +377,133 @@ type rawMotionClip struct {
 	PreviewFrame rawArtwork `json:"previewFrame"`
 }
 
-func mapSong(raw rawSong) Song {
-	a := raw.Attributes
-	hiRes := false
-	for _, trait := range a.AudioTraits {
-		if trait == "hi-res-lossless" {
-			hiRes = true
-			break
+type rawEditorialVideo struct {
+	MotionDetailSquare    rawMotionClip `json:"motionDetailSquare"`
+	MotionSquareVideo1x1  rawMotionClip `json:"motionSquareVideo1x1"`
+	MotionArtistSquare1x1 rawMotionClip `json:"motionArtistSquare1x1"`
+	MotionDetailTall      rawMotionClip `json:"motionDetailTall"`
+	MotionTallVideo3x4    rawMotionClip `json:"motionTallVideo3x4"`
+}
+
+func (ev rawEditorialVideo) toMotionArtwork() MotionArtwork {
+	sq := pickMotionClip(ev.MotionDetailSquare, ev.MotionSquareVideo1x1, ev.MotionArtistSquare1x1)
+	tall := pickMotionClip(ev.MotionDetailTall, ev.MotionTallVideo3x4)
+	return MotionArtwork{
+		Square:       sq.Video,
+		Tall:         tall.Video,
+		SquareColors: sq.PreviewFrame.colors(),
+		TallColors:   tall.PreviewFrame.colors(),
+	}
+}
+
+func rawArtistNames(data []rawArtist) []string {
+	if len(data) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(data))
+	for _, a := range data {
+		if name := strings.TrimSpace(a.Attributes.Name); name != "" {
+			names = append(names, name)
 		}
 	}
-	s := Song{
+	return names
+}
+
+func mapArtist(raw rawArtist) Artist {
+	return Artist{
+		ID:            raw.ID,
+		Name:          raw.Attributes.Name,
+		URL:           raw.Attributes.URL,
+		GenreNames:    raw.Attributes.GenreNames,
+		ArtworkURL:    raw.Attributes.Artwork.URL,
+		ArtworkColors: raw.Attributes.Artwork.colors(),
+	}
+}
+
+func mapAlbumSummary(raw rawAlbum) Collection {
+	var artistID, artistArt, artistURL string
+	if len(raw.Relationships.Artists.Data) > 0 {
+		ar := raw.Relationships.Artists.Data[0]
+		artistID = ar.ID
+		artistArt = ar.Attributes.Artwork.URL
+		artistURL = ar.Attributes.URL
+	}
+	artistURL = firstNonEmpty(artistURL, raw.Attributes.ArtistURL)
+	artistID = firstNonEmpty(artistID, ArtistIDFromURL(artistURL))
+	var artists []string
+	if !raw.Attributes.IsCompilation {
+		artists = rawArtistNames(raw.Relationships.Artists.Data)
+	}
+	return Collection{
 		ID:                 raw.ID,
+		Type:               TypeAlbum,
+		Name:               raw.Attributes.Name,
+		Artist:             raw.Attributes.ArtistName,
+		Artists:            artists,
+		ArtworkURL:         raw.Attributes.Artwork.URL,
+		ArtworkColors:      raw.Attributes.Artwork.colors(),
+		ArtistID:           artistID,
+		ArtistArtworkURL:   artistArt,
+		ArtistURL:          artistURL,
+		ReleaseDate:        raw.Attributes.ReleaseDate,
+		GenreNames:         raw.Attributes.GenreNames,
+		PrimaryGenre:       PrimaryGenre(raw.Attributes.GenreNames),
+		ContentRating:      raw.Attributes.ContentRating,
+		AppleDigitalMaster: raw.Attributes.IsMasteredForItunes,
+		URL:                raw.Attributes.URL,
+		TrackCount:         raw.Attributes.TrackCount,
+		AudioTraits:        raw.Attributes.AudioTraits,
+		IsSingle:           raw.Attributes.IsSingle,
+	}
+}
+
+func mapPlaylistSummary(pl rawPlaylist) Collection {
+	return Collection{
+		ID:            pl.ID,
+		Type:          TypePlaylist,
+		Name:          pl.Attributes.Name,
+		Artist:        firstNonEmpty(pl.Attributes.CuratorName, pl.Attributes.ArtistName),
+		ArtworkURL:    pl.Attributes.Artwork.URL,
+		ArtworkColors: pl.Attributes.Artwork.colors(),
+		URL:           pl.Attributes.URL,
+		AudioTraits:   pl.Attributes.AudioTraits,
+	}
+}
+
+func mapSong(raw rawSong) Song {
+	a := raw.Attributes
+	id := raw.ID
+	if raw.Type == "library-songs" && a.PlayParams != nil {
+		if a.PlayParams.CatalogID != "" {
+			id = string(a.PlayParams.CatalogID)
+		} else if IsCatalogID(a.PlayParams.ReportingID) {
+			id = a.PlayParams.ReportingID
+		}
+	}
+	hasTimeSynced := a.HasTimeSyncedLyrics != nil && *a.HasTimeSyncedLyrics
+	plainLyricsOnly := a.HasLyrics && a.HasTimeSyncedLyrics != nil && !*a.HasTimeSyncedLyrics
+	s := Song{
+		ID:                 id,
 		Name:               a.Name,
 		ArtistName:         a.ArtistName,
+		Artists:            rawArtistNames(raw.Relationships.Artists.Data),
 		AlbumName:          a.AlbumName,
 		ComposerName:       a.ComposerName,
 		GenreNames:         a.GenreNames,
+		PrimaryGenre:       PrimaryGenre(a.GenreNames),
 		ReleaseDate:        a.ReleaseDate,
 		TrackNumber:        a.TrackNumber,
 		DiscNumber:         a.DiscNumber,
 		DurationInMillis:   a.DurationInMillis,
 		ISRC:               a.ISRC,
 		ContentRating:      a.ContentRating,
-		HasLyrics:          a.HasLyrics || a.HasTimeSyncedLyrics,
+		HasLyrics:          a.HasLyrics || hasTimeSynced,
+		PlainLyricsOnly:    plainLyricsOnly,
 		AppleDigitalMaster: a.IsAppleDigitalMaster,
 		ArtworkURL:         a.Artwork.URL,
 		ArtworkColors:      a.Artwork.colors(),
 		EnhancedHLS:        a.ExtendedAssetUrls.EnhancedHLS,
-		HiResLossless:      hiRes,
+		HiResLossless:      slices.Contains(a.AudioTraits, "hi-res-lossless"),
 		AudioTraits:        a.AudioTraits,
 		URL:                a.URL,
 	}
@@ -277,6 +511,9 @@ func mapSong(raw rawSong) Song {
 		al := raw.Relationships.Albums.Data[0]
 		s.AlbumID = al.ID
 		s.AlbumArtist = al.Attributes.ArtistName
+		if !al.Attributes.IsCompilation {
+			s.AlbumArtists = rawArtistNames(al.Relationships.Artists.Data)
+		}
 		s.AlbumRelease = al.Attributes.ReleaseDate
 		s.AlbumArtworkURL = al.Attributes.Artwork.URL
 		s.AlbumArtworkColors = al.Attributes.Artwork.colors()
@@ -312,6 +549,29 @@ func discTrackTotals(tracks []Song) map[int]int {
 	return totals
 }
 
+func maxDiscNumber(tracks []Song) int {
+	highest := 1
+	for _, t := range tracks {
+		if t.DiscNumber > highest {
+			highest = t.DiscNumber
+		}
+	}
+	return highest
+}
+
+// DiscTrackCount reports the track total of the disc holding discNumber.
+// Single-disc albums return the full track count.
+func DiscTrackCount(tracks []Song, discNumber int) int {
+	totals := discTrackTotals(tracks)
+	if maxDiscNumber(tracks) <= 1 {
+		return max(totals[1], len(tracks))
+	}
+	if total := totals[max(1, discNumber)]; total > 0 {
+		return total
+	}
+	return len(tracks)
+}
+
 // EnrichWithAlbum fills album-level artwork, artist, and disc/track totals onto song.
 func EnrichWithAlbum(song Song, album Collection) Song {
 	out := song
@@ -320,31 +580,26 @@ func EnrichWithAlbum(song Song, album Collection) Song {
 	out.AlbumArtistID = album.ArtistID
 	out.AlbumArtistArtworkURL = album.ArtistArtworkURL
 	out.AlbumArtist = album.Artist
+	out.AlbumArtists = slices.Clone(album.Artists)
 	if out.ArtistURL == "" {
 		out.ArtistURL = album.ArtistURL
 	}
-	maxDisc := 1
 	for _, t := range album.Tracks {
-		if t.DiscNumber > maxDisc {
-			maxDisc = t.DiscNumber
-		}
 		if t.ID == song.ID {
 			out.TrackCount = t.TrackCount
+			out.DiscTrackCount = t.DiscTrackCount
 			out.DiscCount = t.DiscCount
+			break
 		}
 	}
 	if out.DiscCount == 0 {
-		out.DiscCount = maxDisc
+		out.DiscCount = maxDiscNumber(album.Tracks)
 	}
 	if out.TrackCount == 0 {
-		totals := discTrackTotals(album.Tracks)
-		if maxDisc <= 1 {
-			out.TrackCount = max(totals[1], len(album.Tracks))
-		} else if total := totals[max(1, out.DiscNumber)]; total > 0 {
-			out.TrackCount = total
-		} else {
-			out.TrackCount = len(album.Tracks)
-		}
+		out.TrackCount = DiscTrackCount(album.Tracks, out.DiscNumber)
+	}
+	if out.DiscTrackCount == 0 {
+		out.DiscTrackCount = DiscTrackCount(album.Tracks, out.DiscNumber)
 	}
 	return out
 }
@@ -365,9 +620,11 @@ func (c *Client) SongMetadata(ctx context.Context, storefront, id string) (Song,
 		return Song{}, err
 	}
 	if len(resp.Data) == 0 {
-		return Song{}, RequestError{StatusCode: http.StatusNotFound, Path: fmt.Sprintf("/v1/catalog/%s/songs/%s", storefront, id)}
+		return Song{}, &RequestError{StatusCode: http.StatusNotFound, Path: fmt.Sprintf("/v1/catalog/%s/songs/%s", storefront, id)}
 	}
-	return mapSong(resp.Data[0]), nil
+	s := mapSong(resp.Data[0])
+	s.ExtendedAssetURLsResolved = true
+	return s, nil
 }
 
 // Song reads a catalog song and enriches it with album-level track/disc counts
@@ -389,19 +646,7 @@ func (c *Client) Song(ctx context.Context, storefront, id string) (Song, error) 
 // to 300 IDs each (including albums, artists, and extendedAssetUrls). Results
 // are returned in the order of unique requested IDs (missing IDs omitted).
 func (c *Client) SongsBatch(ctx context.Context, storefront string, ids []string) ([]Song, error) {
-	unique := make([]string, 0, len(ids))
-	seen := make(map[string]struct{}, len(ids))
-	for _, raw := range ids {
-		id := strings.TrimSpace(raw)
-		if id == "" {
-			continue
-		}
-		if _, dup := seen[id]; dup {
-			continue
-		}
-		seen[id] = struct{}{}
-		unique = append(unique, id)
-	}
+	unique := dedupeNonEmptyStrings(ids)
 	if len(unique) == 0 {
 		return nil, nil
 	}
@@ -424,7 +669,9 @@ func (c *Client) SongsBatch(ctx context.Context, storefront string, ids []string
 			return nil, err
 		}
 		for _, raw := range resp.Data {
-			byID[raw.ID] = mapSong(raw)
+			s := mapSong(raw)
+			s.ExtendedAssetURLsResolved = true
+			byID[raw.ID] = s
 		}
 	}
 
@@ -446,6 +693,7 @@ func (c *Client) Album(ctx context.Context, storefront, id string) (Collection, 
 		"include":        {"tracks,artists,record-labels"},
 		"include[songs]": {"artists"},
 		"extend":         {"artistUrl"},
+		"extend[songs]":  {"extendedAssetUrls"},
 		"l":              {c.language},
 	}
 	endpoint := fmt.Sprintf("%s/v1/catalog/%s/albums/%s", c.apiBase, storefront, id)
@@ -453,12 +701,62 @@ func (c *Client) Album(ctx context.Context, storefront, id string) (Collection, 
 		return Collection{}, err
 	}
 	if len(resp.Data) == 0 {
-		return Collection{}, RequestError{StatusCode: http.StatusNotFound, Path: fmt.Sprintf("/v1/catalog/%s/albums/%s", storefront, id)}
+		return Collection{}, &RequestError{StatusCode: http.StatusNotFound, Path: fmt.Sprintf("/v1/catalog/%s/albums/%s", storefront, id)}
 	}
-	album := resp.Data[0]
-	rawTracks, err := c.allTrackPages(ctx, album.Relationships.Tracks)
+	return c.buildAlbumCollection(ctx, resp.Data[0])
+}
+
+// AlbumsBatch fetches multiple catalog albums in chunks of 12 IDs, paging all
+// tracks for each returned album. Missing IDs / 404 chunks are omitted from the
+// returned map.
+func (c *Client) AlbumsBatch(ctx context.Context, storefront string, ids []string) (map[string]Collection, error) {
+	unique := dedupeNonEmptyStrings(ids)
+	out := make(map[string]Collection, len(unique))
+	if len(unique) == 0 {
+		return out, nil
+	}
+	endpoint := fmt.Sprintf("%s/v1/catalog/%s/albums", c.apiBase, storefront)
+	for start := 0; start < len(unique); start += maxAlbumBatchSize {
+		chunk := unique[start:min(start+maxAlbumBatchSize, len(unique))]
+		var resp struct {
+			Data []rawAlbum `json:"data"`
+		}
+		params := url.Values{
+			"ids":            {strings.Join(chunk, ",")},
+			"include":        {"tracks,artists"},
+			"include[songs]": {"artists"},
+			"extend":         {"artistUrl"},
+			"extend[songs]":  {"extendedAssetUrls"},
+			"l":              {c.language},
+		}
+		if err := c.get(ctx, endpoint, params, &resp); err != nil {
+			if IsNotFound(err) {
+				continue
+			}
+			return out, err
+		}
+		for _, raw := range resp.Data {
+			if raw.ID == "" {
+				continue
+			}
+			col, err := c.buildAlbumCollection(ctx, raw)
+			if err != nil {
+				return out, err
+			}
+			out[col.ID] = col
+		}
+	}
+	return out, nil
+}
+
+func (c *Client) buildAlbumCollection(ctx context.Context, album rawAlbum) (Collection, error) {
+	rawTracks, err := c.allTrackPages(ctx, album.Relationships.Tracks, true)
 	if err != nil {
 		return Collection{}, err
+	}
+	var albumArtists []string
+	if !album.Attributes.IsCompilation {
+		albumArtists = rawArtistNames(album.Relationships.Artists.Data)
 	}
 	var artistID, artistArt, artistURL string
 	if len(album.Relationships.Artists.Data) > 0 {
@@ -468,6 +766,7 @@ func (c *Client) Album(ctx context.Context, storefront, id string) (Collection, 
 		artistURL = ar.Attributes.URL
 	}
 	artistURL = firstNonEmpty(artistURL, album.Attributes.ArtistURL)
+	artistID = firstNonEmpty(artistID, ArtistIDFromURL(artistURL))
 
 	tracks := make([]Song, 0, len(rawTracks))
 	discCount := 0
@@ -476,11 +775,18 @@ func (c *Client) Album(ctx context.Context, storefront, id string) (Collection, 
 			continue
 		}
 		s := mapSong(raw)
+		s.ExtendedAssetURLsResolved = true
 		s.AlbumID = album.ID
 		s.AlbumName = firstNonEmpty(s.AlbumName, album.Attributes.Name)
 		s.AlbumArtist = album.Attributes.ArtistName
+		s.AlbumArtists = albumArtists
 		s.AlbumArtistID = artistID
 		s.AlbumArtistArtworkURL = artistArt
+		s.AlbumArtworkURL = album.Attributes.Artwork.URL
+		s.AlbumArtworkColors = album.Attributes.Artwork.colors()
+		if s.ArtistURL == "" {
+			s.ArtistURL = artistURL
+		}
 		s.AlbumRelease = album.Attributes.ReleaseDate
 		s.Copyright = album.Attributes.Copyright
 		s.RecordLabel = album.Attributes.RecordLabel
@@ -491,39 +797,27 @@ func (c *Client) Album(ctx context.Context, storefront, id string) (Collection, 
 		}
 		tracks = append(tracks, s)
 	}
+	perDisc := discTrackTotals(tracks)
 	for i := range tracks {
 		if discCount > 0 {
 			tracks[i].DiscCount = discCount
 		}
-	}
-	if discCount > 1 {
-		perDisc := discTrackTotals(tracks)
-		for i := range tracks {
+		if discCount > 1 {
 			if total := perDisc[max(1, tracks[i].DiscNumber)]; total > 0 {
 				tracks[i].TrackCount = total
+				tracks[i].DiscTrackCount = total
 			}
+		} else {
+			tracks[i].DiscTrackCount = max(tracks[i].TrackCount, perDisc[1])
 		}
 	}
-	return Collection{
-		ID:                 album.ID,
-		Type:               TypeAlbum,
-		Name:               album.Attributes.Name,
-		Artist:             album.Attributes.ArtistName,
-		ArtworkURL:         album.Attributes.Artwork.URL,
-		ArtworkColors:      album.Attributes.Artwork.colors(),
-		ArtistID:           artistID,
-		ArtistArtworkURL:   artistArt,
-		ArtistURL:          artistURL,
-		ReleaseDate:        album.Attributes.ReleaseDate,
-		GenreNames:         album.Attributes.GenreNames,
-		ContentRating:      album.Attributes.ContentRating,
-		AppleDigitalMaster: album.Attributes.IsMasteredForItunes,
-		URL:                album.Attributes.URL,
-		TrackCount:         album.Attributes.TrackCount,
-		AudioTraits:        album.Attributes.AudioTraits,
-		IsSingle:           album.Attributes.IsSingle,
-		Tracks:             tracks,
-	}, nil
+	col := mapAlbumSummary(album)
+	col.Artists = albumArtists
+	col.ArtistID = artistID
+	col.ArtistArtworkURL = artistArt
+	col.ArtistURL = artistURL
+	col.Tracks = tracks
+	return col, nil
 }
 
 // Playlist fetches a catalog playlist and all pages of its tracks. When
@@ -533,16 +827,19 @@ func (c *Client) Playlist(ctx context.Context, storefront, id, mediaUserToken st
 	var resp struct {
 		Data []rawPlaylist `json:"data"`
 	}
-	params := url.Values{"l": {c.language}}
+	params := url.Values{
+		"include[songs]": {"artists"},
+		"l":              {c.language},
+	}
 	endpoint := fmt.Sprintf("%s/v1/catalog/%s/playlists/%s", c.apiBase, storefront, id)
 	if err := c.get(ctx, endpoint, params, &resp); err != nil {
 		return Collection{}, err
 	}
 	if len(resp.Data) == 0 {
-		return Collection{}, RequestError{StatusCode: http.StatusNotFound, Path: fmt.Sprintf("/v1/catalog/%s/playlists/%s", storefront, id)}
+		return Collection{}, &RequestError{StatusCode: http.StatusNotFound, Path: fmt.Sprintf("/v1/catalog/%s/playlists/%s", storefront, id)}
 	}
 	pl := resp.Data[0]
-	rawTracks, err := c.allTrackPages(ctx, pl.Relationships.Tracks)
+	rawTracks, err := c.allTrackPages(ctx, pl.Relationships.Tracks, false)
 	if err != nil {
 		return Collection{}, err
 	}
@@ -553,21 +850,34 @@ func (c *Client) Playlist(ctx context.Context, storefront, id, mediaUserToken st
 		}
 		tracks = append(tracks, mapSong(raw))
 	}
-	artworkURL := pl.Attributes.Artwork.URL
+	out := mapPlaylistSummary(pl)
 	if mediaUserToken != "" && strings.HasPrefix(id, "pl.u-") {
-		artworkURL = firstNonEmpty(c.libraryPlaylistArtworkURL(ctx, storefront, id, mediaUserToken), artworkURL)
+		out.ArtworkURL = firstNonEmpty(c.libraryPlaylistArtworkURL(ctx, storefront, id, mediaUserToken), out.ArtworkURL)
 	}
-	return Collection{
-		ID:            pl.ID,
-		Type:          TypePlaylist,
-		Name:          pl.Attributes.Name,
-		Artist:        firstNonEmpty(pl.Attributes.CuratorName, pl.Attributes.ArtistName),
-		ArtworkURL:    artworkURL,
-		ArtworkColors: pl.Attributes.Artwork.colors(),
-		URL:           pl.Attributes.URL,
-		AudioTraits:   pl.Attributes.AudioTraits,
-		Tracks:        tracks,
-	}, nil
+	out.Tracks = tracks
+	return out, nil
+}
+
+// PlaylistSummary fetches a catalog playlist's display metadata (name, curator,
+// artwork, palette) in a single request without paging its tracks. For private
+// (pl.u-) playlists with mediaUserToken, performs best-effort library cover lookup.
+func (c *Client) PlaylistSummary(ctx context.Context, storefront, id, mediaUserToken string) (Collection, error) {
+	var resp struct {
+		Data []rawPlaylist `json:"data"`
+	}
+	params := url.Values{"l": {c.language}}
+	endpoint := fmt.Sprintf("%s/v1/catalog/%s/playlists/%s", c.apiBase, storefront, id)
+	if err := c.get(ctx, endpoint, params, &resp); err != nil {
+		return Collection{}, err
+	}
+	if len(resp.Data) == 0 {
+		return Collection{}, &RequestError{StatusCode: http.StatusNotFound, Path: fmt.Sprintf("/v1/catalog/%s/playlists/%s", storefront, id)}
+	}
+	out := mapPlaylistSummary(resp.Data[0])
+	if mediaUserToken != "" && strings.HasPrefix(id, "pl.u-") {
+		out.ArtworkURL = firstNonEmpty(c.libraryPlaylistArtworkURL(ctx, storefront, id, mediaUserToken), out.ArtworkURL)
+	}
+	return out, nil
 }
 
 func (c *Client) libraryPlaylistArtworkURL(ctx context.Context, storefront, id, mediaUserToken string) string {
@@ -587,6 +897,207 @@ func (c *Client) libraryPlaylistArtworkURL(ctx context.Context, storefront, id, 
 		}
 	}
 	return ""
+}
+
+// Artist fetches a catalog artist's name, URL, genres, and artwork.
+func (c *Client) Artist(ctx context.Context, storefront, id string) (Artist, error) {
+	var resp struct {
+		Data []rawArtist `json:"data"`
+	}
+	endpoint := fmt.Sprintf("%s/v1/catalog/%s/artists/%s", c.apiBase, storefront, id)
+	if err := c.get(ctx, endpoint, url.Values{"l": {c.language}}, &resp); err != nil {
+		return Artist{}, err
+	}
+	if len(resp.Data) == 0 {
+		return Artist{}, &RequestError{StatusCode: http.StatusNotFound, Path: fmt.Sprintf("/v1/catalog/%s/artists/%s", storefront, id)}
+	}
+	return mapArtist(resp.Data[0]), nil
+}
+
+// ArtistAlbums fetches a catalog artist and every page of their albums,
+// deduplicated by album ID.
+func (c *Client) ArtistAlbums(ctx context.Context, storefront, id string) (ArtistAlbums, error) {
+	var resp struct {
+		Data []rawArtist `json:"data"`
+	}
+	params := url.Values{
+		"include": {"albums"},
+		"l":       {c.language},
+	}
+	endpoint := fmt.Sprintf("%s/v1/catalog/%s/artists/%s", c.apiBase, storefront, id)
+	if err := c.get(ctx, endpoint, params, &resp); err != nil {
+		return ArtistAlbums{}, err
+	}
+	if len(resp.Data) == 0 {
+		return ArtistAlbums{}, &RequestError{StatusCode: http.StatusNotFound, Path: fmt.Sprintf("/v1/catalog/%s/artists/%s", storefront, id)}
+	}
+	raw := resp.Data[0]
+	rawAlbums, err := c.allAlbumPages(ctx, raw.Relationships.Albums, nil)
+	if err != nil {
+		return ArtistAlbums{}, err
+	}
+	albums := dedupeMappedAlbums(rawAlbums, "", raw)
+	return ArtistAlbums{
+		Artist: mapArtist(raw),
+		Albums: albums,
+	}, nil
+}
+
+// ArtistAlbumsPage fetches one page of an artist's catalog albums starting at
+// offset (limit defaults to 25 if non-positive). An HTTP 404 when offset > 0 is
+// normalized to an empty page with nil error.
+func (c *Client) ArtistAlbumsPage(ctx context.Context, storefront, id string, offset, limit int) (AlbumPage, error) {
+	if limit <= 0 {
+		limit = 25
+	}
+	params := url.Values{
+		"limit": {strconv.Itoa(limit)},
+		"l":     {c.language},
+	}
+	if offset > 0 {
+		params.Set("offset", strconv.Itoa(offset))
+	}
+	endpoint := fmt.Sprintf("%s/v1/catalog/%s/artists/%s/albums", c.apiBase, storefront, id)
+	var resp rawAlbumPage
+	if err := c.get(ctx, endpoint, params, &resp); err != nil {
+		if offset > 0 && IsNotFound(err) {
+			return AlbumPage{Albums: []Collection{}}, nil
+		}
+		return AlbumPage{}, err
+	}
+	albums := make([]Collection, 0, len(resp.Data))
+	seen := make(map[string]struct{}, len(resp.Data))
+	for _, raw := range resp.Data {
+		if raw.Type != "albums" && raw.Type != "" {
+			continue
+		}
+		if _, dup := seen[raw.ID]; dup || raw.ID == "" {
+			continue
+		}
+		seen[raw.ID] = struct{}{}
+		albums = append(albums, mapAlbumSummary(raw))
+	}
+	return AlbumPage{
+		Albums:     albums,
+		NextOffset: parseNextOffset(resp.Next, offset+limit),
+	}, nil
+}
+
+func artistViewSectionID(v ArtistView) string {
+	switch v {
+	case ArtistViewFullAlbums:
+		return "albums"
+	case ArtistViewSingles:
+		return "singles"
+	case ArtistViewLiveAlbums:
+		return "live"
+	case ArtistViewCompilationAlbums:
+		return "compilations"
+	case ArtistViewAppearsOnAlbums:
+		return "appears_on"
+	default:
+		return string(v)
+	}
+}
+
+// ArtistDiscography fetches an artist and the requested native discography
+// views (defaulting to all five views in DefaultArtistDiscographyViews when
+// views is empty) in one initial request, then concurrently pages any view that
+// carries a next link using limit=100.
+func (c *Client) ArtistDiscography(ctx context.Context, storefront, id string, views ...ArtistView) (ArtistDiscography, error) {
+	if len(views) == 0 {
+		views = DefaultArtistDiscographyViews
+	}
+	viewNames := make([]string, 0, len(views))
+	for _, v := range views {
+		if s := strings.TrimSpace(string(v)); s != "" {
+			viewNames = append(viewNames, s)
+		}
+	}
+	var resp struct {
+		Data []rawArtist `json:"data"`
+	}
+	params := url.Values{
+		"views": {strings.Join(viewNames, ",")},
+		"l":     {c.language},
+	}
+	endpoint := fmt.Sprintf("%s/v1/catalog/%s/artists/%s", c.apiBase, storefront, id)
+	if err := c.get(ctx, endpoint, params, &resp); err != nil {
+		return ArtistDiscography{}, err
+	}
+	if len(resp.Data) == 0 {
+		return ArtistDiscography{}, &RequestError{StatusCode: http.StatusNotFound, Path: fmt.Sprintf("/v1/catalog/%s/artists/%s", storefront, id)}
+	}
+	raw := resp.Data[0]
+
+	type shelfResult struct {
+		albums []Collection
+		err    error
+	}
+	results := make([]shelfResult, len(views))
+	pageDefaults := url.Values{
+		"limit": {"100"},
+		"l":     {c.language},
+	}
+	var wg sync.WaitGroup
+	for i, v := range views {
+		first, ok := raw.Views[string(v)]
+		if !ok || (len(first.Data) == 0 && strings.TrimSpace(first.Next) == "") {
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, view ArtistView, initial rawAlbumPage) {
+			defer wg.Done()
+			rawAlbums, err := c.allAlbumPages(ctx, initial, pageDefaults)
+			if err != nil {
+				results[idx].err = err
+				return
+			}
+			results[idx].albums = dedupeMappedAlbums(rawAlbums, artistViewSectionID(view), raw)
+		}(i, v, first)
+	}
+	wg.Wait()
+
+	sections := make([]ArtistSection, 0, len(views))
+	for i, v := range views {
+		if results[i].err != nil {
+			return ArtistDiscography{}, results[i].err
+		}
+		if len(results[i].albums) > 0 {
+			sections = append(sections, ArtistSection{
+				ID:     artistViewSectionID(v),
+				View:   v,
+				Albums: results[i].albums,
+			})
+		}
+	}
+	return ArtistDiscography{
+		Artist:   mapArtist(raw),
+		Sections: sections,
+	}, nil
+}
+
+func dedupeMappedAlbums(rawAlbums []rawAlbum, releaseKind string, artist rawArtist) []Collection {
+	albums := make([]Collection, 0, len(rawAlbums))
+	seen := make(map[string]struct{}, len(rawAlbums))
+	for _, rawAlbum := range rawAlbums {
+		if rawAlbum.Type != "albums" && rawAlbum.Type != "" {
+			continue
+		}
+		if _, exists := seen[rawAlbum.ID]; exists || rawAlbum.ID == "" {
+			continue
+		}
+		seen[rawAlbum.ID] = struct{}{}
+		col := mapAlbumSummary(rawAlbum)
+		col.ReleaseKind = releaseKind
+		if col.ArtistID == "" && releaseKind != "appears_on" && !rawAlbum.Attributes.IsCompilation &&
+			strings.EqualFold(strings.TrimSpace(col.Artist), strings.TrimSpace(artist.Attributes.Name)) {
+			col.ArtistID = artist.ID
+			col.ArtistURL = firstNonEmpty(col.ArtistURL, artist.Attributes.URL)
+		}
+		albums = append(albums, col)
+	}
+	return albums
 }
 
 // Station fetches catalog metadata for a radio station.
@@ -609,7 +1120,7 @@ func (c *Client) Station(ctx context.Context, storefront, id string) (StationInf
 		return StationInfo{}, err
 	}
 	if len(resp.Data) == 0 {
-		return StationInfo{}, RequestError{StatusCode: http.StatusNotFound, Path: fmt.Sprintf("/v1/catalog/%s/stations/%s", storefront, id)}
+		return StationInfo{}, &RequestError{StatusCode: http.StatusNotFound, Path: fmt.Sprintf("/v1/catalog/%s/stations/%s", storefront, id)}
 	}
 	st := resp.Data[0]
 	return StationInfo{
@@ -622,8 +1133,9 @@ func (c *Client) Station(ctx context.Context, storefront, id string) (StationInf
 	}, nil
 }
 
-// StationNextTracks fetches the next catalog songs for a personalized or curated
-// station via POST /v1/me/stations/next-tracks/{id}.
+// StationNextTracks fetches the next songs for a personalized or curated
+// station via POST /v1/me/stations/next-tracks/{id}. Both catalog "songs" and
+// personal "library-songs" items returned by Apple are mapped.
 func (c *Client) StationNextTracks(ctx context.Context, id, mediaUserToken string, limit int) ([]Song, error) {
 	if strings.TrimSpace(mediaUserToken) == "" {
 		return nil, NonRetryableError("station next-tracks requires a media-user-token")
@@ -636,24 +1148,21 @@ func (c *Client) StationNextTracks(ctx context.Context, id, mediaUserToken strin
 		"limit":          {strconv.Itoa(limit)},
 		"l":              {c.language},
 	}
-	endpoint := fmt.Sprintf("%s/v1/me/stations/next-tracks/%s?%s", c.apiBase, id, params.Encode())
-	resp, err := c.doWithWebAuth(ctx, appleRequest{
-		method:         http.MethodPost,
-		url:            endpoint,
-		mediaUserToken: mediaUserToken,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("station next-tracks: %w", err)
-	}
 	var out struct {
 		Data []rawSong `json:"data"`
 	}
-	if err := decodeAPIResponse(resp, &out); err != nil {
+	err := c.DoJSON(ctx, RequestOptions{
+		Method:         http.MethodPost,
+		PathOrURL:      "/v1/me/stations/next-tracks/" + url.PathEscape(id),
+		Query:          params,
+		MediaUserToken: mediaUserToken,
+	}, &out)
+	if err != nil {
 		return nil, fmt.Errorf("station next-tracks: %w", err)
 	}
 	tracks := make([]Song, 0, len(out.Data))
 	for _, raw := range out.Data {
-		if raw.Type != "songs" {
+		if raw.Type != "songs" && raw.Type != "library-songs" {
 			continue
 		}
 		tracks = append(tracks, mapSong(raw))
@@ -664,19 +1173,24 @@ func (c *Client) StationNextTracks(ctx context.Context, id, mediaUserToken strin
 // MotionArtwork fetches an album's animated cover HLS master playlists and
 // preview-frame color palettes via extend=editorialVideo.
 func (c *Client) MotionArtwork(ctx context.Context, storefront, id string) (MotionArtwork, error) {
+	return c.fetchResourceMotionArtwork(ctx, storefront, "albums", id)
+}
+
+// PlaylistMotionArtwork fetches a catalog playlist's animated cover HLS master
+// playlists and preview-frame color palettes via extend=editorialVideo.
+func (c *Client) PlaylistMotionArtwork(ctx context.Context, storefront, id string) (MotionArtwork, error) {
+	return c.fetchResourceMotionArtwork(ctx, storefront, "playlists", id)
+}
+
+func (c *Client) fetchResourceMotionArtwork(ctx context.Context, storefront, resourceType, id string) (MotionArtwork, error) {
 	var out struct {
 		Data []struct {
 			Attributes struct {
-				EditorialVideo struct {
-					MotionDetailSquare   rawMotionClip `json:"motionDetailSquare"`
-					MotionSquareVideo1x1 rawMotionClip `json:"motionSquareVideo1x1"`
-					MotionDetailTall     rawMotionClip `json:"motionDetailTall"`
-					MotionTallVideo3x4   rawMotionClip `json:"motionTallVideo3x4"`
-				} `json:"editorialVideo"`
+				EditorialVideo rawEditorialVideo `json:"editorialVideo"`
 			} `json:"attributes"`
 		} `json:"data"`
 	}
-	endpoint := fmt.Sprintf("%s/v1/catalog/%s/albums/%s", c.apiBase, storefront, id)
+	endpoint := fmt.Sprintf("%s/v1/catalog/%s/%s/%s", c.apiBase, storefront, resourceType, id)
 	params := url.Values{
 		"extend": {"editorialVideo"},
 		"l":      {c.language},
@@ -685,17 +1199,147 @@ func (c *Client) MotionArtwork(ctx context.Context, storefront, id string) (Moti
 		return MotionArtwork{}, fmt.Errorf("fetch motion artwork: %w", err)
 	}
 	if len(out.Data) == 0 {
-		return MotionArtwork{}, RequestError{StatusCode: http.StatusNotFound, Path: fmt.Sprintf("/v1/catalog/%s/albums/%s", storefront, id)}
+		return MotionArtwork{}, &RequestError{StatusCode: http.StatusNotFound, Path: fmt.Sprintf("/v1/catalog/%s/%s/%s", storefront, resourceType, id)}
 	}
-	ev := out.Data[0].Attributes.EditorialVideo
-	sq := pickMotionClip(ev.MotionDetailSquare, ev.MotionSquareVideo1x1)
-	tall := pickMotionClip(ev.MotionDetailTall, ev.MotionTallVideo3x4)
-	return MotionArtwork{
-		Square:       sq.Video,
-		Tall:         tall.Video,
-		SquareColors: sq.PreviewFrame.colors(),
-		TallColors:   tall.PreviewFrame.colors(),
-	}, nil
+	return out.Data[0].Attributes.EditorialVideo.toMotionArtwork(), nil
+}
+
+// MotionArtworkBatch resolves animated artwork in chunks for catalog items of
+// kind ("song"/"songs", "album"/"albums", or "playlist"/"playlists").
+//
+// For songs (300 IDs/batch), Apple's song resource does not carry motion art
+// directly, so MotionArtworkBatch includes each song's album and extracts the
+// album's editorialVideo. Albums and playlists are batched at 100 IDs/batch.
+// Non-catalog IDs (e.g. library IDs) and items without motion artwork are
+// omitted from the returned map.
+func (c *Client) MotionArtworkBatch(ctx context.Context, storefront, kind string, ids []string) (map[string]MotionArtwork, error) {
+	var (
+		resPath   string
+		resType   string
+		batchSize int
+		baseQuery url.Values
+		isSongs   bool
+		isPl      bool
+	)
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "song", "songs":
+		resPath, resType, batchSize, isSongs = "songs", "songs", 300, true
+		baseQuery = url.Values{
+			"include":        {"albums"},
+			"fields[songs]":  {"name"},
+			"extend[albums]": {"editorialVideo"},
+			"fields[albums]": {"editorialVideo"},
+		}
+	case "album", "albums":
+		resPath, resType, batchSize = "albums", "albums", 100
+		baseQuery = url.Values{
+			"extend":         {"editorialVideo"},
+			"fields[albums]": {"editorialVideo"},
+		}
+	case "playlist", "playlists":
+		resPath, resType, batchSize, isPl = "playlists", "playlists", 100, true
+		baseQuery = url.Values{
+			"extend":            {"editorialVideo"},
+			"fields[playlists]": {"editorialVideo"},
+		}
+	default:
+		return map[string]MotionArtwork{}, nil
+	}
+
+	ask := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if isPl {
+			if !strings.HasPrefix(id, "pl.") {
+				continue
+			}
+		} else if !IsCatalogID(id) {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ask = append(ask, id)
+	}
+	out := make(map[string]MotionArtwork)
+	if len(ask) == 0 {
+		return out, nil
+	}
+
+	for start := 0; start < len(ask); start += batchSize {
+		chunk := ask[start:min(start+batchSize, len(ask))]
+		q := url.Values{
+			"ids":               {strings.Join(chunk, ",")},
+			"format[resources]": {"map"},
+			"l":                 {c.language},
+		}
+		for k, vals := range baseQuery {
+			q[k] = vals
+		}
+		var doc Document
+		err := c.DoJSON(ctx, RequestOptions{
+			Method:    http.MethodGet,
+			PathOrURL: fmt.Sprintf("/v1/catalog/%s/%s", storefront, resPath),
+			Query:     q,
+		}, &doc)
+		if err != nil {
+			if IsNotFound(err) {
+				continue
+			}
+			return out, err
+		}
+		for _, ref := range doc.Data {
+			r := doc.Resolve(ref)
+			if r == nil || (r.Type != "" && r.Type != resType) {
+				continue
+			}
+			target := r
+			if isSongs {
+				albums := r.Related("albums").Data
+				if len(albums) == 0 {
+					continue
+				}
+				target = doc.Resolve(albums[0])
+				if target == nil {
+					continue
+				}
+			}
+			m := motionFromAttributes(target.Attrs())
+			if !m.IsZero() {
+				out[r.ID] = m
+			}
+		}
+	}
+	return out, nil
+}
+
+func motionFromAttributes(a *Attributes) MotionArtwork {
+	if a == nil || len(a.EditorialVideo) == 0 {
+		return MotionArtwork{}
+	}
+	pick := func(names ...string) *EditorialVideoClip {
+		for _, n := range names {
+			if clip := a.EditorialVideo[n]; clip != nil && clip.Video != "" {
+				return clip
+			}
+		}
+		return nil
+	}
+	var m MotionArtwork
+	if sq := pick("motionDetailSquare", "motionSquareVideo1x1", "motionArtistSquare1x1"); sq != nil {
+		m.Square = sq.Video
+		m.SquareColors = sq.PreviewFrame.Colors()
+	}
+	if tall := pick("motionDetailTall", "motionTallVideo3x4"); tall != nil {
+		m.Tall = tall.Video
+		m.TallColors = tall.PreviewFrame.Colors()
+	}
+	return m
 }
 
 func pickMotionClip(clips ...rawMotionClip) rawMotionClip {
@@ -707,7 +1351,7 @@ func pickMotionClip(clips ...rawMotionClip) rawMotionClip {
 	return rawMotionClip{}
 }
 
-func (c *Client) allTrackPages(ctx context.Context, first rawSongPage) ([]rawSong, error) {
+func (c *Client) allTrackPages(ctx context.Context, first rawSongPage, extendAssetURLs bool) ([]rawSong, error) {
 	tracks := append([]rawSong(nil), first.Data...)
 	seen := make(map[string]struct{})
 	for next := strings.TrimSpace(first.Next); next != ""; {
@@ -715,7 +1359,7 @@ func (c *Client) allTrackPages(ctx context.Context, first rawSongPage) ([]rawSon
 			break
 		}
 		seen[next] = struct{}{}
-		nextURL, err := c.resolveNextURL(next)
+		nextURL, err := c.resolveTrackNextURL(next, extendAssetURLs)
 		if err != nil {
 			return nil, err
 		}
@@ -727,6 +1371,96 @@ func (c *Client) allTrackPages(ctx context.Context, first rawSongPage) ([]rawSon
 		next = strings.TrimSpace(page.Next)
 	}
 	return tracks, nil
+}
+
+func (c *Client) resolveTrackNextURL(next string, extendAssetURLs bool) (string, error) {
+	resolved, err := c.resolveNextURL(next)
+	if err != nil {
+		return "", err
+	}
+	u, err := url.Parse(resolved)
+	if err != nil {
+		return resolved, nil
+	}
+	q := u.Query()
+	ensureCSVQueryToken(q, "include", "artists")
+	if extendAssetURLs {
+		ensureCSVQueryToken(q, "extend", "extendedAssetUrls")
+	}
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+func (c *Client) allAlbumPages(ctx context.Context, first rawAlbumPage, defaults url.Values) ([]rawAlbum, error) {
+	albums := append([]rawAlbum(nil), first.Data...)
+	seen := make(map[string]struct{})
+	for next := strings.TrimSpace(first.Next); next != ""; {
+		if _, dup := seen[next]; dup {
+			break
+		}
+		seen[next] = struct{}{}
+		nextURL, err := c.resolveNextURL(next)
+		if err != nil {
+			return nil, err
+		}
+		if len(defaults) > 0 {
+			nextURL = ContinueNextURL(nextURL, defaults)
+		}
+		var page rawAlbumPage
+		if err := c.get(ctx, nextURL, nil, &page); err != nil {
+			if len(defaults) > 0 && IsNotFound(err) {
+				break
+			}
+			return nil, err
+		}
+		albums = append(albums, page.Data...)
+		next = strings.TrimSpace(page.Next)
+	}
+	return albums, nil
+}
+
+func ensureCSVQueryToken(q url.Values, key, token string) {
+	existing := strings.TrimSpace(q.Get(key))
+	if existing == "" {
+		q.Set(key, token)
+		return
+	}
+	for _, part := range strings.Split(existing, ",") {
+		if strings.TrimSpace(part) == token {
+			return
+		}
+	}
+	q.Set(key, existing+","+token)
+}
+
+func parseNextOffset(next string, fallback int) int {
+	next = strings.TrimSpace(next)
+	if next == "" {
+		return 0
+	}
+	if u, err := url.Parse(next); err == nil {
+		if n, err := strconv.Atoi(u.Query().Get("offset")); err == nil && n > 0 {
+			return n
+		}
+	}
+	return fallback
+}
+
+func dedupeNonEmptyStrings(ids []string) []string {
+	unique := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	return unique
 }
 
 func (c *Client) resolveNextURL(next string) (string, error) {
