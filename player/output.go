@@ -10,6 +10,17 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/player/audio"
 )
 
+// engineOutput lets the engine negotiate a process route independently of
+// a particular operating system or audio device.
+type engineOutput interface {
+	Select(context.Context, string) error
+	Reserve(context.Context, string, int, int) error
+	Bind(*audio.Player, int)
+	Available() bool
+	OwnsExclusive() bool
+	Release()
+}
+
 // OutputOptions selects the shared process output by stable device ID.
 // The empty ID follows the system default. BitPerfect requires a named
 // exclusive device and verified stereo ALAC at 16 or 24 bits.
@@ -72,7 +83,19 @@ func (e *Engine) SetOutput(ctx context.Context, opts OutputOptions) error {
 		if s := e.ahead; s != nil && s.next != nil && (!s.handle.directEligible() || s.handle.decoded != e.cur.decoded || s.next.overlap != 0) {
 			return ErrBitPerfect
 		}
+		// A paused fader leaves the player at zero gain. Detach it before
+		// reserving the device, since an exclusive voice refuses volume changes.
+		pausedFade := e.directID == "" && e.fades && !e.playing
+		if pausedFade {
+			e.pauseGen++
+			e.fade.Attach(nil, 1)
+			e.cur.Player.Pause()
+			e.cur.Player.SetVolume(1)
+		}
 		if err := e.reserveLocked(ctx, opts.DeviceID, e.cur); err != nil {
+			if pausedFade {
+				e.fade.Attach(e.cur.Player, 0)
+			}
 			return err
 		}
 		if e.fades {
@@ -88,6 +111,9 @@ func (h *TrackHandle) directEligible() bool {
 		(h.decoded.BitDepth == 16 || h.decoded.BitDepth == 24) && h.decoded.SampleRate > 0
 }
 func (e *Engine) reserveLocked(ctx context.Context, id string, h *TrackHandle) error {
+	if !h.directEligible() || h.Player.Volume() != 1 || h.Player.Speed() != 1 || h.Player.Pan() != 0 || h.Player.PreservesPitch() {
+		return ErrBitPerfect
+	}
 	if err := e.output.Reserve(ctx, id, h.decoded.SampleRate, h.decoded.BitDepth); err != nil {
 		return fmt.Errorf("%w: %w", ErrBitPerfect, err)
 	}
@@ -102,9 +128,6 @@ func (e *Engine) prepareOutputLocked(h *TrackHandle) error {
 	if e.directID == "" {
 		return nil
 	}
-	if !h.directEligible() || h.Player.Volume() != 1 || h.Player.Speed() != 1 || h.Player.Pan() != 0 || h.Player.PreservesPitch() {
-		return ErrBitPerfect
-	}
 	old := e.cur
 	changing := old != nil && old.decoded != h.decoded && old.Player.Playing()
 	if changing {
@@ -114,7 +137,7 @@ func (e *Engine) prepareOutputLocked(h *TrackHandle) error {
 	defer cancel()
 	if err := e.reserveLocked(ctx, e.directID, h); err != nil {
 		if changing {
-			old.Player.Play()
+			err = errors.Join(err, old.Player.Start(0))
 		}
 		return err
 	}

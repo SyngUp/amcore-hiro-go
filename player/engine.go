@@ -214,7 +214,7 @@ type aheadSlot struct {
 // UI-agnostic: its methods are safe to call from any goroutine, and events
 // are callbacks the embedding app threads as it needs.
 type Engine struct {
-	output     audio.Output
+	output     engineOutput
 	directID   string
 	dsp        DSPConfig
 	mu         sync.Mutex
@@ -254,6 +254,7 @@ type Engine struct {
 func NewEngine(events Events, opts ...EngineOption) *Engine {
 	audio.SetLatency(audio.LatencyPlayback)
 	e := &Engine{
+		output:     &audio.Output{},
 		httpClient: http.DefaultClient,
 		volume:     1,
 		events:     events,
@@ -960,6 +961,7 @@ var pauseAtOnce = (*audio.Player).PauseAtOnce
 // can, fading out first where it can't, and reports where it stopped.
 func (e *Engine) Pause() TrackState {
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	cur := e.cur
 	var out TrackState
 	out.WasPlaying = e.playing && !e.ended
@@ -973,28 +975,23 @@ func (e *Engine) Pause() TrackState {
 		out.Duration = durationOf(cur)
 		out.Position = positionOf(cur)
 	}
-	e.mu.Unlock()
 
 	if cur == nil || cur.Player == nil {
 		return out
 	}
 	if fades {
 		if canAtOnce && pauseAtOnce(cur.Player) {
-			e.mu.Lock()
-			if e.cur == cur {
-				e.atOnce = true
-			}
-			e.mu.Unlock()
+			e.atOnce = true
 			e.fade.Attach(cur.Player, 0)
 			return out
 		}
 		e.fade.Fade(0, FadeOut, func() {
 			e.mu.Lock()
 			pause := e.cur == cur && !e.playing && e.pauseGen == gen
-			e.mu.Unlock()
 			if pause {
 				cur.Player.Pause()
 			}
+			e.mu.Unlock()
 		})
 		return out
 	}
@@ -1007,48 +1004,44 @@ func (e *Engine) Pause() TrackState {
 // Resume plays the current track again, from its start if it had ended.
 func (e *Engine) Resume() (TrackState, error) {
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	cur := e.cur
 	var out TrackState
 	if cur == nil || cur.Player == nil {
-		e.mu.Unlock()
 		return out, errors.New("nothing loaded to resume")
 	}
 	if !e.output.Available() {
-		e.mu.Unlock()
 		return out, audio.ErrExclusive
 	}
-	fades := e.fades && e.directID == ""
-	restart := e.ended
+	out.TrackID = cur.TrackID
+	out.Duration = durationOf(cur)
+	if e.ended {
+		if cur.liveStream() {
+			return out, ErrLiveStream
+		}
+		cur.Player.Seek(0)
+	}
+	var fadeIn time.Duration
+	if e.fades && e.directID == "" {
+		in := FadeIn
+		if e.atOnce {
+			in = FadeInAtOnce
+		}
+		if cur.Player.Playing() {
+			e.fade.Fade(1, in, nil)
+		} else if e.fade.Silent() {
+			e.fade.Attach(cur.Player, 1)
+			fadeIn = in
+		}
+	}
+	if err := cur.Player.Start(fadeIn); err != nil {
+		e.playing = false
+		return out, err
+	}
 	e.playing = true
 	e.ended = false
 	e.pauseGen++
-	out.TrackID = cur.TrackID
-	out.Duration = durationOf(cur)
-	atOnce := e.atOnce
 	e.atOnce = false
-	e.mu.Unlock()
-
-	if restart {
-		cur.Player.Seek(0)
-	}
-	if fades {
-		in := FadeIn
-		if atOnce {
-			in = FadeInAtOnce
-		}
-		if !cur.Player.Playing() {
-			if e.fade.Silent() {
-				e.fade.Attach(cur.Player, 1)
-				cur.Player.PlayFadeIn(in)
-			} else {
-				cur.Player.Play()
-			}
-		} else {
-			e.fade.Fade(1, in, nil)
-		}
-	} else {
-		cur.Player.Play()
-	}
 	out.Position = cur.Player.Position()
 	out.Playing = true
 	return out, nil

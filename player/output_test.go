@@ -1,12 +1,14 @@
 package player
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/player/audio"
 )
@@ -64,5 +66,63 @@ func TestDirectModeRefusesSoftwareProcessing(t *testing.T) {
 	h.Format = Format{Codec: "alac", Channels: 2, BitDepth: 16, SampleRate: 48000}
 	if _, err := e.Activate(h, ActivationRequest{}); !errors.Is(err, ErrBitPerfect) {
 		t.Fatal("unverified PCM claimed direct output")
+	}
+}
+
+type testReservation struct {
+	audio.Output
+	current *audio.Player
+	fail    bool
+}
+
+func (o *testReservation) Reserve(ctx context.Context, id string, rate, bits int) error {
+	if o.fail {
+		return audio.ErrDevice
+	}
+	if o.current.Volume() != 1 || o.current.Playing() || rate != 48000 || bits != 24 {
+		return audio.ErrExclusive
+	}
+	return nil
+}
+
+// A paused non-zero position is normally silent until Resume fades in.
+// Switching to exclusive output must release that gain before reservation.
+func TestPausedDirectSwitchRestoresGain(t *testing.T) {
+	e := NewEngine(Events{}, WithFades())
+	defer e.Close()
+	h := silentHandle("track", 48000*15)
+	h.decoded = Format{Codec: "alac", SampleRate: 48000, Channels: 2, BitDepth: 24}
+	h.verified = true
+	o := &testReservation{current: h.Player, fail: true}
+	e.output = o
+	if _, err := e.Activate(h, ActivationRequest{Position: time.Second, Paused: true}); err != nil {
+		t.Fatal(err)
+	}
+	opts := OutputOptions{BitPerfect: true, DeviceID: "test"}
+	if err := e.SetOutput(t.Context(), opts); !errors.Is(err, audio.ErrDevice) || h.Player.Volume() != 0 || e.State().Playing || e.SignalPath().BitPerfectRequested {
+		t.Fatalf("bad rollback: %v", err)
+	}
+	o.fail = false
+	if err := e.SetOutput(t.Context(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := e.Resume(); err != nil || !state.Playing || !h.Player.Playing() || h.Player.Volume() != 1 {
+		t.Fatalf("resume failed: %+v, %v", state, err)
+	}
+}
+
+// An unsuccessful start cannot be advertised to the host as audible playback.
+func TestResumePropagatesStartFailure(t *testing.T) {
+	for _, opt := range [][]EngineOption{nil, {WithFades()}} {
+		e := NewEngine(Events{}, opt...)
+		h := silentHandle("closed", 48000)
+		if _, err := e.Activate(h, ActivationRequest{Position: time.Millisecond, Paused: true}); err != nil {
+			t.Fatal(err)
+		}
+		h.Player.Close()
+		if state, err := e.Resume(); err == nil || state.Playing || e.State().Playing {
+			t.Fatalf("false resume: %+v, %v", state, err)
+		}
+		e.Close()
 	}
 }
