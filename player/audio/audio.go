@@ -310,10 +310,11 @@ func (p *Player) play(fadeIn time.Duration) {
 	mu.Lock()
 	defer mu.Unlock()
 	v := p.v
-	if v.closed || v.playing {
+	if v.closed || v.playing || v.queued != nil {
 		return
 	}
 	if v.ended() {
+		v.pinnedRate = 0
 		v.src.seek(0)
 		v.reset(0)
 	}
@@ -347,6 +348,9 @@ func (p *Player) Pause() {
 	mu.Lock()
 	defer mu.Unlock()
 	p.v.playing = false
+	if t := p.v.link; t != nil {
+		t.next.v.playing = false
+	}
 	p.v.fadeInDur = 0
 }
 
@@ -366,6 +370,9 @@ func (p *Player) PauseAtOnce() bool {
 	}
 	v.playing = false
 	v.fadeInDur = 0
+	if t := v.link; t != nil {
+		t.next.v.playing = false
+	}
 	flushAsked = true
 	select {
 	case wake <- struct{}{}:
@@ -385,6 +392,10 @@ func (p *Player) Stop() {
 	v.playing = false
 	v.fadeInDur = 0
 	v.fadePos, v.fadeFrames = 0, 0
+	if v.link != nil {
+		v.link.cancel()
+	}
+	v.pinnedRate = 0
 	v.src.seek(0)
 	v.reset(0)
 }
@@ -431,6 +442,9 @@ func (p *Player) Seek(t time.Duration) {
 	f := max(int64(math.Round(t.Seconds()*v.rate)), 0)
 	if v.length >= 0 {
 		f = min(f, v.length)
+	}
+	if v.link != nil {
+		v.link.rewind()
 	}
 	v.src.seek(f)
 	v.reset(f)

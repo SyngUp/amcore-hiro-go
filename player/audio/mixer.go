@@ -32,7 +32,7 @@ var wanted = defaultRate
 func wantedRate() int {
 	for i := len(voices) - 1; i >= 0; i-- {
 		if v := voices[i]; v.playing && !v.closed {
-			wanted = min(max(int(math.Round(v.rate)), lowestRate), highestRate)
+			wanted = v.outputRate()
 			break
 		}
 	}
@@ -63,6 +63,13 @@ func rewindHeard(faded int64) {
 	n := 0
 	for _, v := range voices {
 		if !v.closed {
+			if t := v.link; t != nil && t.played > 0 {
+				b := t.next.v
+				pos := int64(b.position(b.posAt(last)))
+				b.src.seek(pos)
+				b.reset(pos)
+				t.played = int64(math.Round(float64(pos) * float64(sampleRate) / (b.rate * b.speed)))
+			}
 			f := int64(v.position(v.posAt(last)))
 			v.src.seek(f)
 			v.reset(f)
@@ -155,6 +162,9 @@ type voice struct {
 	closed  bool
 	orphan  bool // its Player is gone: close at the end
 	atEnd   bool // played to its end, for mix to tell the OnEnd listeners
+
+	link, queued *Transition
+	pinnedRate   int
 
 	onEnd   []endListener
 	nextEnd uint64
@@ -312,6 +322,12 @@ func (v *voice) close() {
 	if v.closed {
 		return
 	}
+	if v.link != nil {
+		v.link.cancel()
+	}
+	if v.queued != nil {
+		v.queued.cancel()
+	}
 	v.closed = true
 	v.playing = false
 	v.src.close()
@@ -434,9 +450,7 @@ func (v *voice) retarget(t [4]float32) {
 // its frame at, and reports whether it is still active: false once at its
 // end, or faded out.
 func (v *voice) mix(out []float32, master float64, at, heard int64) bool {
-	v.mark(at, heard)
-	n, ok := v.play(out, master)
-	v.mark(at+int64(n), heard)
+	_, ok := v.render(out, master, at, heard)
 	return ok
 }
 
@@ -621,17 +635,25 @@ func mixVoices(out []float32, fading bool) bool {
 			n++
 			continue
 		}
-		if v.closed || !v.mix(out, volume, at, h) {
-			if v.atEnd {
-				v.atEnd = false
-				for _, l := range v.onEnd {
-					go l.fn()
+		if v.closed {
+			v.retire()
+			continue
+		}
+		if v.link != nil && v.playing && !v.loop {
+			next := v.link.mix(out, volume, at, h)
+			if next != v {
+				v.retire()
+				if next == nil {
+					continue
 				}
+				v = next
 			}
-			v.active = false
-			if v.orphan {
-				v.close()
-			}
+		} else if !v.mix(out, volume, at, h) {
+			v.retire()
+			continue
+		}
+		if v.atEnd {
+			v.retire()
 			continue
 		}
 		voices[n] = v
@@ -650,4 +672,17 @@ func mixVoices(out []float32, fading bool) bool {
 		out[i] = min(max(s, -1), 1)
 	}
 	return n > 0
+}
+
+func (v *voice) retire() {
+	if v.atEnd {
+		v.atEnd = false
+		for _, l := range v.onEnd {
+			go l.fn()
+		}
+	}
+	v.active = false
+	if v.orphan {
+		v.close()
+	}
 }
