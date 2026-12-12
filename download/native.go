@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/hls"
 	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
+	"github.com/SyngUp/amcore-hiro-go/internal/httprange"
 	"github.com/SyngUp/amcore-hiro-go/mp4"
 	"github.com/SyngUp/amcore-hiro-go/playback"
 )
@@ -162,7 +164,11 @@ func fetchText(ctx context.Context, hc *http.Client, rawURL string, headers map[
 	if resp.StatusCode != http.StatusOK {
 		return "", ampapi.RequestError{StatusCode: resp.StatusCode}
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	const maxPlaylist = 8 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxPlaylist+1))
+	if len(raw) > maxPlaylist {
+		return "", errors.New("download: playlist too large")
+	}
 	if err != nil {
 		return "", err
 	}
@@ -179,43 +185,41 @@ func openHLSByteStream(ctx context.Context, hc *http.Client, media hls.MediaPlay
 }
 
 func streamHLS(ctx context.Context, hc *http.Client, media hls.MediaPlaylist, headers map[string]string, w io.Writer) error {
-	if isContiguousSingleFile(media) {
-		return fetchInto(ctx, hc, media.MediaURI, headers, nil, w)
+	if total := contiguousSize(media); total > 0 {
+		return fetchInto(ctx, hc, media.MediaURI, headers, nil, total, w)
 	}
 	if media.MediaURI != "" {
-		if err := fetchInto(ctx, hc, media.MediaURI, headers, media.MapRange, w); err != nil {
+		if err := fetchInto(ctx, hc, media.MediaURI, headers, media.MapRange, 0, w); err != nil {
 			return fmt.Errorf("init segment: %w", err)
 		}
 	}
 	for i, seg := range media.Segments {
-		if err := fetchInto(ctx, hc, seg.URI, headers, seg.ByteRange, w); err != nil {
+		if err := fetchInto(ctx, hc, seg.URI, headers, seg.ByteRange, 0, w); err != nil {
 			return fmt.Errorf("segment %d: %w", i, err)
 		}
 	}
 	return nil
 }
 
-func isContiguousSingleFile(media hls.MediaPlaylist) bool {
-	if media.MediaURI == "" || media.MapRange == nil || len(media.Segments) == 0 {
-		return false
+// contiguousSize preserves the promised byte count even when replacing
+// many adjacent ranges with a single GET. A complete fragment can end at
+// any earlier boundary, so the MP4 parser alone cannot detect a short body.
+func contiguousSize(media hls.MediaPlaylist) int64 {
+	if media.MediaURI == "" || media.MapRange == nil || media.MapRange.Offset != 0 || media.MapRange.Length <= 0 || len(media.Segments) == 0 {
+		return 0
 	}
-	if media.MapRange.HasOffset && media.MapRange.Offset != 0 {
-		return false
-	}
-	expectedOff := media.MapRange.Length
+	total := media.MapRange.Length
 	for _, seg := range media.Segments {
-		if seg.URI != media.MediaURI || seg.ByteRange == nil {
-			return false
+		br := seg.ByteRange
+		if seg.URI != media.MediaURI || br == nil || br.Offset != total || br.Length <= 0 || br.Length > math.MaxInt64-total {
+			return 0
 		}
-		if seg.ByteRange.HasOffset && seg.ByteRange.Offset != expectedOff {
-			return false
-		}
-		expectedOff += seg.ByteRange.Length
+		total += br.Length
 	}
-	return true
+	return total
 }
 
-func fetchInto(ctx context.Context, hc *http.Client, rawURL string, headers map[string]string, br *hls.ByteRange, w io.Writer) error {
+func fetchInto(ctx context.Context, hc *http.Client, rawURL string, headers map[string]string, br *hls.ByteRange, expected int64, w io.Writer) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
@@ -223,7 +227,13 @@ func fetchInto(ctx context.Context, hc *http.Client, rawURL string, headers map[
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	if br != nil && br.Length > 0 {
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Del("Range")
+	if br != nil {
+		if br.Offset < 0 || br.Length <= 0 || br.Offset > math.MaxInt64-br.Length {
+			return errors.New("download: invalid byte range")
+		}
+		expected = br.Length
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", br.Offset, br.Offset+br.Length-1))
 	}
 	resp, err := hc.Do(req)
@@ -234,13 +244,32 @@ func fetchInto(ctx context.Context, hc *http.Client, rawURL string, headers map[
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		return ampapi.RequestError{StatusCode: resp.StatusCode}
 	}
-	if br != nil && br.Length > 0 {
-		if resp.StatusCode != http.StatusPartialContent || !strings.HasPrefix(resp.Header.Get("Content-Range"), fmt.Sprintf("bytes %d-%d/", br.Offset, br.Offset+br.Length-1)) {
-			return errors.New("download: unexpected byte range")
+	if br != nil {
+		if resp.StatusCode != http.StatusPartialContent {
+			return errors.New("download: server ignored byte range")
 		}
-		_, err = io.CopyN(w, resp.Body, br.Length)
+		if err := httprange.Validate(resp.Header.Get("Content-Range"), br.Offset, br.Length); err != nil {
+			return err
+		}
+	} else if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Range") != "" {
+		return errors.New("download: unexpected partial response")
+	}
+	if expected <= 0 {
+		expected = resp.ContentLength
+	}
+	if expected == 0 || expected > 0 && resp.ContentLength >= 0 && resp.ContentLength != expected {
+		return io.ErrUnexpectedEOF
+	}
+	var body io.Reader = resp.Body
+	if expected > 0 && expected < math.MaxInt64 {
+		body = io.LimitReader(body, expected+1)
+	}
+	n, err := io.Copy(w, body)
+	if err != nil {
 		return err
 	}
-	_, err = io.Copy(w, resp.Body)
-	return err
+	if n == 0 || expected > 0 && n != expected {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
 }
