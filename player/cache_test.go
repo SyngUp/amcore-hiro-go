@@ -96,6 +96,7 @@ func TestCacheKeepsDolbyAtmosApart(t *testing.T) {
 	}
 	headphones, speakers := Ask("hires", AtmosHeadphones), Ask("hires", AtmosSpeakers)
 	keep("atmos", headphones, StreamInfo{Quality: "atmos-binaural"})
+	keep("speaker", speakers, StreamInfo{Quality: "atmos-downmix"})
 	keep("plain", headphones, StreamInfo{Quality: "hires", NoAtmos: true})
 	keep("before", "hires", StreamInfo{Quality: "hires"})
 	keep("efficient", "efficient", StreamInfo{Quality: "efficient"})
@@ -104,6 +105,15 @@ func TestCacheKeepsDolbyAtmosApart(t *testing.T) {
 		found   string
 	}{
 		{"atmos", headphones, "atmos-binaural"},
+		{"before", "atmos-headphones", ""},
+		{"before", "atmos-speakers", ""},
+		{"atmos", "atmos-headphones", "atmos-binaural"},
+		{"atmos", "atmos-binaural", "atmos-binaural"},
+		{"atmos", "atmos-speakers", ""},
+		{"speaker", "atmos-speakers", "atmos-downmix"},
+		{"speaker", "atmos-downmix", "atmos-downmix"},
+		{"speaker", "atmos-headphones", ""},
+		{"plain", "atmos-headphones", "hires"},
 		{"atmos", speakers, ""},
 		{"atmos", "hires", ""},
 		{"atmos", "high", ""},

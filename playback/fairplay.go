@@ -52,23 +52,12 @@ type fairplayPrepared struct {
 }
 
 type qualityAsk struct {
-	level  string
-	atmos  string // "", "headphones", "speakers"
-	direct bool   // the quality itself was atmos-headphones/speakers
+	level string
+	atmos string // "", "headphones", "speakers"
 }
 
 func splitQuality(raw string) qualityAsk {
-	raw = strings.ToLower(strings.TrimSpace(raw))
-	switch raw {
-	case "atmos-headphones", "atmos-binaural":
-		return qualityAsk{level: "high", atmos: "headphones", direct: true}
-	case "atmos-speakers", "atmos-downmix":
-		return qualityAsk{level: "high", atmos: "speakers", direct: true}
-	}
-	level, atmos, _ := strings.Cut(raw, "+")
-	if atmos != "headphones" && atmos != "speakers" {
-		atmos = ""
-	}
+	level, atmos := SplitAsk(raw)
 	switch level {
 	case "efficient", "high", "lossless", "hires":
 	default:
