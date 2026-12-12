@@ -89,6 +89,9 @@ type ProgressiveMuxResult struct {
 	MdatBytes     uint64
 	HeadFaststart bool
 	InlineVerify  InlineVerifyResult
+	// Loudness carries ISO/IEC 14496-12 loudness metadata (moov/trak/udta/ludt)
+	// extracted from the init segment when present, or nil when absent.
+	Loudness *Loudness
 }
 
 var progressiveMuxBufWriterPool = sync.Pool{
@@ -295,6 +298,7 @@ type ProgressiveMuxer struct {
 	alacSampleRate uint32
 	aacConfig      AACAudioConfig
 	initSgpds      []*mp4ff.SgpdBox
+	loudness       *Loudness
 
 	// Pure-Go progressive M4A output state.
 	sampleCount      int
@@ -755,12 +759,16 @@ func (m *ProgressiveMuxer) Init(initSeg *mp4ff.InitSegment) error {
 	m.alacSampleRate = info.alacSampleRate
 	m.aacConfig = info.aacConfig
 	m.initSgpds = info.initSgpds
+	if l, ok := extractMoovLoudness(m.initMoov); ok {
+		m.loudness = l
+	}
 	if m.sampleHandler != nil {
 		streamInfo := SampleStreamInfo{
 			Codec:          info.codec,
 			Encryption:     m.initEnc,
 			Timescale:      m.initMoov.Traks[0].Mdia.Mdhd.Timescale,
 			ALACSampleRate: info.alacSampleRate,
+			Loudness:       m.loudness,
 		}
 		if info.codec == "alac" {
 			p := info.alacParams
@@ -1016,6 +1024,7 @@ func (m *ProgressiveMuxer) finalizeWithContext(ctx context.Context) (*Progressiv
 			Codec:        m.codec,
 			SampleCount:  m.sampleCount,
 			InlineVerify: m.buildInlineVerify(),
+			Loudness:     m.loudness,
 		}, nil
 	}
 	if !m.started || m.outBuf == nil {
@@ -1147,6 +1156,7 @@ func (m *ProgressiveMuxer) finalizeWithContext(ctx context.Context) (*Progressiv
 		MdatBytes:     m.outMdatWritten,
 		HeadFaststart: fitsHead,
 		InlineVerify:  m.buildInlineVerify(),
+		Loudness:      m.loudness,
 	}, nil
 }
 
@@ -1407,6 +1417,11 @@ func (m *ProgressiveMuxer) buildProgressiveMoov() (*mp4ff.MoovBox, error) {
 		trak.AddChild(outEdts)
 	}
 	trak.AddChild(mdia)
+	for _, child := range inTrak.Children {
+		if child.Type() == "udta" {
+			trak.AddChild(child)
+		}
+	}
 
 	moov := mp4ff.NewMoovBox()
 	moov.AddChild(&mvhd)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -662,5 +663,113 @@ func TestDecryptAudioSamples_ALAC_CrossFragmentConceal(t *testing.T) {
 		return dec, nil
 	}, ProgressiveDecryptOptions{}, &recordingSampleHandler{sampleErr: wantSampleErr}); !errors.Is(err, wantSampleErr) {
 		t.Fatalf("OnSamples error = %v, want %v", err, wantSampleErr)
+	}
+}
+
+func TestProgressiveMuxPreservesLudtAndExposesLoudness(t *testing.T) {
+	t.Parallel()
+	params := ALACParams{MaxSamplesPerFrame: 64, SampleSize: 16, Channels: 2}
+	alacEntry := makeALACSampleEntry("alac", params, 44100)
+	init := mp4ff.CreateEmptyInit()
+	trak := init.AddEmptyTrack(44100, "audio", "und")
+	trak.Mdia.Minf.Stbl.Stsd.AddChild(alacEntry)
+
+	// Attach moov/trak/udta/ludt with both tlou and alou.
+	tlouBody := append([]byte{1, 0, 0, 0, 1}, makeLoudnessSetV1(0, 0, 0, 800, 782, 167)...) // -16 LKFS, samplePeak=-5 dB, truePeak=-4.4375 dB
+	alouBody := append([]byte{1, 0, 0, 0, 1}, makeLoudnessSetV1(0, 0, 0, 704, 672, 180)...) // -12.75 LKFS
+	ludtRaw := mp4Box("ludt", append(mp4Box("tlou", tlouBody), mp4Box("alou", alouBody)...))
+	udtaBox := &mp4ff.UdtaBox{}
+	ludtBox, err := mp4ff.DecodeBox(0, bytes.NewReader(ludtRaw))
+	if err != nil {
+		t.Fatalf("decode ludt box: %v", err)
+	}
+	udtaBox.AddChild(ludtBox)
+	trak.AddChild(udtaBox)
+
+	var inBuf bytes.Buffer
+	if err := init.Encode(&inBuf); err != nil {
+		t.Fatal(err)
+	}
+	frag, err := mp4ff.CreateFragment(1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lWave, rWave := makeSmoothWave(64, 16, 0)
+	pkt := buildTestEscapePacket(t, 16, 2, lWave, rWave, nil)
+	frag.AddFullSample(mp4ff.FullSample{
+		Sample:     mp4ff.Sample{Flags: 0x02000000, Dur: 64, Size: uint32(len(pkt))},
+		DecodeTime: 0,
+		Data:       pkt,
+	})
+	if err := frag.Encode(&inBuf); err != nil {
+		t.Fatal(err)
+	}
+	wire := inBuf.Bytes()
+	noopKey := func(int, bool) (SampleDecrypter, error) {
+		return SampleDecrypterFunc(func([]byte, SampleEncryption) error { return nil }), nil
+	}
+
+	// 1. DecryptToProgressiveM4A preserves trak/udta/ludt and returns Loudness.
+	var out memWriteSeeker
+	res, err := DecryptToProgressiveM4A(context.Background(), bytes.NewReader(wire), &out, noopKey, ProgressiveDecryptOptions{})
+	if err != nil {
+		t.Fatalf("DecryptToProgressiveM4A: %v", err)
+	}
+	if res.Loudness == nil || res.Loudness.LKFS != -16.0 || res.Loudness.Album == nil || res.Loudness.Album.LKFS != -12.75 {
+		t.Fatalf("DecryptToProgressiveM4A Loudness = %+v, want -16 / -12.75", res.Loudness)
+	}
+	if gotDB := 20 * math.Log10(res.Loudness.SamplePeak); math.Abs(gotDB-(-5.0)) > 1e-9 {
+		t.Fatalf("SamplePeak = %v dB, want -5.0 dB", gotDB)
+	}
+	if gotDB := 20 * math.Log10(res.Loudness.TruePeak); math.Abs(gotDB-(-4.4375)) > 1e-9 {
+		t.Fatalf("TruePeak = %v dB, want -4.4375 dB", gotDB)
+	}
+
+	// Output M4A must preserve moov/trak/udta/ludt both immediately and after WriteTags.
+	tmpPath := filepath.Join(t.TempDir(), "track.m4a")
+	if err := os.WriteFile(tmpPath, out.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteTags(context.Background(), tmpPath, TrackTags{
+		Title: "Track",
+		Custom: map[string]string{
+			"replaygain_track_gain": "-2.00 dB",
+			"replaygain_track_peak": "0.562341",
+		},
+	}, TagWriteOptions{}); err != nil {
+		t.Fatalf("WriteTags: %v", err)
+	}
+	f, err := os.Open(tmpPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotLoudness, ok := ReadLoudnessAt(f, fi.Size())
+	if !ok || gotLoudness.LKFS != -16.0 || gotLoudness.Album == nil || gotLoudness.Album.LKFS != -12.75 {
+		t.Fatalf("ReadLoudnessAt after WriteTags = (%+v, %v), want -16 / -12.75", gotLoudness, ok)
+	}
+	gotTags, err := ReadTags(f, fi.Size())
+	if err != nil {
+		t.Fatalf("ReadTags: %v", err)
+	}
+	if gotTags.Custom["replaygain_track_gain"] != "-2.00 dB" || gotTags.Custom["replaygain_track_peak"] != "0.562341" {
+		t.Fatalf("ReadTags custom ReplayGain mismatch: %+v", gotTags.Custom)
+	}
+
+	// 2. DecryptAudioSamples also exposes Loudness in SampleStreamInfo and result.
+	h := &recordingSampleHandler{}
+	sRes, err := DecryptAudioSamples(context.Background(), bytes.NewReader(wire), noopKey, ProgressiveDecryptOptions{}, h)
+	if err != nil {
+		t.Fatalf("DecryptAudioSamples: %v", err)
+	}
+	if h.initInfo.Loudness == nil || h.initInfo.Loudness.LKFS != -16.0 {
+		t.Fatalf("SampleStreamInfo.Loudness = %+v, want -16", h.initInfo.Loudness)
+	}
+	if sRes.Loudness == nil || sRes.Loudness.LKFS != -16.0 {
+		t.Fatalf("DecryptAudioSamples Loudness = %+v, want -16", sRes.Loudness)
 	}
 }

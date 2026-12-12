@@ -87,6 +87,9 @@ type ProgressiveDecryptResult struct {
 	MdatBytes     uint64
 	HeadFaststart bool
 	InlineVerify  InlineVerifyResult
+	// Loudness carries ISO/IEC 14496-12 loudness metadata (moov/trak/udta/ludt)
+	// extracted from the init segment when present, or nil when absent.
+	Loudness *Loudness
 }
 
 type fragmentVerifyResult struct {
@@ -171,6 +174,7 @@ func DecryptToProgressiveM4A(
 		MdatBytes:     muxRes.MdatBytes,
 		HeadFaststart: muxRes.HeadFaststart,
 		InlineVerify:  muxRes.InlineVerify,
+		Loudness:      muxRes.Loudness,
 	}, nil
 }
 
@@ -182,6 +186,7 @@ type SampleStreamInfo struct {
 	Timescale      uint32
 	ALAC           *ALACParams // non-nil when Codec == "alac"
 	ALACSampleRate uint32      // sample rate from alac magic cookie (0 when omitted)
+	Loudness       *Loudness   // non-nil when moov/trak/udta/ludt is present
 }
 
 // SampleStreamHandler receives validated, decrypted, inline-verified, and
@@ -260,6 +265,7 @@ func DecryptAudioSamples(
 		Encryption:   encInfo,
 		SampleCount:  muxRes.SampleCount,
 		InlineVerify: muxRes.InlineVerify,
+		Loudness:     muxRes.Loudness,
 	}, nil
 }
 

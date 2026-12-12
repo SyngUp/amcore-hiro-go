@@ -757,11 +757,31 @@ func TestReadLoudnessAndSoundCheck(t *testing.T) {
 	if gotDB := 20 * math.Log10(l.Peak); math.Abs(gotDB-(-4.4375)) > 1e-9 {
 		t.Fatalf("track peak = %v dB, want -4.4375 dB", gotDB)
 	}
+	if gotDB := 20 * math.Log10(l.SamplePeak); math.Abs(gotDB-(-5.0)) > 1e-9 {
+		t.Fatalf("track sample peak = %v dB, want -5.0 dB", gotDB)
+	}
+	if gotDB := 20 * math.Log10(l.TruePeak); math.Abs(gotDB-(-4.4375)) > 1e-9 {
+		t.Fatalf("track true peak = %v dB, want -4.4375 dB", gotDB)
+	}
 	if l.Album == nil || l.Album.LKFS != -13.75 {
 		t.Fatalf("album loudness = %+v, want -13.75 LKFS", l.Album)
 	}
 	if gotDB := 20 * math.Log10(l.Album.Peak); math.Abs(gotDB-(-2.71875)) > 1e-9 {
 		t.Fatalf("album peak = %v dB, want -2.71875 dB", gotDB)
+	}
+	if l.Album.SamplePeak != 0 || math.Abs(l.Album.TruePeak-l.Album.Peak) > 1e-12 {
+		t.Fatalf("album sample/true peak = (%v, %v), want (0, %v)", l.Album.SamplePeak, l.Album.TruePeak, l.Album.Peak)
+	}
+
+	// ReadLoudnessAt works for both faststart and tail-moov files (even past a large mdat).
+	lAt, ok := ReadLoudnessAt(bytes.NewReader(stream), int64(len(stream)))
+	if !ok || lAt.LKFS != -16.0 || math.Abs(lAt.SamplePeak-l.SamplePeak) > 1e-12 || math.Abs(lAt.TruePeak-l.TruePeak) > 1e-12 {
+		t.Fatalf("ReadLoudnessAt(faststart) = (%+v, %v), want %+v", lAt, ok, l)
+	}
+	tailMoovStream := append(append(ftyp, mp4Box("mdat", make([]byte, 128<<10))...), moov...)
+	lTail, ok := ReadLoudnessAt(bytes.NewReader(tailMoovStream), int64(len(tailMoovStream)))
+	if !ok || lTail.LKFS != -16.0 || lTail.Album == nil || lTail.Album.LKFS != -13.75 {
+		t.Fatalf("ReadLoudnessAt(tail-moov) = (%+v, %v), want -16 / -13.75", lTail, ok)
 	}
 
 	// Sound Check gains (-16 LKFS target).

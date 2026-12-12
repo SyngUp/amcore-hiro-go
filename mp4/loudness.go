@@ -1,10 +1,13 @@
 package mp4
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"math"
+
+	mp4ff "github.com/Eyevinn/mp4ff/mp4"
 )
 
 // SoundCheckTargetLKFS is Apple Music's Sound Check target loudness (-16 LKFS,
@@ -14,6 +17,10 @@ const SoundCheckTargetLKFS = -16.0
 // MaxHeaderBytes caps the amount of header data [ReadHeader] will read before
 // seeing moov. Apple Music init segments are typically ~1–4 KiB.
 const MaxHeaderBytes = 64 << 10
+
+// maxLoudnessBoxBytes bounds how much of a single ludt box [ReadLoudnessAt]
+// will read into memory. Real Apple Music ludt boxes are ~60–120 bytes.
+const maxLoudnessBoxBytes = 64 << 10
 
 // programLoudness is MPEG-D DRC (ISO/IEC 23003-4) method_definition 1.
 const programLoudness = 1
@@ -27,6 +34,10 @@ type Loudness struct {
 	// Peak is the linear true peak (or sample peak if true peak is absent),
 	// where 1.0 is digital full scale (0 dBFS); 0 when absent.
 	Peak float64 `json:"peak,omitempty"`
+	// SamplePeak is the linear sample peak (1.0 = 0 dBFS); 0 when absent.
+	SamplePeak float64 `json:"sample_peak,omitempty"`
+	// TruePeak is the linear true peak (1.0 = 0 dBFS); 0 when absent.
+	TruePeak float64 `json:"true_peak,omitempty"`
 	// Album is the album-level loudness and peak from alou. When returned by
 	// [ReadLoudness], Album is always non-nil (and zero-valued if alou was
 	// absent) so callers can distinguish "read, none present" from "not yet
@@ -96,15 +107,114 @@ func ReadLoudness(head []byte) (l Loudness, ok bool) {
 			return l, false
 		}
 	}
-	if alou, found := childBox(b, "alou"); found {
+	return parseLudtBox(b)
+}
+
+// ReadLoudnessAt extracts track (tlou) and album (alou) loudness metadata from
+// an MP4 container via ReadAt without loading embedded artwork (moov/udta/covr)
+// or mdat payloads. Works for both faststart and tail-moov files.
+func ReadLoudnessAt(r io.ReaderAt, fileSize int64) (Loudness, bool) {
+	empty := Loudness{Album: &Loudness{}}
+	if r == nil || fileSize < 8 {
+		return empty, false
+	}
+	boxes, err := readTopLevelMP4Boxes(r, fileSize)
+	if err != nil {
+		return empty, false
+	}
+	var (
+		moov    topLevelMP4Box
+		hasMoov bool
+	)
+	for _, box := range boxes {
+		if box.typ == "moov" {
+			moov, hasMoov = box, true
+			break
+		}
+	}
+	if !hasMoov {
+		return empty, false
+	}
+	moovStart := moov.start + moov.headerSize
+	moovEnd := moov.start + moov.size
+	for off := moovStart; off < moovEnd; {
+		trakStart, trakEnd, trakHdr, ok, err := nextMP4BoxAt(r, off, moovEnd)
+		if err != nil || !ok {
+			return empty, false
+		}
+		off = trakEnd
+		var typ [4]byte
+		if _, err := r.ReadAt(typ[:], trakStart+4); err != nil {
+			return empty, false
+		}
+		if string(typ[:]) != "trak" {
+			continue
+		}
+		udtaStart, udtaEnd, udtaHdr, hasUdta, err := findMP4ChildBoxAt(r, trakStart+trakHdr, trakEnd, "udta")
+		if err != nil || !hasUdta {
+			continue
+		}
+		ludtStart, ludtEnd, ludtHdr, hasLudt, err := findMP4ChildBoxAt(r, udtaStart+udtaHdr, udtaEnd, "ludt")
+		if err != nil || !hasLudt {
+			continue
+		}
+		payloadLen := ludtEnd - (ludtStart + ludtHdr)
+		if payloadLen <= 0 || payloadLen > maxLoudnessBoxBytes {
+			continue
+		}
+		buf := make([]byte, payloadLen)
+		if _, err := r.ReadAt(buf, ludtStart+ludtHdr); err != nil {
+			continue
+		}
+		if l, ok := parseLudtBox(buf); ok {
+			return l, true
+		}
+	}
+	return empty, false
+}
+
+func extractMoovLoudness(moov *mp4ff.MoovBox) (*Loudness, bool) {
+	if moov == nil || len(moov.Traks) == 0 || moov.Traks[0] == nil {
+		return nil, false
+	}
+	for _, child := range moov.Traks[0].Children {
+		if child.Type() != "udta" {
+			continue
+		}
+		var buf bytes.Buffer
+		if err := child.Encode(&buf); err != nil {
+			continue
+		}
+		raw := buf.Bytes()
+		udtaBody, ok := childBox(raw, "udta")
+		if !ok {
+			continue
+		}
+		ludt, ok := childBox(udtaBody, "ludt")
+		if !ok {
+			continue
+		}
+		if l, ok := parseLudtBox(ludt); ok {
+			return &l, true
+		}
+	}
+	return nil, false
+}
+
+func parseLudtBox(ludtBody []byte) (l Loudness, ok bool) {
+	l.Album = &Loudness{}
+	if alou, found := childBox(ludtBody, "alou"); found {
 		*l.Album, _ = ParseLoudnessBox(alou)
 	}
-	tlou, found := childBox(b, "tlou")
+	tlou, found := childBox(ludtBody, "tlou")
 	if !found {
 		return l, false
 	}
 	track, ok := ParseLoudnessBox(tlou)
-	l.LKFS, l.Peak = track.LKFS, track.Peak
+	l.LKFS = track.LKFS
+	l.Peak = track.Peak
+	l.SamplePeak = track.SamplePeak
+	l.TruePeak = track.TruePeak
 	return l, ok
 }
 
@@ -158,11 +268,17 @@ func ParseLoudnessBox(b []byte) (Loudness, bool) {
 		}
 		// Peak levels are encoded as 12-bit unsigned values counting down from
 		// +20 dBFS in 1/32 dB steps (0 means unspecified).
+		if samplePeak != 0 {
+			l.SamplePeak = math.Pow(10, (20-float64(samplePeak)/32)/20)
+		}
+		if truePeak != 0 {
+			l.TruePeak = math.Pow(10, (20-float64(truePeak)/32)/20)
+		}
 		switch {
-		case truePeak != 0:
-			l.Peak = math.Pow(10, (20-float64(truePeak)/32)/20)
-		case samplePeak != 0:
-			l.Peak = math.Pow(10, (20-float64(samplePeak)/32)/20)
+		case l.TruePeak != 0:
+			l.Peak = l.TruePeak
+		case l.SamplePeak != 0:
+			l.Peak = l.SamplePeak
 		}
 		return l, l.LKFS != 0 || l.Peak != 0
 	}
