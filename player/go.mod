@@ -3,7 +3,7 @@ module github.com/SyngUp/amcore-hiro-go/player
 go 1.27.5
 
 require (
-	github.com/SyngUp/amcore-hiro-go v1.2.4-0.20261211192123-c768db984e83
+	github.com/SyngUp/amcore-hiro-go v1.3.0
 	github.com/ebitengine/purego v0.11.1
 	github.com/egoist/mygo v1.0.0-beta.9
 	github.com/tetratelabs/wazero v1.12.0
