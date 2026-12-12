@@ -1643,11 +1643,15 @@ func (m *Manager) InvalidateM3U8(ctx context.Context, adamID string) {
 // verified cross-region when enabled) accounts when routed by region or default
 // selector.
 func (m *Manager) Key(ctx context.Context, adamID, keyURI string) (*fairplay.Key, error) {
+	return m.key(ctx, adamID, keyURI, m.keys)
+}
+
+func (m *Manager) key(ctx context.Context, adamID, keyURI string, keys *KeyStore) (*fairplay.Key, error) {
 	keyURI = strings.TrimSpace(keyURI)
 	if keyURI == "" {
 		return nil, errors.New("amcore: empty keyURI")
 	}
-	if k, ok := m.keys.Get(keyURI); ok {
+	if k, ok := keys.Get(keyURI); ok {
 		return k, nil
 	}
 	reqAdam := strings.TrimSpace(adamID)
@@ -1662,6 +1666,9 @@ func (m *Manager) Key(ctx context.Context, adamID, keyURI string) (*fairplay.Key
 	flightKey := pool.scope + "\x00" + keyURI
 	if !pool.explicit {
 		flightKey = "global\x00" + keyURI
+	}
+	if keys != m.keys {
+		flightKey = "bound\x00" + flightKey
 	}
 	m.flightMu.Lock()
 	if f, ok := m.flights[flightKey]; ok {
@@ -1695,7 +1702,7 @@ func (m *Manager) Key(ctx context.Context, adamID, keyURI string) (*fairplay.Key
 		})
 		if ferr == nil {
 			f.key = km.Key
-			m.keys.Put(keyURI, km.Key)
+			keys.Put(keyURI, km.Key)
 		} else {
 			f.err = ferr
 		}
