@@ -1199,7 +1199,9 @@ func (m *Manager) StartLogin(ctx context.Context, username, password string) (Lo
 
 	profile, loadErr := account.LoadProfile(filepath.Join(acctDir, "device.json"))
 	if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
-		profile = nil
+		// Provisioning over an unreadable profile could consume another device
+		// slot and destroy the only copy of this device's state.
+		return LoginResult{}, fmt.Errorf("amcore: load login device: %w", loadErr)
 	}
 	devID, idErr := resolveLoginIdentity(acctDir, user, profile)
 	if idErr != nil {
@@ -1422,9 +1424,7 @@ func (m *Manager) SubmitTwoFactor(ctx context.Context, loginID, code string) (Lo
 
 func (m *Manager) finalizeAccount(ctx context.Context, id, username, dir string, profile *account.DeviceProfile, sess *account.StoreSession) (AccountInfo, error) {
 	if profile != nil && strings.TrimSpace(profile.Agent) != "" {
-		if profile.PlatformName == "" || strings.EqualFold(profile.PlatformName, "store") || strings.EqualFold(profile.PlatformName, "android") {
-			profile.Agent = fairplay.NormalizeAndroidUserAgent(profile.Agent)
-		}
+		profile.Agent = profile.UserAgent()
 	}
 	if err := account.SaveProfile(filepath.Join(dir, "device.json"), profile); err != nil {
 		return AccountInfo{}, err

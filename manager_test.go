@@ -574,3 +574,37 @@ func TestResolveLoginIdentityPreservesLegacyF2AndFilePermissions(t *testing.T) {
 		}
 	}
 }
+
+func TestLoginPreservesUnreadableDevice(t *testing.T) {
+	const user = "saved@example.com"
+	dir := t.TempDir()
+	var requests atomic.Int32
+	m, err := Open(dir, ManagerOptions{HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		requests.Add(1)
+		return nil, errors.New("unexpected login or provisioning")
+	})}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	d := filepath.Join(dir, "accounts", AccountID(user))
+	if err := os.MkdirAll(d, 0700); err != nil {
+		t.Fatal(err)
+	}
+	original := []byte(`{"state":`)
+	path := filepath.Join(d, "device.json")
+	if err := os.WriteFile(path, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = m.StartLogin(t.Context(), user, "test-password")
+	var invalid *json.SyntaxError
+	if !errors.As(err, &invalid) || requests.Load() != 0 {
+		t.Fatalf("profile error = %v, requests = %d", err, requests.Load())
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, original) {
+		t.Fatal("existing device changed")
+	}
+	if _, err := os.Stat(filepath.Join(d, "identity.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("created a new login identity")
+	}
+}
