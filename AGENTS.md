@@ -29,6 +29,8 @@ printf 'go 1.27.5\n\nuse (\n\t%s\n\t%s/player\n)\n\nreplace github.com/SyngUp/am
 
 GOWORK="$GOWORK" CGO_ENABLED=0 go vet ./...
 (cd player && GOWORK="$GOWORK" CGO_ENABLED=0 go vet ./...)
+unformatted=$(gofmt -l . | while IFS= read -r f; do head -n 5 "$f" | grep -qE '^// Code generated .* DO NOT EDIT\.$' || echo "$f"; done)
+test -z "$unformatted" || { echo "$unformatted" >&2; exit 1; }
 GOWORK="$GOWORK" go test -race ./...
 (cd player && GOWORK="$GOWORK" go test -race ./... && GOWORK="$GOWORK" go test -tags noheaac ./...)
 ```
