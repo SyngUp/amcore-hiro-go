@@ -631,9 +631,15 @@ func (e *Engine) OpenTrack(ctx context.Context, req TrackRequest) (*TrackHandle,
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	e.mu.Lock()
-	client, agent, cache, measure := e.httpClient, e.userAgent, e.cache, e.spectrum
+	client, agent, cache, measure, closed := e.httpClient, e.userAgent, e.cache, e.spectrum, e.closed
 	e.mu.Unlock()
+	if closed {
+		return nil, context.Canceled
+	}
 
 	st := &StreamInfo{}
 	if req.Info != nil {
@@ -671,9 +677,21 @@ func (e *Engine) OpenTrack(ctx context.Context, req TrackRequest) (*TrackHandle,
 		}
 	}
 
+	return e.decodeTrack(ctx, req, dl, st, measure)
+}
+
+func (e *Engine) decodeTrack(ctx context.Context, req TrackRequest, dl *Download, st *StreamInfo, measure bool) (*TrackHandle, error) {
+	if err := ctx.Err(); err != nil {
+		dl.Close()
+		return nil, err
+	}
 	dec, err := openMP4Stream(dl, measure, &e.spectrumActive)
 	if err != nil {
 		dl.Close()
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		dec.Close()
 		return nil, err
 	}
 	dec.setRebufferBitRate(st.BitRate)
