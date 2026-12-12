@@ -11,6 +11,7 @@ import (
 	_ "github.com/egoist/mygo/audio/aac" // AAC in MP4
 	"github.com/egoist/mygo/audio/mp4"
 
+	coremp4 "github.com/SyngUp/amcore-hiro-go/mp4"
 	"github.com/SyngUp/amcore-hiro-go/player/audio"
 )
 
@@ -137,13 +138,15 @@ func (f *downloadFile) Seek(off int64, whence int) (int64, error) {
 // spectrum of what it decodes, for visualizers.
 type DecodedStream struct {
 	audio.Decoder
-	dl   *Download
-	file *downloadFile
-	pos  int64 // the frame Read returns next
-	ch   int
-	spec *Spectrum
-	drop func() // lets the download go, as the stream closes
-	once sync.Once
+	header    coremp4.PlaybackHeader
+	headerErr error
+	dl        *Download
+	file      *downloadFile
+	pos       int64 // the frame Read returns next
+	ch        int
+	spec      *Spectrum
+	drop      func() // lets the download go, as the stream closes
+	once      sync.Once
 }
 
 func defaultRebufferBPS(sampleRate int) int64 {
@@ -199,7 +202,14 @@ func (s *DecodedStream) setStarved(fn func() bool) {
 // openMP4Stream opens an .m4a as OpenMP4Stream does, measuring its spectrum
 // only where measure asks for it.
 func openMP4Stream(dl *Download, measure bool, active *atomic.Bool) (*DecodedStream, error) {
-	return openDecoded(dl, func(r io.ReadSeeker) (audio.Decoder, error) { return mp4.NewDecoder(r) }, measure, active)
+	s, err := openDecoded(dl, func(r io.ReadSeeker) (audio.Decoder, error) { return mp4.NewDecoder(r) }, measure, active)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.readPlaybackHeader(); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 // OpenMP4Stream opens an .m4a, of ALAC or AAC, HE-AAC among it, measuring the
