@@ -282,18 +282,15 @@ func (r *Resolver) executePrepare(ctx context.Context, req Request) (*streamPlan
 			requested: req.Quality, quality: "live", codec: "aac"}, nil
 	}
 	if req.Kind == KindUpload || (req.Kind == KindLibrary && strings.HasPrefix(req.ID, "i.")) {
-		if req.Policy.Mode == Strict && req.Quality != "high" || req.Policy.MaxBitRate > 0 && req.Policy.MaxBitRate < aacBitRate {
-			return nil, unavailableQuality()
+		fixed, err := req.Policy.FixedAAC(req.Quality, aacBitRate)
+		if err != nil {
+			return nil, err
 		}
 		link, err := r.resolveUpload(ctx, req.ID)
 		if err != nil {
 			return nil, err
 		}
-		plan := &streamPlan{id: req.ID, kind: planUpload, uploadURL: link, requested: req.Quality, quality: "high", codec: "aac", bitRate: aacBitRate}
-		if req.Quality != "high" {
-			plan.reason = FallbackFixed
-		}
-		return plan, nil
+		return &streamPlan{id: req.ID, kind: planUpload, uploadURL: link, requested: fixed.RequestedQuality, quality: fixed.ActualQuality, codec: fixed.Codec, bitRate: fixed.BitRate, reason: fixed.FallbackReason}, nil
 	}
 	if req.Policy.Mode == Strict && req.Quality == "live" {
 		return nil, unavailableQuality()

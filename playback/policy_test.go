@@ -90,3 +90,14 @@ func TestStrictIgnoresCatalogNegativeAndNeverSubstitutes(t *testing.T) {
 		t.Fatalf("tried %v: %v", rec.all(), err)
 	}
 }
+
+func TestFixedAACPolicy(t *testing.T) {
+	for _, p := range []QualityPolicy{{Mode: Strict}, {MaxBitRate: 128000}, {Mode: "unknown"}} {
+		if _, err := p.FixedAAC("hires", 256000); err == nil {
+			t.Fatalf("unexpected success with %+v", p)
+		}
+	}
+	if got, err := (QualityPolicy{}).FixedAAC("hires", 256000); err != nil || got.RequestedQuality != "hires" || got.ActualQuality != "high" || got.FallbackReason != FallbackFixed {
+		t.Fatalf("%+v %v", got, err)
+	}
+}

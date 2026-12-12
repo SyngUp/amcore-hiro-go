@@ -129,3 +129,22 @@ func (p QualityPolicy) candidates(ask qualityAsk, audio audioInfo, known bool) (
 func unavailableQuality() error {
 	return &Error{Op: "quality", Code: "unavailable", Err: ErrQualityUnavailable}
 }
+
+// FixedAAC applies the same limits as a library upload to a source that
+// supplies only high-quality stereo AAC, including app-specific providers.
+// The result can be checked before making any media or license requests.
+func (p QualityPolicy) FixedAAC(quality string, bitRate int) (SelectionResult, error) {
+	req := Request{Quality: quality}
+	normalizeRequest(&req)
+	if err := p.validate(req.Quality); err != nil {
+		return SelectionResult{}, err
+	}
+	if p.Mode == Strict && req.Quality != "high" || p.MaxBitRate > 0 && (bitRate <= 0 || bitRate > p.MaxBitRate) {
+		return SelectionResult{}, unavailableQuality()
+	}
+	s := SelectionResult{RequestedQuality: req.Quality, ActualQuality: "high", Codec: "aac", BitRate: bitRate}
+	if req.Quality != "high" {
+		s.FallbackReason = FallbackFixed
+	}
+	return s, nil
+}
