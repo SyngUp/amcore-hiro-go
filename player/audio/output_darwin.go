@@ -71,6 +71,7 @@ var (
 	audioQueueGetCurrentTime func(q uintptr, timeline uintptr, time *audioTimeStamp, discontinuity *bool) int32
 	audioQueueReset          func(q uintptr) int32
 	audioQueueSetParameter   func(q uintptr, param uint32, value float32) int32
+	audioQueueSetProperty    func(uintptr, uint32, unsafe.Pointer, uint32) int32
 	audioQueueDispose        func(q uintptr, immediate bool) int32
 
 	// aqCallback is created once; queues route buffers back to the device
@@ -95,6 +96,7 @@ func loadAudioToolbox() error {
 		purego.RegisterLibFunc(&audioQueueGetCurrentTime, lib, "AudioQueueGetCurrentTime")
 		purego.RegisterLibFunc(&audioQueueReset, lib, "AudioQueueReset")
 		purego.RegisterLibFunc(&audioQueueSetParameter, lib, "AudioQueueSetParameter")
+		purego.RegisterLibFunc(&audioQueueSetProperty, lib, "AudioQueueSetProperty")
 		purego.RegisterLibFunc(&audioQueueDispose, lib, "AudioQueueDispose")
 		// The queue's own thread calls it when it is done with a buffer.
 		// Accept uintptr rather than *audioQueueBuffer so purego does not
@@ -117,6 +119,7 @@ func loadAudioToolbox() error {
 }
 
 type aqDevice struct {
+	id        uint32
 	q         uintptr
 	free      chan *audioQueueBuffer
 	bufs      []*audioQueueBuffer
@@ -203,10 +206,14 @@ func (d *aqDevice) measure() {
 }
 
 func openDevice(ahead time.Duration, rate int) (device, int, error) {
+	return openQueue(ahead, rate, outputDevice(), false)
+}
+
+func openQueue(ahead time.Duration, rate int, id uint32, pinned bool) (device, int, error) {
 	if err := loadAudioToolbox(); err != nil {
 		return nil, 0, err
 	}
-	setDeviceRate(rate)
+	setDeviceRate(id, rate)
 	desc := audioStreamBasicDescription{
 		sampleRate:       float64(rate),
 		formatID:         kAudioFormatLinearPCM,
@@ -223,6 +230,7 @@ func openDevice(ahead time.Duration, rate int) (device, int, error) {
 	timer := time.NewTimer(time.Second)
 	timer.Stop()
 	d := &aqDevice{
+		id:           id,
 		free:         make(chan *audioQueueBuffer, n),
 		bufs:         make([]*audioQueueBuffer, 0, n),
 		bufFrames:    bufFrames,
@@ -234,10 +242,23 @@ func openDevice(ahead time.Duration, rate int) (device, int, error) {
 	}
 	if loadCoreAudio() == nil {
 		// Of the device as it is now: the output opens again on another.
-		d.latency = deviceLatency(defaultOutput())
+		d.latency = deviceLatency(id)
 	}
 	if st := audioQueueNewOutput(&desc, aqCallback, 0, 0, 0, 0, &d.q); st != 0 {
 		return nil, 0, fmt.Errorf("audio: AudioQueueNewOutput failed (OSStatus %d)", st)
+	}
+	if pinned {
+		uid := deviceStringRef(id, caUID)
+		if uid == 0 {
+			audioQueueDispose(d.q, true)
+			return nil, 0, ErrDevice
+		}
+		st := audioQueueSetProperty(d.q, aqCurrentDevice, unsafe.Pointer(&uid), uint32(unsafe.Sizeof(uid)))
+		cfRelease(uid)
+		if st != 0 {
+			audioQueueDispose(d.q, true)
+			return nil, 0, fmt.Errorf("audio: AudioQueueSetProperty failed (OSStatus %d)", st)
+		}
 	}
 	for range n {
 		var b *audioQueueBuffer
@@ -431,12 +452,11 @@ func setNominalRate(dev uint32, rate float64) bool {
 // setDeviceRate sets the system's output device to the rate for music at
 // rate, where it takes it. It never keeps the music from playing: a device
 // that can't is left as it is, and the queue's rate converted.
-func setDeviceRate(rate int) {
+func setDeviceRate(dev uint32, rate int) {
 	// Tests that play leave the machine they run on as it is.
 	if leaveDevice.Load() || testing.Testing() || loadCoreAudio() != nil {
 		return
 	}
-	dev := defaultOutput()
 	if dev == 0 {
 		return
 	}
