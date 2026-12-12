@@ -544,15 +544,11 @@ func decodeALACRiceInto(br *fastALACBitReader, out []int32, bps int, riceMult ui
 			}
 		}
 
+		history = alacRiceHistory(history, x, signModifier, riceMult)
 		x += signModifier
 		signModifier = 0
 		out[i] = int32(x>>1) ^ -int32(x&1)
 
-		if x > 0xffff {
-			history = 0xffff
-		} else {
-			history = history + x*riceMult - ((history * riceMult) >> 9)
-		}
 		if history < 128 && i+1 < totalSamples {
 			var hLog int
 			if history != 0 {
@@ -595,15 +591,11 @@ func decodeALACRiceInto(br *fastALACBitReader, out []int32, bps int, riceMult ui
 			return err
 		}
 		pos = nextPos
+		history = alacRiceHistory(history, x, signModifier, riceMult)
 		x += signModifier
 		signModifier = 0
 		out[i] = int32(x>>1) ^ -int32(x&1)
 
-		if x > 0xffff {
-			history = 0xffff
-		} else {
-			history = history + x*riceMult - ((history * riceMult) >> 9)
-		}
 		if history < 128 && i+1 < totalSamples {
 			var hLog int
 			if history != 0 {

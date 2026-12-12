@@ -842,6 +842,15 @@ func skipALACRiceHotPureGo(
 	return pos, rem, history, false
 }
 
+// Apple's ag_dec.c clamps on the coded scalar, but updates the mean with
+// the restored value. They straddle the threshold at 0xffff after a zero run.
+func alacRiceHistory(history, coded, modifier, mult uint32) uint32 {
+	if coded > 0xffff {
+		return 0xffff
+	}
+	return history + (coded+modifier)*mult - ((history * mult) >> 9)
+}
+
 func skipALACRiceFast(buf []byte, pos, totalBits, samples, bps int, riceHistoryMultiplier uint32, params *ALACParams) (int, error) {
 	history := uint32(params.RiceInitialHistory)
 	signModifier := uint32(0)
@@ -865,13 +874,8 @@ func skipALACRiceFast(buf []byte, pos, totalBits, samples, bps int, riceHistoryM
 					return 0, err
 				}
 				pos = nextPos
-				x += signModifier
+				history = alacRiceHistory(history, x, signModifier, riceHistoryMultiplier)
 				signModifier = 0
-				if x > 0xffff {
-					history = 0xffff
-				} else {
-					history = history + x*riceHistoryMultiplier - ((history * riceHistoryMultiplier) >> 9)
-				}
 				zeroRun = history < 128 && i+1 < samples
 				if !zeroRun {
 					i++
@@ -926,13 +930,8 @@ func skipALACRiceFast(buf []byte, pos, totalBits, samples, bps int, riceHistoryM
 			return 0, err
 		}
 		pos = nextPos
-		x += signModifier
+		history = alacRiceHistory(history, x, signModifier, riceHistoryMultiplier)
 		signModifier = 0
-		if x > 0xffff {
-			history = 0xffff
-		} else {
-			history = history + x*riceHistoryMultiplier - ((history * riceHistoryMultiplier) >> 9)
-		}
 		if history < 128 && i+1 < samples {
 			var hLog int
 			if history != 0 {
@@ -1168,13 +1167,8 @@ func skipALACRice(reader *alacBitReader, samples, bps int, riceHistoryMultiplier
 		if err != nil {
 			return err
 		}
-		x += signModifier
+		history = alacRiceHistory(history, x, signModifier, riceHistoryMultiplier)
 		signModifier = 0
-		if x > 0xffff {
-			history = 0xffff
-		} else {
-			history = history + x*riceHistoryMultiplier - ((history * riceHistoryMultiplier) >> 9)
-		}
 		if history < 128 && i+1 < samples {
 			k2 := 7 - alacLog2(history) + int((history+16)>>6)
 			if k2 > limit {

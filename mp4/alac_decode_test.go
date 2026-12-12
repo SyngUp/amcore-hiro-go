@@ -10,6 +10,77 @@ import (
 	"testing"
 )
 
+// Raw packet from Apple's alacconvert (c38887c5). The stereo difference
+// at frame 1 yields a coded residual of 0xffff after a zero run.
+func TestALACRiceHistoryApplePacket(t *testing.T) {
+	t.Parallel()
+	packet, err := os.ReadFile("testdata/apple-rice-ffff.alac")
+	if err != nil {
+		t.Fatal(err)
+	}
+	params := ALACParams{
+		MaxSamplesPerFrame: 4096, SampleSize: 16, Channels: 2, SampleRate: 44100,
+		RiceHistoryMult: 40, RiceInitialHistory: 10, RiceLimit: 14,
+	}
+	st := InspectALACPacket(packet, params)
+	if !st.CleanTerminator() {
+		t.Errorf("valid packet flagged as damaged: %+v", st)
+	}
+	if end := findALACBodyEndBitSlow(packet, &params); end != st.BodyEndBit {
+		t.Errorf("slow end = %d, fast end = %d", end, st.BodyEndBit)
+	}
+	check := func(left, right []int32, n int) {
+		t.Helper()
+		if len(left) != n || len(right) != n {
+			t.Fatalf("channel lengths = %d, %d, want %d", len(left), len(right), n)
+		}
+		for i := range n {
+			l, r := int32(i), int32(i)
+			if i == 1 {
+				l, r = 16384, -16384
+			}
+			if left[i] != l || right[i] != r {
+				t.Fatalf("frame %d: got (%d, %d), want (%d, %d)", i, left[i], right[i], l, r)
+			}
+		}
+	}
+	ch, _, err := DecodeALACPacket(packet, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(ch[0], ch[1], 4096)
+	left, right, _, err := decodeALACPacketPrefix(packet, &params, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(left, right, 32)
+}
+
+func TestALACRiceHistoryTail(t *testing.T) {
+	t.Parallel()
+	params := ALACParams{RiceInitialHistory: 10, RiceLimit: 14}
+	for _, tc := range []struct {
+		coded uint32
+		k     int
+	}{{0xfffe, 12}, {0xffff, 12}, {0x10000, 7}} {
+		// A zero residual and empty run take five bits. The next scalar
+		// escapes, followed by scalar 3 encoded with the expected k.
+		buf := make([]byte, 6)
+		writeALACBits(buf, 5, 0x1ff, 9)
+		writeALACBits(buf, 14, tc.coded, 17)
+		writeALACBits(buf, 32, 4, tc.k)
+		end := 32 + tc.k
+		br := fastALACBitReader{buf: buf, totalBits: end}
+		var out [3]int32
+		if err := decodeALACRiceInto(&br, out[:], 17, 40, &params); err != nil || br.pos != end || out[2] != -2 {
+			t.Errorf("coded %#x: decoded %v at bit %d, want -2 at bit %d: %v", tc.coded, out, br.pos, end, err)
+		}
+		if pos, err := skipALACRiceFast(buf, 0, end, 3, 17, 40, &params); err != nil || pos != end {
+			t.Errorf("coded %#x: skipped to bit %d, want %d: %v", tc.coded, pos, end, err)
+		}
+	}
+}
+
 func TestALACDecoderMatchesFFmpeg(t *testing.T) {
 	t.Parallel()
 	ffmpegPath, err := exec.LookPath("ffmpeg")

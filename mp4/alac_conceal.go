@@ -1087,6 +1087,7 @@ func decodeALACRicePrefix(br *fastALACBitReader, totalSamples, keepSamples, bps 
 			return nil, err
 		}
 		br.pos = nextPos
+		history = alacRiceHistory(history, x, signModifier, riceMult)
 		x += signModifier
 		signModifier = 0
 
@@ -1098,11 +1099,6 @@ func decodeALACRicePrefix(br *fastALACBitReader, totalSamples, keepSamples, bps 
 			}
 		}
 
-		if x > 0xffff {
-			history = 0xffff
-		} else {
-			history = history + x*riceMult - ((history * riceMult) >> 9)
-		}
 		if history < 128 && i+1 < totalSamples {
 			var hLog int
 			if history != 0 {
