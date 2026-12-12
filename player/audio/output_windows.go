@@ -10,7 +10,7 @@ import (
 	"unsafe"
 )
 
-// Windows plays through WASAPI in shared mode on the default output,
+// Windows plays through WASAPI in shared or exclusive mode,
 // opened again when the default changes or the device goes. Every call
 // runs on the output's thread, locked, in COM's multithreaded apartment.
 
@@ -99,6 +99,10 @@ func release(obj uintptr) {
 }
 
 type wasapiDevice struct {
+	pinned                     bool
+	rate, bits                 int
+	format                     pcmFormat
+	buffer                     []byte
 	enumerator, client, render uintptr
 	event                      uintptr
 	frames                     uint32 // the client's buffer
@@ -116,19 +120,23 @@ func defaultID(enumerator uintptr) (string, error) {
 		return "", hresult("GetDefaultAudioEndpoint", hr)
 	}
 	defer release(dev)
+	return endpointID(dev)
+}
+
+func endpointID(dev uintptr) (string, error) {
 	var p *uint16
 	if hr := comCall(dev, 5, uintptr(unsafe.Pointer(&p))); failed(hr) {
 		return "", hresult("IMMDevice.GetId", hr)
 	}
 	defer procCoTaskMemFree.Call(uintptr(unsafe.Pointer(p)))
-	n := 0
-	for *(*uint16)(unsafe.Add(unsafe.Pointer(p), n*2)) != 0 {
-		n++
-	}
-	return syscall.UTF16ToString(unsafe.Slice(p, n)), nil
+	return wideString(p), nil
 }
 
 func openDevice(ahead time.Duration, rate int) (device, int, error) {
+	return openWASAPI(ahead, rate, "", 0)
+}
+
+func openWASAPI(ahead time.Duration, rate int, id string, bits int) (device, int, error) {
 	if !comInitialized {
 		// S_FALSE, already initialized, succeeds as well.
 		if hr, _, _ := procCoInitializeEx.Call(0, coinitMultithreaded); failed(hr) {
@@ -136,12 +144,12 @@ func openDevice(ahead time.Duration, rate int) (device, int, error) {
 		}
 		comInitialized = true
 	}
-	d := &wasapiDevice{}
+	d := &wasapiDevice{id: id, pinned: id != "", rate: rate, bits: bits}
 	if err := d.open(ahead, rate); err != nil {
 		d.close()
 		return nil, 0, err
 	}
-	return d, rate / 100, nil // per write: 10 ms
+	return d, min(rate/100, int(d.frames)), nil // per write: 10 ms
 }
 
 func (d *wasapiDevice) open(ahead time.Duration, rate int) error {
@@ -150,16 +158,24 @@ func (d *wasapiDevice) open(ahead time.Duration, rate int) error {
 		return hresult("CoCreateInstance(MMDeviceEnumerator)", hr)
 	}
 	var dev uintptr
-	if hr := comCall(d.enumerator, 4, eRender, eConsole, uintptr(unsafe.Pointer(&dev))); failed(hr) {
-		if uint32(hr) == 0x80070490 { // E_NOTFOUND
-			return errors.New("audio: no audio output")
+	if d.pinned {
+		ptr, err := syscall.UTF16PtrFromString(d.id)
+		if err != nil {
+			return err
 		}
+		if hr := comCall(d.enumerator, 5, uintptr(unsafe.Pointer(ptr)), uintptr(unsafe.Pointer(&dev))); failed(hr) {
+			return hresult("IMMDeviceEnumerator.GetDevice", hr)
+		}
+	} else if hr := comCall(d.enumerator, 4, eRender, eConsole, uintptr(unsafe.Pointer(&dev))); failed(hr) {
 		return hresult("GetDefaultAudioEndpoint", hr)
 	}
 	defer release(dev)
-	id, err := defaultID(d.enumerator)
+	id, err := endpointID(dev)
 	if err != nil {
 		return err
+	}
+	if d.pinned && id != d.id {
+		return ErrDevice
 	}
 	d.id = id
 	if hr := comCall(dev, 3, uintptr(unsafe.Pointer(&iidIAudioClient)), clsctxAll, 0, uintptr(unsafe.Pointer(&d.client))); failed(hr) {
@@ -180,7 +196,15 @@ func (d *wasapiDevice) open(ahead time.Duration, rate int) error {
 	// ahead, converted to the device's format by WASAPI's resampler.
 	duration := uintptr(ahead / 100) // in 100 ns
 	flags := uintptr(audclntStreamFlagsEventCB | audclntStreamFlagsNoPersist | audclntStreamFlagsAutoConvert | audclntStreamFlagsSRCQuality)
-	if hr := comCall(d.client, 3, audclntShareModeShared, flags, duration, 0, uintptr(unsafe.Pointer(&f)), 0); failed(hr) {
+	mode := uintptr(audclntShareModeShared)
+	if d.bits > 0 {
+		f, err = d.exclusiveFormat(rate)
+		if err != nil {
+			return err
+		}
+		flags, mode = 0, 1
+	}
+	if hr := comCall(d.client, 3, mode, flags, duration, 0, uintptr(unsafe.Pointer(&f)), 0); failed(hr) {
 		return hresult("IAudioClient.Initialize", hr)
 	}
 	if hr := comCall(d.client, 4, uintptr(unsafe.Pointer(&d.frames))); failed(hr) {
@@ -189,13 +213,15 @@ func (d *wasapiDevice) open(ahead time.Duration, rate int) error {
 	if hr := comCall(d.client, 14, uintptr(unsafe.Pointer(&iidIAudioRenderClient)), uintptr(unsafe.Pointer(&d.render))); failed(hr) {
 		return hresult("IAudioClient.GetService", hr)
 	}
-	ev, _, err := procCreateEventW.Call(0, 0, 0, 0)
-	if ev == 0 {
-		return fmt.Errorf("audio: CreateEvent failed: %v", err)
-	}
-	d.event = ev
-	if hr := comCall(d.client, 13, d.event); failed(hr) {
-		return hresult("IAudioClient.SetEventHandle", hr)
+	if d.bits == 0 {
+		ev, _, err := procCreateEventW.Call(0, 0, 0, 0)
+		if ev == 0 {
+			return fmt.Errorf("audio: CreateEvent failed: %v", err)
+		}
+		d.event = ev
+		if hr := comCall(d.client, 13, d.event); failed(hr) {
+			return hresult("IAudioClient.SetEventHandle", hr)
+		}
 	}
 	if hr := comCall(d.client, 10); failed(hr) {
 		return hresult("IAudioClient.Start", hr)
@@ -218,19 +244,28 @@ func (d *wasapiDevice) write(samples []float32) error {
 		if time.Now().After(deadline) {
 			return errAudioClientUnresponded
 		}
-		procWaitForSingleObject.Call(d.event, 100)
+		if d.event == 0 {
+			time.Sleep(time.Millisecond)
+		} else {
+			procWaitForSingleObject.Call(d.event, 100)
+		}
 	}
 	var p unsafe.Pointer
 	if hr := comCall(d.render, 3, uintptr(n), uintptr(unsafe.Pointer(&p))); failed(hr) {
 		return hresult("IAudioRenderClient.GetBuffer", hr)
 	}
-	copy(unsafe.Slice((*float32)(p), len(samples)), samples)
+	if d.bits == 0 {
+		copy(unsafe.Slice((*float32)(p), len(samples)), samples)
+	} else {
+		d.buffer = d.format.encode(d.buffer, samples)
+		copy(unsafe.Slice((*byte)(p), len(d.buffer)), d.buffer)
+	}
 	if hr := comCall(d.render, 4, uintptr(n), 0); failed(hr) {
 		return hresult("IAudioRenderClient.ReleaseBuffer", hr)
 	}
 	// The default output changing (headphones plugged in, a choice in
 	// Settings) moves a shared stream nowhere: open the new one.
-	if time.Since(d.checked) > 500*time.Millisecond {
+	if !d.pinned && time.Since(d.checked) > 500*time.Millisecond {
 		d.checked = time.Now()
 		if id, err := defaultID(d.enumerator); err != nil || id != d.id {
 			return errDefaultDeviceChanged
