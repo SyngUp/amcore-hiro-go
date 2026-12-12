@@ -30,6 +30,9 @@ var wanted = defaultRate
 // it was to run at before, so that a pause doesn't open it again. That is
 // not always the rate it runs at: a device may have refused it. Under mu.
 func wantedRate() int {
+	if selected.rate > 0 {
+		return selected.rate
+	}
 	for i := len(voices) - 1; i >= 0; i-- {
 		if v := voices[i]; v.playing && !v.closed {
 			wanted = v.outputRate()
@@ -150,6 +153,8 @@ type source interface {
 // A voice is a player's state: its source, where it is, and how it
 // resamples to the output.
 type voice struct {
+	owner  *Output
+	bits   int
 	fx     *processing
 	src    source
 	rate   float64
@@ -461,6 +466,15 @@ func (v *voice) mix(out []float32, master float64, at, heard int64) bool {
 // play adds the voice's next frames to out and returns how many it moved
 // through its source for, and whether it is still active.
 func (v *voice) play(out []float32, master float64) (int, bool) {
+	if selected.owner != nil {
+		if !v.playing || !v.exact(selected) {
+			return 0, false
+		}
+		// A direct stream never passes through a gain ramp, including after
+		// pause, device changes or a seek.
+		v.snap = true
+		master = 1
+	}
 	v.retarget(v.gains(master))
 	// At the output's rate, step is 1 and phase stays whole, where the
 	// spline gives the frame itself: the source plays as decoded.

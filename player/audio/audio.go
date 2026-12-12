@@ -299,19 +299,34 @@ func newPlayer(src source, rate, ch int, length int64) *Player {
 }
 
 // Play plays from where the player is, or from the start if it ended.
-func (p *Player) Play() { p.play(0) }
+func (p *Player) Play() { _ = p.Start(0) }
 
 // PlayFadeIn plays from where the player is, or from the start if it ended,
 // fading its volume in from silence over d of audio rather than wall-clock
 // time, so output open or prefill bursts cannot distort the ramp.
-func (p *Player) PlayFadeIn(d time.Duration) { p.play(max(d, 0)) }
+func (p *Player) PlayFadeIn(d time.Duration) { _ = p.Start(max(d, 0)) }
 
-func (p *Player) play(fadeIn time.Duration) {
+// Start is PlayFadeIn with a synchronous error for an incompatible or
+// occupied exclusive output. A zero duration starts without a fade.
+func (p *Player) Start(fadeIn time.Duration) error {
 	mu.Lock()
 	defer mu.Unlock()
 	v := p.v
-	if v.closed || v.playing || v.queued != nil {
-		return
+	if v.closed || v.queued != nil {
+		return errors.New("audio: player closed or queued")
+	}
+	if v.playing {
+		return nil
+	}
+	if r := exclusiveRoute(); r.owner != nil {
+		if !v.exact(r) || fadeIn > 0 {
+			return ErrExclusive
+		}
+		for _, other := range voices {
+			if other != v && other.playing && !other.closed {
+				return ErrExclusive
+			}
+		}
 	}
 	if v.ended() {
 		v.pinnedRate = 0
@@ -341,6 +356,7 @@ func (p *Player) play(fadeIn time.Duration) {
 	// Also for one still among the voices: the output may be waiting,
 	// holding nothing, for a player to play (PauseAtOnce).
 	wakeOutput()
+	return nil
 }
 
 // Pause pauses the player where it is.
@@ -472,6 +488,9 @@ func (p *Player) Duration() time.Duration {
 func (p *Player) SetVolume(v float64) *Player {
 	mu.Lock()
 	defer mu.Unlock()
+	if p.v.direct() {
+		return p
+	}
 	p.v.volume = max(v, 0)
 	return p
 }
@@ -490,6 +509,9 @@ func (p *Player) Volume() float64 {
 func (p *Player) SetPan(pan float64) *Player {
 	mu.Lock()
 	defer mu.Unlock()
+	if p.v.direct() {
+		return p
+	}
 	p.v.pan = min(max(pan, -1), 1)
 	return p
 }
@@ -508,6 +530,9 @@ func (p *Player) Pan() float64 {
 func (p *Player) SetSpeed(s float64) *Player {
 	mu.Lock()
 	defer mu.Unlock()
+	if p.v.direct() {
+		return p
+	}
 	if s > 0 && !math.IsInf(s, 0) {
 		p.v.speed = min(s, 16)
 	}
@@ -532,6 +557,9 @@ func (p *Player) Speed() float64 {
 func (p *Player) SetPreservesPitch(on bool) *Player {
 	mu.Lock()
 	defer mu.Unlock()
+	if p.v.direct() {
+		return p
+	}
 	v := p.v
 	if v.closed {
 		return p
@@ -617,7 +645,9 @@ var (
 func SetVolume(v float64) {
 	mu.Lock()
 	defer mu.Unlock()
-	volume = max(v, 0)
+	if exclusiveRoute().owner == nil {
+		volume = max(v, 0)
+	}
 }
 
 // Volume returns the volume of everything played.

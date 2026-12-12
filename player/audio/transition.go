@@ -42,6 +42,9 @@ func (p *Player) QueueNext(next *Player, overlap time.Duration) (*Transition, er
 	mu.Lock()
 	defer mu.Unlock()
 	v, n := p.v, next.v
+	if r := exclusiveRoute(); r.owner != nil && (overlap != 0 || !v.exact(r) || !n.exact(r)) {
+		return nil, ErrExclusive
+	}
 	if v.closed || v.loop || v.ended() || v.link != nil || v.queued != nil ||
 		n.closed || n.active || n.playing || n.loop || n.link != nil || n.queued != nil || n.at() != 0 {
 		return nil, errors.New("audio: players unavailable for transition")

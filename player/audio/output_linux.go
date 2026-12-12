@@ -133,11 +133,16 @@ func (d *pulseDevice) write(samples []float32) error {
 
 func (d *pulseDevice) close() { paSimpleFree(d.s) }
 
-type alsaDevice struct{ pcm uintptr }
+type alsaDevice struct {
+	pcm        uintptr
+	format     pcmFormat
+	rate, bits int
+	buffer     []byte
+}
 
 func (d *alsaDevice) smoothClock() bool { return true }
 
-func openALSA(ahead time.Duration, rate int) (device, error) {
+func loadALSA() error {
 	alsaLoad.Do(func() {
 		lib, err := purego.Dlopen("libasound.so.2", purego.RTLD_NOW|purego.RTLD_GLOBAL)
 		if err != nil {
@@ -150,9 +155,13 @@ func openALSA(ahead time.Duration, rate int) (device, error) {
 		purego.RegisterLibFunc(&sndPcmRecover, lib, "snd_pcm_recover")
 		purego.RegisterLibFunc(&sndPcmClose, lib, "snd_pcm_close")
 		purego.RegisterLibFunc(&sndStrerror, lib, "snd_strerror")
+		registerHardware(lib)
 	})
-	if alsaErr != nil {
-		return nil, alsaErr
+	return alsaErr
+}
+func openALSA(ahead time.Duration, rate int) (device, error) {
+	if err := loadALSA(); err != nil {
+		return nil, err
 	}
 	var pcm uintptr
 	if e := sndPcmOpen(&pcm, cstr("default"), sndPcmStreamPlayback, 0); e < 0 {
@@ -162,12 +171,23 @@ func openALSA(ahead time.Duration, rate int) (device, error) {
 		sndPcmClose(pcm)
 		return nil, fmt.Errorf("audio: ALSA: %s", sndStrerror(e))
 	}
-	return &alsaDevice{pcm}, nil
+	return &alsaDevice{pcm: pcm}, nil
 }
 
 func (d *alsaDevice) write(samples []float32) error {
-	for len(samples) > 0 {
-		n := sndPcmWritei(d.pcm, unsafe.Pointer(&samples[0]), uintptr(len(samples)/channels))
+	if len(samples) == 0 {
+		return nil
+	}
+	var raw []byte
+	if d.format == pcmFloat {
+		raw = unsafe.Slice((*byte)(unsafe.Pointer(&samples[0])), len(samples)*4)
+	} else {
+		d.buffer = d.format.encode(d.buffer, samples)
+		raw = d.buffer
+	}
+	width := d.format.width() * channels
+	for len(raw) > 0 {
+		n := sndPcmWritei(d.pcm, unsafe.Pointer(&raw[0]), uintptr(len(raw)/width))
 		if n < 0 {
 			// An underrun or a suspend, recovered from by preparing the
 			// device again.
@@ -176,7 +196,10 @@ func (d *alsaDevice) write(samples []float32) error {
 			}
 			continue
 		}
-		samples = samples[n*channels:]
+		if n == 0 {
+			return errors.New("audio: ALSA made no progress")
+		}
+		raw = raw[n*width:]
 	}
 	return nil
 }

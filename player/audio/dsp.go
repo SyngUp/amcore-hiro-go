@@ -40,7 +40,9 @@ func (p *Player) SetProcessor(processor Processor) {
 		fx = &processing{processor: processor}
 	}
 	mu.Lock()
-	p.v.fx = fx
+	if !p.v.direct() || fx == nil {
+		p.v.fx = fx
+	}
 	mu.Unlock()
 }
 
