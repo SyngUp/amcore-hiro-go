@@ -79,14 +79,14 @@ func (c *Client) SongsNewestFirst(ctx context.Context, mediaUserToken string, of
 	}, &doc); err != nil {
 		return nil, false, err
 	}
+	if doc.Data == nil {
+		return nil, false, ErrUnstablePage
+	}
 	songs := make([]Song, 0, len(doc.Data))
 	for _, ref := range doc.Data {
 		r := doc.Resolve(ref)
-		if r == nil {
-			r = ref
-		}
-		if r == nil {
-			continue
+		if r == nil || strings.TrimSpace(r.ID) == "" {
+			return nil, false, ErrUnstablePage
 		}
 		a := r.Attrs()
 		s := Song{
@@ -497,11 +497,18 @@ func (c *Client) fetchPage(ctx context.Context, path string, params url.Values, 
 	}, &doc); err != nil {
 		return Page{}, err
 	}
+	// A missing, null or incomplete collection is not evidence of deletion.
+	// JSON data: [] produces a non-nil slice even with zero items.
+	if doc.Data == nil {
+		return Page{}, ErrUnstablePage
+	}
 	items := make([]Item, 0, len(doc.Data))
 	for _, ref := range doc.Data {
-		if r := doc.Resolve(ref); r != nil {
-			items = append(items, mapResourceToItem(&doc, r))
+		r := doc.Resolve(ref)
+		if r == nil || strings.TrimSpace(r.ID) == "" {
+			return Page{}, ErrUnstablePage
 		}
+		items = append(items, mapResourceToItem(&doc, r))
 	}
 	return Page{
 		Items:   items,

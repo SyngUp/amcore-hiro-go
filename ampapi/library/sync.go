@@ -53,9 +53,10 @@ func (c *Client) Sync(ctx context.Context, token string, opts SyncOptions, previ
 		}
 	}
 	byDate := opts.Kind == KindSongs || opts.Kind == KindAlbums
-	page := func(offset int) (Page, error) {
-		return c.Items(ctx, token, opts.Kind, ItemsOptions{Limit: clampLibraryLimit(opts.PageSize), Offset: offset, NewestFirst: byDate})
+	page := func(offset, limit int) (Page, error) {
+		return c.Items(ctx, token, opts.Kind, ItemsOptions{Limit: limit, Offset: offset, NewestFirst: byDate})
 	}
+	pageSize := clampLibraryLimit(opts.PageSize)
 	next := Snapshot{Scope: opts.Scope, Kind: opts.Kind}
 	old := make(map[string]int, len(previous.Items))
 	for i, item := range previous.Items {
@@ -72,13 +73,25 @@ func (c *Client) Sync(ctx context.Context, token string, opts SyncOptions, previ
 		if err := ctx.Err(); err != nil {
 			return Changes{}, err
 		}
-		p, err := page(len(next.Items))
+		// Repeat one item to catch deletions that shift the next offset
+		// past an unseen item, even if Apple omits the total.
+		offset, limit := len(next.Items), pageSize
+		if offset > 0 {
+			offset--
+			limit = min(pageSize+1, maxLibraryPageLimit)
+		}
+		p, err := page(offset, limit)
 		if err != nil {
 			return Changes{}, err
 		}
 		pages++
 		if pages == 1 {
 			first = p
+		} else {
+			if len(p.Items) < 2 || p.Items[0] != next.Items[offset] {
+				return Changes{}, ErrUnstablePage
+			}
+			p.Items = p.Items[1:]
 		}
 		if p.Total != first.Total || (len(p.Items) == 0 && p.HasMore) {
 			return Changes{}, ErrUnstablePage
@@ -111,7 +124,7 @@ func (c *Client) Sync(ctx context.Context, token string, opts SyncOptions, previ
 		}
 	}
 	if pages > 1 {
-		check, err := page(0)
+		check, err := page(0, pageSize)
 		if err != nil {
 			return Changes{}, err
 		}
@@ -170,9 +183,10 @@ type SongScan struct {
 	FoundAnchor bool
 }
 
-// ScanNewSongs reads at most limit songs using a caller-supplied page source.
+// ScanNewSongs collects at most limit songs using a caller-supplied page source.
 // anchor lists the remembered head, newest first. margin controls the extra
 // songs fetched with the first request to avoid another page for small deltas.
+// Later pages overlap by one item. A shifted boundary aborts the whole scan.
 func ScanNewSongs(ctx context.Context, anchor []string, margin, limit int, fetch func(context.Context, int, int) ([]Song, bool, error)) (SongScan, error) {
 	if len(anchor) == 0 || limit <= 0 || margin < 0 || fetch == nil {
 		return SongScan{}, errors.New("library: invalid song scan")
@@ -193,8 +207,13 @@ func ScanNewSongs(ctx context.Context, anchor []string, margin, limit int, fetch
 			return SongScan{}, err
 		}
 		offset := len(scan.Scanned)
-		n := len(anchor) + margin - offset
-		n = min(clampLibraryLimit(n), limit-offset)
+		n := maxLibraryPageLimit
+		if offset == 0 {
+			n = clampLibraryLimit(len(anchor) + margin)
+		} else {
+			offset--
+		}
+		n = min(n, limit-offset)
 		songs, more, err := fetch(ctx, offset, n)
 		if err != nil {
 			return SongScan{}, err
@@ -204,6 +223,12 @@ func ScanNewSongs(ctx context.Context, anchor []string, margin, limit int, fetch
 		}
 		if len(songs) > n || len(songs) == 0 && more {
 			return SongScan{}, ErrUnstablePage
+		}
+		if len(scan.Scanned) > 0 {
+			if len(songs) < 2 || songs[0].ID != scan.Scanned[offset].ID {
+				return SongScan{}, ErrUnstablePage
+			}
+			songs = songs[1:]
 		}
 		for _, song := range songs {
 			if song.ID == "" || seen[song.ID] {

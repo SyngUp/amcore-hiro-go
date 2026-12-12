@@ -112,3 +112,50 @@ func TestScanNewSongsBoundsAndAnchorLoss(t *testing.T) {
 		}
 	}
 }
+
+// Only an explicit empty collection may produce removals from a full snapshot.
+func TestSyncRejectsMissingCollections(t *testing.T) {
+	for _, body := range []string{"", "{}", `{"data":null}`, `{"data":[null]}`, `{"data":[{"id":"bad"}]}`, `{"data":[]}`} {
+		t.Run(body, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if body == "" {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				fmt.Fprint(w, body)
+			}))
+			defer srv.Close()
+			c := newTestLibraryClient(t, srv.URL)
+			prev := Snapshot{Scope: "a", Kind: KindSongs, Items: []Item{{ID: "saved"}}}
+			diff, err := c.Sync(t.Context(), "token", SyncOptions{Kind: KindSongs, Scope: "a"}, prev)
+			songs, _, pageErr := c.SongsNewestFirst(t.Context(), "token", 0, 2)
+			if body == `{"data":[]}` {
+				if err != nil || !diff.Full || len(diff.Removed) != 1 || pageErr != nil || len(songs) != 0 {
+					t.Fatalf("empty library %v, %v, %v", diff, err, pageErr)
+				}
+				return
+			}
+			if !errors.Is(err, ErrUnstablePage) || diff.Full || len(diff.Removed) != 0 || diff.Next.Scope != "" || !errors.Is(pageErr, ErrUnstablePage) {
+				t.Fatalf("invalid response caused changes %+v, %v / %v", diff, err, pageErr)
+			}
+		})
+	}
+}
+
+// Removing a row from a previously fetched page silently shifts the next
+// offset over an unseen song. The checkpoint must stay at the old boundary.
+func TestScanNewSongsRejectsDeletionDuringPaging(t *testing.T) {
+	all := []Song{{ID: "one"}, {ID: "two"}, {ID: "skipped"}, {ID: "anchor"}}
+	calls := 0
+	scan, err := ScanNewSongs(t.Context(), []string{"anchor"}, 1, 10, func(_ context.Context, off, n int) ([]Song, bool, error) {
+		calls++
+		if calls == 2 {
+			all = all[1:]
+		}
+		end := min(len(all), off+n)
+		return all[off:end], end < len(all), nil
+	})
+	if !errors.Is(err, ErrUnstablePage) || scan.FoundAnchor || len(scan.Added) != 0 || len(scan.Scanned) != 0 {
+		t.Fatalf("missed deletion: %+v %v", scan, err)
+	}
+}
