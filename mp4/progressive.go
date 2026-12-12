@@ -3,6 +3,7 @@ package mp4
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -283,8 +284,10 @@ type pendingEscapeSample struct {
 // into a progressive faststart M4A container with optional inline multi-core
 // decryption, bitstream verification, and ALAC escape-frame repair.
 type ProgressiveMuxer struct {
-	w    io.WriteSeeker
-	opts ProgressiveMuxOptions
+	w             io.WriteSeeker
+	sampleHandler SampleStreamHandler
+	initEnc       InitEncryption
+	opts          ProgressiveMuxOptions
 
 	initMoov       *mp4ff.MoovBox
 	codec          string
@@ -294,6 +297,7 @@ type ProgressiveMuxer struct {
 	initSgpds      []*mp4ff.SgpdBox
 
 	// Pure-Go progressive M4A output state.
+	sampleCount      int
 	outBuf           *bufio.Writer
 	outFtypSize      uint64
 	outHeadReserve   uint64
@@ -728,7 +732,7 @@ func EstimateHeadReserve(hint HeadReserveHint, initMoov *mp4ff.MoovBox, codec st
 // the progressive M4A leading ftyp, optional faststart head reservation slot,
 // and 16-byte mdat placeholder to the underlying io.WriteSeeker.
 func (m *ProgressiveMuxer) Init(initSeg *mp4ff.InitSegment) error {
-	if m.w == nil {
+	if m.w == nil && m.sampleHandler == nil {
 		return errors.New("progressive mux: nil output writer")
 	}
 	if initSeg == nil {
@@ -751,6 +755,23 @@ func (m *ProgressiveMuxer) Init(initSeg *mp4ff.InitSegment) error {
 	m.alacSampleRate = info.alacSampleRate
 	m.aacConfig = info.aacConfig
 	m.initSgpds = info.initSgpds
+	if m.sampleHandler != nil {
+		streamInfo := SampleStreamInfo{
+			Codec:          info.codec,
+			Encryption:     m.initEnc,
+			Timescale:      m.initMoov.Traks[0].Mdia.Mdhd.Timescale,
+			ALACSampleRate: info.alacSampleRate,
+		}
+		if info.codec == "alac" {
+			p := info.alacParams
+			streamInfo.ALAC = &p
+		}
+		if err := m.sampleHandler.OnInit(streamInfo); err != nil {
+			return err
+		}
+		m.started = true
+		return nil
+	}
 	return m.beginOutput()
 }
 
@@ -974,11 +995,34 @@ func writeAtOrSeek(w io.WriteSeeker, p []byte, off int64) error {
 // into the leading faststart head slot (or at EOF if the head slot was disabled
 // or overflowed).
 func (m *ProgressiveMuxer) Finalize() (*ProgressiveMuxResult, error) {
+	return m.finalizeWithContext(context.Background())
+}
+
+func (m *ProgressiveMuxer) finalizeWithContext(ctx context.Context) (*ProgressiveMuxResult, error) {
+	if m.sampleHandler != nil {
+		if !m.started {
+			return nil, errors.New("progressive mux: stream ended before init moov")
+		}
+		if m.pendingEscape != nil {
+			if err := m.flushPendingEscape(ctx, nil); err != nil {
+				return nil, err
+			}
+		}
+		if m.sampleCount == 0 {
+			return nil, errors.New("progressive mux: no samples written")
+		}
+		m.closed = true
+		return &ProgressiveMuxResult{
+			Codec:        m.codec,
+			SampleCount:  m.sampleCount,
+			InlineVerify: m.buildInlineVerify(),
+		}, nil
+	}
 	if !m.started || m.outBuf == nil {
 		return nil, errors.New("progressive mux: stream ended before init moov")
 	}
 	if m.pendingEscape != nil {
-		if err := m.flushPendingEscape(nil); err != nil {
+		if err := m.flushPendingEscape(ctx, nil); err != nil {
 			return nil, err
 		}
 	}
@@ -1097,13 +1141,23 @@ func (m *ProgressiveMuxer) Finalize() (*ProgressiveMuxResult, error) {
 	m.outBuf = nil
 	m.closed = true
 
+	return &ProgressiveMuxResult{
+		Codec:         m.codec,
+		SampleCount:   m.sampleCount,
+		MdatBytes:     m.outMdatWritten,
+		HeadFaststart: fitsHead,
+		InlineVerify:  m.buildInlineVerify(),
+	}, nil
+}
+
+func (m *ProgressiveMuxer) buildInlineVerify() InlineVerifyResult {
 	var check InlineVerifyResult
 	if m.shouldInspectSamples() {
 		switch m.codec {
 		case "alac":
 			check.Codec = m.codec
 			check.Verified = m.opts.VerifyInline
-			check.SampleCount = len(m.sampleSizes)
+			check.SampleCount = m.sampleCount
 			if m.repairedPackets > 0 || m.damagedEscapeFrames > 0 || m.concealedEscapeFrames > 0 {
 				var indices []int
 				if len(m.damagedFrameIndices) > 0 {
@@ -1115,47 +1169,40 @@ func (m *ProgressiveMuxer) Finalize() (*ProgressiveMuxResult, error) {
 					InvisibleDamagedFrames: m.invisibleDamagedFrames,
 					ConcealedEscapeFrames:  m.concealedEscapeFrames,
 					DamagedFrameIndices:    indices,
-					TotalPackets:           len(m.sampleSizes),
+					TotalPackets:           m.sampleCount,
 					SamplesPerFrame:        m.alacParams.MaxSamplesPerFrame,
 				}
 			}
 			if m.opts.VerifyInline {
 				switch {
 				case m.parseErrSample > 0:
-					check.Err = fmt.Errorf("mp4: ALAC packet %d of %d does not parse", m.parseErrSample, len(m.sampleSizes))
+					check.Err = fmt.Errorf("mp4: ALAC packet %d of %d does not parse", m.parseErrSample, m.sampleCount)
 				case m.unterminated > 0:
 					check.Err = fmt.Errorf("mp4: %d ALAC packets of %d lack a clean END element (first: packet %d)",
-						m.unterminated, len(m.sampleSizes), m.firstUnterminated)
+						m.unterminated, m.sampleCount, m.firstUnterminated)
 				}
 			}
 		case "ec-3", "ac-3":
 			if m.opts.VerifyInline {
 				check.Codec = m.codec
 				check.Verified = true
-				check.SampleCount = len(m.sampleSizes)
+				check.SampleCount = m.sampleCount
 				if m.packetErr != nil {
-					check.Err = fmt.Errorf("mp4: %s packet %d of %d: %w", m.codec, m.packetErrSample, len(m.sampleSizes), m.packetErr)
+					check.Err = fmt.Errorf("mp4: %s packet %d of %d: %w", m.codec, m.packetErrSample, m.sampleCount, m.packetErr)
 				}
 			}
 		case "mp4a":
 			if m.opts.VerifyInline && m.aacConfig.IsAAC {
 				check.Codec = m.codec
 				check.Verified = true
-				check.SampleCount = len(m.sampleSizes)
+				check.SampleCount = m.sampleCount
 				if m.packetErr != nil {
-					check.Err = fmt.Errorf("mp4: mp4a packet %d of %d: %w", m.packetErrSample, len(m.sampleSizes), m.packetErr)
+					check.Err = fmt.Errorf("mp4: mp4a packet %d of %d: %w", m.packetErrSample, m.sampleCount, m.packetErr)
 				}
 			}
 		}
 	}
-
-	return &ProgressiveMuxResult{
-		Codec:         m.codec,
-		SampleCount:   len(m.sampleSizes),
-		MdatBytes:     m.outMdatWritten,
-		HeadFaststart: fitsHead,
-		InlineVerify:  check,
-	}, nil
+	return check
 }
 
 func (m *ProgressiveMuxer) shouldInspectSamples() bool {

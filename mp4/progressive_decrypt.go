@@ -174,12 +174,101 @@ func DecryptToProgressiveM4A(
 	}, nil
 }
 
+// SampleStreamInfo describes the validated single-track audio stream parsed
+// from a fragmented MP4 init segment for [DecryptAudioSamples].
+type SampleStreamInfo struct {
+	Codec          string      // "alac", "mp4a", "ec-3", "ac-3"
+	Encryption     InitEncryption
+	Timescale      uint32
+	ALAC           *ALACParams // non-nil when Codec == "alac"
+	ALACSampleRate uint32      // sample rate from alac magic cookie (0 when omitted)
+}
+
+// SampleStreamHandler receives validated, decrypted, inline-verified, and
+// optionally ALAC-repaired/concealed sample batches directly from
+// [DecryptAudioSamples] without writing an intermediate M4A container.
+// Sample slices passed to OnSamples remain valid only for the duration of the
+// call.
+type SampleStreamHandler interface {
+	OnInit(info SampleStreamInfo) error
+	OnSamples(ctx context.Context, samples [][]byte, baseSampleIndex int) error
+}
+
+// DecryptAudioSamples streams an encrypted (or clear) fragmented MP4 from r
+// through [DecryptFragments], fusing in-place sample decryption with adaptive
+// multi-core inline bitstream verification and ALAC escape repair/concealment
+// (including cross-fragment lookahead), and delivers ready sample batches
+// directly to handler without writing an intermediate M4A container.
+func DecryptAudioSamples(
+	ctx context.Context,
+	r io.Reader,
+	keyOf KeySource,
+	opts ProgressiveDecryptOptions,
+	handler SampleStreamHandler,
+) (*ProgressiveDecryptResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if keyOf == nil {
+		return nil, errors.New("mp4: nil KeySource")
+	}
+	if handler == nil {
+		return nil, errors.New("mp4: nil SampleStreamHandler")
+	}
+
+	mux := &ProgressiveMuxer{
+		sampleHandler: handler,
+		opts: ProgressiveMuxOptions{
+			VerifyInline: opts.VerifyInline,
+			ALACRepair:   opts.ALACRepair,
+			Workers:      opts.Workers,
+		},
+	}
+	defer func() { _ = mux.Close() }()
+
+	var encInfo InitEncryption
+	streamErr := DecryptFragments(ctx, r, keyOf, FragmentOptions{
+		DurationSeconds: opts.DurationSeconds,
+		PrimingSamples:  opts.PrimingSamples,
+		MaxMdatBytes:    opts.MaxMdatBytes,
+		Workers:         opts.Workers,
+		OnInit: func(initSeg *mp4ff.InitSegment, enc InitEncryption) (InitDecision, error) {
+			encInfo = enc
+			mux.initEnc = enc
+			if err := mux.Init(initSeg); err != nil {
+				return InitDecision{}, err
+			}
+			return InitDecision{Check: mux.PlausibilityCheck}, nil
+		},
+		OnFragment: func(fragCtx context.Context, frag *FragmentInput) error {
+			return mux.WriteFragment(fragCtx, frag)
+		},
+		OnProgress: opts.OnProgress,
+	})
+	if streamErr != nil {
+		return nil, streamErr
+	}
+	if opts.AfterInput != nil {
+		opts.AfterInput()
+	}
+	muxRes, err := mux.finalizeWithContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &ProgressiveDecryptResult{
+		Codec:        muxRes.Codec,
+		Encryption:   encInfo,
+		SampleCount:  muxRes.SampleCount,
+		InlineVerify: muxRes.InlineVerify,
+	}, nil
+}
+
 // WriteFragment decrypts (when frag.DecryptFrom < len(frag.Samples)), verifies,
 // optionally repairs/conceals ALAC escape frames, merges fragment-local sample
 // groups, and streams the resulting payload into the output M4A in 256 KiB
 // chunks.
 func (m *ProgressiveMuxer) WriteFragment(ctx context.Context, frag *FragmentInput) error {
-	if !m.started || m.outBuf == nil {
+	if !m.started || (m.sampleHandler == nil && m.outBuf == nil) {
 		return errors.New("progressive mux: Init not called")
 	}
 	if frag == nil {
@@ -188,12 +277,14 @@ func (m *ProgressiveMuxer) WriteFragment(ctx context.Context, frag *FragmentInpu
 	samples := frag.Samples
 	metas := frag.Metas
 	n := len(samples)
-	priorSamples := uint64(len(m.sampleSizes))
+	priorSamples := uint64(m.sampleCount)
 	if m.pendingEscape != nil {
 		priorSamples++
 	}
-	if err := m.collectFragmentSampleGroups(frag.Traf, priorSamples, uint64(n)); err != nil {
-		return err
+	if m.sampleHandler == nil {
+		if err := m.collectFragmentSampleGroups(frag.Traf, priorSamples, uint64(n)); err != nil {
+			return err
+		}
 	}
 	if n == 0 {
 		return nil
@@ -217,7 +308,7 @@ func (m *ProgressiveMuxer) WriteFragment(ctx context.Context, frag *FragmentInpu
 	// Conceal any damaged escape sample held over from the previous fragment now
 	// that samples[0] is decrypted and available as right-side lookahead.
 	if m.pendingEscape != nil {
-		if err := m.flushPendingEscape(samples[0]); err != nil {
+		if err := m.flushPendingEscape(ctx, samples[0]); err != nil {
 			return err
 		}
 	}
@@ -249,6 +340,14 @@ func (m *ProgressiveMuxer) WriteFragment(ctx context.Context, frag *FragmentInpu
 		writeCount = n - 1
 	}
 	if writeCount == 0 {
+		return nil
+	}
+
+	if m.sampleHandler != nil {
+		if err := m.sampleHandler.OnSamples(ctx, samples[:writeCount], m.sampleCount); err != nil {
+			return err
+		}
+		m.sampleCount += writeCount
 		return nil
 	}
 
@@ -287,6 +386,7 @@ func (m *ProgressiveMuxer) WriteFragment(ctx context.Context, frag *FragmentInpu
 		m.recordSampleTiming(metas[i])
 		totalDur += uint64(metas[i].Duration)
 	}
+	m.sampleCount += writeCount
 	m.outMdatWritten += written
 	m.totalDuration += totalDur
 	return nil
@@ -334,13 +434,23 @@ func (m *ProgressiveMuxer) concealOrPatchALACPacket(pkt, nextPkt []byte, sampleN
 	}
 }
 
-func (m *ProgressiveMuxer) flushPendingEscape(nextPkt []byte) error {
+func (m *ProgressiveMuxer) flushPendingEscape(ctx context.Context, nextPkt []byte) error {
 	pe := m.pendingEscape
 	m.pendingEscape = nil
 	if pe == nil {
 		return nil
 	}
 	m.concealOrPatchALACPacket(pe.pkt, nextPkt, pe.sampleNum, pe.bodyEnd)
+
+	if m.sampleHandler != nil {
+		if len(pe.pkt) > 0 {
+			if err := m.sampleHandler.OnSamples(ctx, [][]byte{pe.pkt}, pe.sampleNum-1); err != nil {
+				return err
+			}
+		}
+		m.sampleCount++
+		return nil
+	}
 
 	m.chunkOffsets = append(m.chunkOffsets, m.outMdatDataPos+m.outMdatWritten)
 	m.chunkSampleCnts = append(m.chunkSampleCnts, 1)
@@ -351,6 +461,7 @@ func (m *ProgressiveMuxer) flushPendingEscape(nextPkt []byte) error {
 	}
 	sz := uint32(len(pe.pkt))
 	m.sampleSizes = append(m.sampleSizes, sz)
+	m.sampleCount++
 	m.recordSampleTiming(pe.meta)
 	m.outMdatWritten += uint64(sz)
 	m.totalDuration += uint64(pe.meta.Duration)
