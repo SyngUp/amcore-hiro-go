@@ -184,3 +184,24 @@ func TestCacheNeverCommitsCanceledUnknownLengthDownload(t *testing.T) {
 		t.Fatalf("expected empty cache dir after canceled download, found %d entries", len(entries))
 	}
 }
+
+func TestCacheManagementLeavesUnrelatedFilesAndActiveParts(t *testing.T) {
+	dir := t.TempDir()
+	c := NewCache(dir, 1024)
+	for _, f := range []string{"music.m4a", "session.json", "active.part", cacheKey("1", "high") + ".json", cacheKey("1", "high") + ".m4a"} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("test"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := c.CacheStats(t.Context())
+	if err != nil || r.Total().Files != 2 || r.Total().Bytes != 8 {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if err := c.ClearCache(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	left, err := os.ReadDir(dir)
+	if err != nil || len(left) != 3 || c.Size() != 0 {
+		t.Fatalf("left %v: %v", left, err)
+	}
+}

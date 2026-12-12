@@ -129,7 +129,6 @@ func (c *Client) Session(ctx context.Context) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.valid = bound.Ready
 	c.sessions[key] = s
 	return s, nil
 }

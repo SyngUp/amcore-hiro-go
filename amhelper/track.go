@@ -346,6 +346,13 @@ func (s *trackStore) save(all func() map[string]cachedTrack) {
 			}
 		}
 		raw, err := json.Marshal(kept)
+		// A purge closes the store before deleting its file. A timer which
+		// took its snapshot before close must not republish it afterwards.
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closed {
+			return
+		}
 		if err == nil {
 			err = atomicWriteFile(filepath.Join(s.dir, "tracks.json"), raw)
 		}
@@ -369,11 +376,16 @@ func atomicWriteFile(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	tmp := path + ".part"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tracks-*.part")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(data)
+	if err := errors.Join(writeErr, tmp.Close()); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 // lru keeps the n most recently used values. Not safe for concurrent use.

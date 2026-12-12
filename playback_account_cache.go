@@ -1,0 +1,57 @@
+package amcore
+
+import (
+	"context"
+	"encoding/hex"
+	"strings"
+
+	"github.com/SyngUp/amcore-hiro-go/cache"
+	"github.com/SyngUp/amcore-hiro-go/internal/cachefiles"
+)
+
+func isKeyFile(name string) bool {
+	if len(name) != 68 || !strings.HasSuffix(name, ".key") {
+		return false
+	}
+	_, err := hex.DecodeString(name[:64])
+	return err == nil
+}
+
+// CacheStats reports only this binding's native keys and master playlists.
+func (b *PlaybackAccount) CacheStats(ctx context.Context) (cache.Report, error) {
+	b.keys.mu.Lock()
+	n, dir := len(b.keys.items), b.keys.diskDir
+	b.keys.mu.Unlock()
+	keys, err := cachefiles.Scan(ctx, dir, isKeyFile, false)
+	keys.Entries = n
+	var manifests cache.Usage
+	if m := b.manager.m3u8; m != nil {
+		m.mu.Lock()
+		for _, el := range m.items {
+			if el.Value.(*m3u8CacheItem).accountID == b.account.id {
+				manifests.Entries++
+			}
+		}
+		m.mu.Unlock()
+	}
+	return cache.Report{cache.Keys: keys, cache.Manifests: manifests}, err
+}
+
+// ClearCache drops only the selected account's native data.
+func (b *PlaybackAccount) ClearCache(ctx context.Context, kinds ...cache.Kind) error {
+	if err := cache.Validate(kinds); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if cache.Includes(kinds, cache.Manifests) {
+		b.manager.m3u8.DeleteAccount(b.account.id)
+	}
+	if cache.Includes(kinds, cache.Keys) {
+		b.keys.Clear()
+		_, err := cachefiles.Scan(ctx, b.keys.diskDir, isKeyFile, true)
+		return err
+	}
+	return nil
+}

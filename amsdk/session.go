@@ -11,7 +11,9 @@ import (
 	"strings"
 	"sync"
 
+	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/amhelper"
+	"github.com/SyngUp/amcore-hiro-go/cache"
 	"github.com/SyngUp/amcore-hiro-go/playback"
 )
 
@@ -39,15 +41,17 @@ type SessionConfig struct {
 // Session owns a resolver, in-process host and HTTP transport for one account.
 // A session never closes the engine supplied in SessionConfig.Helper.
 type Session struct {
-	resolver *playback.Resolver
-	host     Host
-	http     *http.Client
-	scope    playback.Scope
-	ctx      context.Context
-	cancel   context.CancelFunc
-	once     sync.Once
-	closeErr error
-	valid    func() bool
+	files       map[cache.Kind]diskCache
+	nativeCache cache.Store
+	resolver    *playback.Resolver
+	host        Host
+	http        *http.Client
+	scope       playback.Scope
+	ctx         context.Context
+	cancel      context.CancelFunc
+	once        sync.Once
+	closeErr    error
+	valid       func() bool
 }
 
 // NewSession starts a single identity. Do not retarget token callbacks or
@@ -73,6 +77,11 @@ func NewSession(cfg SessionConfig) (*Session, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Session{ctx: ctx, cancel: cancel, host: host, scope: scope}
+	s.files = cacheFiles(scope.Dir(p.CacheDir), h.Cache, h.Covers, h.Uploads)
+	if b, ok := h.Engine.(*amcore.PlaybackAccount); ok {
+		s.nativeCache = b
+		s.valid = b.Ready
+	}
 	hc := http.Client{}
 	if p.HTTPClient != nil {
 		hc = *p.HTTPClient
@@ -150,7 +159,13 @@ func (s *Session) Invalidate(req playback.Request) { s.resolver.Invalidate(req) 
 
 // Close cancels active operations and closes the local host exactly once.
 func (s *Session) Close() error {
-	s.once.Do(func() { s.cancel(); s.closeErr = s.host.Close() })
+	s.once.Do(func() {
+		s.cancel()
+		if s.resolver != nil {
+			s.resolver.Close()
+		}
+		s.closeErr = s.host.Close()
+	})
 	return s.closeErr
 }
 

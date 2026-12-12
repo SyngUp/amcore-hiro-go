@@ -242,6 +242,7 @@ type Resolver struct {
 	plans     map[string]*list.Element
 	planOrder *list.List
 	cacheErr  error
+	closed    bool
 }
 
 // New returns a resolver. MediaUserToken and HelperBase are required.
@@ -367,6 +368,10 @@ func (r *Resolver) prepare(ctx context.Context, req Request) (*streamPlan, error
 			return nil, err
 		}
 		r.mu.Lock()
+		if r.closed {
+			r.mu.Unlock()
+			return nil, context.Canceled
+		}
 		if plan := r.cachedPlanLocked(key); plan != nil {
 			r.mu.Unlock()
 			return plan, nil

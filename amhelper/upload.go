@@ -39,9 +39,6 @@ type uploads struct {
 }
 
 func newUploads(ctx context.Context, dir string, client *http.Client) *uploads {
-	if dir != "" {
-		_ = os.MkdirAll(dir, 0o755)
-	}
 	return &uploads{ctx: ctx, dir: dir, http: client, songs: map[string]*upload{}}
 }
 
@@ -55,8 +52,10 @@ func (u *uploads) closeAll() {
 	u.mu.Unlock()
 	for _, s := range active {
 		s.mu.Lock()
+		s.err = context.Canceled
 		s.cond.Broadcast()
 		s.mu.Unlock()
+		u.finish(s)
 	}
 }
 
@@ -168,7 +167,10 @@ func (u *uploads) register(ctx context.Context, id, link string) (int64, error) 
 	var f *os.File
 	var err error
 	if u.dir != "" {
-		f, err = os.Create(filepath.Join(u.dir, "upload-"+id+".part"))
+		if err := os.MkdirAll(u.dir, 0o700); err != nil {
+			return 0, err
+		}
+		f, err = os.CreateTemp(u.dir, "upload-*.part")
 	} else {
 		f, err = os.CreateTemp("", "upload-*.part")
 	}
@@ -190,6 +192,12 @@ func (u *uploads) register(ctx context.Context, id, link string) (int64, error) 
 		song.state[i] = partIn
 	}
 	u.mu.Lock()
+	if u.ctx.Err() != nil {
+		u.mu.Unlock()
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+		return 0, u.ctx.Err()
+	}
 	if again := u.songs[id]; again != nil {
 		u.mu.Unlock()
 		_ = f.Close()
@@ -411,9 +419,9 @@ func (song *upload) work(u *uploads) {
 			if i < 0 && song.err == nil && !song.whole && song.allIn() {
 				song.whole = true
 				song.cond.Broadcast()
-				if song.readers == 0 {
-					go u.finish(song)
-				}
+			}
+			if song.readers == 0 && song.workers == 0 && (song.whole || song.err != nil) {
+				go u.finish(song)
 			}
 			return
 		}
@@ -455,7 +463,7 @@ func (song *upload) allIn() bool {
 func (u *uploads) finish(song *upload) {
 	song.mu.Lock()
 	done := song.readers == 0 && song.workers == 0 && (song.whole || song.err != nil)
-	whole := song.whole
+	whole := song.whole && song.err == nil && u.ctx.Err() == nil
 	song.mu.Unlock()
 	if !done {
 		return

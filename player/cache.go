@@ -236,9 +236,7 @@ func (c *Cache) Size() int64 {
 
 // Clear drops every song kept.
 func (c *Cache) Clear() {
-	for _, f := range c.songs() {
-		c.remove(f.path)
-	}
+	_ = c.ClearCache(context.Background())
 }
 
 type cachedSong struct {
@@ -252,7 +250,7 @@ func (c *Cache) songs() []cachedSong {
 	var out []cachedSong
 	for _, e := range entries {
 		ext := filepath.Ext(e.Name())
-		if ext == "" || !slices.Contains(songTypes, ext[1:]) {
+		if !audioCacheFile(e.Name()) || ext == "" || !slices.Contains(songTypes, ext[1:]) {
 			continue
 		}
 		info, err := e.Info()

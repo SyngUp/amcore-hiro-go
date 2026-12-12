@@ -260,7 +260,7 @@ func (c *covers) keepOnce(ctx context.Context, name, link string, overwrite bool
 }
 
 func (c *covers) keep(ctx context.Context, dst, link string) error {
-	if err := os.MkdirAll(c.dir, 0o755); err != nil {
+	if err := os.MkdirAll(c.dir, 0o700); err != nil {
 		return err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
@@ -295,7 +295,9 @@ func (c *covers) keep(ctx context.Context, dst, link string) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	_ = os.Chmod(tmpName, 0o644)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return os.Rename(tmpName, dst)
 }
 

@@ -59,7 +59,9 @@ func (r *Resolver) CacheError() error {
 }
 
 func (r *Resolver) saveStateLocked() {
-	r.cacheErr = r.persistLocked()
+	if !r.closed {
+		r.cacheErr = r.persistLocked()
+	}
 }
 
 func (r *Resolver) persistLocked() error {
