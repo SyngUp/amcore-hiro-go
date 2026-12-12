@@ -208,7 +208,8 @@ func extractALACRiceBlocks(b *testing.B, durationSec string, sampleRate int, sam
 				initHist: uint32(params.RiceInitialHistory),
 				riceMult: mults[ch],
 			})
-			nextPos, err := skipALACRiceFast(pkt, pos, len(pkt)*8, int(outS), bps, mults[ch], &params)
+			br.pos = pos
+			nextPos, err := skipALACRiceFast(&br, int(outS), bps, mults[ch], &params)
 			if err != nil {
 				break
 			}

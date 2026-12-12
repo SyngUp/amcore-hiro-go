@@ -1087,8 +1087,9 @@ func decodeALACRicePrefix(br *fastALACBitReader, totalSamples, keepSamples, bps 
 			return nil, err
 		}
 		br.pos = nextPos
-		history = alacRiceHistory(history, x, signModifier, riceMult)
+		clamp := br.rice.clamp(x, signModifier, br.buf, params)
 		x += signModifier
+		history = alacRiceHistory(history, x, riceMult, clamp)
 		signModifier = 0
 
 		if i < keepSamples {

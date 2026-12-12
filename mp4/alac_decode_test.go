@@ -10,11 +10,20 @@ import (
 	"testing"
 )
 
-// Raw packet from Apple's alacconvert (c38887c5). The stereo difference
-// at frame 1 yields a coded residual of 0xffff after a zero run.
-func TestALACRiceHistoryApplePacket(t *testing.T) {
+// Both encoders encounter 0xffff after a zero run at frame 1. Apple's
+// alacconvert (c38887c5) and FFmpeg 9.0.2 then use different Rice parameters.
+func TestALACRiceHistoryPackets(t *testing.T) {
 	t.Parallel()
-	packet, err := os.ReadFile("testdata/apple-rice-ffff.alac")
+	for _, encoder := range []string{"apple", "ffmpeg"} {
+		t.Run(encoder, func(t *testing.T) {
+			t.Parallel()
+			checkALACRicePacket(t, encoder)
+		})
+	}
+}
+
+func checkALACRicePacket(t *testing.T, encoder string) {
+	packet, err := os.ReadFile("testdata/" + encoder + "-rice-ffff.alac")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,13 +38,27 @@ func TestALACRiceHistoryApplePacket(t *testing.T) {
 	if end := findALACBodyEndBitSlow(packet, &params); end != st.BodyEndBit {
 		t.Errorf("slow end = %d, fast end = %d", end, st.BodyEndBit)
 	}
+	if InspectALACPacket(packet[:len(packet)-1], params).CleanTerminator() {
+		t.Error("truncated packet passed inspection")
+	}
+	if encoder == "ffmpeg" {
+		dirty := bytes.Clone(packet)
+		dirty[len(dirty)-1] |= 1
+		if InspectALACPacket(dirty, params).CleanTerminator() {
+			t.Error("accepted legacy interpretation with nonzero padding")
+		}
+	}
 	check := func(left, right []int32, n int) {
 		t.Helper()
 		if len(left) != n || len(right) != n {
 			t.Fatalf("channel lengths = %d, %d, want %d", len(left), len(right), n)
 		}
 		for i := range n {
-			l, r := int32(i), int32(i)
+			v := int32(i)
+			if encoder == "ffmpeg" {
+				v = int32(i%2) * 100
+			}
+			l, r := v, v
 			if i == 1 {
 				l, r = 16384, -16384
 			}
@@ -75,7 +98,8 @@ func TestALACRiceHistoryTail(t *testing.T) {
 		if err := decodeALACRiceInto(&br, out[:], 17, 40, &params); err != nil || br.pos != end || out[2] != -2 {
 			t.Errorf("coded %#x: decoded %v at bit %d, want -2 at bit %d: %v", tc.coded, out, br.pos, end, err)
 		}
-		if pos, err := skipALACRiceFast(buf, 0, end, 3, 17, 40, &params); err != nil || pos != end {
+		br.pos = 0
+		if pos, err := skipALACRiceFast(&br, 3, 17, 40, &params); err != nil || pos != end {
 			t.Errorf("coded %#x: skipped to bit %d, want %d: %v", tc.coded, pos, end, err)
 		}
 	}

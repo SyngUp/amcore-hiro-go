@@ -544,8 +544,9 @@ func decodeALACRiceInto(br *fastALACBitReader, out []int32, bps int, riceMult ui
 			}
 		}
 
-		history = alacRiceHistory(history, x, signModifier, riceMult)
+		clamp := br.rice.clamp(x, signModifier, buf, params)
 		x += signModifier
+		history = alacRiceHistory(history, x, riceMult, clamp)
 		signModifier = 0
 		out[i] = int32(x>>1) ^ -int32(x&1)
 
@@ -591,8 +592,9 @@ func decodeALACRiceInto(br *fastALACBitReader, out []int32, bps int, riceMult ui
 			return err
 		}
 		pos = nextPos
-		history = alacRiceHistory(history, x, signModifier, riceMult)
+		clamp := br.rice.clamp(x, signModifier, buf, params)
 		x += signModifier
+		history = alacRiceHistory(history, x, riceMult, clamp)
 		signModifier = 0
 		out[i] = int32(x>>1) ^ -int32(x&1)
 

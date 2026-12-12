@@ -267,8 +267,9 @@ func HasALACEndTag(packet []byte, bodyEndBit int) bool {
 }
 
 type alacBitReader struct {
-	buf []byte
-	pos int
+	buf  []byte
+	pos  int
+	rice alacRiceMode
 }
 
 var errALACBitEOF = errors.New("mp4: alac bit reader EOF")
@@ -661,6 +662,7 @@ type fastALACBitReader struct {
 	buf       []byte
 	totalBits int
 	pos       int
+	rice      alacRiceMode
 }
 
 func (r *fastALACBitReader) left() int {
@@ -778,7 +780,7 @@ func scanALACElementFast(reader *fastALACBitReader, params *ALACParams) (int, bo
 	}
 	for ch := 0; ch < channels; ch++ {
 		riceMult := (riceHistoryMultipliers[ch] * uint32(params.RiceHistoryMult)) / 4
-		nextPos, err := skipALACRiceFast(reader.buf, reader.pos, reader.totalBits, int(outputSamples), bps, riceMult, params)
+		nextPos, err := skipALACRiceFast(reader, int(outputSamples), bps, riceMult, params)
 		if err != nil {
 			return 0, false, false, err
 		}
@@ -842,16 +844,55 @@ func skipALACRiceHotPureGo(
 	return pos, rem, history, false
 }
 
-// Apple's ag_dec.c clamps on the coded scalar, but updates the mean with
-// the restored value. They straddle the threshold at 0xffff after a zero run.
-func alacRiceHistory(history, coded, modifier, mult uint32) uint32 {
-	if coded > 0xffff {
-		return 0xffff
+type alacRiceMode uint8
+
+const (
+	riceAuto alacRiceMode = iota
+	riceApple
+	riceLegacyFFmpeg
+)
+
+// Only coded 0xffff after a zero run distinguishes Apple's ag_dec.c from
+// older FFmpeg encoders. Resolve it once per packet, even for prefix reads.
+// Forced scans never re-enter detection. Prefer Apple if both/neither fit.
+func (mode *alacRiceMode) legacy(packet []byte, params *ALACParams) bool {
+	if *mode == riceAuto {
+		*mode = riceApple
+		if !ricePacketCloses(packet, params, riceApple) && ricePacketCloses(packet, params, riceLegacyFFmpeg) {
+			*mode = riceLegacyFFmpeg
+		}
 	}
-	return history + (coded+modifier)*mult - ((history * mult) >> 9)
+	return *mode == riceLegacyFFmpeg
 }
 
-func skipALACRiceFast(buf []byte, pos, totalBits, samples, bps int, riceHistoryMultiplier uint32, params *ALACParams) (int, error) {
+func ricePacketCloses(packet []byte, params *ALACParams, mode alacRiceMode) bool {
+	if params.RiceLimit < 1 || params.RiceLimit > 32 || params.Channels == 0 {
+		return false
+	}
+	br := fastALACBitReader{buf: packet, totalBits: len(packet) * 8, rice: mode}
+	for remaining := int(params.Channels); remaining > 0; {
+		n, end, _, err := scanALACElementFast(&br, params)
+		if err != nil || end || n <= 0 || n > remaining {
+			return false
+		}
+		remaining -= n
+	}
+	return br.left() <= 10 && alacEndTagAt(packet, br.pos) && alacPaddingZero(packet, br.pos+3)
+}
+
+func (mode *alacRiceMode) clamp(coded, modifier uint32, packet []byte, params *ALACParams) bool {
+	return coded > 0xffff || (coded == 0xffff && modifier != 0 && mode.legacy(packet, params))
+}
+
+func alacRiceHistory(history, restored, mult uint32, clamp bool) uint32 {
+	if clamp {
+		return 0xffff
+	}
+	return history + restored*mult - ((history * mult) >> 9)
+}
+
+func skipALACRiceFast(reader *fastALACBitReader, samples, bps int, riceHistoryMultiplier uint32, params *ALACParams) (int, error) {
+	buf, pos, totalBits := reader.buf, reader.pos, reader.totalBits
 	history := uint32(params.RiceInitialHistory)
 	signModifier := uint32(0)
 	limit := int(params.RiceLimit)
@@ -874,7 +915,8 @@ func skipALACRiceFast(buf []byte, pos, totalBits, samples, bps int, riceHistoryM
 					return 0, err
 				}
 				pos = nextPos
-				history = alacRiceHistory(history, x, signModifier, riceHistoryMultiplier)
+				clamp := reader.rice.clamp(x, signModifier, buf, params)
+				history = alacRiceHistory(history, x+signModifier, riceHistoryMultiplier, clamp)
 				signModifier = 0
 				zeroRun = history < 128 && i+1 < samples
 				if !zeroRun {
@@ -908,6 +950,9 @@ func skipALACRiceFast(buf []byte, pos, totalBits, samples, bps int, riceHistoryM
 			pos = nextPos
 			if blockSize > 0 {
 				if int(blockSize) >= samples-i {
+					if reader.rice == riceLegacyFFmpeg {
+						return 0, errALACBitEOF
+					}
 					blockSize = uint32(samples - i - 1)
 				}
 				i += int(blockSize)
@@ -930,7 +975,8 @@ func skipALACRiceFast(buf []byte, pos, totalBits, samples, bps int, riceHistoryM
 			return 0, err
 		}
 		pos = nextPos
-		history = alacRiceHistory(history, x, signModifier, riceHistoryMultiplier)
+		clamp := reader.rice.clamp(x, signModifier, buf, params)
+		history = alacRiceHistory(history, x+signModifier, riceHistoryMultiplier, clamp)
 		signModifier = 0
 		if history < 128 && i+1 < samples {
 			var hLog int
@@ -948,6 +994,9 @@ func skipALACRiceFast(buf []byte, pos, totalBits, samples, bps int, riceHistoryM
 			pos = nextPos
 			if blockSize > 0 {
 				if int(blockSize) >= samples-i {
+					if reader.rice == riceLegacyFFmpeg {
+						return 0, errALACBitEOF
+					}
 					blockSize = uint32(samples - i - 1)
 				}
 				i += int(blockSize)
@@ -1167,7 +1216,8 @@ func skipALACRice(reader *alacBitReader, samples, bps int, riceHistoryMultiplier
 		if err != nil {
 			return err
 		}
-		history = alacRiceHistory(history, x, signModifier, riceHistoryMultiplier)
+		clamp := reader.rice.clamp(x, signModifier, reader.buf, params)
+		history = alacRiceHistory(history, x+signModifier, riceHistoryMultiplier, clamp)
 		signModifier = 0
 		if history < 128 && i+1 < samples {
 			k2 := 7 - alacLog2(history) + int((history+16)>>6)
