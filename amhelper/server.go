@@ -22,6 +22,7 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/hls"
 	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
+	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 	ammp4 "github.com/SyngUp/amcore-hiro-go/mp4"
 )
 
@@ -570,7 +571,7 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 		if err == nil {
 			break
 		}
-		if status == 0 || tm.Source != "cache" || attempt > 0 {
+		if _, blocked := mediahttp.Cooldown(err); blocked || status == 0 || tm.Source != "cache" || attempt > 0 {
 			fail(w, err)
 			return
 		}
@@ -637,7 +638,7 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 		if ctx.Err() == nil {
 			log.Printf("amhelper: song %s: %v", id, errtext.Media(err))
 		}
-		panic(http.ErrAbortHandler)
+		abortStream(w, err)
 	}
 	if err == nil {
 		ms := func(d time.Duration) int64 { return d.Milliseconds() }
@@ -709,7 +710,43 @@ type errorBody struct {
 	Message string `json:"message"`
 }
 
+// Never turn a cooldown into a generic gateway error. The resolver could
+// otherwise try the next rendition immediately against the same origin.
+func replyCooldown(w http.ResponseWriter, err error) bool {
+	e, ok := mediahttp.Cooldown(err)
+	if !ok {
+		return false
+	}
+	if e.RetryAfter > 0 {
+		seconds := e.RetryAfter / time.Second
+		if e.RetryAfter%time.Second != 0 {
+			seconds++
+		}
+		w.Header().Set("Retry-After", strconv.FormatInt(int64(seconds), 10))
+	}
+	status := e.StatusCode
+	if status != http.StatusTooManyRequests && (status < 500 || status > 599) {
+		status = http.StatusBadGateway
+	}
+	reply(w, status, errorBody{"cooldown", "upstream requested a retry delay"})
+	return true
+}
+
+// The in-process pipe can carry a typed error even after headers were sent.
+// A TCP response must still be interrupted to prevent a truncated success.
+func abortStream(w http.ResponseWriter, err error) {
+	if e, blocked := mediahttp.Cooldown(err); blocked {
+		if pipe, ok := w.(*pipeResponseWriter); ok {
+			pipe.finish(e)
+		}
+	}
+	panic(http.ErrAbortHandler)
+}
+
 func fail(w http.ResponseWriter, err error) {
+	if replyCooldown(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, errAccount), errors.Is(err, amcore.ErrAccountNotFound), errors.Is(err, amcore.ErrNoAccount):
 		reply(w, http.StatusNotFound, errorBody{"account", strings.TrimPrefix(err.Error(), errAccount.Error()+": ")})

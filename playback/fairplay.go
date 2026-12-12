@@ -339,6 +339,9 @@ func (r *Resolver) executePrepare(ctx context.Context, req Request) (*streamPlan
 		if errors.Is(err, errCandidateMissing) {
 			continue
 		}
+		if d := Diagnose(err); d.Code == "rateLimited" || d.RetryAfter > 0 {
+			return nil, errorf("fairplay", d.Code, err, "")
+		}
 		if helperErrorCode(err) == "engine" || helperErrorCode(err) == "account" {
 			return nil, errorf("fairplay", "signIn", err, "")
 		}

@@ -17,6 +17,7 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/hls"
 	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
+	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 	ammp4 "github.com/SyngUp/amcore-hiro-go/mp4"
 )
 
@@ -480,7 +481,7 @@ func fetchRadioBytes(ctx context.Context, client *http.Client, rawURL string, by
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusPartialContent {
-		return nil, fmt.Errorf("HTTP %d", res.StatusCode)
+		return nil, mediahttp.Failure(res)
 	}
 	data, err := io.ReadAll(io.LimitReader(res.Body, maxRadioSegmentBytes+1))
 	if err != nil {
@@ -569,7 +570,7 @@ func (s *server) radio(eng FairPlayEngine, w http.ResponseWriter, r *http.Reques
 		if ctx.Err() == nil {
 			log.Printf("amhelper: radio %s: %v", stationID, errtext.Media(err))
 		}
-		panic(http.ErrAbortHandler)
+		abortStream(w, err)
 	}
 	log.Printf("amhelper: radio %s: %d segments (%.1fs) in %dms",
 		stationID, res.Segments, res.Duration.Seconds(), time.Since(start).Milliseconds())

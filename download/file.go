@@ -11,8 +11,8 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
+	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 	"github.com/SyngUp/amcore-hiro-go/mp4"
 	"github.com/SyngUp/amcore-hiro-go/playback"
 )
@@ -132,7 +132,7 @@ func Stream(ctx context.Context, hc *http.Client, st *playback.Stream, dst File)
 		}
 		defer res.Body.Close()
 		if res.StatusCode != http.StatusOK {
-			return ampapi.RequestError{StatusCode: res.StatusCode}
+			return mediahttp.Failure(res)
 		}
 		total := max(st.Size, res.ContentLength, 0)
 		if st.Size > 0 && res.ContentLength >= 0 && st.Size != res.ContentLength {

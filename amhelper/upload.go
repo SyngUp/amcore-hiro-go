@@ -16,6 +16,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/SyngUp/amcore-hiro-go/internal/httprange"
+	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 )
 
 const (
@@ -124,7 +127,9 @@ func (s *server) uploadRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	size, err := s.uploads.register(r.Context(), id, body.URL)
 	if err != nil {
-		reply(w, http.StatusBadGateway, errorBody{"media", err.Error()})
+		if !replyCooldown(w, err) {
+			reply(w, http.StatusBadGateway, errorBody{"media", err.Error()})
+		}
 		return
 	}
 	reply(w, http.StatusOK, map[string]int64{"size": size})
@@ -162,6 +167,11 @@ func (u *uploads) register(ctx context.Context, id, link string) (int64, error) 
 	wg.Wait()
 	if errs[0] != nil {
 		return 0, errs[0]
+	}
+	for _, err := range errs[1:] {
+		if _, blocked := mediahttp.Cooldown(err); blocked {
+			return 0, err
+		}
 	}
 	size := sizes[0]
 	var f *os.File
@@ -223,7 +233,7 @@ func (u *uploads) fetch(ctx context.Context, link string, p byteSpan) ([]byte, i
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusPartialContent {
-		return nil, 0, fmt.Errorf("upload: HTTP %d", res.StatusCode)
+		return nil, 0, mediahttp.Failure(res)
 	}
 	cr := res.Header.Get("Content-Range")
 	slash := strings.LastIndex(cr, "/")
@@ -233,6 +243,9 @@ func (u *uploads) fetch(ctx context.Context, link string, p byteSpan) ([]byte, i
 	size, err := strconv.ParseInt(cr[slash+1:], 10, 64)
 	if err != nil || size <= 0 {
 		return nil, 0, errors.New("upload: no size")
+	}
+	if err := httprange.Validate(cr, p.off, min(p.n, size-p.off)); err != nil {
+		return nil, 0, err
 	}
 	b, err := io.ReadAll(io.LimitReader(res.Body, p.n+1))
 	if err != nil {
@@ -291,7 +304,9 @@ func (s *server) uploadFile(w http.ResponseWriter, r *http.Request) {
 	} else {
 		w.WriteHeader(http.StatusOK)
 	}
-	song.read(r.Context(), u, w, from, to)
+	if err := song.read(r.Context(), u, w, from, to); err != nil && r.Context().Err() == nil {
+		abortStream(w, err)
+	}
 }
 
 func byteRange(h string, size int64) (int64, int64, bool) {
@@ -334,7 +349,7 @@ func (song *upload) partAt(off int64) int {
 	return sort.Search(len(song.spans), func(i int) bool { return song.spans[i].off+song.spans[i].n > off })
 }
 
-func (song *upload) read(ctx context.Context, u *uploads, w io.Writer, from, to int64) {
+func (song *upload) read(ctx context.Context, u *uploads, w io.Writer, from, to int64) error {
 	song.mu.Lock()
 	song.readers++
 	song.want = from
@@ -366,25 +381,26 @@ func (song *upload) read(ctx context.Context, u *uploads, w io.Writer, from, to 
 		err := song.err
 		song.mu.Unlock()
 		if err != nil || ctx.Err() != nil || u.ctx.Err() != nil {
-			return
+			return errors.Join(err, ctx.Err(), u.ctx.Err())
 		}
 		end := min(to, song.spans[i].off+song.spans[i].n)
 		for pos < end {
 			n, err := song.file.ReadAt(buf[:min(int64(len(buf)), end-pos)], pos)
 			if n > 0 {
 				if _, werr := w.Write(buf[:n]); werr != nil {
-					return
+					return werr
 				}
 				pos += int64(n)
 			}
 			if err != nil && n == 0 {
-				return
+				return err
 			}
 		}
 		if f, ok := w.(http.Flusher); ok {
 			f.Flush()
 		}
 	}
+	return nil
 }
 
 func (song *upload) startWorkers(u *uploads) {
@@ -437,6 +453,9 @@ func (song *upload) work(u *uploads) {
 			}
 			if b, _, err = u.fetch(u.ctx, link, song.spans[i]); err == nil {
 				_, err = song.file.WriteAt(b, song.spans[i].off)
+				break
+			}
+			if _, blocked := mediahttp.Cooldown(err); blocked {
 				break
 			}
 		}

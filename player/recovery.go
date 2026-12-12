@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 	"github.com/SyngUp/amcore-hiro-go/playback"
 )
 
@@ -160,11 +160,7 @@ func (d *Download) transfer(ctx context.Context, url string, opts DownloadOption
 			return err
 		}
 	default:
-		e := ampapi.RequestError{StatusCode: res.StatusCode, Status: res.Status}
-		if res.StatusCode == 429 || res.Header.Get("Retry-After") != "" {
-			e.RetryAfter = ampapi.DefaultRetryDelay(res.Header)
-		}
-		return e
+		return mediahttp.Failure(res)
 	}
 	if d.live != nil {
 		return d.live.receive(ctx, res.Body)

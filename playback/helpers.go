@@ -9,12 +9,16 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
+
+	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 )
 
 type helperHTTPError struct {
-	status  int
-	code    string
-	message string
+	retryAfter time.Duration
+	status     int
+	code       string
+	message    string
 }
 
 func (e *helperHTTPError) Error() string {
@@ -75,7 +79,7 @@ func (r *Resolver) helperJSON(ctx context.Context, method, url string, body, out
 			Message string `json:"message"`
 		}
 		_ = json.Unmarshal(raw, &eb)
-		he := &helperHTTPError{status: res.StatusCode, code: eb.Code, message: eb.Message}
+		he := &helperHTTPError{retryAfter: mediahttp.Failure(res).RetryAfter, status: res.StatusCode, code: eb.Code, message: eb.Message}
 		d := Diagnose(he)
 		if d.Region || d.Code == "signIn" || d.Code == "setup" {
 			return &Error{Op: "amhelper", Code: d.Code, Region: d.Region, Err: he}

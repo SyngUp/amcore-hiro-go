@@ -11,10 +11,10 @@ import (
 	"strings"
 
 	amcore "github.com/SyngUp/amcore-hiro-go"
-	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/hls"
 	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
 	"github.com/SyngUp/amcore-hiro-go/internal/httprange"
+	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 	"github.com/SyngUp/amcore-hiro-go/mp4"
 	"github.com/SyngUp/amcore-hiro-go/playback"
 )
@@ -162,7 +162,7 @@ func fetchText(ctx context.Context, hc *http.Client, rawURL string, headers map[
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", ampapi.RequestError{StatusCode: resp.StatusCode}
+		return "", mediahttp.Failure(resp)
 	}
 	const maxPlaylist = 8 << 20
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxPlaylist+1))
@@ -242,7 +242,7 @@ func fetchInto(ctx context.Context, hc *http.Client, rawURL string, headers map[
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return ampapi.RequestError{StatusCode: resp.StatusCode}
+		return mediahttp.Failure(resp)
 	}
 	if br != nil {
 		if resp.StatusCode != http.StatusPartialContent {

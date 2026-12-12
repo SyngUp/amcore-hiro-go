@@ -17,6 +17,7 @@ import (
 
 	"github.com/SyngUp/amcore-hiro-go/hls"
 	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
+	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 	ammp4 "github.com/SyngUp/amcore-hiro-go/mp4"
 )
 
@@ -167,6 +168,9 @@ func resolveTrack(
 	var prefix *mediaPrefix
 	tr.Loudness, prefix, err = fetchLoudness(ctx, client, media.MediaURI, media.HeadLen, onPrefix != nil)
 	tm.Head = time.Since(start).Milliseconds()
+	if _, blocked := mediahttp.Cooldown(err); blocked {
+		return Track{}, err
+	}
 	if err != nil && ctx.Err() == nil {
 		log.Printf("amhelper: loudness probe for %s: %v", best.Audio, errtext.Media(err))
 	}
@@ -187,7 +191,7 @@ func getText(ctx context.Context, client *http.Client, rawURL string) (string, e
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("playlist: HTTP %d", res.StatusCode)
+		return "", mediahttp.Failure(res)
 	}
 	b, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	return string(b), err
@@ -212,7 +216,7 @@ func fetchLoudness(ctx context.Context, client *http.Client, mediaURL string, he
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusPartialContent && res.StatusCode != http.StatusOK {
-		return nil, nil, fmt.Errorf("media header: HTTP %d", res.StatusCode)
+		return nil, nil, mediahttp.Failure(res)
 	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, int64(probeLen)))
 	if err != nil {

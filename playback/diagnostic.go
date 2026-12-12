@@ -70,7 +70,7 @@ func Diagnose(err error) Diagnostic {
 			d.Code = "unavailable"
 		}
 	case errors.As(err, &he):
-		d.Status = he.status
+		d.Status, d.RetryAfter = he.status, he.retryAfter
 		switch he.code {
 		case "signIn", "account", "engine":
 			d.Code = "signIn"
