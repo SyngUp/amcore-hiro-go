@@ -712,6 +712,12 @@ func fail(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, errAccount), errors.Is(err, amcore.ErrAccountNotFound), errors.Is(err, amcore.ErrNoAccount):
 		reply(w, http.StatusNotFound, errorBody{"account", strings.TrimPrefix(err.Error(), errAccount.Error()+": ")})
+	case amcore.ErrorCategory(err) == amcore.ErrorCategorySignIn:
+		reply(w, http.StatusUnauthorized, errorBody{"signIn", "account sign-in required"})
+	case amcore.ErrorCategory(err) == amcore.ErrorCategorySetup:
+		reply(w, http.StatusForbidden, errorBody{"setup", "account setup required"})
+	case errors.Is(err, amcore.ErrRegionalUnavailable):
+		reply(w, http.StatusNotFound, errorBody{"region", "unavailable in this storefront"})
 	case errors.Is(err, errAudioLimit):
 		reply(w, http.StatusNotFound, errorBody{"audioLimit", err.Error()})
 	case errors.Is(err, errNoAudio), errors.Is(err, hls.ErrCodecNotFound):

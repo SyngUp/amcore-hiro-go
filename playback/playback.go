@@ -178,8 +178,8 @@ func wrapError(op string, err error) error {
 			return &Error{Op: op, Code: "unavailable", Err: err}
 		}
 	}
-	if ampapi.IsNotFound(err) {
-		return &Error{Op: op, Code: "unavailable", Err: err}
+	if d := Diagnose(err); d.Code == "signIn" || d.Code == "setup" || d.Region {
+		return &Error{Op: op, Code: d.Code, Region: d.Region, Err: err}
 	}
 	return &Error{Op: op, Code: "unavailable", Err: err}
 }

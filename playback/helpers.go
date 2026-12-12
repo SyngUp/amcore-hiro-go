@@ -75,7 +75,12 @@ func (r *Resolver) helperJSON(ctx context.Context, method, url string, body, out
 			Message string `json:"message"`
 		}
 		_ = json.Unmarshal(raw, &eb)
-		return &helperHTTPError{status: res.StatusCode, code: eb.Code, message: eb.Message}
+		he := &helperHTTPError{status: res.StatusCode, code: eb.Code, message: eb.Message}
+		d := Diagnose(he)
+		if d.Region || d.Code == "signIn" || d.Code == "setup" {
+			return &Error{Op: "amhelper", Code: d.Code, Region: d.Region, Err: he}
+		}
+		return he
 	}
 	if out != nil && len(bytes.TrimSpace(raw)) != 0 {
 		if err := json.Unmarshal(raw, out); err != nil {
