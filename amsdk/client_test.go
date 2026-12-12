@@ -5,12 +5,14 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/amhelper"
+	"github.com/SyngUp/amcore-hiro-go/download"
 	"github.com/SyngUp/amcore-hiro-go/internal/teststate"
 	"github.com/SyngUp/amcore-hiro-go/playback"
 )
@@ -144,5 +146,22 @@ func TestSessionCloseInterruptsActiveBodies(t *testing.T) {
 	}
 	if _, err = io.ReadAll(resp.Body); !errors.Is(err, context.Canceled) {
 		t.Fatalf("active response survived close: %v", err)
+	}
+}
+
+func TestSessionDownloadUsesItsResolverAndTransport(t *testing.T) {
+	s := sessionWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/test/prepare/1":
+			io.WriteString(w, `{"bitRate":256000}`)
+		case "/test/song/1.m4a":
+			io.WriteString(w, "sample")
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	res, err := s.Download(t.Context(), playback.Request{ID: "1"}, download.File{Path: filepath.Join(t.TempDir(), "a.m4a")})
+	if err != nil || res.Bytes != 6 || res.Selection.ActualQuality != "high" {
+		t.Fatalf("%+v %v", res, err)
 	}
 }
