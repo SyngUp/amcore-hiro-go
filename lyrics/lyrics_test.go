@@ -52,7 +52,7 @@ func TestToLRCGoldenParity(t *testing.T) {
 			name:  "time_formats",
 			input: `<tt><body><div><p begin="01:02:03.456">hour</p><p begin="02:03.400">minute</p><p begin="4.050">second</p></div></body></tt>`,
 			opts:  LRCOptions{},
-			want:  "[62:03.45]hour\n[02:03.40]minute\n[00:04.05]second",
+			want:  "[00:04.05]second\n[02:03.40]minute\n[62:03.45]hour",
 		},
 		{
 			name:  "timing_none",
@@ -110,6 +110,41 @@ func TestToLRCErrorsAndSidecar(t *testing.T) {
 	}
 	if got := TTMLSidecar("plain text"); got != "" {
 		t.Errorf("TTMLSidecar(plain) = %q, want empty", got)
+	}
+	if got := TTMLSidecar(`<tt><body>`); got != "" {
+		t.Errorf("TTMLSidecar(malformed) = %q, want empty", got)
+	}
+	if got := TTMLSidecar(`<tt><body><div><p>no begin attr</p></div></body></tt>`); got != "" {
+		t.Errorf("TTMLSidecar(implicit untimed) = %q, want empty", got)
+	}
+	for _, invalid := range []string{
+		`<html><body><p begin="1s">not ttml</p></body></html>`,
+		`<bad/><tt><body><div><p begin="1s">dual root</p></div></body></tt>`,
+		`<tt><body><div><p begin="1s">trailing</p></div></body></tt>junk`,
+	} {
+		if got := TTMLSidecar(invalid); got != "" {
+			t.Errorf("TTMLSidecar(%q) = %q, want empty", invalid, got)
+		}
+	}
+	minuteTTML := `<tt><body><div><p begin="1m" end="62s">hello</p><p begin="1h" end="3605s">hour</p></div></body></tt>`
+	if got := TTMLSidecar(minuteTTML); got != minuteTTML {
+		t.Errorf("TTMLSidecar(minute/hour units) rejected valid TTML: %q", got)
+	}
+}
+
+func TestFormatLRCMonotonicAndOverlappingBackgroundVocals(t *testing.T) {
+	ttml := `<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" itunes:timing="Word"><body><div>` +
+		`<p begin="10.000" end="14.000" itunes:key="L2"><span begin="10.000" end="13.500">Main</span> <span begin="13.500" end="14.000">end</span> <span ttm:role="x-bg"><span begin="12.500" end="13.800">(yeah)</span></span></p>` +
+		`<p begin="05.000" end="06.000" itunes:key="L1"><span begin="5.000" end="5.500">Early</span>` + "\u00a0" + `(adlib)</p>` +
+		`<p begin="01.000" end="04.000" itunes:key="L0"><span begin="1.000" end="2.000">first</span> <span begin="3.000">last</span>` + "\n" + `(tail)</p>` +
+		`</div></body></tt>`
+	got, err := ToLRC(ttml, LRCOptions{WordTiming: true})
+	if err != nil {
+		t.Fatalf("ToLRC failed: %v", err)
+	}
+	want := "[00:01.00]<00:01.00>first <00:03.00>last<00:03.00> (tail)\n[00:05.00]<00:05.00>Early<00:05.50> (adlib)\n[00:10.00]<00:10.00>Main <00:13.50>end <00:13.50>(yeah)<00:14.00>"
+	if got != want {
+		t.Fatalf("ToLRC =\n%s\nwant:\n%s", got, want)
 	}
 }
 

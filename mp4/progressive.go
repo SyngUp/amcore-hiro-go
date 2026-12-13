@@ -815,7 +815,11 @@ func (m *ProgressiveMuxer) beginOutput() error {
 	}
 	bw := acquireMuxBufWriter(m.w)
 
-	ftyp := mp4ff.NewFtyp("M4A ", 0, []string{"M4A ", "isom", "iso2"})
+	compatBrands := []string{"M4A ", "mp42", "isom", "iso2"}
+	if m.codec == "ec-3" || m.codec == "ac-3" {
+		compatBrands = []string{"M4A ", "mp42", "dby1", "isom", "iso2"}
+	}
+	ftyp := mp4ff.NewFtyp("M4A ", 0, compatBrands)
 	if err := ftyp.Encode(bw); err != nil {
 		releaseMuxBufWriter(bw)
 		return fmt.Errorf("progressive mux: write ftyp: %w", err)
@@ -1398,7 +1402,14 @@ func (m *ProgressiveMuxer) buildProgressiveMoov() (*mp4ff.MoovBox, error) {
 	stbl.AddChild(stsd)
 	stbl.AddChild(stts)
 	if m.hasCtts {
-		ctts := &mp4ff.CttsBox{Version: 1}
+		cttsVersion := byte(0)
+		for _, off := range m.cttsOffsets {
+			if off < 0 {
+				cttsVersion = 1
+				break
+			}
+		}
+		ctts := &mp4ff.CttsBox{Version: cttsVersion}
 		if err := ctts.AddSampleCountsAndOffset(m.cttsCounts, m.cttsOffsets); err != nil {
 			return nil, fmt.Errorf("progressive mux: build ctts: %w", err)
 		}

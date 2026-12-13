@@ -291,6 +291,13 @@ func writeTagsWithMode(ctx context.Context, path string, tags TrackTags, opts Ta
 	if err = ctx.Err(); err != nil {
 		return tagWriteModeUnsupported, err
 	}
+	hasIloc, err := hasTopLevelMetaIloc(source, boxes)
+	if err != nil {
+		return tagWriteModeUnsupported, err
+	}
+	if hasIloc {
+		return tagWriteModeUnsupported, fmt.Errorf("%w: top-level meta/iloc box uses absolute file offsets", errUnsupportedMP4TagLayout)
+	}
 	keptBoxes := keptBoxesForFaststart(boxes)
 	patchedMoov, err := faststartHead(newMoovBytes, layout.ftyp.size, keptBoxes)
 	if err != nil {
@@ -458,6 +465,20 @@ func probeFaststartFile(f *os.File, fileSize int64, repack bool) (FaststartStatu
 	if head && (!repack || !layout.isHeadSlot || layout.headSlotEnd == layout.moov.start+layout.moov.size ||
 		layout.headSlotEnd-layout.moov.start > maxHeadReserveBytes+8) {
 		return compliant, boxes, layout, nil
+	}
+	if !head {
+		hasIloc, err := hasTopLevelMetaIloc(f, boxes)
+		if err != nil {
+			return FaststartStatus{}, nil, progressiveMP4Layout{}, err
+		}
+		if hasIloc {
+			return FaststartStatus{
+				State:    FaststartUnsupported,
+				Reason:   "meta_iloc",
+				FileSize: fileSize,
+				MdatSize: mdatPayload,
+			}, boxes, layout, nil
+		}
 	}
 
 	moov := io.NewSectionReader(f, layout.moov.start, layout.moov.size)
@@ -1381,13 +1402,33 @@ func nextMP4BoxAt(r io.ReaderAt, off, end int64) (boxStart, boxEnd, headerSize i
 }
 
 func findMP4ChildBoxAt(r io.ReaderAt, start, end int64, target string) (boxStart, boxEnd, headerSize int64, ok bool, err error) {
+	boxStart, boxEnd, headerSize, ok, _, err = findMP4ChildBoxAtOptions(r, start, end, target, false)
+	return boxStart, boxEnd, headerSize, ok, err
+}
+
+// findMP4UdtaChildBoxAt walks udta children, tolerating QuickTime's optional
+// 4-byte zero terminator (00 00 00 00) at the end of a udta container.
+func findMP4UdtaChildBoxAt(r io.ReaderAt, start, end int64, target string) (boxStart, boxEnd, headerSize int64, ok, trailingNull bool, err error) {
+	return findMP4ChildBoxAtOptions(r, start, end, target, true)
+}
+
+func findMP4ChildBoxAtOptions(r io.ReaderAt, start, end int64, target string, allowTrailingNull bool) (boxStart, boxEnd, headerSize int64, ok, trailingNull bool, err error) {
 	for off := start; off < end; {
 		if end-off < 8 {
-			return 0, 0, 0, false, errInvalidTopLevelMP4
+			if allowTrailingNull && end-off == 4 {
+				var tail [4]byte
+				if _, err := r.ReadAt(tail[:], off); err != nil {
+					return 0, 0, 0, false, false, err
+				}
+				if tail == [4]byte{} {
+					return 0, 0, 0, false, true, nil
+				}
+			}
+			return 0, 0, 0, false, false, errInvalidTopLevelMP4
 		}
 		var hdr [16]byte
 		if _, err := r.ReadAt(hdr[:8], off); err != nil {
-			return 0, 0, 0, false, err
+			return 0, 0, 0, false, false, err
 		}
 		rawSize := binary.BigEndian.Uint32(hdr[:4])
 		typ := string(hdr[4:8])
@@ -1397,28 +1438,67 @@ func findMP4ChildBoxAt(r io.ReaderAt, start, end int64, target string) (boxStart
 			headerSize = 8
 		case 1:
 			if end-off < 16 {
-				return 0, 0, 0, false, errInvalidTopLevelMP4
+				return 0, 0, 0, false, false, errInvalidTopLevelMP4
 			}
 			if _, err := r.ReadAt(hdr[8:16], off+8); err != nil {
-				return 0, 0, 0, false, err
+				return 0, 0, 0, false, false, err
 			}
 			ext := binary.BigEndian.Uint64(hdr[8:16])
 			if ext < 16 || ext > uint64(end-off) {
-				return 0, 0, 0, false, errInvalidTopLevelMP4
+				return 0, 0, 0, false, false, errInvalidTopLevelMP4
 			}
 			boxEnd = off + int64(ext)
 			headerSize = 16
 		default:
 			if rawSize < 8 || int64(rawSize) > end-off {
-				return 0, 0, 0, false, errInvalidTopLevelMP4
+				return 0, 0, 0, false, false, errInvalidTopLevelMP4
 			}
 			boxEnd = off + int64(rawSize)
 			headerSize = 8
 		}
 		if typ == target {
-			return off, boxEnd, headerSize, true, nil
+			return off, boxEnd, headerSize, true, false, nil
 		}
 		off = boxEnd
 	}
-	return 0, 0, 0, false, nil
+	return 0, 0, 0, false, false, nil
+}
+
+// hasTopLevelMetaIloc reports whether any top-level ISO BMFF meta box carries
+// an iloc (Item Location) child whose absolute file offsets would be
+// invalidated by shifting non-moov top-level boxes.
+func hasTopLevelMetaIloc(r io.ReaderAt, boxes []topLevelMP4Box) (bool, error) {
+	for _, b := range boxes {
+		if b.typ != "meta" {
+			continue
+		}
+		end := b.start + b.size
+		childStart := b.start + b.headerSize
+		if childStart+4 <= end {
+			var probe [4]byte
+			if childStart+8 <= end {
+				if _, err := r.ReadAt(probe[:], childStart+4); err != nil {
+					return false, err
+				}
+			}
+			if string(probe[:]) != "hdlr" {
+				childStart += 4
+			}
+		}
+		if childStart >= end {
+			continue
+		}
+		_, _, _, ok, err := findMP4ChildBoxAt(r, childStart, end, "iloc")
+		if err != nil {
+			if errors.Is(err, errInvalidTopLevelMP4) {
+				// Conservative: refuse to shift boxes around an opaque top-level meta.
+				return true, nil
+			}
+			return false, err
+		}
+		if ok {
+			return true, nil
+		}
+	}
+	return false, nil
 }

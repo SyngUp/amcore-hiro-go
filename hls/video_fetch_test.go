@@ -83,6 +83,16 @@ func TestSelectVideoVariant(t *testing.T) {
 		t.Fatalf("VideoPreferHEVC = (%v, %v), want hevc-2160-60", got.URI, ok)
 	}
 
+	// Prefer hvc1 over higher-resolution/bitrate hev1 for Apple QuickTime/Safari/iOS compatibility.
+	hvc1VsHev1 := []VideoVariant{
+		{URI: "https://cdn/hev1-2160.m3u8", Width: 2160, Height: 2160, Codecs: "hev1.2.4.L150", Bandwidth: 9_000_000, FrameRate: 60},
+		{URI: "https://cdn/hvc1-1080.m3u8", Width: 1080, Height: 1080, Codecs: "hvc1.2.4.L120", Bandwidth: 4_000_000, FrameRate: 30},
+	}
+	got, ok = SelectVideoVariant(hvc1VsHev1, VideoPreferHEVC)
+	if !ok || got.URI != "https://cdn/hvc1-1080.m3u8" {
+		t.Fatalf("VideoPreferHEVC(hvc1 vs hev1) = (%v, %v), want hvc1-1080", got.URI, ok)
+	}
+
 	got, ok = SelectVideoVariant(variants, VideoPreferH264)
 	if !ok || got.URI != "https://cdn/avc-1080-high.m3u8" {
 		t.Fatalf("VideoPreferH264 = (%v, %v), want avc-1080-high", got.URI, ok)

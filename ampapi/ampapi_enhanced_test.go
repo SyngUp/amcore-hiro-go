@@ -730,3 +730,18 @@ func TestWebPlaybackFairPlayAssetsRejectsEmptySongList(t *testing.T) {
 		t.Fatalf("expected error on empty {} webPlayback response")
 	}
 }
+
+func TestEnrichWithAlbumPropagatesIsCompilation(t *testing.T) {
+	t.Parallel()
+	song := Song{ID: "s1", AlbumID: "a1", TrackNumber: 1, DiscNumber: 1}
+	album := Collection{
+		ID: "a1",
+		Tracks: []Song{
+			{ID: "s1", TrackCount: 12, DiscTrackCount: 12, DiscCount: 1, IsCompilation: true},
+		},
+	}
+	got := EnrichWithAlbum(song, album)
+	if !got.IsCompilation || got.TrackCount != 12 {
+		t.Fatalf("EnrichWithAlbum = %+v, want IsCompilation=true TrackCount=12", got)
+	}
+}
