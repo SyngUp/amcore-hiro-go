@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Check or bump amcore-hiro-go (and its nested player module) across local
-# private downstream checkouts using released semver tags.
+# downstream checkouts using released semver tags.
 #
 # Usage:
 #   ./scripts/sync-downstreams.sh --check [--root /path/to/Projects]
@@ -31,7 +31,6 @@ while [ "$#" -gt 0 ]; do
 done
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
-export GOPRIVATE="${GOPRIVATE:-github.com/SyngUp/*}"
 git -C "$REPO_ROOT" fetch --tags origin --quiet 2>/dev/null || true
 
 latest_tag() {

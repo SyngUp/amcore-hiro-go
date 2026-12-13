@@ -8,10 +8,10 @@ Use **[`amsdk`](amsdk)** for data, accounts and downloads. Add **[`player`](play
 
 ## Quickstart
 
-You need Go 1.27.5 or later and access to this private repository. From the checkout, try a catalog search without signing in:
+With Go 1.27.5 or later, try a catalog search without cloning the repository or signing in:
 
 ```sh
-go run ./cmd/amcore search 'MyGO!!!!!' --storefront jp
+go run github.com/SyngUp/amcore-hiro-go/cmd/amcore@v1.4.0-rc.3 search 'MyGO!!!!!' --storefront jp
 ```
 
 The command prints JSON. In Go, the same search returns song references with titles, artists and catalog IDs:
@@ -48,10 +48,10 @@ func main() {
 
 ## Installation
 
-Configure Git access and include `github.com/SyngUp/*` in `GOPRIVATE`. In your application's Go module, pin the release candidates below to use the APIs in this guide. The player has a separate version and declares the minimum root version it needs.
+In your application's Go module, install `amsdk` for the quickstart. Add the separately versioned `player` module only if you need audio playback. This guide uses the following release candidates:
 
 ```sh
-go get github.com/SyngUp/amcore-hiro-go@v1.4.0-rc.3
+go get github.com/SyngUp/amcore-hiro-go/amsdk@v1.4.0-rc.3
 go get github.com/SyngUp/amcore-hiro-go/player@v1.3.0-rc.3  # optional
 ```
 

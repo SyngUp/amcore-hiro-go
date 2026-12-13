@@ -18,7 +18,6 @@ case "$ROOT_TAG" in
 esac
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
-export GOPRIVATE="${GOPRIVATE:-github.com/SyngUp/*}"
 export GOWORK=off
 
 echo "=== bumping player -> github.com/SyngUp/amcore-hiro-go@$ROOT_TAG ==="
