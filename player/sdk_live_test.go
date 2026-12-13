@@ -73,8 +73,11 @@ func TestLiveSDK(t *testing.T) {
 	t.Run("replay", func(t *testing.T) {
 		_, err := s.Replay(ctx)
 		var re *ampapi.RequestError
-		if errors.Is(err, library.ErrReplayUnavailable) || errors.As(err, &re) && (re.StatusCode == http.StatusForbidden || re.StatusCode == http.StatusNotFound) {
-			t.Skip("annual summary unavailable for this account or client")
+		if errors.Is(err, library.ErrReplayUnavailable) {
+			t.Skip("no eligible annual summary in response")
+		}
+		if errors.As(err, &re) && (re.StatusCode == http.StatusForbidden || re.StatusCode == http.StatusNotFound) {
+			t.Skipf("annual summary unavailable: HTTP %d", re.StatusCode)
 		}
 		if err != nil {
 			t.Errorf("Replay: %T", err)
