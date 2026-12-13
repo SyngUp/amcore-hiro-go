@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -139,6 +140,67 @@ func TestActivityFollowsPlayedOccurrencesNotPrefetch(t *testing.T) {
 	p.Close()
 	if !slices.Equal(log, []string{"start 42", "end 42", "resume 42", "seek 42", "end 42", "start 42", "end 42"}) {
 		t.Fatalf("activity events: %v", log)
+	}
+}
+
+func TestPlayerReportsStartupCooldown(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+	p := newTestPlayer(t, &songSession{url: srv.URL, done: make(chan struct{})})
+	err := p.Play(t.Context(), amsdk.Song{CatalogID: "1"})
+	if d := playback.Diagnose(err); d.Status != 429 || d.RetryAfter != time.Minute {
+		t.Fatalf("startup lost cooldown: %v (%+v)", err, d)
+	}
+}
+
+func TestPlayerPauseBeforeEndDelivery(t *testing.T) {
+	p := newTestPlayer(t, newSongSession(t), WithoutPrefetch())
+	ended := make(chan EndedEvent, 1)
+	p.engine.events.Ended = func(ev EndedEvent) { ended <- ev }
+	if err := p.Play(t.Context(), amsdk.Song{CatalogID: "1"}, amsdk.Song{CatalogID: "2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Seek(p.State().Duration - 120*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev := <-ended:
+		if err := p.Pause(); err != nil {
+			t.Fatal(err)
+		}
+		p.ended(ev)
+	case <-time.After(4 * time.Second):
+		t.Fatal("no end")
+	}
+	if st := p.State(); st.Index != 1 || st.Playing || st.Err != nil {
+		t.Fatalf("lost pause during automatic advance: %+v", st)
+	}
+}
+
+func TestPlayerCloseBeforeTransitionDelivery(t *testing.T) {
+	var log activityLog
+	p := newTestPlayer(t, newSongSession(t), WithActivity(&log))
+	transition := make(chan TransitionEvent, 1)
+	p.engine.events.Transitioned = func(ev TransitionEvent) { transition <- ev }
+	if err := p.Play(t.Context(), amsdk.Song{CatalogID: "1"}, amsdk.Song{CatalogID: "2"}); err != nil {
+		t.Fatal(err)
+	}
+	waitScheduled(t, p)
+	if err := p.Seek(p.State().Duration - 120*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev := <-transition:
+		p.Close()
+		p.transitioned(ev)
+	case <-time.After(4 * time.Second):
+		t.Fatal("no transition")
+	}
+	if !slices.Equal(log, []string{"start 1", "seek 1", "end 1", "start 2", "end 2"}) {
+		t.Fatalf("committed history: %v", log)
 	}
 }
 

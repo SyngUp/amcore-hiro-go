@@ -737,6 +737,11 @@ func (e *Engine) decodeTrack(ctx context.Context, req TrackRequest, dl *Download
 	}
 	dec, err := openMP4Stream(dl, measure, &e.spectrumActive)
 	if err != nil {
+		// The decoder sees an empty/truncated file when the transfer fails
+		// before the movie header. Preserve the HTTP status and Retry-After.
+		if cause := dl.Err(); cause != nil {
+			err = cause
+		}
 		dl.Close()
 		return nil, err
 	}

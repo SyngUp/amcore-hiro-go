@@ -224,8 +224,8 @@ func (p *Player) Play(ctx context.Context, songs ...amsdk.Song) error {
 	if len(songs) == 0 {
 		return ErrQueueBoundary
 	}
+	p.freezeLocked()
 	p.queue.reset(songs)
-	p.next = nil // positions in the old queue cannot be reused
 	return p.startLocked(ctx, 0, activity.EndChangedItem)
 }
 
@@ -285,7 +285,9 @@ func (p *Player) startLocked(parent context.Context, pos, reason int) error {
 	serial := p.serial
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	p.loading, p.paused, p.token, p.next = cancel, false, 0, nil
+	// Pause may have reached the output after EOF but before our callback.
+	p.paused = p.paused && reason == activity.EndNaturalEnd
+	p.loading, p.token, p.next = cancel, 0, nil
 	p.finished = false
 	p.err, p.aheadErr, p.queue.pos = nil, nil, pos
 	song := p.queue.song(pos)
@@ -487,12 +489,7 @@ func (p *Player) edit(change func(*songQueue) error) error {
 	if err := p.checkLocked(); err != nil {
 		return err
 	}
-	if p.next != nil {
-		// Freeze any pending handoff before deciding which song to keep.
-		p.engine.ClearAhead()
-		p.adoptLocked()
-		p.next, p.aheadErr = nil, nil
-	}
+	p.freezeLocked()
 	if err := change(&p.queue); err != nil {
 		return err
 	}
@@ -501,6 +498,16 @@ func (p *Player) edit(change func(*songQueue) error) error {
 	}
 	p.notifyLocked()
 	return nil
+}
+
+// Freeze the ahead slot before changing the queue. A committed handoff may
+// still be waiting for its callback: account for it before losing its index.
+func (p *Player) freezeLocked() {
+	if p.next != nil {
+		p.engine.ClearAhead()
+		p.adoptLocked()
+		p.next, p.aheadErr = nil, nil
+	}
 }
 
 // Pause also applies to a song still loading.
@@ -579,6 +586,7 @@ func (p *Player) Stop() {
 	if p.closed {
 		return
 	}
+	p.freezeLocked()
 	p.resetLocked()
 	st := p.engine.Stop()
 	p.endActivityLocked(st.Position, activity.EndExited)
@@ -601,7 +609,8 @@ func (p *Player) closeLocked(err error) {
 	if p.closed {
 		return
 	}
-	if p.reporting.ID != "" && err == nil {
+	if err == nil {
+		p.freezeLocked()
 		p.endActivityLocked(p.engine.State().Position, activity.EndExited)
 	}
 	p.resetLocked()
