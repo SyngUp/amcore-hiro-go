@@ -48,15 +48,16 @@ func main() {
 
 ## Installation
 
-Configure Git access and include `github.com/SyngUp/*` in `GOPRIVATE`. In your application's Go module, pin published versions rather than tracking `main`. The player has a separate version and declares the minimum root version it needs.
+Configure Git access and include `github.com/SyngUp/*` in `GOPRIVATE`. In your application's Go module, pin the release candidates below to use the APIs in this guide. The player has a separate version and declares the minimum root version it needs.
 
 ```sh
-# Set ROOT_VERSION and, for audio, PLAYER_VERSION to published versions.
-go get "github.com/SyngUp/amcore-hiro-go@${ROOT_VERSION:?}"
-go get "github.com/SyngUp/amcore-hiro-go/player@${PLAYER_VERSION:?}"  # optional
+go get github.com/SyngUp/amcore-hiro-go@v1.4.0-rc.3
+go get github.com/SyngUp/amcore-hiro-go/player@v1.3.0-rc.3  # optional
 ```
 
-**Using this checkout before release?** The examples here use the checkout API, which is newer than `v1.4.0-rc.2`. Save the program above as `main.go` in a fresh Go module and set `SDK` to the absolute path of this checkout. This runs it without adding local replacements to your project:
+Save the quickstart as `main.go` and run `go run .` in your module.
+
+**Testing local SDK changes?** Set `SDK` to the absolute path of this checkout. The following runs your program without adding local replacements to your project:
 
 ```sh
 bash "$SDK/scripts/with-local-sdk.sh" . go run .

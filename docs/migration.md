@@ -1,6 +1,6 @@
 # Moving to the layered SDK
 
-The root and player are independently versioned Go modules. Applications using only catalog data, library sync or downloads do not need the player. The APIs below describe the checkout, not the published `v1.4.0-rc.2` root and `player/v1.3.0-rc.2` pair.
+The root and player are independently versioned Go modules. Applications using only catalog data, library sync or downloads do not need the player. This guide covers the move from RC.2 to [root `v1.4.0-rc.3` and player `v1.3.0-rc.3`](../README.md#installation).
 
 ## Adopt one layer at a time
 
