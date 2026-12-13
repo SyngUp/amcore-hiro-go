@@ -386,6 +386,9 @@ func (s *StoreSession) RecordedStorefront(profile *DeviceProfile) string {
 	return ""
 }
 
+// Serialize the read/modify/write with login replacements in this process.
+var sessionWrites sync.Mutex
+
 // SaveRunSession writes a flat Hiro-compatible session.json file atomically.
 func SaveRunSession(path string, s *StoreSession) error {
 	payload := map[string]any{
@@ -428,6 +431,8 @@ func SaveRunSession(path string, s *StoreSession) error {
 	if err != nil {
 		return err
 	}
+	sessionWrites.Lock()
+	defer sessionWrites.Unlock()
 	return writeFileAtomic(path, raw, 0o600)
 }
 
@@ -435,25 +440,27 @@ func SaveRunSession(path string, s *StoreSession) error {
 // session JSON file while preserving all other fields. Returns nil without
 // creating a file if path does not exist.
 func UpdateSessionAMPTokens(path string, tokens AMPTokens) error {
-	return editSessionTokens(path, tokens, "")
+	return editSessionTokens(path, nil, tokens)
 }
 
-// ClearSessionMediaUserToken removes a rejected token, including legacy aliases.
-// A different login or a newer token must not be invalidated by a late reply.
-func ClearSessionMediaUserToken(path, rejected string) error {
-	if rejected == "" {
-		return nil
-	}
-	return editSessionTokens(path, AMPTokens{}, rejected)
+// PersistAMPTokens updates only this login, returning os.ErrClosed when it
+// has been replaced. An empty token set removes this session's rejected MUT.
+func (s *StoreSession) PersistAMPTokens(path string, tokens AMPTokens) error {
+	return editSessionTokens(path, s, tokens)
 }
 
-func editSessionTokens(path string, tokens AMPTokens, rejected string) error {
+func editSessionTokens(path string, login *StoreSession, tokens AMPTokens) error {
 	if path == "" {
 		return nil
 	}
+	sessionWrites.Lock()
+	defer sessionWrites.Unlock()
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if login != nil {
+				return os.ErrClosed
+			}
 			return nil
 		}
 		return err
@@ -467,9 +474,18 @@ func editSessionTokens(path string, tokens AMPTokens, rejected string) error {
 	if doc == nil || !json.Valid(raw) {
 		return errors.New("auth: invalid session document")
 	}
-	if rejected != "" {
+	if login != nil {
+		saved, err := UnmarshalStoreSession(raw)
+		if err != nil {
+			return err
+		}
+		if saved.DSID != login.DSID || saved.PasswordToken != login.PasswordToken {
+			return os.ErrClosed
+		}
+	}
+	if login != nil && tokens == (AMPTokens{}) {
 		current := firstNonEmpty(stringField(doc, "mediaUserToken"), stringField(doc, "media_user_token"))
-		if strings.TrimSpace(current) != rejected {
+		if strings.TrimSpace(current) != login.MediaUserToken {
 			return nil
 		}
 		for _, key := range []string{"mediaUserToken", "media_user_token", "mediaUserTokenAcquiredAt", "media_user_token_acquired_at"} {

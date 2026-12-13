@@ -115,7 +115,7 @@ func TestMediaTokenRejectAndRetireDuringRefresh(t *testing.T) {
 			t.Parallel()
 			c := restoredTokenClient(t, time.Now())
 			path := filepath.Join(t.TempDir(), "session.json")
-			raw := []byte(`{"dsid":"123","passwordToken":"password","media_user_token":"stored","media_user_token_acquired_at":123,"large":9007199254740993}`)
+			raw := []byte(`{"dsid":"1234567890","passwordToken":"tok","media_user_token":"stored","media_user_token_acquired_at":123,"large":9007199254740993}`)
 			if err := os.WriteFile(path, raw, 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -223,5 +223,29 @@ func TestSessionSnapshotConcurrentSubscriptionStatus(t *testing.T) {
 	delete(before.Account, "accountFlags")
 	if c.Session().Account["accountFlags"] == nil {
 		t.Fatal("snapshot shares mutable metadata")
+	}
+}
+
+func TestLateRefreshCannotOverwriteReplacementSession(t *testing.T) {
+	t.Parallel()
+	c := restoredTokenClient(t, time.Now())
+	path := filepath.Join(t.TempDir(), "session.json")
+	c.sessionPath = path
+	replacement := c.Session()
+	replacement.PasswordToken = "new-login"
+	replacement.MediaUserToken = "new-value"
+	if err := account.SaveRunSession(path, replacement); err != nil {
+		t.Fatal(err)
+	}
+	_, cancel := context.WithCancel(t.Context())
+	f := &tokenFlight{done: make(chan struct{}), cancel: cancel}
+	c.tokFlight = f
+	c.finishMediaToken(f, account.AMPTokens{MediaUserToken: "late", AcquiredAt: float64(time.Now().Unix())}, nil)
+	got, err := account.LoadStoreSession(path)
+	if err != nil || got.MediaUserToken != "new-value" || got.PasswordToken != "new-login" {
+		t.Fatalf("overwrote new login: %v", err)
+	}
+	if v, _, _, err := c.MediaUserToken(t.Context(), false); v != "" || err == nil {
+		t.Fatal("old login remained usable")
 	}
 }

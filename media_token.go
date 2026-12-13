@@ -26,11 +26,11 @@ func (c *Client) MediaUserToken(ctx context.Context, forceRefresh bool) (string,
 
 func (c *Client) mediaUserToken(ctx context.Context, force bool, rejected string) (string, time.Time, time.Time, error) {
 	c.tokMu.Lock()
+	c.rejectMediaTokenLocked(rejected)
 	if c.tokRetired {
 		c.tokMu.Unlock()
 		return "", time.Time{}, time.Time{}, os.ErrClosed
 	}
-	c.rejectMediaTokenLocked(rejected)
 	if err := ctx.Err(); err != nil {
 		c.tokMu.Unlock()
 		return "", time.Time{}, time.Time{}, err
@@ -102,15 +102,19 @@ func (c *Client) finishMediaToken(f *tokenFlight, tokens account.AMPTokens, err 
 	if tokens.AcquiredAt > 0 {
 		fetched = time.UnixMilli(int64(tokens.AcquiredAt * 1000))
 	}
+	if err := c.session.PersistAMPTokens(c.sessionPath, tokens); err != nil {
+		if errors.Is(err, os.ErrClosed) {
+			c.retireTokensLocked()
+			f.err = os.ErrClosed
+			return
+		}
+		slog.Warn("amcore: cannot persist updated session tokens", "error", err)
+	}
 	c.cacheMediaToken(tokens.MediaUserToken, fetched)
 	c.tokRetryAt, c.tokErr = time.Time{}, nil
 	c.apiToken, c.apiTokenExp = tokens.APIToken, tokens.APITokenExpiresAt
 	c.session.MediaUserToken, c.session.MediaUserTokenAcquiredAt = tokens.MediaUserToken, tokens.AcquiredAt
 	c.session.APIToken, c.session.APITokenExpiresAt = tokens.APIToken, tokens.APITokenExpiresAt
-	// Replacement and logout hold the same lock while changing the on-disk login.
-	if err := account.UpdateSessionAMPTokens(c.sessionPath, tokens); err != nil {
-		slog.Warn("amcore: cannot persist updated session tokens", "error", err)
-	}
 }
 
 func (c *Client) rejectMediaToken(token string) {
@@ -124,11 +128,15 @@ func (c *Client) rejectMediaTokenLocked(token string) {
 		return
 	}
 	c.tokRejected, c.mediaToken = token, ""
-	c.session.MediaUserToken, c.session.MediaUserTokenAcquiredAt = "", 0
 	c.tokRetryAt = time.Time{}
-	if err := account.ClearSessionMediaUserToken(c.sessionPath, token); err != nil {
-		slog.Warn("amcore: cannot clear rejected session token", "error", err)
+	if err := c.session.PersistAMPTokens(c.sessionPath, account.AMPTokens{}); err != nil {
+		if errors.Is(err, os.ErrClosed) {
+			c.retireTokensLocked()
+		} else {
+			slog.Warn("amcore: cannot clear rejected session token", "error", err)
+		}
 	}
+	c.session.MediaUserToken, c.session.MediaUserTokenAcquiredAt = "", 0
 }
 
 func (c *Client) retireTokensLocked() {
