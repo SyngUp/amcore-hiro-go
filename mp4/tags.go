@@ -9,6 +9,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"unicode/utf16"
 )
 
 // ItunesAdvisory represents the iTunes content rating atom (rtng).
@@ -24,10 +25,13 @@ const (
 type ImageFormat uint32
 
 const (
-	// ImageAuto infers JPEG (0x0D) or PNG (0x0E) from the picture magic bytes.
+	// ImageAuto infers JPEG (0x0D), PNG (0x0E), GIF (0x0C), or BMP (0x1B) from
+	// picture magic bytes; unrecognized payloads are omitted rather than mislabeled.
 	ImageAuto ImageFormat = 0
+	ImageGIF  ImageFormat = 0x0C
 	ImageJPEG ImageFormat = 0x0D
 	ImagePNG  ImageFormat = 0x0E
+	ImageBMP  ImageFormat = 0x1B
 )
 
 // TrackPicture represents a single cover image embedded in an iTunes covr atom.
@@ -59,6 +63,7 @@ type TrackTags struct {
 	AlbumArtistSort string
 	ComposerSort    string
 	Advisory        ItunesAdvisory
+	Compilation     bool // cpil (encoded as 1-byte signed BE 0x01 when true)
 
 	// Apple Music / iTunes numeric identifiers (32-bit or 64-bit).
 	AlbumID      int64 // plID (encoded as 64-bit big-endian integer)
@@ -106,9 +111,12 @@ type TagWriteOptions struct {
 const (
 	itunesDataTypeImplicit uint32 = 0x00
 	itunesDataTypeUTF8     uint32 = 0x01
+	itunesDataTypeUTF16    uint32 = 0x02
+	itunesDataTypeGIF      uint32 = 0x0C
 	itunesDataTypeJPEG     uint32 = 0x0D
 	itunesDataTypePNG      uint32 = 0x0E
 	itunesDataTypeSignedBE uint32 = 0x15
+	itunesDataTypeBMP      uint32 = 0x1B
 	itunesFreeformMean            = "com.apple.iTunes"
 )
 
@@ -180,6 +188,10 @@ func replaceMoovMetaCompact(moovRaw []byte, tags TrackTags, opts TagWriteOptions
 		}
 	} else {
 		start, end = slot.udtaEnd, slot.udtaEnd
+		if slot.udta != 0 && slot.udtaTrailingNull && slot.udtaEnd-slot.udta >= 12 {
+			// Insert meta before QuickTime's 4-byte null udta terminator.
+			start, end = slot.udtaEnd-4, slot.udtaEnd-4
+		}
 		replacement = buildMetaBox(buildItunesHdlrBox(), newIlst)
 		if slot.udta == 0 {
 			start, end = len(moovRaw), len(moovRaw)
@@ -347,7 +359,7 @@ func mergeIlstBox(moov []byte, slot metadataSlot, tags TrackTags, opts TagWriteO
 
 		if typ == "----" {
 			mean, name, ok := parseFreeformHeader(atom)
-			if ok && mean == itunesFreeformMean {
+			if ok && strings.EqualFold(mean, itunesFreeformMean) {
 				if opts.DeleteAllCustom || replacedCustom[strings.ToUpper(strings.TrimSpace(name))] {
 					continue
 				}
@@ -439,6 +451,9 @@ func populatedStandardAtomTypes(tags TrackTags) []string {
 	if tags.Advisory != AdvisoryNone {
 		out = append(out, "rtng")
 	}
+	if tags.Compilation {
+		out = append(out, "cpil")
+	}
 	if tags.AlbumID > 0 {
 		out = append(out, "plID")
 	}
@@ -496,6 +511,9 @@ func encodeTrackTagAtoms(tags TrackTags) [][]byte {
 	if tags.Advisory != AdvisoryNone {
 		atoms = append(atoms, encodeIlstDataAtom("rtng", itunesDataTypeSignedBE, []byte{byte(tags.Advisory)}))
 	}
+	if tags.Compilation {
+		atoms = append(atoms, encodeIlstDataAtom("cpil", itunesDataTypeSignedBE, []byte{1}))
+	}
 	if tags.AlbumID > 0 {
 		// plID is 64-bit big-endian in the Apple iTunes specification.
 		var buf [8]byte
@@ -521,37 +539,62 @@ func encodeTrackTagAtoms(tags TrackTags) [][]byte {
 		atoms = append(atoms, covr)
 	}
 
-	// Merge Custom and MultiCustom deterministically by key.
-	// MultiCustom takes precedence when it supplies non-empty values for a key.
-	customValues := make(map[string][]string, len(tags.Custom)+len(tags.MultiCustom))
-	for k, v := range tags.Custom {
+	// Merge Custom and MultiCustom deterministically and case-insensitively.
+	// MultiCustom takes precedence over Custom even when key casing differs.
+	type customEntry struct {
+		name   string
+		values []string
+	}
+	customByFold := make(map[string]customEntry, len(tags.Custom)+len(tags.MultiCustom))
+	customKeys := make([]string, 0, len(tags.Custom))
+	for k := range tags.Custom {
+		customKeys = append(customKeys, k)
+	}
+	slices.Sort(customKeys)
+	for _, k := range customKeys {
+		v := tags.Custom[k]
 		if k == "" || v == "" {
 			continue
 		}
-		customValues[k] = []string{v}
+		fold := strings.ToUpper(strings.TrimSpace(k))
+		if fold == "" {
+			continue
+		}
+		customByFold[fold] = customEntry{name: k, values: []string{v}}
 	}
-	for k, vals := range tags.MultiCustom {
+	multiKeys := make([]string, 0, len(tags.MultiCustom))
+	for k := range tags.MultiCustom {
+		multiKeys = append(multiKeys, k)
+	}
+	slices.Sort(multiKeys)
+	for _, k := range multiKeys {
 		if k == "" {
 			continue
 		}
+		fold := strings.ToUpper(strings.TrimSpace(k))
+		if fold == "" {
+			continue
+		}
 		var clean []string
-		for _, v := range vals {
+		for _, v := range tags.MultiCustom[k] {
 			if v != "" {
 				clean = append(clean, v)
 			}
 		}
 		if len(clean) > 0 {
-			customValues[k] = clean
+			customByFold[fold] = customEntry{name: k, values: clean}
 		}
 	}
-	if len(customValues) > 0 {
-		keys := make([]string, 0, len(customValues))
-		for k := range customValues {
-			keys = append(keys, k)
+	if len(customByFold) > 0 {
+		entries := make([]customEntry, 0, len(customByFold))
+		for _, e := range customByFold {
+			entries = append(entries, e)
 		}
-		slices.Sort(keys)
-		for _, k := range keys {
-			atoms = append(atoms, encodeFreeformAtom(itunesFreeformMean, k, customValues[k]))
+		slices.SortFunc(entries, func(a, b customEntry) int {
+			return strings.Compare(a.name, b.name)
+		})
+		for _, e := range entries {
+			atoms = append(atoms, encodeFreeformAtom(itunesFreeformMean, e.name, e.values))
 		}
 	}
 
@@ -598,45 +641,56 @@ func encodeItunesIntIDAtom(typ string, id int64) []byte {
 	return encodeIlstDataAtom(typ, itunesDataTypeSignedBE, buf[:])
 }
 
-func detectImageFormat(format ImageFormat, data []byte) uint32 {
-	switch format {
-	case ImagePNG:
-		return itunesDataTypePNG
-	case ImageJPEG:
-		return itunesDataTypeJPEG
+func detectImageFormat(format ImageFormat, data []byte) (uint32, bool) {
+	if len(data) == 0 {
+		return 0, false
 	}
-	if len(data) >= 4 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G' {
-		return itunesDataTypePNG
+	if format != ImageAuto {
+		return uint32(format), true
 	}
-	return itunesDataTypeJPEG
+	if len(data) >= 8 && bytes.Equal(data[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
+		return itunesDataTypePNG, true
+	}
+	if len(data) >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+		return itunesDataTypeJPEG, true
+	}
+	if len(data) >= 6 && (bytes.Equal(data[:6], []byte("GIF87a")) || bytes.Equal(data[:6], []byte("GIF89a"))) {
+		return itunesDataTypeGIF, true
+	}
+	if len(data) >= 2 && data[0] == 'B' && data[1] == 'M' {
+		return itunesDataTypeBMP, true
+	}
+	return 0, false
 }
 
 func encodeCovrAtom(pics []TrackPicture) []byte {
+	type validPic struct {
+		dt   uint32
+		data []byte
+	}
+	valid := make([]validPic, 0, len(pics))
 	total := 8
-	count := 0
 	for _, p := range pics {
-		if len(p.Data) == 0 {
+		dt, ok := detectImageFormat(p.Format, p.Data)
+		if !ok {
 			continue
 		}
+		valid = append(valid, validPic{dt: dt, data: p.Data})
 		total += 16 + len(p.Data)
-		count++
 	}
-	if count == 0 {
+	if len(valid) == 0 {
 		return nil
 	}
 	out := make([]byte, 8, total)
 	binary.BigEndian.PutUint32(out[0:4], uint32(total))
 	copy(out[4:8], "covr")
-	for _, p := range pics {
-		if len(p.Data) == 0 {
-			continue
-		}
+	for _, p := range valid {
 		var hdr [16]byte
-		binary.BigEndian.PutUint32(hdr[0:4], uint32(16+len(p.Data)))
+		binary.BigEndian.PutUint32(hdr[0:4], uint32(16+len(p.data)))
 		copy(hdr[4:8], "data")
-		binary.BigEndian.PutUint32(hdr[8:12], detectImageFormat(p.Format, p.Data))
+		binary.BigEndian.PutUint32(hdr[8:12], p.dt)
 		out = append(out, hdr[:]...)
-		out = append(out, p.Data...)
+		out = append(out, p.data...)
 	}
 	return out
 }
@@ -715,7 +769,7 @@ func makeRawMP4Box(typ string, payload []byte) []byte {
 
 func hasNonEmptyPicture(pics []TrackPicture) bool {
 	for _, p := range pics {
-		if len(p.Data) > 0 {
+		if _, ok := detectImageFormat(p.Format, p.Data); ok {
 			return true
 		}
 	}
@@ -776,16 +830,26 @@ func ParseIlstBox(ilstBox []byte) (TrackTags, error) {
 
 		if typ == "----" {
 			mean, name, vals := parseFreeformAtom(atom)
-			if mean == itunesFreeformMean && name != "" && len(vals) > 0 {
+			if strings.EqualFold(mean, itunesFreeformMean) && name != "" && len(vals) > 0 {
 				if tags.Custom == nil {
 					tags.Custom = make(map[string]string)
 				}
-				tags.Custom[name] = vals[0]
-				if len(vals) > 1 {
+				if prev, exists := tags.Custom[name]; exists {
 					if tags.MultiCustom == nil {
 						tags.MultiCustom = make(map[string][]string)
 					}
-					tags.MultiCustom[name] = vals
+					if len(tags.MultiCustom[name]) == 0 {
+						tags.MultiCustom[name] = []string{prev}
+					}
+					tags.MultiCustom[name] = append(tags.MultiCustom[name], vals...)
+				} else {
+					tags.Custom[name] = vals[0]
+					if len(vals) > 1 {
+						if tags.MultiCustom == nil {
+							tags.MultiCustom = make(map[string][]string)
+						}
+						tags.MultiCustom[name] = vals
+					}
 				}
 			}
 			continue
@@ -823,47 +887,82 @@ func ParseIlstBox(ilstBox []byte) (TrackTags, error) {
 		if err != nil || !ok || dataStart+dataHdr+8 > dataEnd {
 			continue
 		}
+		dt := binary.BigEndian.Uint32(atom[dataStart+dataHdr : dataStart+dataHdr+4])
 		payload := atom[dataStart+dataHdr+8 : dataEnd]
 
 		switch typ {
 		case "\xa9nam":
-			tags.Title = string(payload)
+			if s, ok := decodeItunesText(dt, payload); ok {
+				tags.Title = s
+			}
 		case "\xa9ART":
-			tags.Artist = string(payload)
+			if s, ok := decodeItunesText(dt, payload); ok {
+				tags.Artist = s
+			}
 		case "\xa9alb":
-			tags.Album = string(payload)
+			if s, ok := decodeItunesText(dt, payload); ok {
+				tags.Album = s
+			}
 		case "aART":
-			tags.AlbumArtist = string(payload)
+			if s, ok := decodeItunesText(dt, payload); ok {
+				tags.AlbumArtist = s
+			}
 		case "\xa9wrt":
-			tags.Composer = string(payload)
+			if s, ok := decodeItunesText(dt, payload); ok {
+				tags.Composer = s
+			}
 		case "\xa9gen":
-			tags.Genre = string(payload)
+			if s, ok := decodeItunesText(dt, payload); ok {
+				tags.Genre = s
+			}
 		case "\xa9lyr":
-			tags.Lyrics = string(payload)
+			if s, ok := decodeItunesText(dt, payload); ok {
+				tags.Lyrics = s
+			}
 		case "\xa9day":
-			tags.Date = string(payload)
+			if s, ok := decodeItunesText(dt, payload); ok {
+				tags.Date = s
+			}
 		case "cprt":
-			tags.Copyright = string(payload)
+			if s, ok := decodeItunesText(dt, payload); ok {
+				tags.Copyright = s
+			}
 		case "\xa9pub":
-			tags.Publisher = string(payload)
+			if s, ok := decodeItunesText(dt, payload); ok {
+				tags.Publisher = s
+			}
 		case "sonm":
-			tags.TitleSort = string(payload)
+			if s, ok := decodeItunesText(dt, payload); ok {
+				tags.TitleSort = s
+			}
 		case "soar":
-			tags.ArtistSort = string(payload)
+			if s, ok := decodeItunesText(dt, payload); ok {
+				tags.ArtistSort = s
+			}
 		case "soal":
-			tags.AlbumSort = string(payload)
+			if s, ok := decodeItunesText(dt, payload); ok {
+				tags.AlbumSort = s
+			}
 		case "soaa":
-			tags.AlbumArtistSort = string(payload)
+			if s, ok := decodeItunesText(dt, payload); ok {
+				tags.AlbumArtistSort = s
+			}
 		case "soco":
-			tags.ComposerSort = string(payload)
+			if s, ok := decodeItunesText(dt, payload); ok {
+				tags.ComposerSort = s
+			}
 		case "trkn":
-			if len(payload) >= 6 {
+			if len(payload) >= 4 {
 				tags.TrackNumber = int(binary.BigEndian.Uint16(payload[2:4]))
+			}
+			if len(payload) >= 6 {
 				tags.TrackTotal = int(binary.BigEndian.Uint16(payload[4:6]))
 			}
 		case "disk":
-			if len(payload) >= 6 {
+			if len(payload) >= 4 {
 				tags.DiscNumber = int(binary.BigEndian.Uint16(payload[2:4]))
+			}
+			if len(payload) >= 6 {
 				tags.DiscTotal = int(binary.BigEndian.Uint16(payload[4:6]))
 			}
 		case "rtng":
@@ -874,6 +973,10 @@ func ParseIlstBox(ilstBox []byte) (TrackTags, error) {
 				case 2:
 					tags.Advisory = AdvisoryClean
 				}
+			}
+		case "cpil":
+			if len(payload) >= 1 {
+				tags.Compilation = payload[0] != 0
 			}
 		case "plID":
 			tags.AlbumID = decodeBigEndianInt64(payload)
@@ -909,12 +1012,34 @@ func parseFreeformAtom(atom []byte) (mean, name string, values []string) {
 			}
 		case "data":
 			if off+hdr+8 <= childEnd {
-				values = append(values, string(atom[off+hdr+8:childEnd]))
+				dt := binary.BigEndian.Uint32(atom[off+hdr : off+hdr+4])
+				if s, ok := decodeItunesText(dt, atom[off+hdr+8:childEnd]); ok {
+					values = append(values, s)
+				}
 			}
 		}
 		off = childEnd
 	}
 	return mean, name, values
+}
+
+func decodeItunesText(dt uint32, payload []byte) (string, bool) {
+	switch dt {
+	case itunesDataTypeUTF8, itunesDataTypeImplicit:
+		return string(payload), true
+	case itunesDataTypeUTF16:
+		n := len(payload) / 2
+		units := make([]uint16, n)
+		for i := range n {
+			units[i] = binary.BigEndian.Uint16(payload[i*2 : i*2+2])
+		}
+		if len(units) > 0 && units[0] == 0xFEFF {
+			units = units[1:]
+		}
+		return string(utf16.Decode(units)), true
+	default:
+		return "", false
+	}
 }
 
 func decodeBigEndianInt64(payload []byte) int64 {

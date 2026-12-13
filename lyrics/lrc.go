@@ -1,7 +1,9 @@
 package lyrics
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -77,8 +79,13 @@ func FormatLRC(doc *Document, opts LRCOptions) (string, error) {
 		pronunciationTrack = selectLocalizedTrack(doc.Transliterations, opts.ScriptLanguage)
 	}
 
+	lines := slices.Clone(doc.Lines)
+	slices.SortStableFunc(lines, func(a, b Line) int {
+		return cmp.Compare(a.Start, b.Start)
+	})
+
 	var out []string
-	for _, l := range doc.Lines {
+	for _, l := range lines {
 		fullText := l.FullText
 		segments := l.Segments
 		if replacementTrack != nil && l.Key != "" {
@@ -125,26 +132,61 @@ func formatSegments(fallbackText string, segments []TextSegment, wordTiming bool
 	if !wordTiming || !hasAnyTimedSegment(segments) {
 		return fallbackText
 	}
-	var b strings.Builder
-	var lastEnd time.Duration
-	hasEnd := false
-	for _, seg := range segments {
-		if !seg.HasBegin {
-			b.WriteString(seg.Text)
-			continue
-		}
-		b.WriteByte('<')
-		b.WriteString(FormatLRCTime(seg.Start))
-		b.WriteByte('>')
-		b.WriteString(seg.Text)
-		if seg.HasEnd {
-			lastEnd = seg.End
-			hasEnd = true
+	lastTimedIdx := -1
+	for i, seg := range segments {
+		if seg.HasBegin {
+			lastTimedIdx = i
 		}
 	}
-	line := collapseSpace(b.String())
+	var head, tail strings.Builder
+	var lastStart time.Duration
+	var maxEnd time.Duration
+	hasStart := false
+	hasEnd := false
+	for i, seg := range segments {
+		if i > lastTimedIdx {
+			tail.WriteString(seg.Text)
+			continue
+		}
+		if !seg.HasBegin {
+			head.WriteString(seg.Text)
+			continue
+		}
+		// Keep inline ELRC timestamps monotonically non-decreasing even when
+		// overlapping background vocals (x-bg) begin earlier than the preceding
+		// main-vocal word.
+		emittedStart := seg.Start
+		if hasStart && emittedStart < lastStart {
+			emittedStart = lastStart
+		}
+		lastStart = emittedStart
+		hasStart = true
+
+		head.WriteByte('<')
+		head.WriteString(FormatLRCTime(emittedStart))
+		head.WriteByte('>')
+		head.WriteString(seg.Text)
+		if seg.HasEnd {
+			end := max(seg.End, emittedStart)
+			if !hasEnd || end > maxEnd {
+				maxEnd = end
+				hasEnd = true
+			}
+		}
+	}
+	headRaw := head.String()
+	tailRaw := tail.String()
+	line := collapseSpace(headRaw)
 	if hasEnd {
-		line += "<" + FormatLRCTime(lastEnd) + ">"
+		line += "<" + FormatLRCTime(maxEnd) + ">"
+	}
+	if tailClean := collapseSpace(tailRaw); tailClean != "" {
+		if strings.HasSuffix(headRaw, " ") || strings.HasSuffix(headRaw, "\t") ||
+			strings.HasPrefix(tailRaw, " ") || strings.HasPrefix(tailRaw, "\t") {
+			line += " " + tailClean
+		} else {
+			line += tailClean
+		}
 	}
 	return line
 }

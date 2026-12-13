@@ -28,10 +28,19 @@ func TTMLSidecar(raw string) string {
 		return ""
 	}
 	doc, err := ParseTTML(raw)
-	if err == nil && doc != nil && doc.Timing == TimingNone {
+	if err != nil || doc == nil || doc.Timing == TimingNone || !hasAnyTimedLine(doc.Lines) {
 		return ""
 	}
 	return raw
+}
+
+func hasAnyTimedLine(lines []Line) bool {
+	for _, l := range lines {
+		if l.HasBegin {
+			return true
+		}
+	}
+	return false
 }
 
 // ParseTimestamp parses a TTML timestamp ("1.5", "1.5s", "1500ms", "01:02.25",

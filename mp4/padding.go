@@ -12,6 +12,7 @@ import (
 // or lookalike fourCCs inside opaque boxes (notably artwork).
 type metadataSlot struct {
 	udta, udtaEnd, meta, children, metaEnd, ilst, ilstEnd int
+	udtaTrailingNull                                      bool
 }
 
 func findMetadataSlot(moov []byte) (metadataSlot, error) {
@@ -23,7 +24,17 @@ func findMetadataSlot(moov []byte) (metadataSlot, error) {
 func findMetadataSlotAt(moov io.ReaderAt, size int) (s metadataSlot, err error) {
 	start, end := 8, size
 	for _, name := range []string{"udta", "meta", "ilst"} {
-		a, b, hdr, ok, err := findMP4ChildBoxAt(moov, int64(start), int64(end), name)
+		var (
+			a, b, hdr    int64
+			ok, nullTerm bool
+			err          error
+		)
+		if name == "meta" {
+			a, b, hdr, ok, nullTerm, err = findMP4UdtaChildBoxAt(moov, int64(start), int64(end), name)
+			s.udtaTrailingNull = nullTerm
+		} else {
+			a, b, hdr, ok, err = findMP4ChildBoxAt(moov, int64(start), int64(end), name)
+		}
 		if err != nil || !ok {
 			return s, err
 		}

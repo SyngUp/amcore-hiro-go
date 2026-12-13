@@ -52,7 +52,7 @@ func TestToLRCGoldenParity(t *testing.T) {
 			name:  "time_formats",
 			input: `<tt><body><div><p begin="01:02:03.456">hour</p><p begin="02:03.400">minute</p><p begin="4.050">second</p></div></body></tt>`,
 			opts:  LRCOptions{},
-			want:  "[62:03.45]hour\n[02:03.40]minute\n[00:04.05]second",
+			want:  "[00:04.05]second\n[02:03.40]minute\n[62:03.45]hour",
 		},
 		{
 			name:  "timing_none",
@@ -110,6 +110,27 @@ func TestToLRCErrorsAndSidecar(t *testing.T) {
 	}
 	if got := TTMLSidecar("plain text"); got != "" {
 		t.Errorf("TTMLSidecar(plain) = %q, want empty", got)
+	}
+	if got := TTMLSidecar(`<tt><body>`); got != "" {
+		t.Errorf("TTMLSidecar(malformed) = %q, want empty", got)
+	}
+	if got := TTMLSidecar(`<tt><body><div><p>no begin attr</p></div></body></tt>`); got != "" {
+		t.Errorf("TTMLSidecar(implicit untimed) = %q, want empty", got)
+	}
+}
+
+func TestFormatLRCMonotonicAndOverlappingBackgroundVocals(t *testing.T) {
+	ttml := `<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" itunes:timing="Word"><body><div>` +
+		`<p begin="10.000" end="14.000" itunes:key="L2"><span begin="10.000" end="13.500">Main</span> <span begin="13.500" end="14.000">end</span> <span ttm:role="x-bg"><span begin="12.500" end="13.800">(yeah)</span></span></p>` +
+		`<p begin="05.000" end="06.000" itunes:key="L1"><span begin="5.000" end="5.500">Early</span> (adlib)</p>` +
+		`</div></body></tt>`
+	got, err := ToLRC(ttml, LRCOptions{WordTiming: true})
+	if err != nil {
+		t.Fatalf("ToLRC failed: %v", err)
+	}
+	want := "[00:05.00]<00:05.00>Early<00:05.50> (adlib)\n[00:10.00]<00:10.00>Main <00:13.50>end <00:13.50>(yeah)<00:14.00>"
+	if got != want {
+		t.Fatalf("ToLRC =\n%s\nwant:\n%s", got, want)
 	}
 }
 

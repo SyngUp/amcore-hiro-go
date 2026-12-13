@@ -232,7 +232,7 @@ func locateIlstBoxAt(r io.ReaderAt, size int64) (ilstStart, ilstEnd, ilstHdr int
 	if err != nil || !ok {
 		return 0, 0, 0, false, err
 	}
-	metaStart, metaEnd, metaHdr, ok, err := findMP4ChildBoxAt(r, udtaStart+udtaHdr, udtaEnd, "meta")
+	metaStart, metaEnd, metaHdr, ok, _, err := findMP4UdtaChildBoxAt(r, udtaStart+udtaHdr, udtaEnd, "meta")
 	if err != nil || !ok {
 		return 0, 0, 0, false, err
 	}
@@ -286,14 +286,16 @@ func ReadLyrics(r io.ReaderAt, size int64) (string, error) {
 	if _, err := r.ReadAt(typeBuf[:], dataStart+dataHdr); err != nil {
 		return "", err
 	}
-	if binary.BigEndian.Uint32(typeBuf[:]) != itunesDataTypeUTF8 {
-		return "", fmt.Errorf("mp4: unsupported lyrics data type 0x%x", binary.BigEndian.Uint32(typeBuf[:]))
+	dt := binary.BigEndian.Uint32(typeBuf[:])
+	if dt != itunesDataTypeUTF8 && dt != itunesDataTypeUTF16 && dt != itunesDataTypeImplicit {
+		return "", fmt.Errorf("mp4: unsupported lyrics data type 0x%x", dt)
 	}
 	buf := make([]byte, payloadLen)
 	if _, err := io.ReadFull(io.NewSectionReader(r, payloadStart, payloadLen), buf); err != nil {
 		return "", err
 	}
-	return string(buf), nil
+	text, _ := decodeItunesText(dt, buf)
+	return text, nil
 }
 
 // ReadCatalogID reads the iTunes catalog track ID atom (moov.udta.meta.ilst.cnID)

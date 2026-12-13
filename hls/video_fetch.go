@@ -81,6 +81,11 @@ func SelectVideoVariant(variants []VideoVariant, pref VideoCodecPreference) (Vid
 		}
 		return pickHighestVideoVariant(avc), true
 	default: // VideoPreferHEVC or empty
+		// Prefer hvc1 over hev1 because Apple QuickTime, Finder Quick Look,
+		// Safari, and iOS reject hev1 in MP4 containers.
+		if hvc1 := filterVideoCodec(valid, isHVC1VideoCodec); len(hvc1) > 0 {
+			return pickHighestVideoVariant(hvc1), true
+		}
 		if hevc := filterVideoCodec(valid, isHEVCVideoCodec); len(hevc) > 0 {
 			return pickHighestVideoVariant(hevc), true
 		}
@@ -113,6 +118,7 @@ func hasVideoCodecPrefix(codecs string, prefixes ...string) bool {
 	return false
 }
 
+func isHVC1VideoCodec(codecs string) bool { return hasVideoCodecPrefix(codecs, "hvc1") }
 func isHEVCVideoCodec(codecs string) bool { return hasVideoCodecPrefix(codecs, "hvc1", "hev1") }
 func isAVCVideoCodec(codecs string) bool  { return hasVideoCodecPrefix(codecs, "avc1", "avc3") }
 

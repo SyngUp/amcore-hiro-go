@@ -437,8 +437,8 @@ func TestDecryptToProgressiveM4A_AAC_Priming_SampleGroups_And_Overflow(t *testin
 	if got := parsedTagged.Moov.Trak.Mdia.Minf.Stbl.Co64; got == nil || !slices.Equal(got.ChunkOffset, stbl.Co64.ChunkOffset) {
 		t.Fatal("in-place tagging changed co64")
 	}
-	if stbl.Ctts == nil || stbl.Ctts.Version != 1 {
-		t.Fatalf("expected ctts v1, got %v", stbl.Ctts)
+	if stbl.Ctts == nil || stbl.Ctts.Version != 0 {
+		t.Fatalf("expected ctts v0 for non-negative offsets, got %v", stbl.Ctts)
 	}
 	foundRollSgpd, foundRollSbgp := false, false
 	for _, ch := range stbl.Children {

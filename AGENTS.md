@@ -30,3 +30,4 @@ bash scripts/ci-check.sh
 This runs `gofmt` verification, `scripts/check-module-boundaries.sh`, workspace `go vet`, `-tags purego`, `-tags noheaac`, cross-platform `CGO_ENABLED=0` builds, and parallel `-race` tests for both `.` and `player` (matching `.github/workflows/ci.yml`). Pass `--job lint-build` or `--job race` to run a single stage.
 
 If `hiro-parity` is installed in `PATH`, also run `hiro-parity` after auth, login, provisioning, storefront, or session/subscription changes.
+- **Media container & tag interop**: changes to MP4 container layout, box/atom encoding, or lyrics formatting must verify primary specifications or upstream tagger source (ISO/IEC 14496-12, QuickTime, TagLib, Mutagen, FFmpeg) rather than assuming third-party behavior, and include bidirectional write-roundtrip checks with real third-party tools (e.g. TagLib, Mutagen, FFmpeg/ffprobe) confirming zero `mdat` shift, preserved unknown metadata, and clean decoding.
