@@ -7,16 +7,20 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	amcore "github.com/SyngUp/amcore-hiro-go"
+	"github.com/SyngUp/amcore-hiro-go/account"
 	"github.com/SyngUp/amcore-hiro-go/activity"
 	"github.com/SyngUp/amcore-hiro-go/amhelper"
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/ampapi/browse"
 	"github.com/SyngUp/amcore-hiro-go/ampapi/library"
+	"github.com/SyngUp/amcore-hiro-go/internal/teststate"
 	"github.com/SyngUp/amcore-hiro-go/playback"
 )
 
@@ -321,5 +325,86 @@ func TestDataRejectsRetiredHostIdentity(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPublicPlaylistSkipsMediaToken(t *testing.T) {
+	t.Parallel()
+	var get, auth, token atomic.Int32
+	api := testAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		get.Add(1)
+		if r.Header.Get("Media-User-Token") != "" {
+			auth.Add(1)
+		}
+		io.WriteString(w, `{"data":[{"id":"pl.1","type":"playlists","attributes":{"name":"x"}}]}`)
+	})
+	d := NewData(DataConfig{API: api, Scope: playback.Scope{Storefront: "jp"}, MediaUserToken: func(ctx context.Context, refresh bool) (string, error) { token.Add(1); return "offline", nil }})
+	if _, err := d.Catalog().Playlist(t.Context(), "pl.1"); err != nil {
+		t.Fatal(err)
+	}
+	if token.Load() != 0 || get.Load() != 1 || auth.Load() != 0 {
+		t.Fatalf("token %d, GET %d, authenticated %d", token.Load(), get.Load(), auth.Load())
+	}
+}
+
+func TestCatalogPlaylistFallsBackWhenStorefrontCallbackReturnsEmpty(t *testing.T) {
+	t.Parallel()
+	var token, storefront, catalog atomic.Int32
+	api := testAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/me/storefront":
+			storefront.Add(1)
+			if r.Header.Get("Media-User-Token") != "account" {
+				t.Error("missing storefront credentials")
+			}
+			io.WriteString(w, `{"data":[{"id":"jp"}]}`)
+		case "/v1/catalog/jp/playlists/pl.1":
+			catalog.Add(1)
+			if r.Header.Get("Media-User-Token") != "" {
+				t.Error("sent a private token to a public playlist")
+			}
+			io.WriteString(w, `{"data":[{"id":"pl.1","type":"playlists","attributes":{"name":"x"}}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	d := NewData(DataConfig{API: api, Storefront: func(context.Context) (string, error) { return "", nil }, MediaUserToken: func(context.Context, bool) (string, error) { token.Add(1); return "account", nil }})
+	_, err := d.Catalog().Playlist(t.Context(), "pl.1")
+	if err != nil || token.Load() != 1 || storefront.Load() != 1 || catalog.Load() != 1 {
+		t.Fatalf("token %d, storefront %d, catalog %d, err %v", token.Load(), storefront.Load(), catalog.Load(), err)
+	}
+}
+
+func TestNativeLyricsRejectionClearsSessionEvenIfRenewalFails(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	teststate.Seed(t, dir, "acct", "user@example.test", "143462", "123")
+	file := filepath.Join(dir, "accounts", "acct", "session.json")
+	if err := account.UpdateSessionAMPTokens(file, account.AMPTokens{MediaUserToken: "refused"}); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	api := testAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	})
+	offline := amhelper.NewInProcessRoundTripper(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
+	m, err := amcore.Open(dir, amcore.ManagerOptions{AMPClient: api, HTTPClient: &http.Client{Transport: offline}, DisableDiskKeyCache: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	d := NewData(DataConfig{API: api, Scope: playback.Scope{Storefront: "jp"}, MediaUserToken: func(ctx context.Context, force bool) (string, error) {
+		tok, err := m.MediaUserToken(ctx, "acct", force)
+		return tok.MusicToken, err
+	}})
+	for range 2 {
+		if _, err := d.Lyrics(t.Context(), Song{CatalogID: "123"}, ampapi.LyricsOptions{}); err == nil {
+			t.Fatal("expected auth failure")
+		}
+	}
+	saved, err := account.LoadStoreSession(file)
+	if err != nil || saved.MediaUserToken != "" || calls.Load() != 1 {
+		t.Fatalf("reused refused session on disk or over HTTP: calls %d, err %v", calls.Load(), err)
 	}
 }

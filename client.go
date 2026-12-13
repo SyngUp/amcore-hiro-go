@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -106,26 +107,23 @@ type Client struct {
 
 	tokMu       sync.Mutex
 	tokFlight   *tokenFlight
+	tokRetired  bool
+	tokRejected string
+	tokRetryAt  time.Time
+	tokErr      error
 	mediaToken  string
 	apiToken    string
 	apiTokenExp float64
 	tokFetched  time.Time
 	tokExpires  time.Time
 	regionCache string
+	onRegion    func(string)
 }
 
 type bytesFlight struct {
 	done chan struct{}
 	data []byte
 	err  error
-}
-
-type tokenFlight struct {
-	done       chan struct{}
-	token      string
-	refreshed  time.Time
-	nextExpiry time.Time
-	err        error
 }
 
 // IsAppleGSAHost reports whether host is an Apple Grand Slam Authentication
@@ -165,6 +163,19 @@ func defaultStoreHTTPClient() *http.Client {
 
 // NewClient creates a Client from an in-memory Store DeviceProfile and StoreSession.
 func NewClient(profile *account.DeviceProfile, session *account.StoreSession, opts ClientOptions) (*Client, error) {
+	var path string
+	if opts.StateDir != "" {
+		cand := filepath.Join(opts.StateDir, "session.json")
+		if _, err := os.Stat(cand); err == nil {
+			path = cand
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("amcore: inspect session: %w", err)
+		}
+	}
+	return newClient(profile, session, opts, path)
+}
+
+func newClient(profile *account.DeviceProfile, session *account.StoreSession, opts ClientOptions, sessionPath string) (*Client, error) {
 	if profile == nil || session == nil {
 		return nil, errors.New("amcore: profile and session are required")
 	}
@@ -188,6 +199,9 @@ func NewClient(profile *account.DeviceProfile, session *account.StoreSession, op
 	if session.GUID == "" && profile.GUID != "" {
 		session.GUID = profile.GUID
 	}
+	if sf := session.RecordedStorefront(profile); sf != "" {
+		session.Storefront = sf
+	}
 	cl := &Client{
 		store:            storeClient,
 		session:          session,
@@ -197,26 +211,34 @@ func NewClient(profile *account.DeviceProfile, session *account.StoreSession, op
 		retryBackoff:     defaultStoreRetryBackoff,
 		retryDelay:       ampapi.DefaultRetryDelay,
 		stateDir:         opts.StateDir,
+		sessionPath:      sessionPath,
 		certPath:         opts.CertPath,
 		radioCertFlights: map[string]*bytesFlight{},
 	}
-	if opts.StateDir != "" {
-		cand := filepath.Join(opts.StateDir, "session.json")
-		if _, err := os.Stat(cand); err == nil {
-			cl.sessionPath = cand
-		}
-	}
 	if mut := strings.TrimSpace(session.MediaUserToken); mut != "" {
-		cl.mediaToken = mut
+		var fetched time.Time
 		if session.MediaUserTokenAcquiredAt > 0 {
-			cl.tokFetched = time.UnixMilli(int64(session.MediaUserTokenAcquiredAt * 1000))
+			fetched = time.UnixMilli(int64(session.MediaUserTokenAcquiredAt * 1000))
 		}
+		cl.cacheMediaToken(mut, fetched)
 		if account.IsAPITokenFresh(session.APIToken, session.APITokenExpiresAt, time.Now(), account.DefaultTokenExpirySkew) {
 			cl.apiToken = strings.TrimSpace(session.APIToken)
 			cl.apiTokenExp = session.APITokenExpiresAt
 		}
 	}
 	return cl, nil
+}
+
+// Anchor the deadline once, even for legacy sessions without an acquisition
+// time. A future timestamp must not extend the lifetime beyond a full TTL.
+// Caller holds tokMu once the client is shared.
+func (c *Client) cacheMediaToken(token string, fetched time.Time) {
+	c.mediaToken, c.tokFetched = token, fetched
+	base := time.Now()
+	if !fetched.IsZero() && fetched.Before(base) {
+		base = fetched
+	}
+	c.tokExpires = base.Add(mediaTokenTTL)
 }
 
 // OpenStateDir loads device.json and session.json (falling back to store.json)
@@ -227,29 +249,35 @@ func OpenStateDir(stateDir string, opts ClientOptions) (*Client, error) {
 		return nil, fmt.Errorf("amcore: load device.json: %w", err)
 	}
 	sessPath := filepath.Join(stateDir, "session.json")
-	if _, err := os.Stat(sessPath); err != nil {
-		sessPath = filepath.Join(stateDir, "store.json")
-	}
 	session, err := account.LoadStoreSession(sessPath)
+	if errors.Is(err, os.ErrNotExist) {
+		sessPath = filepath.Join(stateDir, "store.json")
+		session, err = account.LoadStoreSession(sessPath)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("amcore: load session: %w", err)
 	}
 	if opts.StateDir == "" {
 		opts.StateDir = stateDir
 	}
-	cl, err := NewClient(profile, session, opts)
-	if err != nil {
-		return nil, err
-	}
-	cl.sessionPath = sessPath
-	return cl, nil
+	return newClient(profile, session, opts, sessPath)
 }
 
 // Profile returns the underlying DeviceProfile.
 func (c *Client) Profile() *account.DeviceProfile { return c.store.Profile() }
 
-// Session returns the underlying StoreSession.
-func (c *Client) Session() *account.StoreSession { return c.session }
+// Session returns a snapshot of the session fields and top-level account map.
+// The cookie jar and nested read-only account metadata remain shared.
+func (c *Client) Session() *account.StoreSession {
+	c.tokMu.Lock()
+	defer c.tokMu.Unlock()
+	if c.session == nil {
+		return nil
+	}
+	s := *c.session
+	s.Account = maps.Clone(s.Account)
+	return &s
+}
 
 // StoreClient returns the underlying account.StoreClient.
 func (c *Client) StoreClient() *account.StoreClient { return c.store }
@@ -263,35 +291,52 @@ func (c *Client) HTTPClient() *http.Client { return c.http }
 // Region returns the 2-letter lowercase region code derived from storefront
 // (falling back to AMP AccountStorefront when unknown).
 func (c *Client) Region(ctx context.Context) string {
+	if region := c.lookupRegion(ctx); region != "" {
+		return region
+	}
+	return "us"
+}
+
+// A nil context limits discovery to local state. Never use the public
+// Region fallback as evidence of an account's storefront.
+func (c *Client) lookupRegion(ctx context.Context) string {
 	c.tokMu.Lock()
 	cached := c.regionCache
 	c.tokMu.Unlock()
 	if cached != "" {
 		return cached
 	}
-	if reg := account.RegionFromStorefront(c.session.Storefront); reg != "" {
-		c.tokMu.Lock()
-		c.regionCache = reg
-		c.tokMu.Unlock()
-		return reg
-	}
-	if reg := account.RegionFromStorefront(c.store.Profile().Storefront); reg != "" {
-		c.tokMu.Lock()
-		c.regionCache = reg
-		c.tokMu.Unlock()
-		return reg
-	}
-	if ctx != nil {
-		if tok, _, _, err := c.MediaUserToken(ctx, false); err == nil {
-			if sf, err := c.amp.AccountStorefront(ctx, tok); err == nil && sf != "" {
-				c.tokMu.Lock()
-				c.regionCache = strings.ToLower(sf)
-				c.tokMu.Unlock()
-				return strings.ToLower(sf)
+	region := account.RegionFromStorefront(c.session.RecordedStorefront(c.store.Profile()))
+	if region == "" && ctx != nil {
+		for range 2 {
+			tok, _, _, err := c.MediaUserToken(ctx, false)
+			if err != nil {
+				break
 			}
+			sf, err := c.amp.AccountStorefront(ctx, tok)
+			if ampapi.IsUserTokenRejected(err) {
+				c.rejectMediaToken(tok)
+				continue
+			}
+			if err == nil && ampapi.ValidStorefront(sf) {
+				region = sf
+			}
+			break
 		}
 	}
-	return "us"
+	if region == "" {
+		return ""
+	}
+	c.tokMu.Lock()
+	if c.regionCache == "" && !c.tokRetired {
+		c.regionCache = region
+	}
+	cached = c.regionCache
+	c.tokMu.Unlock()
+	if cached != "" && c.onRegion != nil {
+		c.onRegion(cached)
+	}
+	return cached
 }
 
 // FPSCertificate returns the DER-encoded FairPlay Streaming certificate bundle,
@@ -852,88 +897,6 @@ func (c *Client) DeveloperToken(ctx context.Context) (string, error) {
 	return c.amp.DeveloperToken(ctx)
 }
 
-// MediaUserToken returns a cached or freshly minted Apple Music media-user-token
-// along with its fetched and next-refresh timestamps. Concurrent mint requests
-// are deduplicated via singleflight, and fresh tokens acquired via the Android
-// apiToken (signed-actions) -> createMusicToken chain are cached in memory and
-// persisted atomically to session.json when available.
-func (c *Client) MediaUserToken(ctx context.Context, forceRefresh bool) (token string, refreshedAt, nextRefreshAt time.Time, err error) {
-	c.tokMu.Lock()
-	if !forceRefresh && c.mediaToken != "" && (c.tokExpires.IsZero() || time.Now().Before(c.tokExpires)) {
-		tok, ref, exp := c.mediaToken, c.tokFetched, c.tokExpires
-		c.tokMu.Unlock()
-		if exp.IsZero() {
-			exp = time.Now().Add(mediaTokenTTL)
-		}
-		return tok, ref, exp, nil
-	}
-	if f := c.tokFlight; f != nil {
-		c.tokMu.Unlock()
-		select {
-		case <-f.done:
-			return f.token, f.refreshed, f.nextExpiry, f.err
-		case <-ctx.Done():
-			return "", time.Time{}, time.Time{}, ctx.Err()
-		}
-	}
-	f := &tokenFlight{done: make(chan struct{})}
-	c.tokFlight = f
-	c.tokMu.Unlock()
-
-	go func() {
-		defer func() {
-			c.tokMu.Lock()
-			if c.tokFlight == f {
-				c.tokFlight = nil
-			}
-			c.tokMu.Unlock()
-			close(f.done)
-		}()
-
-		fetchCtx, cancel := detachedFlightContext(ctx, 30*time.Second)
-		defer cancel()
-
-		tokens, ferr := c.store.AcquireAMPTokens(fetchCtx, c.session)
-		if ferr != nil {
-			f.err = ferr
-			return
-		}
-
-		now := time.Now()
-		if tokens.AcquiredAt > 0 {
-			now = time.UnixMilli(int64(tokens.AcquiredAt * 1000))
-		}
-		exp := now.Add(mediaTokenTTL)
-
-		c.tokMu.Lock()
-		c.mediaToken = tokens.MediaUserToken
-		c.apiToken = tokens.APIToken
-		c.apiTokenExp = tokens.APITokenExpiresAt
-		c.tokFetched = now
-		c.tokExpires = exp
-		c.session.MediaUserToken = tokens.MediaUserToken
-		c.session.APIToken = tokens.APIToken
-		c.session.APITokenExpiresAt = tokens.APITokenExpiresAt
-		c.session.MediaUserTokenAcquiredAt = tokens.AcquiredAt
-		// Replacement and logout hold the same lock while changing the
-		// on-disk login. Never retain a writable path across that boundary.
-		if c.sessionPath != "" {
-			_ = account.UpdateSessionAMPTokens(c.sessionPath, tokens)
-		}
-		c.tokMu.Unlock()
-		f.token = tokens.MediaUserToken
-		f.refreshed = now
-		f.nextExpiry = exp
-	}()
-
-	select {
-	case <-f.done:
-		return f.token, f.refreshed, f.nextExpiry, f.err
-	case <-ctx.Done():
-		return "", time.Time{}, time.Time{}, ctx.Err()
-	}
-}
-
 // SongLyrics fetches TTML lyrics for adamID via AMP API using this account's token,
 // retrying once with a freshly minted Media-User-Token if Apple rejects a cached token.
 func (c *Client) SongLyrics(ctx context.Context, adamID string, opts LyricsOptions) (string, error) {
@@ -948,9 +911,12 @@ func (c *Client) SongLyrics(ctx context.Context, adamID string, opts LyricsOptio
 	}
 	out, err := c.amp.SongLyrics(ctx, mut, region, adamID, ampOpts)
 	if err != nil && ampapi.IsUserTokenRejected(err) {
-		mut2, _, _, rerr := c.MediaUserToken(ctx, true)
+		mut2, _, _, rerr := c.mediaUserToken(ctx, false, mut)
 		if rerr == nil && mut2 != "" && mut2 != mut {
-			return c.amp.SongLyrics(ctx, mut2, region, adamID, ampOpts)
+			out, err = c.amp.SongLyrics(ctx, mut2, region, adamID, ampOpts)
+			if ampapi.IsUserTokenRejected(err) {
+				c.rejectMediaToken(mut2)
+			}
 		}
 	}
 	return out, err
@@ -958,7 +924,18 @@ func (c *Client) SongLyrics(ctx context.Context, adamID string, opts LyricsOptio
 
 // SubscriptionStatus checks the account's Apple Music subscription status.
 func (c *Client) SubscriptionStatus(ctx context.Context) (SubscriptionStatus, error) {
-	return c.store.SubscriptionStatus(ctx, c.session)
+	// The Store annotates its session with account flags. Do the HTTP work on
+	// a private snapshot and publish the annotations under the snapshot lock.
+	session := c.Session()
+	status, err := c.store.SubscriptionStatus(ctx, session)
+	if err == nil && session != nil && session.Account != nil {
+		c.tokMu.Lock()
+		if !c.tokRetired {
+			c.session.Account = session.Account
+		}
+		c.tokMu.Unlock()
+	}
+	return status, err
 }
 
 // ListDeviceSlots lists all remote device slots bound to this Apple ID (max 10).

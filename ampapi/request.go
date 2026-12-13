@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/SyngUp/amcore-hiro-go/internal/tokenctx"
 )
 
 const (
@@ -188,7 +190,7 @@ type userRefresh func(string) (string, refreshFunc)
 func WithUserTokenRefresh(ctx context.Context, token string, refresh func(context.Context) (string, error)) context.Context {
 	var renewed atomic.Pointer[string]
 	once := sync.OnceValues(func() (string, error) {
-		next, err := refresh(ctx)
+		next, err := refresh(tokenctx.WithRejection(ctx, token))
 		next = strings.TrimSpace(next)
 		if err == nil && next != "" {
 			renewed.Store(&next)
@@ -283,15 +285,24 @@ func (c *Client) DoRaw(ctx context.Context, opts RequestOptions) ([]byte, http.H
 			return nil, nil, err
 		}
 		if resp.StatusCode == http.StatusUnauthorized && !refreshedDev {
-			_, _ = io.CopyN(io.Discard, resp.Body, maxErrorBodyExcerptBytes)
+			excerpt, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyExcerptBytes))
 			_ = resp.Body.Close()
 			refreshedDev = true
-			freshDev, ferr := c.webToken.forceRefresh(ctx, devToken)
+			mode := replaceRejected
+			if userToken != "" {
+				mode = recheckPair
+			}
+			freshDev, ferr := c.webToken.load(ctx, mode, devToken, 0)
 			if ferr != nil {
 				return nil, nil, ferr
 			}
-			devToken = freshDev
-			continue
+			if freshDev != devToken {
+				devToken = freshDev
+				continue
+			}
+			// The developer JWT was independently confirmed. Do not replay
+			// the identical pair before trying the user-token recovery below.
+			resp.Body = io.NopCloser(bytes.NewReader(excerpt))
 		}
 		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && userToken != "" {
 			if opts.OnUserTokenRejected != nil && !refreshedUser {

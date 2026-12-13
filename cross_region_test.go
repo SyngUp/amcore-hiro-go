@@ -1578,8 +1578,7 @@ func TestCrossRegionEAFPNoHLSWebPlaybackAndAssetIsolation(t *testing.T) {
 	cert := makeTestFPSCertDER(t)
 	for _, a := range mgr.accounts {
 		a.client.session.MediaUserToken = "mut-" + a.region
-		a.client.mediaToken = "mut-" + a.region
-		a.client.tokFetched = time.Now()
+		a.client.cacheMediaToken(a.client.session.MediaUserToken, time.Now())
 		a.client.certDER = cert
 	}
 	mgr.SetAccountOrder([]string{"jp@example.com", "cn@example.com"})
@@ -1862,8 +1861,7 @@ func TestCrossRegionEAFPMixedAssetsConcurrentRace(t *testing.T) {
 	}
 	for _, a := range mgr.accounts {
 		a.client.session.MediaUserToken = "mut-" + a.region
-		a.client.mediaToken = "mut-" + a.region
-		a.client.tokFetched = time.Now()
+		a.client.cacheMediaToken(a.client.session.MediaUserToken, time.Now())
 	}
 	mgr.NoteTargetCatalog("jp", targetSongs)
 
@@ -2013,8 +2011,7 @@ func TestCrossRegionLegacyActiveSpilloverSharedWebEligibilityAndRefusal(t *testi
 			cert := makeTestFPSCertDER(t)
 			for _, a := range mgr.accounts {
 				a.client.session.MediaUserToken = "mut-" + a.region
-				a.client.mediaToken = "mut-" + a.region
-				a.client.tokFetched = time.Now()
+				a.client.cacheMediaToken(a.client.session.MediaUserToken, time.Now())
 				a.client.certDER = cert
 			}
 			mgr.SetAccountOrder([]string{"jp@example.com", "cn@example.com"})

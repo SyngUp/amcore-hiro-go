@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -45,12 +46,12 @@ func ParseJWTExpiry(jwt string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	var claims struct {
-		Exp float64 `json:"exp"`
+		Exp *float64 `json:"exp"`
 	}
-	if json.Unmarshal(raw, &claims) != nil || claims.Exp <= 0 {
+	if json.Unmarshal(raw, &claims) != nil || claims.Exp == nil {
 		return time.Time{}, false
 	}
-	return time.UnixMilli(int64(claims.Exp * 1000)), true
+	return time.UnixMilli(int64(*claims.Exp * 1000)), true
 }
 
 func jwtHasWebPlayKid(jwt string) bool {
@@ -75,175 +76,242 @@ func jwtHasWebPlayKid(jwt string) bool {
 // token) and falls back to the first well-formed JWT in jsBody.
 func extractWebPlayerJWT(jsBody string) string {
 	all := jwtPattern.FindAllString(jsBody, -1)
-	if len(all) == 0 {
-		return ""
-	}
+	now := time.Now()
+	var fallback string
 	for _, candidate := range all {
+		if exp, ok := ParseJWTExpiry(candidate); ok && !now.Before(exp) {
+			continue
+		}
 		if jwtHasWebPlayKid(candidate) {
 			return candidate
 		}
+		if fallback == "" {
+			fallback = candidate
+		}
 	}
-	return all[0]
+	return fallback
 }
 
-// tokenCache holds a single bearer token with single-flight refresh, real JWT
-// expiry clamping, and compare-and-swap 401 invalidation.
+// Keep the refresh hint separate from the earliest expiry we can trust.
+type webToken struct {
+	value                string
+	refreshAt, expiresAt time.Time
+}
+
+func newWebToken(now time.Time, value string, providerExp time.Time, ttl time.Duration) (webToken, error) {
+	if ttl <= 0 {
+		ttl = defaultTokenTTL
+	}
+	hard := now.Add(ttl)
+	jwt, _ := ParseJWTExpiry(value)
+	for _, exp := range []time.Time{providerExp, jwt} {
+		if !exp.IsZero() && exp.Before(hard) {
+			hard = exp
+		}
+	}
+	if value == "" || !hard.After(now) {
+		return webToken{}, fmt.Errorf("ampapi: missing or expired developer token")
+	}
+	soft := now.Add(hard.Sub(now) / 2)
+	if safe := jwt.Add(-defaultTokenLeeway); safe.After(now) && safe.Before(soft) {
+		soft = safe
+	}
+	return webToken{value: value, refreshAt: soft, expiresAt: hard}, nil
+}
+
+type webTokenFlight struct {
+	done     chan struct{}
+	rejected string // set only if a rejection arrived after this fetch started
+	err      error
+}
+
+// The caller starting a cold or forced lookup supplies its context. Other
+// callers can leave the wait without blocking on a mutex held across I/O.
 type tokenCache struct {
-	fetch func(ctx context.Context, forceRefresh bool) (token string, until time.Time, err error)
-
-	refreshMu sync.Mutex
-	mu        sync.Mutex
-	value     string
-	until     time.Time
-}
-
-func (t *tokenCache) get(ctx context.Context) (string, error) {
-	if token, ok := t.current(); ok {
-		return token, nil
-	}
-	t.refreshMu.Lock()
-	defer t.refreshMu.Unlock()
-	if token, ok := t.current(); ok {
-		return token, nil
-	}
-	return t.refreshLocked(ctx, false)
-}
-
-func (t *tokenCache) forceRefresh(ctx context.Context, rejected string) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	t.refreshMu.Lock()
-	defer t.refreshMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	// Keep invalidation and refresh under the same lock. A concurrent cache
-	// miss must not fill the gap by asking the provider for the rejected JWT
-	// again with forceRefresh=false.
-	t.invalidate(rejected)
-	if token, ok := t.current(); ok {
-		return token, nil
-	}
-	return t.refreshLocked(ctx, true)
-}
-
-func (t *tokenCache) invalidate(rejected string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.value == rejected {
-		t.value = ""
-		t.until = time.Time{}
-	}
-}
-
-func (t *tokenCache) refreshIfExpiring(ctx context.Context, lead time.Duration) error {
-	if !t.expiring(lead) {
-		return nil
-	}
-	t.refreshMu.Lock()
-	defer t.refreshMu.Unlock()
-	if !t.expiring(lead) {
-		return nil
-	}
-	_, err := t.refreshLocked(ctx, true)
-	return err
+	fetch    func(context.Context, bool) (webToken, error)
+	mu       sync.Mutex
+	cached   webToken
+	pending  *webTokenFlight
+	retryAt  time.Time
+	rejected string
 }
 
 func (t *tokenCache) current() (string, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.value != "" && time.Now().Before(t.until) {
-		return t.value, true
+	if time.Now().Before(t.cached.expiresAt) {
+		return t.cached.value, true
 	}
 	return "", false
 }
 
-func (t *tokenCache) expiring(lead time.Duration) bool {
+type tokenLookup uint8
+
+const (
+	readToken tokenLookup = iota
+	replaceRejected
+	recheckPair
+	proactiveRefresh
+)
+
+func (t *tokenCache) get(ctx context.Context) (string, error) {
+	return t.load(ctx, readToken, "", 0)
+}
+
+// A host can delegate its provider to another AMP client. The provider's
+// boolean requests a fresh lookup for both revalidation and rejection. Keep
+// a nested lookup from blacklisting a still-valid, unchanged JWT.
+type revalidationKey struct{}
+
+func (t *tokenCache) forceRefresh(ctx context.Context, rejected string) (string, error) {
+	if ctx.Value(revalidationKey{}) != nil {
+		return t.load(ctx, recheckPair, rejected, 0)
+	}
+	return t.load(ctx, replaceRejected, rejected, 0)
+}
+
+func (t *tokenCache) refreshIfExpiring(ctx context.Context, lead time.Duration) error {
+	_, err := t.load(ctx, proactiveRefresh, "", lead)
+	return err
+}
+
+func (t *tokenCache) load(ctx context.Context, mode tokenLookup, previous string, lead time.Duration) (string, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		t.mu.Lock()
+		now := time.Now()
+		c := t.cached
+		switch {
+		case mode == proactiveRefresh:
+			if c.value == "" || now.Add(lead).Before(c.refreshAt) || now.Before(t.retryAt) {
+				t.mu.Unlock()
+				return "", nil
+			}
+		case mode == replaceRejected && previous != "" && (c.value == previous || c.value == ""):
+			// Record a concurrent rejection even if the old token has just
+			// expired. A refresh started before the rejection may return it.
+			if t.pending != nil && t.rejected != previous {
+				t.pending.rejected = previous
+			}
+			t.rejected = previous
+			t.cached = webToken{}
+		case mode == recheckPair && previous == c.value:
+			// A 401 with two credentials does not identify which failed.
+		case now.Before(c.expiresAt):
+			if mode == readToken && !now.Before(c.refreshAt) && !now.Before(t.retryAt) && t.pending == nil {
+				f := &webTokenFlight{done: make(chan struct{})}
+				t.pending = f
+				bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				go func() {
+					defer cancel()
+					t.refresh(context.WithValue(bg, revalidationKey{}, true), f, true)
+				}()
+			}
+			t.mu.Unlock()
+			return c.value, nil
+		}
+		f := t.pending
+		owner := f == nil
+		if owner {
+			f = &webTokenFlight{done: make(chan struct{})}
+			t.pending = f
+		}
+		forceFetch := mode != readToken || t.rejected != ""
+		t.mu.Unlock()
+		if owner {
+			fetchCtx := ctx
+			if mode == recheckPair || mode == proactiveRefresh {
+				fetchCtx = context.WithValue(ctx, revalidationKey{}, true)
+			}
+			t.refresh(fetchCtx, f, forceFetch)
+		} else {
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-f.done:
+			}
+		}
+		if f.err != nil {
+			if !owner && ctx.Err() == nil && (errors.Is(f.err, context.Canceled) || errors.Is(f.err, context.DeadlineExceeded)) {
+				continue
+			}
+			return "", f.err
+		}
+		// Recheck visibility in case this result has already been rejected.
+		// Only an overlapping rejection can require another lookup.
+		if mode == proactiveRefresh {
+			return "", nil
+		}
+		if value, ok := t.current(); ok {
+			return value, nil
+		}
+		if f.rejected == "" {
+			return "", fmt.Errorf("ampapi: developer token no longer valid")
+		}
+	}
+}
+
+func (t *tokenCache) refresh(ctx context.Context, f *webTokenFlight, force bool) {
+	c, err := t.fetch(ctx, force)
+	if err == nil {
+		err = ctx.Err()
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.value != "" && !time.Now().Before(t.until.Add(-lead))
-}
-
-func (t *tokenCache) refreshLocked(ctx context.Context, force bool) (string, error) {
-	token, until, err := t.fetch(ctx, force)
+	t.pending = nil
+	defer close(f.done)
+	if err == nil && c.value == t.rejected && f.rejected == "" {
+		err = errors.New("ampapi: developer token provider returned the rejected token")
+	}
 	if err != nil {
-		return "", err
+		f.err = err
+		t.retryAt = time.Now().Add(10 * time.Second)
+		return
 	}
-	t.mu.Lock()
-	t.value = token
-	t.until = until
-	t.mu.Unlock()
-	return token, nil
+	if f.rejected != "" && f.rejected == c.value {
+		return
+	}
+	t.cached = c
+	t.retryAt = time.Time{}
+	t.rejected = ""
 }
 
-// computeCacheUntil derives the safe cache deadline from the token's real JWT
-// exp (when present), an explicit provider expiresAt, and the configured TTL.
-func computeCacheUntil(now time.Time, token string, providerExp time.Time, fallbackTTL time.Duration) time.Time {
-	if fallbackTTL <= 0 {
-		fallbackTTL = defaultTokenTTL
-	}
-	until := now.Add(fallbackTTL / 2)
-
-	if !providerExp.IsZero() && providerExp.After(now) {
-		half := now.Add(providerExp.Sub(now) / 2)
-		if half.Before(until) {
-			until = half
-		}
-	}
-	if exp, ok := ParseJWTExpiry(token); ok {
-		safeExp := exp.Add(-defaultTokenLeeway)
-		if safeExp.After(now) {
-			half := now.Add(exp.Sub(now) / 2)
-			if half.Before(safeExp) {
-				safeExp = half
-			}
-			if safeExp.Before(until) {
-				until = safeExp
-			}
-		} else if exp.After(now) {
-			// Token expires within leeway: cache briefly until half its remaining life.
-			until = now.Add(exp.Sub(now) / 2)
-		}
-	}
-	return until
-}
-
-func (c *Client) fetchWebToken(ctx context.Context, forceRefresh bool) (string, time.Time, error) {
-	now := time.Now()
+func (c *Client) fetchWebToken(ctx context.Context, forceRefresh bool) (webToken, error) {
 	if c.devTokenProvider != nil {
 		tok, exp, err := c.devTokenProvider(ctx, forceRefresh)
 		if err != nil {
 			c.logger.Warn("developer token provider failed; falling back to web player scrape", "error", err)
 		} else if tok = strings.TrimSpace(tok); tok != "" {
-			return tok, computeCacheUntil(now, tok, exp, c.tokenTTL), nil
+			return newWebToken(time.Now(), tok, exp, c.tokenTTL)
 		}
 	}
 	return c.scrapeWebToken(ctx)
 }
 
-func (c *Client) scrapeWebToken(ctx context.Context) (string, time.Time, error) {
+func (c *Client) scrapeWebToken(ctx context.Context) (webToken, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.webPlayerBase, nil)
 	if err != nil {
-		return "", time.Time{}, err
+		return webToken{}, err
 	}
 	req.Header.Set("User-Agent", defaultUserAgent)
 	resp, err := c.doAppleRequest(ctx, req, false)
 	if err != nil {
-		return "", time.Time{}, err
+		return webToken{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		return "", time.Time{}, fmt.Errorf("ampapi: fetch Apple Music web player failed: %s", resp.Status)
+		return webToken{}, fmt.Errorf("ampapi: fetch Apple Music web player failed: %s", resp.Status)
 	}
 	body, err := ReadLimited(resp.Body, maxWebPlayerPageBytes)
 	if err != nil {
-		return "", time.Time{}, err
+		return webToken{}, err
 	}
 
 	paths := indexJSPattern.FindAllString(string(body), -1)
 	if len(paths) == 0 {
-		return "", time.Time{}, fmt.Errorf("ampapi: cannot find Apple Music index js bundle")
+		return webToken{}, fmt.Errorf("ampapi: cannot find Apple Music index js bundle")
 	}
 
 	seen := make(map[string]struct{}, len(paths))
@@ -256,12 +324,12 @@ func (c *Client) scrapeWebToken(ctx context.Context) (string, time.Time, error) 
 		jsURL := strings.TrimRight(c.webPlayerBase, "/") + jsPath
 		jsReq, err := http.NewRequestWithContext(ctx, http.MethodGet, jsURL, nil)
 		if err != nil {
-			return "", time.Time{}, err
+			return webToken{}, err
 		}
 		jsReq.Header.Set("User-Agent", defaultUserAgent)
 		jsResp, err := c.doAppleRequest(ctx, jsReq, false)
 		if err != nil {
-			return "", time.Time{}, err
+			return webToken{}, err
 		}
 		jsBody, readErr := func() ([]byte, error) {
 			defer jsResp.Body.Close()
@@ -271,7 +339,7 @@ func (c *Client) scrapeWebToken(ctx context.Context) (string, time.Time, error) 
 			return ReadLimited(jsResp.Body, maxWebPlayerJSBytes)
 		}()
 		if readErr != nil {
-			return "", time.Time{}, readErr
+			return webToken{}, readErr
 		}
 		jsText := string(jsBody)
 		if token := extractWebPlayerJWT(jsText); token != "" {
@@ -280,15 +348,16 @@ func (c *Client) scrapeWebToken(ctx context.Context) (string, time.Time, error) 
 				c.webBuild = m[1]
 				c.buildMu.Unlock()
 			}
-			return token, computeCacheUntil(time.Now(), token, time.Time{}, c.tokenTTL), nil
+			if cached, err := newWebToken(time.Now(), token, time.Time{}, c.tokenTTL); err == nil {
+				return cached, nil
+			}
 		}
 	}
-	return "", time.Time{}, fmt.Errorf("ampapi: cannot find Apple Music authorization token in %d index bundles", len(seen))
+	return webToken{}, fmt.Errorf("ampapi: cannot find Apple Music authorization token in %d index bundles", len(seen))
 }
 
-// RunTokenRefresher proactively refreshes the cached web-player token shortly
-// before expiry. It only refreshes a token that has already been fetched at
-// least once and stops when ctx is cancelled.
+// RunTokenRefresher checks for an existing web-player token approaching its
+// local refresh time. It stops when ctx is cancelled.
 func (c *Client) RunTokenRefresher(ctx context.Context) {
 	c.runTokenRefresher(ctx, tokenRefreshInterval)
 }

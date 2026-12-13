@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/internal/tokenctx"
 )
 
 const aacBitRate = 256000
@@ -35,7 +36,7 @@ func (r *Resolver) withUserRetry(ctx context.Context, call func(string) error) e
 	if !tokenRefused(err) {
 		return err
 	}
-	fresh, ferr := r.userToken(ctx, true)
+	fresh, ferr := r.userToken(tokenctx.WithRejection(ctx, tok), true)
 	if ferr != nil || fresh == "" || fresh == tok {
 		return err
 	}

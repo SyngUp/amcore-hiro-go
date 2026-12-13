@@ -32,16 +32,17 @@ const (
 
 // DeviceProfile represents a provisioned Apple device profile (Hiro device.json compatible).
 type DeviceProfile struct {
-	AndroidID     string
-	GUID          string
-	State         StateBody
-	Storefront    string
-	StoreGUID     string
-	DeviceID      string
-	LocalUserHash string
-	RoutingInfo   string
-	PlatformName  string
-	Agent         string
+	AndroidID           string
+	GUID                string
+	State               StateBody
+	Storefront          string
+	storefrontDefaulted bool
+	StoreGUID           string
+	DeviceID            string
+	LocalUserHash       string
+	RoutingInfo         string
+	PlatformName        string
+	Agent               string
 }
 
 // UserAgent returns this profile's User-Agent, deriving a deterministic
@@ -158,6 +159,9 @@ func (p DeviceProfile) MarshalJSON() ([]byte, error) {
 		UserAgent:     p.Agent,
 		State:         p.State.ToJSON(),
 	}
+	if p.storefrontDefaulted && p.Storefront == DefaultStorefront {
+		j.Storefront = ""
+	}
 	return json.MarshalIndent(j, "", "  ")
 }
 
@@ -171,7 +175,7 @@ func UnmarshalDeviceProfile(raw []byte) (*DeviceProfile, error) {
 	if err != nil {
 		return nil, err
 	}
-	sf := j.Storefront
+	sf := strings.TrimSpace(j.Storefront)
 	if sf == "" {
 		sf = DefaultStorefront
 	}
@@ -180,16 +184,17 @@ func UnmarshalDeviceProfile(raw []byte) (*DeviceProfile, error) {
 		pn = "store"
 	}
 	return &DeviceProfile{
-		AndroidID:     j.AndroidID,
-		GUID:          j.GUID,
-		State:         st,
-		Storefront:    sf,
-		StoreGUID:     j.StoreGUID,
-		DeviceID:      j.DeviceID,
-		LocalUserHash: j.LocalUserHash,
-		RoutingInfo:   j.RoutingInfo,
-		PlatformName:  pn,
-		Agent:         j.UserAgent,
+		AndroidID:           j.AndroidID,
+		GUID:                j.GUID,
+		State:               st,
+		Storefront:          sf,
+		storefrontDefaulted: strings.TrimSpace(j.Storefront) == "",
+		StoreGUID:           j.StoreGUID,
+		DeviceID:            j.DeviceID,
+		LocalUserHash:       j.LocalUserHash,
+		RoutingInfo:         j.RoutingInfo,
+		PlatformName:        pn,
+		Agent:               j.UserAgent,
 	}, nil
 }
 

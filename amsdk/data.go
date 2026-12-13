@@ -84,26 +84,11 @@ func call[T any](ctx context.Context, d *services, auth access, fn func(context.
 		return zero, err
 	}
 	var token string
-	if d.token != nil && auth != public {
-		t, err := d.token(ctx, false)
-		if stale := d.checkIdentity(); stale != nil {
-			return zero, stale
-		}
+	if auth != public {
+		var err error
+		ctx, token, err = d.userContext(ctx)
 		if err != nil {
 			return zero, err
-		}
-		token = strings.TrimSpace(t)
-		if token != "" {
-			ctx = ampapi.WithUserTokenRefresh(ctx, token, func(ctx context.Context) (string, error) {
-				if err := d.checkIdentity(); err != nil {
-					return "", err
-				}
-				next, err := d.token(ctx, true)
-				if stale := d.checkIdentity(); stale != nil {
-					return "", stale
-				}
-				return next, err
-			})
 		}
 	}
 	if token == "" && auth == personal {
@@ -119,6 +104,33 @@ func call[T any](ctx context.Context, d *services, auth access, fn func(context.
 	return result, nil
 }
 
+func (d *services) userContext(ctx context.Context) (context.Context, string, error) {
+	var token string
+	if d.token != nil {
+		t, err := d.token(ctx, false)
+		if stale := d.checkIdentity(); stale != nil {
+			return ctx, "", stale
+		}
+		if err != nil {
+			return ctx, "", err
+		}
+		token = strings.TrimSpace(t)
+		if token != "" {
+			ctx = ampapi.WithUserTokenRefresh(ctx, token, func(ctx context.Context) (string, error) {
+				if err := d.checkIdentity(); err != nil {
+					return "", err
+				}
+				next, err := d.token(ctx, true)
+				if stale := d.checkIdentity(); stale != nil {
+					return "", stale
+				}
+				return next, err
+			})
+		}
+	}
+	return ctx, token, nil
+}
+
 func change(ctx context.Context, d *services, fn func(context.Context, string) error) error {
 	_, err := call(ctx, d, personal, func(ctx context.Context, token string) (struct{}, error) {
 		return struct{}{}, fn(ctx, token)
@@ -127,6 +139,10 @@ func change(ctx context.Context, d *services, fn func(context.Context, string) e
 }
 
 func (d *services) storefront(ctx context.Context, token string) (string, error) {
+	return d.resolveStorefront(ctx, token, false)
+}
+
+func (d *services) resolveStorefront(ctx context.Context, token string, discover bool) (string, error) {
 	sf := d.identity.Storefront
 	if sf == "" && d.region != nil {
 		var err error
@@ -134,10 +150,17 @@ func (d *services) storefront(ctx context.Context, token string) (string, error)
 			return "", err
 		}
 	}
+	sf = strings.ToLower(strings.TrimSpace(sf))
+	if sf == "" && discover {
+		var err error
+		ctx, token, err = d.userContext(ctx)
+		if err != nil {
+			return "", err
+		}
+	}
 	if sf == "" && token != "" {
 		return d.api.AccountStorefront(ctx, token)
 	}
-	sf = strings.ToLower(strings.TrimSpace(sf))
 	if !ampapi.ValidStorefront(sf) {
 		return "", errors.New("amsdk: a valid storefront is required")
 	}
@@ -180,12 +203,8 @@ func (d *services) SearchSongs(ctx context.Context, term string) ([]Song, error)
 }
 
 func metadata[T any](ctx context.Context, d *services, id string, fetch func(context.Context, string, string) (T, error)) (T, error) {
-	auth := public
-	if d.identity.Storefront == "" && d.region == nil {
-		auth = optionalUser
-	}
-	return call(ctx, d, auth, func(ctx context.Context, token string) (T, error) {
-		sf, err := d.storefront(ctx, token)
+	return call(ctx, d, public, func(ctx context.Context, _ string) (T, error) {
+		sf, err := d.resolveStorefront(ctx, "", true)
 		if err != nil {
 			var zero T
 			return zero, err
@@ -208,6 +227,12 @@ func (c Catalog) Artist(ctx context.Context, id string) (ampapi.Artist, error) {
 }
 
 func (c Catalog) Playlist(ctx context.Context, id string) (ampapi.Collection, error) {
+	// Only shared artwork and account-based storefront discovery need a token.
+	if library.ClassifyPlaylistKind(library.Item{CatalogID: id}) != library.PlaylistShared {
+		return metadata(ctx, c.d, id, func(ctx context.Context, sf, id string) (ampapi.Collection, error) {
+			return c.d.api.Playlist(ctx, sf, id, "")
+		})
+	}
 	return call(ctx, c.d, optionalUser, func(ctx context.Context, token string) (ampapi.Collection, error) {
 		sf, err := c.d.storefront(ctx, token)
 		if err != nil {

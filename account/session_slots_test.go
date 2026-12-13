@@ -1,8 +1,14 @@
 package account
 
 import (
+	"context"
 	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -139,4 +145,55 @@ func TestResolveDeviceSlotURLsAndParse(t *testing.T) {
 	if _, err := parseDeviceSlotsResponse(200, []byte(`{"failureType":"5008"}`), nil); !errors.Is(err, ErrReauthRequired) {
 		t.Fatalf("expected ErrReauthRequired for 5008, got %v", err)
 	}
+}
+
+func TestSlotListingDoesNotRetryFailedBag(t *testing.T) {
+	t.Parallel()
+	var bags, lists atomic.Int32
+	c, done := newMockStoreClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(strings.ToLower(r.URL.Path), "bag") {
+			bags.Add(1)
+			w.WriteHeader(503)
+			return
+		}
+		lists.Add(1)
+		io.WriteString(w, `{"devicesSlotInfo":[]}`)
+	})
+	defer done()
+	c.SetSAP(nil)
+	_, err := c.ListDeviceSlots(t.Context(), &StoreSession{Storefront: "143441-1,29"})
+	if err != nil || bags.Load() != 1 || lists.Load() != 1 {
+		t.Fatalf("bag %d, list %d, err %v", bags.Load(), lists.Load(), err)
+	}
+}
+
+func TestBagIsSharedUntilLastWaiterLeaves(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var calls, active atomic.Int32
+		c := &StoreClient{http: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			active.Add(1)
+			defer active.Add(-1)
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})}, bagURL: "https://example.invalid/bag"}
+		first, cancel := context.WithCancel(t.Context())
+		second, stop := context.WithCancel(t.Context())
+		errs := make(chan error, 2)
+		for _, ctx := range []context.Context{first, second} {
+			go func() { _, err := c.LoadBag(ctx); errs <- err }()
+		}
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		if !errors.Is(<-errs, context.Canceled) || active.Load() != 1 || calls.Load() != 1 {
+			t.Fatal("first waiter disrupted shared bag lookup")
+		}
+		stop()
+		synctest.Wait()
+		if !errors.Is(<-errs, context.Canceled) || active.Load() != 0 {
+			t.Fatal("orphaned bag request")
+		}
+	})
 }

@@ -377,3 +377,39 @@ func TestCoverServerAndCoverHandler(t *testing.T) {
 		t.Fatalf("read body: %v", err)
 	}
 }
+
+func TestCoverServesOnlyCompleteRegularFiles(t *testing.T) {
+	t.Parallel()
+	c := newCovers(t.Context(), t.TempDir(), nil)
+	const name = "cover.jpg"
+	path := filepath.Join(c.dir, name)
+	get := func(method, header, value string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "/cover/"+name, nil)
+		r.SetPathValue("name", name)
+		if header != "" {
+			r.Header.Set(header, value)
+		}
+		w := httptest.NewRecorder()
+		c.handleGet(w, r)
+		return w
+	}
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if w := get("GET", "", ""); w.Code != 404 {
+		t.Fatalf("empty cover: %d", w.Code)
+	}
+	if err := os.WriteFile(path, []byte("123456"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if w := get("GET", "Range", "bytes=2-4"); w.Code != 206 || w.Body.String() != "345" {
+		t.Errorf("range: %d %q", w.Code, w.Body.String())
+	}
+	head := get("HEAD", "", "")
+	if head.Code != 200 || head.Body.Len() != 0 || head.Header().Get("Content-Length") != "6" {
+		t.Errorf("HEAD: %d %v", head.Code, head.Header())
+	}
+	if w := get("GET", "If-Modified-Since", head.Header().Get("Last-Modified")); w.Code != 304 {
+		t.Errorf("conditional GET: %d", w.Code)
+	}
+}

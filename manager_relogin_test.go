@@ -322,3 +322,22 @@ func TestManagerConflictingLegacyIdentities(t *testing.T) {
 		t.Fatalf("removed the wrong login: %+v", got)
 	}
 }
+
+func TestOpenStateDirOnlyFallsBackForMissingSession(t *testing.T) {
+	t.Parallel()
+	dir := seedLegacyLogin(t, t.TempDir(), "legacy@example.com")
+	primary := filepath.Join(dir, "session.json")
+	legacy := filepath.Join(dir, "store.json")
+	if err := os.Rename(primary, legacy); err != nil {
+		t.Fatal(err)
+	}
+	if cl, err := OpenStateDir(dir, ClientOptions{}); err != nil || cl.sessionPath != legacy {
+		t.Fatalf("legacy open: %v", err)
+	}
+	if err := os.Symlink("session.json", primary); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if _, err := OpenStateDir(dir, ClientOptions{}); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed session lookup silently selected old login: %v", err)
+	}
+}

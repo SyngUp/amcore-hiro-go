@@ -119,7 +119,7 @@ func candidatesFor(ask qualityAsk, audio audioInfo, known bool) []candidate {
 	return out
 }
 
-func (r *Resolver) audioOf(ctx context.Context, id, token string) (audioInfo, bool) {
+func (r *Resolver) audioOf(ctx context.Context, id string) (audioInfo, bool) {
 	if a, ok := r.cachedAudio(id); ok {
 		return a, true
 	}
@@ -133,7 +133,10 @@ func (r *Resolver) audioOf(ctx context.Context, id, token string) (audioInfo, bo
 	}
 	sf = strings.ToLower(strings.TrimSpace(sf))
 	if sf == "" {
-		var err error
+		token, err := r.userToken(ctx, false)
+		if err != nil {
+			return audioInfo{}, false
+		}
 		sf, err = r.api.AccountStorefront(ctx, token)
 		if err != nil {
 			return audioInfo{}, false
@@ -289,10 +292,7 @@ func (r *Resolver) executePrepare(ctx context.Context, req Request) (*streamPlan
 	known := false
 	// Catalog data is only a hint. Strict requests go directly to the manifest.
 	if req.Policy.Mode != Strict && (ask.atmos != "" || IsLossless(ask.level)) {
-		tok, tokErr := r.userToken(ctx, false)
-		if tokErr == nil {
-			audio, known = r.audioOf(ctx, req.ID, tok)
-		}
+		audio, known = r.audioOf(ctx, req.ID)
 	}
 	noAtmos := ask.atmos != "" && known && !audio.atmos
 	cs, wanted := req.Policy.candidates(ask, audio, known)

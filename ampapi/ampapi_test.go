@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -558,4 +559,73 @@ func TestRefreshDeveloperToken(t *testing.T) {
 	if calls.Load() != 2 {
 		t.Fatalf("provider calls = %d, want 2", calls.Load())
 	}
+}
+
+func TestAccountStorefrontCachesOnlyTheTokenThatSucceeded(t *testing.T) {
+	t.Parallel()
+	var old, newer atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Media-User-Token") == "new" {
+			newer.Add(1)
+			_, _ = io.WriteString(w, `{"data":[{"id":"jp"}]}`)
+			return
+		}
+		old.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+	c := NewClient(Config{APIBase: srv.URL, AllowInsecureHTTP: true, DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) {
+		return "dev", time.Time{}, nil
+	}})
+	ctx := WithUserTokenRefresh(t.Context(), "old", func(context.Context) (string, error) { return "new", nil })
+	if sf, err := c.AccountStorefront(ctx, "old"); err != nil || sf != "jp" {
+		t.Fatalf("renewed lookup: %q, %v", sf, err)
+	}
+	if _, err := c.AccountStorefront(t.Context(), "old"); !IsUserTokenRejected(err) {
+		t.Fatalf("a rejected token inherited the new account's storefront: %v", err)
+	}
+	if sf, err := c.AccountStorefront(t.Context(), "new"); err != nil || sf != "jp" || old.Load() != 2 || newer.Load() != 1 {
+		t.Fatalf("fresh lookup: %q, %v, reads old=%d new=%d", sf, err, old.Load(), newer.Load())
+	}
+}
+
+type storefrontTransport func(*http.Request) (*http.Response, error)
+
+func (fn storefrontTransport) RoundTrip(req *http.Request) (*http.Response, error) { return fn(req) }
+
+func TestAccountStorefrontRenewsOnlyForRemainingWaiters(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var requests, renewals atomic.Int32
+		transport := storefrontTransport(func(r *http.Request) (*http.Response, error) {
+			requests.Add(1)
+			code := http.StatusOK
+			if r.Header.Get("Media-User-Token") == "old" {
+				<-release
+				code = http.StatusForbidden
+			}
+			return &http.Response{StatusCode: code, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"data":[{"id":"jp"}]}`))}, nil
+		})
+		c := NewClient(Config{HTTPClient: &http.Client{Transport: transport}, DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) { return "dev", time.Time{}, nil }})
+		start := func() (context.CancelFunc, <-chan error) {
+			ctx, cancel := context.WithCancel(t.Context())
+			ctx = WithUserTokenRefresh(ctx, "old", func(ctx context.Context) (string, error) { renewals.Add(1); return "new", ctx.Err() })
+			done := make(chan error, 1)
+			go func() { _, err := c.AccountStorefront(ctx, "old"); done <- err }()
+			synctest.Wait()
+			return cancel, done
+		}
+		cancel, first := start()
+		stop, second := start()
+		defer stop()
+		cancel()
+		if err := <-first; !errors.Is(err, context.Canceled) {
+			t.Fatalf("first waiter: %v", err)
+		}
+		close(release)
+		if err := <-second; err != nil || renewals.Load() != 1 || requests.Load() != 2 {
+			t.Fatalf("second waiter: %v, renewals=%d, GETs=%d", err, renewals.Load(), requests.Load())
+		}
+	})
 }

@@ -1,6 +1,7 @@
 package account
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/internal/plist"
+	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
 
 const (
@@ -300,6 +302,7 @@ type StoreSession struct {
 	UserAgent                string
 	MachineID                string
 	Storefront               string
+	storefrontDefaulted      bool
 	DSID                     string
 	PasswordToken            string
 	Cookies                  *CookieJar
@@ -345,7 +348,9 @@ func UnmarshalStoreSession(raw []byte) (*StoreSession, error) {
 	s.GUID = stringField(doc, "guid")
 	s.UserAgent = fairplay.NormalizeAndroidUserAgent(firstNonEmpty(stringField(doc, "user_agent"), stringField(doc, "userAgent"), DefaultAgent))
 	s.MachineID = firstNonEmpty(stringField(doc, "machine_id"), stringField(doc, "machineId"))
-	s.Storefront = firstNonEmpty(stringField(doc, "storefront"), "143441")
+	sf := strings.TrimSpace(stringField(doc, "storefront"))
+	s.storefrontDefaulted = sf == ""
+	s.Storefront = firstNonEmpty(sf, "143441")
 	s.DSID = firstNonEmpty(stringField(doc, "dsid"), stringField(s.Account, "dsPersonId"))
 	s.PasswordToken = firstNonEmpty(
 		stringField(doc, "passwordToken"),
@@ -369,6 +374,21 @@ func UnmarshalStoreSession(raw []byte) (*StoreSession, error) {
 	return s, nil
 }
 
+// RecordedStorefront returns a routing hint only when the login or device
+// contains one. Protocol defaults for old files must not select an account.
+func (s *StoreSession) RecordedStorefront(profile *DeviceProfile) string {
+	if !(s.storefrontDefaulted && s.Storefront == "143441") && RegionFromStorefront(s.Storefront) != "" {
+		return s.Storefront
+	}
+	if profile != nil && !(profile.storefrontDefaulted && profile.Storefront == DefaultStorefront) && RegionFromStorefront(profile.Storefront) != "" {
+		return profile.Storefront
+	}
+	return ""
+}
+
+// Serialize the read/modify/write with login replacements in this process.
+var sessionWrites sync.Mutex
+
 // SaveRunSession writes a flat Hiro-compatible session.json file atomically.
 func SaveRunSession(path string, s *StoreSession) error {
 	payload := map[string]any{
@@ -377,6 +397,9 @@ func SaveRunSession(path string, s *StoreSession) error {
 		"storefront":    firstNonEmpty(s.Storefront, "143441"),
 		"cookies":       s.Cookies.All(),
 		"userAgent":     firstNonEmpty(s.UserAgent, DefaultAgent),
+	}
+	if s.storefrontDefaulted && s.Storefront == "143441" {
+		delete(payload, "storefront")
 	}
 	if s.GUID != "" {
 		payload["guid"] = s.GUID
@@ -408,6 +431,8 @@ func SaveRunSession(path string, s *StoreSession) error {
 	if err != nil {
 		return err
 	}
+	sessionWrites.Lock()
+	defer sessionWrites.Unlock()
 	return writeFileAtomic(path, raw, 0o600)
 }
 
@@ -415,19 +440,57 @@ func SaveRunSession(path string, s *StoreSession) error {
 // session JSON file while preserving all other fields. Returns nil without
 // creating a file if path does not exist.
 func UpdateSessionAMPTokens(path string, tokens AMPTokens) error {
+	return editSessionTokens(path, nil, tokens)
+}
+
+// PersistAMPTokens updates only this login, returning os.ErrClosed when it
+// has been replaced. An empty token set removes this session's rejected MUT.
+func (s *StoreSession) PersistAMPTokens(path string, tokens AMPTokens) error {
+	return editSessionTokens(path, s, tokens)
+}
+
+func editSessionTokens(path string, login *StoreSession, tokens AMPTokens) error {
 	if path == "" {
 		return nil
 	}
+	sessionWrites.Lock()
+	defer sessionWrites.Unlock()
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if login != nil {
+				return os.ErrClosed
+			}
 			return nil
 		}
 		return err
 	}
 	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber() // Preserve large account identifiers when rewriting legacy files.
+	if err := dec.Decode(&doc); err != nil {
 		return err
+	}
+	if doc == nil || !json.Valid(raw) {
+		return errors.New("auth: invalid session document")
+	}
+	if login != nil {
+		saved, err := UnmarshalStoreSession(raw)
+		if err != nil {
+			return err
+		}
+		if saved.DSID != login.DSID || saved.PasswordToken != login.PasswordToken {
+			return os.ErrClosed
+		}
+	}
+	if login != nil && tokens == (AMPTokens{}) {
+		current := firstNonEmpty(stringField(doc, "mediaUserToken"), stringField(doc, "media_user_token"))
+		if strings.TrimSpace(current) != login.MediaUserToken {
+			return nil
+		}
+		for _, key := range []string{"mediaUserToken", "media_user_token", "mediaUserTokenAcquiredAt", "media_user_token_acquired_at"} {
+			delete(doc, key)
+		}
 	}
 	if mut := strings.TrimSpace(tokens.MediaUserToken); mut != "" {
 		doc["mediaUserToken"] = mut
@@ -559,24 +622,12 @@ type StoreClient struct {
 	userAgent   string
 	provisioner LoginProvisioner
 	bag         map[string]any
-	bagFlight   *bagFlight
+	bagFlight   schedule.FlightGroup[struct{}, map[string]any]
 	storefront  string
 	sap         *SAPSession
-	sapFlight   *sapFlight
+	sapFlight   schedule.FlightGroup[struct{}, *SAPSession]
 	clockOffset time.Duration
 	nowFn       func() time.Time
-}
-
-type bagFlight struct {
-	done chan struct{}
-	bag  map[string]any
-	err  error
-}
-
-type sapFlight struct {
-	done chan struct{}
-	sap  *SAPSession
-	err  error
 }
 
 // NewStoreClient creates a StoreClient bound to a provisioned Store DeviceProfile.
@@ -754,44 +805,31 @@ func (c *StoreClient) LoadBag(ctx context.Context) (map[string]any, error) {
 		c.mu.Unlock()
 		return b, nil
 	}
-	if f := c.bagFlight; f != nil {
-		c.mu.Unlock()
-		select {
-		case <-f.done:
-			return f.bag, f.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	f := &bagFlight{done: make(chan struct{})}
-	c.bagFlight = f
 	c.mu.Unlock()
-
-	go func() {
-		fetchCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	return c.bagFlight.Do(ctx, struct{}{}, func(shared context.Context) (map[string]any, error) {
+		c.mu.Lock()
+		cached := c.bag
+		c.mu.Unlock()
+		if cached != nil {
+			return cached, nil
+		}
+		fetchCtx, cancel := context.WithTimeout(shared, 30*time.Second)
 		defer cancel()
 		doc, err := c.fetchBag(fetchCtx)
-		f.bag, f.err = doc, err
+		if err != nil {
+			return nil, err
+		}
 		c.mu.Lock()
-		if err == nil {
-			c.bag = doc
-			if sf := storefrontFromBag(doc); sf != "" {
-				c.storefront = sf
-			}
+		defer c.mu.Unlock()
+		if err := fetchCtx.Err(); err != nil {
+			return nil, err
 		}
-		if c.bagFlight == f {
-			c.bagFlight = nil
+		c.bag = doc
+		if sf := storefrontFromBag(doc); sf != "" {
+			c.storefront = sf
 		}
-		c.mu.Unlock()
-		close(f.done)
-	}()
-
-	select {
-	case <-f.done:
-		return f.bag, f.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+		return doc, nil
+	})
 }
 
 // BagRequestURL returns the Store URL bag endpoint augmented with the JSON and
@@ -885,41 +923,28 @@ func (c *StoreClient) EnsureSAP(ctx context.Context) (*SAPSession, error) {
 		c.mu.Unlock()
 		return s, nil
 	}
-	if f := c.sapFlight; f != nil {
-		c.mu.Unlock()
-		select {
-		case <-f.done:
-			return f.sap, f.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	f := &sapFlight{done: make(chan struct{})}
-	c.sapFlight = f
 	c.mu.Unlock()
-
-	go func() {
-		fetchCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	return c.sapFlight.Do(ctx, struct{}{}, func(shared context.Context) (*SAPSession, error) {
+		c.mu.Lock()
+		cached := c.sap
+		c.mu.Unlock()
+		if cached != nil && cached.Ready() {
+			return cached, nil
+		}
+		fetchCtx, cancel := context.WithTimeout(shared, 30*time.Second)
 		defer cancel()
 		sap, err := c.openSAP(fetchCtx)
-		f.sap, f.err = sap, err
+		if err != nil {
+			return nil, err
+		}
 		c.mu.Lock()
-		if err == nil {
-			c.sap = sap
+		defer c.mu.Unlock()
+		if err := fetchCtx.Err(); err != nil {
+			return nil, err
 		}
-		if c.sapFlight == f {
-			c.sapFlight = nil
-		}
-		c.mu.Unlock()
-		close(f.done)
-	}()
-
-	select {
-	case <-f.done:
-		return f.sap, f.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+		c.sap = sap
+		return sap, nil
+	})
 }
 
 func (c *StoreClient) openSAP(ctx context.Context) (*SAPSession, error) {

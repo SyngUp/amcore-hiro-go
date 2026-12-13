@@ -718,7 +718,7 @@ func (m *Manager) resolveTargetAndPeerRegions(targetRegion string) (target strin
 			}
 		}
 		if def != nil {
-			target = normRegion(def.region)
+			target = normRegion(def.regionCode())
 		}
 	}
 	if target == "" {
@@ -729,7 +729,7 @@ func (m *Manager) resolveTargetAndPeerRegions(targetRegion string) (target strin
 		if m.isSchedulingExcludedLocked(a) {
 			continue
 		}
-		reg := normRegion(a.region)
+		reg := normRegion(a.regionCode())
 		if reg == "" || seen[reg] {
 			continue
 		}
