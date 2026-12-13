@@ -166,7 +166,9 @@ func (r *enhancedResolver) needsDevice(variants []hls.AudioVariant) bool {
 
 func stopEnhanced(ctx context.Context, err error) bool {
 	_, cooldown := mediahttp.Cooldown(err)
-	return cooldown || ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	// An individual HTTP timeout can wrap DeadlineExceeded even when the
+	// caller still has time to try another source.
+	return cooldown || ctx.Err() != nil || errors.Is(err, context.Canceled)
 }
 
 // Inventory evicts stale entries but leaves retries to the host's policy.

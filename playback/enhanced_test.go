@@ -205,6 +205,43 @@ func TestEnhancedRejectsLegacyAssetsAndGuardsCodec(t *testing.T) {
 	}
 }
 
+func TestEnhancedDistinguishesRequestAndOperationTimeouts(t *testing.T) {
+	t.Parallel()
+	const catalog = "https://cdn.example/catalog"
+	const device = "https://cdn.example/device"
+	var dispatches int
+	opts := EnhancedSelectOptions{
+		EnhancedHLS: catalog, Codec: "aac",
+		DeviceManifest: func(context.Context) (string, error) {
+			dispatches++
+			return device, nil
+		},
+		FetchText: func(ctx context.Context, uri string) (string, error) {
+			switch uri {
+			case catalog:
+				request, cancel := context.WithTimeout(ctx, 0)
+				defer cancel()
+				return "", request.Err()
+			case device:
+				return makeMasterPlaylist(`#EXT-X-STREAM-INF:AUDIO="audio-stereo-256"`, "audio.m3u8"), nil
+			default:
+				return makeMediaPlaylist("audio.mp4", "skd://itunes.apple.com/content"), nil
+			}
+		},
+	}
+	if set, err := ResolveEnhancedVariants(t.Context(), opts); err != nil || set.Source != "device" {
+		t.Fatalf("inventory: %+v, %v", set, err)
+	}
+	if sel, err := SelectEnhancedStream(t.Context(), opts); err != nil || sel.Source != "device" {
+		t.Fatalf("selection: %+v, %v", sel, err)
+	}
+	expired, cancel := context.WithTimeout(t.Context(), 0)
+	defer cancel()
+	if _, err := SelectEnhancedStream(expired, opts); !errors.Is(err, context.DeadlineExceeded) || dispatches != 2 {
+		t.Fatalf("expired operation: %v, dispatches=%d", err, dispatches)
+	}
+}
+
 func TestEnhancedPreservesFailuresAndCooldowns(t *testing.T) {
 	t.Parallel()
 	var hits atomic.Int32
