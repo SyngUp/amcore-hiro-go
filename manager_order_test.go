@@ -58,7 +58,7 @@ func TestManagerSetAccountOrderPriorityAndDefaultPreserved(t *testing.T) {
 	}
 
 	// Same-region pool starts in priority order [jp3, jp2, jp1].
-	pool, err := mgr.pickPlaybackPool("jp", "", false)
+	pool, err := mgr.pickPlaybackPool(context.Background(), "jp", "", false)
 	if err != nil || len(pool.primary) != 3 {
 		t.Fatalf("pickPlaybackPool(jp) = %+v, err=%v", pool, err)
 	}
@@ -96,7 +96,7 @@ func TestManagerSetAccountOrderPriorityAndDefaultPreserved(t *testing.T) {
 				}
 				_ = mgr.Accounts()
 				_, _ = mgr.pick("jp")
-				_, _ = mgr.pickPlaybackPool("jp", "", false)
+				_, _ = mgr.pickPlaybackPool(context.Background(), "jp", "", false)
 			}
 		}(i)
 	}

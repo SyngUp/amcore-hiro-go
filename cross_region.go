@@ -2,6 +2,7 @@ package amcore
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"slices"
 	"strings"
@@ -28,13 +29,18 @@ const (
 	// accounts in the target region and catalog-verified peer regions.
 	CrossRegionActive
 	// CrossRegionEAFP balances playback traffic equally across healthy accounts
-	// in the target region and all non-denied peer regions without requiring
-	// upfront catalog verification (Easier to Ask for Forgiveness than
-	// Permission). When a peer returns [ErrRegionalUnavailable], the
-	// (target, peer, adamID) entry is negative-cached without degrading peer
-	// health, the request immediately falls back to primary accounts first, and
-	// [ManagerOptions.OnCrossRegionRefusal] is invoked so batch callers can
-	// verify remaining tracks on demand.
+	// in the target region and non-denied peer regions without upfront peer
+	// catalog verification (Easier to Ask for Forgiveness than Permission),
+	// while preserving the target storefront's availability boundary: peer
+	// dispatch is enabled once the track is attested playable in the target
+	// storefront (via [Manager.NoteTargetCatalog], [Manager.MarkTargetPlayable],
+	// or a prior primary-storefront success). When a peer returns
+	// [ErrRegionalUnavailable], the (target, peer, adamID) entry is
+	// negative-cached, blind trials to that peer are immediately suspended for
+	// the active [CrossRegionScope] (or a manager-level cooldown window when
+	// unscoped) — cancelling queued unverified peer attempts before they hit
+	// the network — and [ManagerOptions.OnCrossRegionRefusal] is invoked so
+	// batch callers can verify remaining tracks on demand.
 	CrossRegionEAFP
 )
 
@@ -42,7 +48,10 @@ const (
 	defaultCrossRegionMaxEntries = 8192
 	defaultCrossRegionPosTTL     = 6 * time.Hour
 	defaultCrossRegionNegTTL     = 15 * time.Minute
+	defaultPeerBlindSuspendTTL   = 60 * time.Second
 )
+
+var errPeerBlindTrialSuspended = errors.New("amcore: cross-region peer blind trial suspended")
 
 // songFingerprint captures the five catalog fields that must match identically
 // across two storefronts before an adamID is considered content-identical for
@@ -104,9 +113,28 @@ type eligKey struct {
 	adamID       string
 }
 
+type targetKey struct {
+	targetRegion string
+	adamID       string
+}
+
+type targetEvidence uint8
+
+const (
+	targetEvidenceCatalog targetEvidence = iota
+	targetEvidenceStore
+)
+
+type targetEntry struct {
+	allowed   bool
+	evidence  targetEvidence
+	expiresAt time.Time
+}
+
 type crossRegionCache struct {
 	mu      sync.RWMutex
 	entries map[eligKey]eligEntry
+	targets map[targetKey]targetEntry
 	maxSize int
 	posTTL  time.Duration
 	negTTL  time.Duration
@@ -115,6 +143,7 @@ type crossRegionCache struct {
 func newCrossRegionCache() *crossRegionCache {
 	return &crossRegionCache{
 		entries: make(map[eligKey]eligEntry),
+		targets: make(map[targetKey]targetEntry),
 		maxSize: defaultCrossRegionMaxEntries,
 		posTTL:  defaultCrossRegionPosTTL,
 		negTTL:  defaultCrossRegionNegTTL,
@@ -184,6 +213,70 @@ func (c *crossRegionCache) markDenied(now time.Time, targetRegion, peerRegion, a
 	c.set(now, targetRegion, peerRegion, adamID, false)
 }
 
+func (c *crossRegionCache) isTargetPlayable(now time.Time, targetRegion, adamID string) bool {
+	if c == nil {
+		return false
+	}
+	k := targetKey{
+		targetRegion: normRegion(targetRegion),
+		adamID:       strings.TrimSpace(adamID),
+	}
+	if k.targetRegion == "" || k.adamID == "" {
+		return false
+	}
+	c.mu.RLock()
+	e, ok := c.targets[k]
+	c.mu.RUnlock()
+	return ok && now.Before(e.expiresAt) && e.allowed
+}
+
+func (c *crossRegionCache) setTarget(now time.Time, targetRegion, adamID string, allowed bool, evidence targetEvidence) {
+	if c == nil {
+		return
+	}
+	k := targetKey{
+		targetRegion: normRegion(targetRegion),
+		adamID:       strings.TrimSpace(adamID),
+	}
+	if k.targetRegion == "" || k.adamID == "" {
+		return
+	}
+	ttl := c.negTTL
+	if allowed {
+		ttl = c.posTTL
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cur, ok := c.targets[k]; ok && now.Before(cur.expiresAt) {
+		// Live Store negative evidence (primary 3076/-1002) strictly outranks
+		// catalog metadata so stale catalog snapshots cannot re-enable peer
+		// dispatch while the negative TTL is active.
+		if !cur.allowed && cur.evidence == targetEvidenceStore && evidence < targetEvidenceStore {
+			return
+		}
+	}
+	if len(c.targets) >= c.maxSize {
+		c.evictTargetsLocked(now)
+	}
+	c.targets[k] = targetEntry{allowed: allowed, evidence: evidence, expiresAt: now.Add(ttl)}
+}
+
+func (c *crossRegionCache) markTargetPlayableCatalog(now time.Time, targetRegion, adamID string) {
+	c.setTarget(now, targetRegion, adamID, true, targetEvidenceCatalog)
+}
+
+func (c *crossRegionCache) markTargetPlayableStore(now time.Time, targetRegion, adamID string) {
+	c.setTarget(now, targetRegion, adamID, true, targetEvidenceStore)
+}
+
+func (c *crossRegionCache) markTargetUnavailableCatalog(now time.Time, targetRegion, adamID string) {
+	c.setTarget(now, targetRegion, adamID, false, targetEvidenceCatalog)
+}
+
+func (c *crossRegionCache) markTargetUnavailableStore(now time.Time, targetRegion, adamID string) {
+	c.setTarget(now, targetRegion, adamID, false, targetEvidenceStore)
+}
+
 func (c *crossRegionCache) deleteRegion(region string) {
 	if c == nil {
 		return
@@ -198,7 +291,328 @@ func (c *crossRegionCache) deleteRegion(region string) {
 			delete(c.entries, k)
 		}
 	}
+	for k := range c.targets {
+		if k.targetRegion == reg {
+			delete(c.targets, k)
+		}
+	}
 	c.mu.Unlock()
+}
+
+func (c *crossRegionCache) evictTargetsLocked(now time.Time) {
+	for k, e := range c.targets {
+		if !now.Before(e.expiresAt) {
+			delete(c.targets, k)
+		}
+	}
+	if len(c.targets) < c.maxSize {
+		return
+	}
+	drop := len(c.targets) / 4
+	if drop < 1 {
+		drop = 1
+	}
+	for k := range c.targets {
+		delete(c.targets, k)
+		drop--
+		if drop == 0 {
+			break
+		}
+	}
+}
+
+type peerHoldKey struct {
+	targetRegion string
+	peerRegion   string
+}
+
+type peerHoldEntry struct {
+	suspended bool
+	until     time.Time // zero means suspended for the lifetime of this tracker (scope)
+	proven    bool      // true once an unverified EAFP request succeeded in this tracker
+	probing   bool      // true while the single initial unproven probe is in flight
+	waitCh    chan struct{}
+}
+
+type peerHoldTracker struct {
+	mu      sync.Mutex
+	entries map[peerHoldKey]*peerHoldEntry
+}
+
+func newPeerHoldTracker() *peerHoldTracker {
+	return &peerHoldTracker{
+		entries: make(map[peerHoldKey]*peerHoldEntry),
+	}
+}
+
+func (e *peerHoldEntry) expireLocked(now time.Time) {
+	if e.suspended && !e.until.IsZero() && !now.Before(e.until) {
+		e.suspended = false
+		e.until = time.Time{}
+		e.proven = false
+		e.probing = false
+		e.waitCh = nil
+	}
+}
+
+func (t *peerHoldTracker) isSuspended(now time.Time, targetRegion, peerRegion string) bool {
+	if t == nil {
+		return false
+	}
+	k := peerHoldKey{targetRegion: normRegion(targetRegion), peerRegion: normRegion(peerRegion)}
+	if k.targetRegion == "" || k.peerRegion == "" {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e, ok := t.entries[k]
+	if !ok {
+		return false
+	}
+	e.expireLocked(now)
+	return e.suspended
+}
+
+// isBlindBlocked reports whether an unverified EAFP candidate should be skipped
+// right now (either suspended after a refusal, or awaiting the single initial
+// probe already in flight for an unproven peer).
+func (t *peerHoldTracker) isBlindBlocked(now time.Time, targetRegion, peerRegion string) bool {
+	if t == nil {
+		return false
+	}
+	k := peerHoldKey{targetRegion: normRegion(targetRegion), peerRegion: normRegion(peerRegion)}
+	if k.targetRegion == "" || k.peerRegion == "" {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e, ok := t.entries[k]
+	if !ok {
+		return false
+	}
+	e.expireLocked(now)
+	return e.suspended || (!e.proven && e.probing)
+}
+
+// tryEnterBlindTrial atomically claims entry for an unverified EAFP peer
+// attempt. For an unproven peer, only one probe may run at a time so a
+// concurrent burst against a regional-exclusive album incurs at most 1 peer
+// refusal even when StoreMaxParallel > 1. Once proven, concurrent attempts run
+// freely and share watchCh so a later refusal still cancels queued waiters.
+func (t *peerHoldTracker) tryEnterBlindTrial(now time.Time, targetRegion, peerRegion string) (watchCh <-chan struct{}, ownsProbe bool, allowed bool) {
+	if t == nil {
+		return nil, false, true
+	}
+	k := peerHoldKey{targetRegion: normRegion(targetRegion), peerRegion: normRegion(peerRegion)}
+	if k.targetRegion == "" || k.peerRegion == "" {
+		return nil, false, true
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e := t.entries[k]
+	if e != nil {
+		e.expireLocked(now)
+		if e.suspended {
+			return nil, false, false
+		}
+		if !e.proven && e.probing {
+			return nil, false, false
+		}
+	} else {
+		e = &peerHoldEntry{}
+		t.entries[k] = e
+	}
+	if !e.proven {
+		e.probing = true
+		ownsProbe = true
+	}
+	if e.waitCh == nil {
+		e.waitCh = make(chan struct{})
+	}
+	return e.waitCh, ownsProbe, true
+}
+
+func (t *peerHoldTracker) markProven(targetRegion, peerRegion string) {
+	if t == nil {
+		return
+	}
+	k := peerHoldKey{targetRegion: normRegion(targetRegion), peerRegion: normRegion(peerRegion)}
+	if k.targetRegion == "" || k.peerRegion == "" {
+		return
+	}
+	t.mu.Lock()
+	if e := t.entries[k]; e != nil {
+		e.probing = false
+		if !e.suspended {
+			e.proven = true
+		}
+	}
+	t.mu.Unlock()
+}
+
+func (t *peerHoldTracker) releaseProbe(targetRegion, peerRegion string) {
+	if t == nil {
+		return
+	}
+	k := peerHoldKey{targetRegion: normRegion(targetRegion), peerRegion: normRegion(peerRegion)}
+	if k.targetRegion == "" || k.peerRegion == "" {
+		return
+	}
+	t.mu.Lock()
+	if e := t.entries[k]; e != nil {
+		e.probing = false
+	}
+	t.mu.Unlock()
+}
+
+func (t *peerHoldTracker) suspend(now time.Time, targetRegion, peerRegion string, ttl time.Duration) {
+	if t == nil {
+		return
+	}
+	k := peerHoldKey{targetRegion: normRegion(targetRegion), peerRegion: normRegion(peerRegion)}
+	if k.targetRegion == "" || k.peerRegion == "" {
+		return
+	}
+	t.mu.Lock()
+	e := t.entries[k]
+	if e == nil {
+		e = &peerHoldEntry{}
+		t.entries[k] = e
+	}
+	e.suspended = true
+	e.proven = false
+	e.probing = false
+	if ttl > 0 {
+		until := now.Add(ttl)
+		if e.until.IsZero() || until.After(e.until) {
+			e.until = until
+		}
+	} else {
+		e.until = time.Time{}
+	}
+	ch := e.waitCh
+	e.waitCh = nil
+	t.mu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
+}
+
+func (t *peerHoldTracker) deleteRegion(region string) {
+	if t == nil {
+		return
+	}
+	reg := normRegion(region)
+	if reg == "" {
+		return
+	}
+	t.mu.Lock()
+	var toClose []chan struct{}
+	for k, e := range t.entries {
+		if k.targetRegion == reg || k.peerRegion == reg {
+			if e != nil && e.waitCh != nil {
+				toClose = append(toClose, e.waitCh)
+			}
+			delete(t.entries, k)
+		}
+	}
+	t.mu.Unlock()
+	for _, ch := range toClose {
+		close(ch)
+	}
+}
+
+// CrossRegionScope isolates [CrossRegionEAFP] peer blind-trial suspension to a
+// single logical job or batch so a regional-exclusive album pauses blind trials
+// for that job immediately after the first refusal without penalizing unrelated
+// concurrent jobs or requiring a long global cooldown before the next job.
+type CrossRegionScope struct {
+	holds *peerHoldTracker
+}
+
+type crossRegionScopeKey struct{}
+
+// NewCrossRegionScope creates a fresh batch/job scope for [CrossRegionEAFP].
+func NewCrossRegionScope() *CrossRegionScope {
+	return &CrossRegionScope{holds: newPeerHoldTracker()}
+}
+
+// WithCrossRegionScope attaches a new [CrossRegionScope] to ctx (or returns ctx
+// unchanged if it already carries one).
+func WithCrossRegionScope(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Value(crossRegionScopeKey{}).(*CrossRegionScope); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, crossRegionScopeKey{}, NewCrossRegionScope())
+}
+
+func crossRegionScopeFromContext(ctx context.Context) *CrossRegionScope {
+	if ctx == nil {
+		return nil
+	}
+	s, _ := ctx.Value(crossRegionScopeKey{}).(*CrossRegionScope)
+	return s
+}
+
+// MarkTargetPlayable attests that adamIDs are known playable in targetRegion
+// (zero HTTP calls), allowing [CrossRegionEAFP] to balance requests for those
+// tracks across non-denied peer storefronts without violating target storefront
+// availability boundaries.
+func (m *Manager) MarkTargetPlayable(targetRegion string, adamIDs []string) {
+	if m == nil || len(adamIDs) == 0 {
+		return
+	}
+	target, _ := m.resolveTargetAndPeerRegions(targetRegion)
+	if target == "" {
+		target = normRegion(targetRegion)
+	}
+	if target == "" {
+		return
+	}
+	now := m.now()
+	for _, raw := range adamIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || id == PrefetchAdamID {
+			continue
+		}
+		m.crossRegion.markTargetPlayableCatalog(now, target, id)
+	}
+}
+
+// NoteTargetCatalog attests target-storefront playability for songs already
+// fetched from targetRegion's AMP catalog (zero HTTP calls). Songs with valid
+// playable catalog attributes (non-empty EnhancedHLS and DurationInMillis > 0)
+// are attested unless live primary Store refusal evidence is active. Songs
+// carrying placeholder attributes (missing EnhancedHLS or DurationInMillis <= 0)
+// actively revoke prior positive attestation and evict cached target manifests
+// so target unavailability stays deterministic.
+func (m *Manager) NoteTargetCatalog(targetRegion string, targetSongs []ampapi.Song) {
+	if m == nil || len(targetSongs) == 0 {
+		return
+	}
+	target, _ := m.resolveTargetAndPeerRegions(targetRegion)
+	if target == "" {
+		target = normRegion(targetRegion)
+	}
+	if target == "" {
+		return
+	}
+	now := m.now()
+	for _, s := range targetSongs {
+		id := strings.TrimSpace(s.ID)
+		if id == "" || id == PrefetchAdamID {
+			continue
+		}
+		if _, ok := fingerprintFromSong(s); ok {
+			m.crossRegion.markTargetPlayableCatalog(now, target, id)
+		} else {
+			m.crossRegion.markTargetUnavailableCatalog(now, target, id)
+			m.evictTargetManifestCache(target, id)
+		}
+	}
 }
 
 func (c *crossRegionCache) evictLocked(now time.Time) {
@@ -446,6 +860,15 @@ func (m *Manager) warmCrossRegionEligibility(
 	}
 
 	recordNow := m.now()
+	for id := range targetFPs {
+		m.crossRegion.markTargetPlayableCatalog(recordNow, target, id)
+	}
+	for _, id := range targetNeed {
+		if _, ok := targetFPs[id]; !ok {
+			m.crossRegion.markTargetUnavailableCatalog(recordNow, target, id)
+			m.evictTargetManifestCache(target, id)
+		}
+	}
 	for _, peer := range activePeers {
 		if !peerOK[peer] {
 			continue

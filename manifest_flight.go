@@ -41,8 +41,8 @@ func resolveManifest[T any](ctx context.Context, m *Manager, flights map[string]
 		m.manifestMu.Unlock()
 		go func() {
 			defer cancel()
-			f.value, f.err = runWithPlaybackPool(work, ctx, m, op, pool, id, func(a *managedAccount) (T, error) {
-				return fetch(work, a)
+			f.value, f.err = runWithPlaybackPool(work, ctx, m, op, pool, id, func(attemptCtx context.Context, a *managedAccount) (T, error) {
+				return fetch(attemptCtx, a)
 			})
 			m.manifestMu.Lock()
 			if flights[key] == f {

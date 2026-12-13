@@ -617,7 +617,7 @@ func (m *Manager) radioKey(ctx context.Context, selector, keyURI, certURL, keySe
 		pool = bound.playbackPool()
 	} else {
 		var err error
-		pool, err = m.pickPlaybackPool(selector, "", false)
+		pool, err = m.pickPlaybackPool(ctx, selector, "", false)
 		if err != nil {
 			return nil, err
 		}
@@ -644,12 +644,12 @@ func (m *Manager) radioKey(ctx context.Context, selector, keyURI, certURL, keySe
 	go func() {
 		fetchCtx, cancel := detachedFlightContext(ctx, 30*time.Second)
 		defer cancel()
-		km, ferr := runWithPlaybackPool(fetchCtx, ctx, m, "", pool, "", func(a *managedAccount) (*KeyMaterial, error) {
-			certDER, cerr := a.client.RadioCertificate(fetchCtx, certURL)
+		km, ferr := runWithPlaybackPool(fetchCtx, ctx, m, "", pool, "", func(attemptCtx context.Context, a *managedAccount) (*KeyMaterial, error) {
+			certDER, cerr := a.client.RadioCertificate(attemptCtx, certURL)
 			if cerr != nil {
 				return nil, cerr
 			}
-			return a.client.FetchRadioKey(fetchCtx, keyURI, certDER, keyServerURL, event)
+			return a.client.FetchRadioKey(attemptCtx, keyURI, certDER, keyServerURL, event)
 		})
 		if ferr == nil {
 			f.key = km.Key

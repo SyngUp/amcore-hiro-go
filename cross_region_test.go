@@ -778,11 +778,18 @@ func TestCrossRegionEAFPBalancesWithoutWarmupAndRespectsExplicitIsolation(t *tes
 		t.Fatal(err)
 	}
 
-	// Without any WarmCrossRegionEligibility call, traffic balances 50/50 immediately.
-	jpCtx := WithAccount(context.Background(), "jp")
+	// Attest target catalog playability (0 HTTP calls, zero peer pre-checks).
+	var ids []string
 	for i := range 6 {
-		if _, err := mgr.M3U8(jpCtx, strconv.Itoa(8100+i)); err != nil {
-			t.Fatalf("EAFP M3U8(%d): %v", i, err)
+		ids = append(ids, strconv.Itoa(8100+i))
+	}
+	mgr.MarkTargetPlayable("jp", ids)
+
+	// Without any peer WarmCrossRegionEligibility call, traffic balances 50/50 immediately.
+	jpCtx := WithCrossRegionScope(WithAccount(context.Background(), "jp"))
+	for _, id := range ids {
+		if _, err := mgr.M3U8(jpCtx, id); err != nil {
+			t.Fatalf("EAFP M3U8(%s): %v", id, err)
 		}
 	}
 	if ampCalls.Load() != 0 {
@@ -889,12 +896,15 @@ func TestCrossRegionEAFPRefusalFallsBackToPrimaryFirstAndOnDemandPeerCheck(t *te
 		t.Fatal(err)
 	}
 
+	// Attest target catalog playability (0 peer AMP calls up front).
+	mgr.NoteTargetCatalog("jp", targetSongs)
+
 	// Arrange order so pool is [jp, cn, us] and point lbCursor at index 1 (cn)
 	// to deterministically exercise peer refusal -> primary-first fallback.
 	mgr.SetAccountOrder([]string{"jp@example.com", "cn@example.com", "us@example.com"})
 	mgr.lbCursor.Store(1)
 
-	jpCtx := WithAccount(context.Background(), "jp")
+	jpCtx := WithCrossRegionScope(WithAccount(context.Background(), "jp"))
 	u, err := mgr.M3U8(jpCtx, "8801")
 	if err != nil {
 		t.Fatalf("M3U8(8801) err = %v", err)
@@ -945,4 +955,390 @@ func TestCrossRegionEAFPRefusalFallsBackToPrimaryFirstAndOnDemandPeerCheck(t *te
 		}
 	}
 	mu.Unlock()
+}
+
+func TestCrossRegionEAFPTargetUnavailableDeterministicAndNoCachePollution(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	seedTestAccount(t, dir, "jp@example.com", "143462-1,31", "20001")
+	seedTestAccount(t, dir, "cn@example.com", "143465-2,31", "30001")
+
+	var jpHits, cnHits atomic.Int32
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		dsid := r.Header.Get("X-Dsid")
+		if dsid == "30001" {
+			cnHits.Add(1)
+			return plistMasterResponse("https://cdn.example/30001/9991.m3u8"), nil
+		}
+		jpHits.Add(1)
+		refusal := `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>failureType</key><string>3076</string><key>m-allowed</key><false/></dict></plist>`
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/x-apple-plist"}},
+			Body:       io.NopCloser(strings.NewReader(refusal)),
+		}, nil
+	})
+
+	mgr, err := Open(dir, ManagerOptions{
+		HTTPClient:       &http.Client{Transport: rt},
+		DisableStoreGate: true,
+		CrossRegionMode:  CrossRegionEAFP,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Placeholders in target catalog (dur=0 or empty EnhancedHLS) must NOT be
+	// attested target-playable.
+	mgr.NoteTargetCatalog("jp", []ampapi.Song{
+		{ID: "9991", DurationInMillis: 0, EnhancedHLS: ""},
+		{ID: "9992", DurationInMillis: 176961, EnhancedHLS: ""},
+	})
+
+	ctx := WithAccount(context.Background(), "jp")
+	// Peer-first cursor (1): must still fail deterministically on JP without touching CN or polluting cache.
+	mgr.lbCursor.Store(1)
+	if _, err := mgr.M3U8(ctx, "9991"); !errors.Is(err, ErrRegionalUnavailable) {
+		t.Fatalf("peer-first cold M3U8(9991) = %v, want ErrRegionalUnavailable", err)
+	}
+	// Cached/second read must also fail deterministically.
+	if _, err := mgr.M3U8(ctx, "9991"); !errors.Is(err, ErrRegionalUnavailable) {
+		t.Fatalf("second M3U8(9991) = %v, want ErrRegionalUnavailable", err)
+	}
+	// Primary-first cursor (0) after invalidate must match peer-first outcome identically.
+	mgr.InvalidateM3U8(ctx, "9991")
+	mgr.lbCursor.Store(0)
+	if _, err := mgr.M3U8(ctx, "9991"); !errors.Is(err, ErrRegionalUnavailable) {
+		t.Fatalf("primary-first cold M3U8(9991) = %v, want ErrRegionalUnavailable", err)
+	}
+	if _, err := mgr.M3U8(ctx, "9992"); !errors.Is(err, ErrRegionalUnavailable) {
+		t.Fatalf("placeholder M3U8(9992) = %v, want ErrRegionalUnavailable", err)
+	}
+	if cnHits.Load() != 0 {
+		t.Fatalf("CN peer was touched %d time(s) for target-unavailable tracks, want 0", cnHits.Load())
+	}
+	if jpHits.Load() != 4 {
+		t.Fatalf("JP primary hits = %d, want 4", jpHits.Load())
+	}
+
+	// If a stale target attestation later gets 3076 from primary, attestation is
+	// revoked and subsequent stale NoteTargetCatalog / MarkTargetPlayable calls
+	// must NOT override the live Store refusal or serve stale cached manifests.
+	staleSong := ampapi.Song{
+		ID:               "9993",
+		ISRC:             "ISRC9993",
+		DurationInMillis: 200000,
+		AudioTraits:      []string{"lossless"},
+		EnhancedHLS:      "https://example.org/9993.m3u8",
+	}
+	mgr.NoteTargetCatalog("jp", []ampapi.Song{staleSong})
+	// Seed a previously cached target M3U8 entry to verify negative evidence evicts it.
+	jpPool, err := mgr.pickPlaybackPool(ctx, "jp", "9993", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.m3u8.Put(jpPool.scope, "9993", "https://cdn.example/stale/9993.m3u8")
+
+	mgr.lbCursor.Store(0) // primary tried first -> 3076 -> revokes attestation & evicts cache
+	if _, err := mgr.Dispatch(ctx, "9993"); !errors.Is(err, ErrRegionalUnavailable) {
+		t.Fatalf("stale-attested primary Dispatch(9993) = %v, want ErrRegionalUnavailable", err)
+	}
+	if _, hit := mgr.m3u8.Get(jpPool.scope, "9993"); hit {
+		t.Fatal("expected primary 3076 to evict cached target M3U8 for 9993")
+	}
+	// Re-feeding stale catalog metadata must NOT override live Store 3076.
+	mgr.NoteTargetCatalog("jp", []ampapi.Song{staleSong})
+	mgr.MarkTargetPlayable("jp", []string{"9993"})
+	mgr.lbCursor.Store(1)
+	if _, err := mgr.M3U8(ctx, "9993"); !errors.Is(err, ErrRegionalUnavailable) {
+		t.Fatalf("post-stale-catalog M3U8(9993) = %v, want ErrRegionalUnavailable", err)
+	}
+
+	// Previously positive catalog entry downgraded to placeholder (dur=0, hls="")
+	// must revoke target playability and evict cached manifests.
+	phSong := ampapi.Song{
+		ID:               "9994",
+		ISRC:             "ISRC9994",
+		DurationInMillis: 200000,
+		AudioTraits:      []string{"lossless"},
+		EnhancedHLS:      "https://example.org/9994.m3u8",
+	}
+	mgr.NoteTargetCatalog("jp", []ampapi.Song{phSong})
+	mgr.m3u8.Put(jpPool.scope, "9994", "https://cdn.example/stale/9994.m3u8")
+	phSong.DurationInMillis = 0
+	phSong.EnhancedHLS = ""
+	mgr.NoteTargetCatalog("jp", []ampapi.Song{phSong})
+	if _, hit := mgr.m3u8.Get(jpPool.scope, "9994"); hit {
+		t.Fatal("expected placeholder NoteTargetCatalog to evict cached target M3U8 for 9994")
+	}
+	mgr.lbCursor.Store(1)
+	if _, err := mgr.M3U8(ctx, "9994"); !errors.Is(err, ErrRegionalUnavailable) {
+		t.Fatalf("post-placeholder M3U8(9994) = %v, want ErrRegionalUnavailable", err)
+	}
+	if cnHits.Load() != 0 {
+		t.Fatalf("CN peer was touched %d time(s) after stale/placeholder evidence, want 0", cnHits.Load())
+	}
+}
+
+func TestCrossRegionEAFPSuspendsPeerOnExclusiveSerialBurstAndRecovers(t *testing.T) {
+	t.Parallel()
+
+	t.Run("serial_exclusive_without_amp_check_or_failed_check", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		seedTestAccount(t, dir, "jp@example.com", "143462-1,31", "20001")
+		seedTestAccount(t, dir, "cn@example.com", "143465-2,31", "30001")
+
+		var jpHits, cnHits, refusals atomic.Int32
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Header.Get("X-Dsid") == "30001" {
+				cnHits.Add(1)
+				refusal := `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>failureType</key><string>3076</string><key>m-allowed</key><false/></dict></plist>`
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/x-apple-plist"}},
+					Body:       io.NopCloser(strings.NewReader(refusal)),
+				}, nil
+			}
+			jpHits.Add(1)
+			return plistMasterResponse("https://cdn.example/20001/ok.m3u8"), nil
+		})
+		mgr, err := Open(dir, ManagerOptions{
+			HTTPClient:       &http.Client{Transport: rt},
+			DisableStoreGate: true,
+			CrossRegionMode:  CrossRegionEAFP,
+			OnCrossRegionRefusal: func(context.Context, CrossRegionRefusalEvent) {
+				// Intentionally do NOT verify peer (equivalent to AMP check failing/unavailable).
+				refusals.Add(1)
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for i := range 20 {
+			ids = append(ids, strconv.Itoa(7100+i))
+		}
+		mgr.MarkTargetPlayable("jp", ids)
+		mgr.SetAccountOrder([]string{"jp@example.com", "cn@example.com"})
+		mgr.lbCursor.Store(1) // force CN first
+
+		ctx := WithCrossRegionScope(WithAccount(context.Background(), "jp"))
+		for _, id := range ids {
+			if _, err := mgr.Dispatch(ctx, id); err != nil {
+				t.Fatalf("Dispatch(%s): %v", id, err)
+			}
+		}
+		if cnHits.Load() != 1 || refusals.Load() != 1 {
+			t.Fatalf("serial 20-track exclusive hit CN %d times (refusals=%d), want 1/1", cnHits.Load(), refusals.Load())
+		}
+		if jpHits.Load() != 20 {
+			t.Fatalf("JP hits = %d, want 20", jpHits.Load())
+		}
+	})
+
+	t.Run("concurrent_burst_cancels_queued_unverified_peer_waiters", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		seedTestAccount(t, dir, "jp@example.com", "143462-1,31", "20001")
+		seedTestAccount(t, dir, "cn@example.com", "143465-2,31", "30001")
+
+		var jpHits, cnHits, refusals atomic.Int32
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Header.Get("X-Dsid") == "30001" {
+				cnHits.Add(1)
+				time.Sleep(15 * time.Millisecond)
+				refusal := `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>failureType</key><string>3076</string><key>m-allowed</key><false/></dict></plist>`
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/x-apple-plist"}},
+					Body:       io.NopCloser(strings.NewReader(refusal)),
+				}, nil
+			}
+			jpHits.Add(1)
+			time.Sleep(5 * time.Millisecond)
+			return plistMasterResponse("https://cdn.example/20001/ok.m3u8"), nil
+		})
+		mgr, err := Open(dir, ManagerOptions{
+			HTTPClient:             &http.Client{Transport: rt},
+			StoreMaxParallel:       1,
+			StoreRequestsPerSecond: 100,
+			StoreRequestBurst:      100,
+			CrossRegionMode:        CrossRegionEAFP,
+			OnCrossRegionRefusal: func(context.Context, CrossRegionRefusalEvent) {
+				refusals.Add(1)
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for i := range 20 {
+			ids = append(ids, strconv.Itoa(7200+i))
+		}
+		mgr.MarkTargetPlayable("jp", ids)
+		mgr.SetAccountOrder([]string{"jp@example.com", "cn@example.com"})
+		mgr.lbCursor.Store(1)
+
+		ctx := WithCrossRegionScope(WithAccount(context.Background(), "jp"))
+		var wg sync.WaitGroup
+		errCh := make(chan error, len(ids))
+		for _, id := range ids {
+			wg.Add(1)
+			go func(id string) {
+				defer wg.Done()
+				if _, err := mgr.Dispatch(ctx, id); err != nil {
+					errCh <- err
+				}
+			}(id)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("burst Dispatch err: %v", err)
+		}
+		if cnHits.Load() > 1 || refusals.Load() > 1 {
+			t.Fatalf("burst 20-track exclusive hit CN %d times (refusals=%d), want <= 1", cnHits.Load(), refusals.Load())
+		}
+		if jpHits.Load() != 20 {
+			t.Fatalf("JP hits = %d, want 20", jpHits.Load())
+		}
+	})
+
+	t.Run("scope_isolation_verified_recovery_and_unscoped_ttl_recovery", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		seedTestAccount(t, dir, "jp@example.com", "143462-1,31", "20001")
+		seedTestAccount(t, dir, "cn@example.com", "143465-2,31", "30001")
+
+		baseHLS := "https://aod.itunes.apple.com/itunes-assets/HLSMusic221/v4/aa/bb/cc/uuid/P730_default.m3u8"
+		catalog := map[string]map[string]fakeCatalogSong{
+			"jp": {
+				"7301": {ID: "7301", ISRC: "ISRC7301", DurationMs: 200000, AudioTraits: []string{"lossless"}, EnhancedHLS: baseHLS},
+				"7302": {ID: "7302", ISRC: "ISRC7302", DurationMs: 200000, AudioTraits: []string{"lossless"}, EnhancedHLS: baseHLS},
+				"7303": {ID: "7303", ISRC: "ISRC7303", DurationMs: 200000, AudioTraits: []string{"lossless"}, EnhancedHLS: baseHLS},
+			},
+			"cn": {
+				"7302": {ID: "7302", ISRC: "ISRC7302", DurationMs: 200000, AudioTraits: []string{"lossless"}, EnhancedHLS: baseHLS},
+				"7303": {ID: "7303", ISRC: "ISRC7303", DurationMs: 200000, AudioTraits: []string{"lossless"}, EnhancedHLS: baseHLS},
+			},
+		}
+
+		var mu sync.Mutex
+		now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		cnByID := map[string]int{}
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			dsid := r.Header.Get("X-Dsid")
+			bodyBytes, _ := io.ReadAll(r.Body)
+			bodyStr := string(bodyBytes)
+			adamID := "7301"
+			for _, id := range []string{"7301", "7302", "7303", "7310", "7311", "7320", "7321"} {
+				if strings.Contains(bodyStr, "<string>"+id+"</string>") {
+					adamID = id
+					break
+				}
+			}
+			if dsid == "30001" {
+				mu.Lock()
+				cnByID[adamID]++
+				mu.Unlock()
+				if adamID == "7301" || adamID == "7320" {
+					refusal := `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>failureType</key><string>3076</string><key>m-allowed</key><false/></dict></plist>`
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/x-apple-plist"}},
+						Body:       io.NopCloser(strings.NewReader(refusal)),
+					}, nil
+				}
+			}
+			return plistMasterResponse("https://cdn.example/" + dsid + "/" + adamID + ".m3u8"), nil
+		})
+
+		mgr, err := Open(dir, ManagerOptions{
+			HTTPClient:       &http.Client{Transport: rt},
+			AMPClient:        makeAMPTestClient(t, catalog, nil),
+			DisableStoreGate: true,
+			CrossRegionMode:  CrossRegionEAFP,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.nowFn = func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+		mgr.MarkTargetPlayable("jp", []string{"7301", "7302", "7303", "7310", "7311", "7320", "7321"})
+		mgr.SetAccountOrder([]string{"jp@example.com", "cn@example.com"})
+
+		// 1. Scope A hits CN refusal on 7301 -> CN blind trials suspended in Scope A.
+		scopeA := WithCrossRegionScope(WithAccount(context.Background(), "jp"))
+		mgr.lbCursor.Store(1)
+		if _, err := mgr.Dispatch(scopeA, "7301"); err != nil {
+			t.Fatalf("Scope A 7301: %v", err)
+		}
+		// Unverified 7302 inside suspended Scope A stays on JP (0 CN hits).
+		mgr.lbCursor.Store(1)
+		if _, err := mgr.Dispatch(scopeA, "7302"); err != nil {
+			t.Fatalf("Scope A unverified 7302: %v", err)
+		}
+		mu.Lock()
+		if cnByID["7302"] != 0 {
+			t.Fatalf("suspended Scope A still blind-tried CN for 7302: %v", cnByID)
+		}
+		mu.Unlock()
+
+		// 2. Concurrent/next Scope B is NOT suspended by Scope A -> uses CN immediately.
+		scopeB := WithCrossRegionScope(WithAccount(context.Background(), "jp"))
+		mgr.lbCursor.Store(1)
+		if _, err := mgr.Dispatch(scopeB, "7310"); err != nil {
+			t.Fatalf("Scope B 7310: %v", err)
+		}
+		mu.Lock()
+		if cnByID["7310"] != 1 {
+			t.Fatalf("fresh Scope B did not use CN: %v", cnByID)
+		}
+		mu.Unlock()
+
+		// 3. Once on-demand peer check confirms 7303 is shared, Scope A resumes using CN for 7303!
+		if err := mgr.WarmCrossRegionPeerWithTarget(context.Background(), "jp", "cn", []ampapi.Song{
+			{ID: "7303", ISRC: "ISRC7303", DurationInMillis: 200000, AudioTraits: []string{"lossless"}, EnhancedHLS: baseHLS},
+		}); err != nil {
+			t.Fatalf("WarmCrossRegionPeerWithTarget: %v", err)
+		}
+		mgr.lbCursor.Store(1)
+		if _, err := mgr.Dispatch(scopeA, "7303"); err != nil {
+			t.Fatalf("Scope A verified 7303: %v", err)
+		}
+		mu.Lock()
+		if cnByID["7303"] != 1 {
+			t.Fatalf("verified shared track 7303 did not resume CN inside Scope A: %v", cnByID)
+		}
+		mu.Unlock()
+
+		// 4. Unscoped refusal triggers manager-level cooldown, then recovers after TTL.
+		unscoped := WithAccount(context.Background(), "jp")
+		mgr.lbCursor.Store(1)
+		if _, err := mgr.Dispatch(unscoped, "7320"); err != nil {
+			t.Fatalf("unscoped 7320: %v", err)
+		}
+		mgr.lbCursor.Store(1)
+		if _, err := mgr.Dispatch(unscoped, "7321"); err != nil {
+			t.Fatalf("unscoped 7321 during cooldown: %v", err)
+		}
+		mu.Lock()
+		if cnByID["7321"] != 0 {
+			t.Fatalf("unscoped 7321 hit CN during manager cooldown: %v", cnByID)
+		}
+		now = now.Add(defaultPeerBlindSuspendTTL + time.Second)
+		mu.Unlock()
+		mgr.lbCursor.Store(1)
+		if _, err := mgr.Dispatch(unscoped, "7321"); err != nil {
+			t.Fatalf("unscoped 7321 after cooldown: %v", err)
+		}
+		mu.Lock()
+		if cnByID["7321"] != 1 {
+			t.Fatalf("unscoped 7321 did not recover CN after cooldown TTL: %v", cnByID)
+		}
+		mu.Unlock()
+	})
 }

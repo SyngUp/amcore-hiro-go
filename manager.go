@@ -275,6 +275,7 @@ type Manager struct {
 	storeBurst           int
 	crossRegionMode      CrossRegionMode
 	crossRegion          *crossRegionCache
+	peerHolds            *peerHoldTracker
 	health               *AccountHealth
 	onAccountOutcome     func(accountID string, err error)
 	onPlaybackRoute      func(ctx context.Context, ev PlaybackRouteEvent)
@@ -361,6 +362,7 @@ func Open(stateDir string, opts ManagerOptions) (*Manager, error) {
 		storeBurst:           opts.StoreRequestBurst,
 		crossRegionMode:      opts.CrossRegionMode,
 		crossRegion:          newCrossRegionCache(),
+		peerHolds:            newPeerHoldTracker(),
 		health:               opts.Health,
 		onAccountOutcome:     opts.OnAccountOutcome,
 		onPlaybackRoute:      opts.OnPlaybackRoute,
@@ -929,6 +931,43 @@ type playbackPool struct {
 	explicit bool
 }
 
+func (m *Manager) peerHoldFor(scope *CrossRegionScope) (*peerHoldTracker, time.Duration) {
+	if scope != nil && scope.holds != nil {
+		return scope.holds, 0
+	}
+	return m.peerHolds, defaultPeerBlindSuspendTTL
+}
+
+func (m *Manager) isPeerBlindSuspended(scope *CrossRegionScope, now time.Time, targetRegion, peerRegion string) bool {
+	h, _ := m.peerHoldFor(scope)
+	return h.isSuspended(now, targetRegion, peerRegion)
+}
+
+func (m *Manager) isPeerBlindBlocked(scope *CrossRegionScope, now time.Time, targetRegion, peerRegion string) bool {
+	h, _ := m.peerHoldFor(scope)
+	return h.isBlindBlocked(now, targetRegion, peerRegion)
+}
+
+func (m *Manager) tryEnterPeerBlindTrial(scope *CrossRegionScope, now time.Time, targetRegion, peerRegion string) (<-chan struct{}, bool, bool) {
+	h, _ := m.peerHoldFor(scope)
+	return h.tryEnterBlindTrial(now, targetRegion, peerRegion)
+}
+
+func (m *Manager) markPeerBlindProven(scope *CrossRegionScope, targetRegion, peerRegion string) {
+	h, _ := m.peerHoldFor(scope)
+	h.markProven(targetRegion, peerRegion)
+}
+
+func (m *Manager) releasePeerBlindProbe(scope *CrossRegionScope, targetRegion, peerRegion string) {
+	h, _ := m.peerHoldFor(scope)
+	h.releaseProbe(targetRegion, peerRegion)
+}
+
+func (m *Manager) suspendPeerBlindTrial(scope *CrossRegionScope, now time.Time, targetRegion, peerRegion string) {
+	h, ttl := m.peerHoldFor(scope)
+	h.suspend(now, targetRegion, peerRegion, ttl)
+}
+
 // pickPlaybackPool resolves selector into the candidate accounts for stateless
 // playback content requests (Dispatch, M3U8, Key, RadioKey).
 //
@@ -938,9 +977,9 @@ type playbackPool struct {
 //   - An empty selector routes across all accounts sharing the default
 //     account's region.
 //   - When allowCrossRegion is true and CrossRegionMode is enabled, verified
-//     peer-region accounts (either PrefetchAdamID or catalog-verified for
-//     adamID) are attached in pool.peers.
-func (m *Manager) pickPlaybackPool(selector, adamID string, allowCrossRegion bool) (playbackPool, error) {
+//     (or, under CrossRegionEAFP, target-attested non-denied and non-suspended)
+//     peer-region accounts are attached in pool.peers.
+func (m *Manager) pickPlaybackPool(ctx context.Context, selector, adamID string, allowCrossRegion bool) (playbackPool, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if len(m.accounts) == 0 {
@@ -999,6 +1038,8 @@ func (m *Manager) pickPlaybackPool(selector, adamID string, allowCrossRegion boo
 	id := strings.TrimSpace(adamID)
 	isGlobalPrefetch := id == PrefetchAdamID
 	now := m.now()
+	eafpScope := crossRegionScopeFromContext(ctx)
+	targetAttested := isGlobalPrefetch || (id != "" && m.crossRegion.isTargetPlayable(now, targetRegion, id))
 	for _, a := range m.accounts {
 		peerReg := normRegion(a.region)
 		if peerReg == "" || peerReg == targetRegion {
@@ -1006,7 +1047,14 @@ func (m *Manager) pickPlaybackPool(selector, adamID string, allowCrossRegion boo
 		}
 		switch m.crossRegionMode {
 		case CrossRegionEAFP:
-			if isGlobalPrefetch || (id != "" && !m.crossRegion.isDenied(now, targetRegion, peerReg, id)) {
+			if !targetAttested {
+				continue
+			}
+			if isGlobalPrefetch || m.crossRegion.isEligible(now, targetRegion, peerReg, id) {
+				pool.peers = append(pool.peers, a)
+				continue
+			}
+			if id != "" && !m.crossRegion.isDenied(now, targetRegion, peerReg, id) && !m.isPeerBlindSuspended(eafpScope, now, targetRegion, peerReg) {
 				pool.peers = append(pool.peers, a)
 			}
 		default:
@@ -1023,10 +1071,17 @@ func (m *Manager) pickPlaybackPool(selector, adamID string, allowCrossRegion boo
 //  2. Least current effective Store load (poolInFlight / in-flight + queued requests).
 //  3. Atomic round-robin cursor for fair tie-breaking across equal-load peers.
 func (m *Manager) selectPoolCandidateLocked(cands []*managedAccount, tried map[string]bool, now time.Time, requireUnsaturated bool) *managedAccount {
+	return m.selectPoolCandidateWithSkipLocked(cands, tried, now, requireUnsaturated, nil)
+}
+
+func (m *Manager) selectPoolCandidateWithSkipLocked(cands []*managedAccount, tried map[string]bool, now time.Time, requireUnsaturated bool, skip func(*managedAccount) bool) *managedAccount {
 	if len(cands) == 0 {
 		return nil
 	}
-	start := int((m.lbCursor.Add(1) - 1) % uint64(len(cands)))
+	start := 0
+	if len(cands) > 1 {
+		start = int((m.lbCursor.Add(1) - 1) % uint64(len(cands)))
+	}
 
 	var (
 		best         *managedAccount
@@ -1036,7 +1091,7 @@ func (m *Manager) selectPoolCandidateLocked(cands []*managedAccount, tried map[s
 	)
 	for offset := 0; offset < len(cands); offset++ {
 		a := cands[(start+offset)%len(cands)]
-		if a == nil || (tried != nil && tried[a.id]) {
+		if a == nil || (tried != nil && tried[a.id]) || (skip != nil && skip(a)) {
 			continue
 		}
 		degraded := a.isDegraded(now) || m.health.State(a.id).Degraded(now)
@@ -1076,34 +1131,35 @@ func (m *Manager) selectPoolCandidateLocked(cands []*managedAccount, tried map[s
 	return best
 }
 
-func (m *Manager) claimPoolCandidate(pool playbackPool, allCands []*managedAccount, tried map[string]bool, preferPrimary bool) *managedAccount {
+func (m *Manager) claimPoolCandidate(pool playbackPool, allCands []*managedAccount, tried map[string]bool, preferPrimary bool, skipPeer func(*managedAccount) bool) *managedAccount {
 	m.lbMu.Lock()
 	defer m.lbMu.Unlock()
 	now := m.now()
 	var chosen *managedAccount
 	switch {
 	case preferPrimary:
-		// After a peer regional refusal, jump straight to untried primary-region
-		// accounts first so an exclusive track incurs at most one wasted peer
-		// attempt even when several peer regions are loaded.
-		chosen = m.selectPoolCandidateLocked(pool.primary, tried, now, false)
+		// After a peer regional refusal or blind-trial suspension, jump
+		// straight to untried primary-region accounts first so an exclusive
+		// track incurs at most one wasted peer attempt even when several peer
+		// regions are loaded.
+		chosen = m.selectPoolCandidateWithSkipLocked(pool.primary, tried, now, false, nil)
 		if chosen == nil {
-			chosen = m.selectPoolCandidateLocked(allCands, tried, now, false)
+			chosen = m.selectPoolCandidateWithSkipLocked(allCands, tried, now, false, skipPeer)
 		}
 	case len(pool.peers) > 0 && m.crossRegionMode == CrossRegionSpillover:
 		// Spillover: keep traffic on unsaturated primary accounts first; spill
 		// over to unsaturated verified peers only when all primaries are busy,
 		// cooling down, degraded, or already tried. When every candidate is
 		// saturated, balance across the full eligible pool by least load.
-		chosen = m.selectPoolCandidateLocked(pool.primary, tried, now, true)
+		chosen = m.selectPoolCandidateWithSkipLocked(pool.primary, tried, now, true, nil)
 		if chosen == nil {
-			chosen = m.selectPoolCandidateLocked(pool.peers, tried, now, true)
+			chosen = m.selectPoolCandidateWithSkipLocked(pool.peers, tried, now, true, skipPeer)
 		}
 		if chosen == nil {
-			chosen = m.selectPoolCandidateLocked(allCands, tried, now, false)
+			chosen = m.selectPoolCandidateWithSkipLocked(allCands, tried, now, false, skipPeer)
 		}
 	default:
-		chosen = m.selectPoolCandidateLocked(allCands, tried, now, false)
+		chosen = m.selectPoolCandidateWithSkipLocked(allCands, tried, now, false, skipPeer)
 	}
 	if chosen != nil {
 		chosen.poolInFlight.Add(1)
@@ -1189,21 +1245,28 @@ func runWithPlaybackPool[T any](
 	op string,
 	pool playbackPool,
 	adamID string,
-	fn func(a *managedAccount) (T, error),
+	fn func(attemptCtx context.Context, a *managedAccount) (T, error),
 ) (T, error) {
 	var zero T
 	total := len(pool.primary) + len(pool.peers)
 	if total == 0 {
 		return zero, ErrNoAccount
 	}
+	id := strings.TrimSpace(adamID)
 	if total == 1 {
 		a := pool.primary[0]
 		a.poolInFlight.Add(1)
-		res, err := fn(a)
+		res, err := fn(ctx, a)
 		a.poolInFlight.Add(-1)
 		m.recordOutcome(a, err)
 		if err == nil {
+			if id != "" && id != PrefetchAdamID && pool.region != "" {
+				m.crossRegion.markTargetPlayableStore(m.now(), pool.region, id)
+			}
 			m.notifyPlaybackRoute(callerCtx, op, adamID, pool, a, false, false)
+		} else if errors.Is(err, ErrRegionalUnavailable) && id != "" && id != PrefetchAdamID && pool.region != "" {
+			m.crossRegion.markTargetUnavailableStore(m.now(), pool.region, id)
+			m.evictTargetManifestCache(pool.region, id)
 		}
 		return res, err
 	}
@@ -1215,6 +1278,21 @@ func runWithPlaybackPool[T any](
 	for _, p := range pool.peers {
 		isPeer[p.id] = true
 	}
+	eafpScope := crossRegionScopeFromContext(callerCtx)
+	var skipPeer func(*managedAccount) bool
+	if m.crossRegionMode == CrossRegionEAFP && id != "" && id != PrefetchAdamID {
+		skipPeer = func(a *managedAccount) bool {
+			if !isPeer[a.id] {
+				return false
+			}
+			now := m.now()
+			if m.crossRegion.isEligible(now, pool.region, a.region, id) {
+				return false
+			}
+			return m.crossRegion.isDenied(now, pool.region, a.region, id) ||
+				m.isPeerBlindBlocked(eafpScope, now, pool.region, a.region)
+		}
+	}
 
 	tried := make(map[string]bool, total)
 	var (
@@ -1223,29 +1301,96 @@ func runWithPlaybackPool[T any](
 		peerRegionalRefused bool
 	)
 	for len(tried) < total {
-		a := m.claimPoolCandidate(pool, allCands, tried, peerRegionalRefused)
+		a := m.claimPoolCandidate(pool, allCands, tried, peerRegionalRefused, skipPeer)
 		if a == nil {
 			break
 		}
 		tried[a.id] = true
-		res, err := fn(a)
+
+		attemptCtx := ctx
+		var stopWatch func()
+		var unverifiedPeerTrial bool
+		var ownsProbe bool
+		if m.crossRegionMode == CrossRegionEAFP && isPeer[a.id] && id != "" && id != PrefetchAdamID {
+			now := m.now()
+			if !m.crossRegion.isEligible(now, pool.region, a.region, id) {
+				watchCh, probe, allowed := m.tryEnterPeerBlindTrial(eafpScope, now, pool.region, a.region)
+				if !allowed {
+					a.poolInFlight.Add(-1)
+					peerRegionalRefused = true
+					continue
+				}
+				unverifiedPeerTrial = true
+				ownsProbe = probe
+				if watchCh != nil {
+					var cancelAttempt context.CancelCauseFunc
+					attemptCtx, cancelAttempt = context.WithCancelCause(ctx)
+					done := make(chan struct{})
+					go func() {
+						select {
+						case <-watchCh:
+							cancelAttempt(errPeerBlindTrialSuspended)
+						case <-done:
+						case <-attemptCtx.Done():
+						}
+					}()
+					stopWatch = func() {
+						close(done)
+						cancelAttempt(nil)
+					}
+				}
+			}
+		}
+
+		res, err := fn(attemptCtx, a)
+		if stopWatch != nil {
+			stopWatch()
+		}
 		a.poolInFlight.Add(-1)
+		if err != nil && ctx.Err() == nil && errors.Is(context.Cause(attemptCtx), errPeerBlindTrialSuspended) {
+			if ownsProbe {
+				m.releasePeerBlindProbe(eafpScope, pool.region, a.region)
+			}
+			if isPeer[a.id] && errors.Is(err, ErrRegionalUnavailable) && id != "" && id != PrefetchAdamID {
+				m.crossRegion.markDenied(m.now(), pool.region, a.region, id)
+			}
+			peerRegionalRefused = true
+			continue
+		}
 		m.recordOutcome(a, err)
 		if err == nil {
+			if unverifiedPeerTrial {
+				m.markPeerBlindProven(eafpScope, pool.region, a.region)
+			}
+			if !isPeer[a.id] && id != "" && id != PrefetchAdamID && pool.region != "" {
+				m.crossRegion.markTargetPlayableStore(m.now(), pool.region, id)
+			}
 			m.notifyPlaybackRoute(callerCtx, op, adamID, pool, a, isPeer[a.id], len(tried) > 1)
 			return res, nil
+		}
+		if ownsProbe && !errors.Is(err, ErrRegionalUnavailable) {
+			m.releasePeerBlindProbe(eafpScope, pool.region, a.region)
 		}
 		lastErr = err
 		if !isPeer[a.id] {
 			lastPrimaryErr = err
+			if errors.Is(err, ErrRegionalUnavailable) && id != "" && id != PrefetchAdamID && pool.region != "" {
+				m.crossRegion.markTargetUnavailableStore(m.now(), pool.region, id)
+				m.evictTargetManifestCache(pool.region, id)
+			}
 		}
 		// Peer regional refusal (3076/3077/3046/-1002): negative-cache this
-		// (target, peer, adamID) without penalizing the peer account's health
-		// and transparently fall back to primary accounts first.
+		// (target, peer, adamID), immediately suspend blind trials to this peer
+		// for the active scope (or manager cooldown) without penalizing peer
+		// health, and transparently fall back to primary accounts first.
 		if isPeer[a.id] && errors.Is(err, ErrRegionalUnavailable) {
 			peerRegionalRefused = true
-			if id := strings.TrimSpace(adamID); id != "" && id != PrefetchAdamID {
-				m.crossRegion.markDenied(m.now(), pool.region, a.region, id)
+			now := m.now()
+			if id != "" && id != PrefetchAdamID {
+				m.crossRegion.markDenied(now, pool.region, a.region, id)
+				if m.crossRegionMode == CrossRegionEAFP {
+					m.suspendPeerBlindTrial(eafpScope, now, pool.region, a.region)
+				}
 			}
 			m.notifyCrossRegionRefusal(callerCtx, op, adamID, pool, a)
 			continue
@@ -1757,6 +1902,7 @@ func (m *Manager) RemoveAccount(selector string) error {
 		if !stillHasRegion {
 			m.clearManifestScope(m.regionScopeLocked(a.region))
 			m.crossRegion.deleteRegion(a.region)
+			m.peerHolds.deleteRegion(a.region)
 		}
 	}
 	m.poolRevision++
@@ -1789,12 +1935,12 @@ func detachedFlightContext(parent context.Context, timeout time.Duration) (conte
 // enabled) accounts when routed by region or default selector.
 func (m *Manager) Dispatch(ctx context.Context, adamID string) (*DispatchResult, error) {
 	adamID = strings.TrimSpace(adamID)
-	pool, err := m.pickPlaybackPool(accountFromContext(ctx), adamID, true)
+	pool, err := m.pickPlaybackPool(ctx, accountFromContext(ctx), adamID, true)
 	if err != nil {
 		return nil, err
 	}
-	res, err := runWithPlaybackPool(ctx, ctx, m, "dispatch", pool, adamID, func(a *managedAccount) (*DispatchResult, error) {
-		return a.client.Dispatch(ctx, adamID)
+	res, err := runWithPlaybackPool(ctx, ctx, m, "dispatch", pool, adamID, func(attemptCtx context.Context, a *managedAccount) (*DispatchResult, error) {
+		return a.client.Dispatch(attemptCtx, adamID)
 	})
 	if err == nil && res != nil && res.MasterURL != "" {
 		m.m3u8.Put(pool.scope, adamID, res.MasterURL)
@@ -1811,7 +1957,7 @@ func (m *Manager) M3U8(ctx context.Context, adamID string) (string, error) {
 	if adamID == "" {
 		return "", errors.New("amcore: empty adamID")
 	}
-	pool, err := m.pickPlaybackPool(accountFromContext(ctx), adamID, true)
+	pool, err := m.pickPlaybackPool(ctx, accountFromContext(ctx), adamID, true)
 	if err != nil {
 		return "", err
 	}
@@ -1869,7 +2015,7 @@ func (m *Manager) InvalidateM3U8(ctx context.Context, adamID string) {
 		return
 	}
 	if sel := accountFromContext(ctx); sel != "" {
-		if pool, err := m.pickPlaybackPool(sel, "", false); err == nil {
+		if pool, err := m.pickPlaybackPool(ctx, sel, "", false); err == nil {
 			scopes := make([]string, 0, 1+2*len(pool.primary))
 			scopes = append(scopes, pool.scope)
 			m.mu.RLock()
@@ -1885,6 +2031,29 @@ func (m *Manager) InvalidateM3U8(ctx context.Context, adamID string) {
 		}
 	}
 	m.invalidateManifests(nil, adamID)
+}
+
+func (m *Manager) evictTargetManifestCache(targetRegion, adamID string) {
+	reg := normRegion(targetRegion)
+	id := strings.TrimSpace(adamID)
+	if m == nil || reg == "" || id == "" {
+		return
+	}
+	m.mu.RLock()
+	scopes := make([]string, 0, 1+len(m.accounts))
+	scopes = append(scopes, m.regionScopeLocked(reg))
+	for _, a := range m.accounts {
+		if strings.EqualFold(a.region, reg) {
+			scopes = append(scopes, a.playbackScope())
+		}
+	}
+	m.mu.RUnlock()
+	m.manifestMu.Lock()
+	for _, scope := range scopes {
+		m.m3u8.Delete(scope, id)
+		m.webPlayback.Delete(scope, id)
+	}
+	m.manifestMu.Unlock()
 }
 
 func (m *Manager) invalidateManifests(scopes []string, adamID string) {
@@ -1928,7 +2097,7 @@ func (m *Manager) key(ctx context.Context, adamID, keyURI string, keys *KeyStore
 		pool = bound.playbackPool()
 	} else {
 		var err error
-		pool, err = m.pickPlaybackPool(accountFromContext(ctx), reqAdam, true)
+		pool, err = m.pickPlaybackPool(ctx, accountFromContext(ctx), reqAdam, true)
 		if err != nil {
 			return nil, err
 		}
@@ -1964,13 +2133,13 @@ func (m *Manager) key(ctx context.Context, adamID, keyURI string, keys *KeyStore
 		// prefetch flight) while Client.doStoreRequest enforces the per-attempt
 		// 30s network timeout after StoreGate admission.
 		defer cancel()
-		km, ferr := runWithPlaybackPool(fetchCtx, ctx, m, "key", pool, reqAdam, func(a *managedAccount) (*KeyMaterial, error) {
-			k, kerr := a.client.FetchKey(fetchCtx, reqAdam, keyURI)
+		km, ferr := runWithPlaybackPool(fetchCtx, ctx, m, "key", pool, reqAdam, func(attemptCtx context.Context, a *managedAccount) (*KeyMaterial, error) {
+			k, kerr := a.client.FetchKey(attemptCtx, reqAdam, keyURI)
 			if kerr != nil && keyURI == PrefetchKeyURI && strings.TrimSpace(adamID) != "" && strings.TrimSpace(adamID) != PrefetchAdamID {
 				if _, cooldown := mediahttp.Cooldown(kerr); cooldown {
 					return nil, kerr
 				}
-				k, kerr = a.client.FetchKey(fetchCtx, strings.TrimSpace(adamID), keyURI)
+				k, kerr = a.client.FetchKey(attemptCtx, strings.TrimSpace(adamID), keyURI)
 			}
 			return k, kerr
 		})
