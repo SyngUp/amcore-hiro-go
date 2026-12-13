@@ -21,6 +21,8 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/cdnhttp"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/hls"
+	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
+	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 	ammp4 "github.com/SyngUp/amcore-hiro-go/mp4"
 )
 
@@ -343,10 +345,10 @@ func (s *server) token(eng FairPlayEngine, w http.ResponseWriter, r *http.Reques
 }
 
 type trackRequest struct {
-	id               string
-	ahead            bool
-	hlsCodec         string
-	maxRate, maxBits int
+	id                           string
+	ahead                        bool
+	hlsCodec                     string
+	maxRate, maxBits, maxBitRate int
 }
 
 func parseTrackRequest(r *http.Request, id string) (trackRequest, error) {
@@ -359,6 +361,7 @@ func parseTrackRequest(r *http.Request, id string) (trackRequest, error) {
 	}
 	req.maxRate, _ = strconv.Atoi(q.Get("maxRate"))
 	req.maxBits, _ = strconv.Atoi(q.Get("maxBits"))
+	req.maxBitRate, _ = strconv.Atoi(q.Get("maxBitRate"))
 	if !catalogID(id) {
 		return req, errors.New("not a catalog ID")
 	}
@@ -370,6 +373,9 @@ func parseTrackRequest(r *http.Request, id string) (trackRequest, error) {
 
 func (r trackRequest) cacheKey() string {
 	key := fmt.Sprintf("%s/%d/%d", r.id, r.maxRate, r.maxBits)
+	if r.maxBitRate > 0 {
+		key += "/bps" + strconv.Itoa(r.maxBitRate)
+	}
 	if r.hlsCodec != hls.CodecALAC {
 		key += "/" + r.hlsCodec
 	}
@@ -453,7 +459,7 @@ func (s *server) find(ctx context.Context, eng FairPlayEngine, req trackRequest,
 			s.mu.Unlock()
 		}
 	}
-	return resolveTrack(ctx, s.cdn, master, req.hlsCodec, req.maxRate, req.maxBits, tm, onKeys, onPrefix)
+	return resolveTrack(ctx, s.cdn, master, req.hlsCodec, hls.SelectOptions{MaxSampleRate: req.maxRate, MaxBitDepth: req.maxBits, MaxBitRate: req.maxBitRate}, tm, onKeys, onPrefix)
 }
 
 func (s *server) findOnly(eng FairPlayEngine, w http.ResponseWriter, r *http.Request) {
@@ -565,7 +571,7 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 		if err == nil {
 			break
 		}
-		if status == 0 || tm.Source != "cache" || attempt > 0 {
+		if _, blocked := mediahttp.Cooldown(err); blocked || status == 0 || tm.Source != "cache" || attempt > 0 {
 			fail(w, err)
 			return
 		}
@@ -630,9 +636,9 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 	)
 	if err != nil {
 		if ctx.Err() == nil {
-			log.Printf("amhelper: song %s: %v", id, err)
+			log.Printf("amhelper: song %s: %v", id, errtext.Media(err))
 		}
-		panic(http.ErrAbortHandler)
+		abortStream(w, err)
 	}
 	if err == nil {
 		ms := func(d time.Duration) int64 { return d.Milliseconds() }
@@ -704,10 +710,54 @@ type errorBody struct {
 	Message string `json:"message"`
 }
 
+// Never turn a cooldown into a generic gateway error. The resolver could
+// otherwise try the next rendition immediately against the same origin.
+func replyCooldown(w http.ResponseWriter, err error) bool {
+	e, ok := mediahttp.Cooldown(err)
+	if !ok {
+		return false
+	}
+	if e.RetryAfter > 0 {
+		seconds := e.RetryAfter / time.Second
+		if e.RetryAfter%time.Second != 0 {
+			seconds++
+		}
+		w.Header().Set("Retry-After", strconv.FormatInt(int64(seconds), 10))
+	}
+	status := e.StatusCode
+	if status != http.StatusTooManyRequests && (status < 500 || status > 599) {
+		status = http.StatusBadGateway
+	}
+	reply(w, status, errorBody{"cooldown", "upstream requested a retry delay"})
+	return true
+}
+
+// The in-process pipe can carry a typed error even after headers were sent.
+// A TCP response must still be interrupted to prevent a truncated success.
+func abortStream(w http.ResponseWriter, err error) {
+	if e, blocked := mediahttp.Cooldown(err); blocked {
+		if pipe, ok := w.(*pipeResponseWriter); ok {
+			pipe.finish(e)
+		}
+	}
+	panic(http.ErrAbortHandler)
+}
+
 func fail(w http.ResponseWriter, err error) {
+	if replyCooldown(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, errAccount), errors.Is(err, amcore.ErrAccountNotFound), errors.Is(err, amcore.ErrNoAccount):
 		reply(w, http.StatusNotFound, errorBody{"account", strings.TrimPrefix(err.Error(), errAccount.Error()+": ")})
+	case amcore.ErrorCategory(err) == amcore.ErrorCategorySignIn:
+		reply(w, http.StatusUnauthorized, errorBody{"signIn", "account sign-in required"})
+	case amcore.ErrorCategory(err) == amcore.ErrorCategorySetup:
+		reply(w, http.StatusForbidden, errorBody{"setup", "account setup required"})
+	case errors.Is(err, amcore.ErrRegionalUnavailable):
+		reply(w, http.StatusNotFound, errorBody{"region", "unavailable in this storefront"})
+	case errors.Is(err, errAudioLimit):
+		reply(w, http.StatusNotFound, errorBody{"audioLimit", err.Error()})
 	case errors.Is(err, errNoAudio), errors.Is(err, hls.ErrCodecNotFound):
 		reply(w, http.StatusNotFound, errorBody{"noAudio", err.Error()})
 	default:
@@ -716,6 +766,10 @@ func fail(w http.ResponseWriter, err error) {
 }
 
 func reply(w http.ResponseWriter, status int, body any) {
+	if failure, ok := body.(errorBody); ok {
+		failure.Message = errtext.Message(failure.Message)
+		body = failure
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(body)

@@ -5,9 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"math"
 	"os"
 	"testing"
+
+	coremp4 "github.com/SyngUp/amcore-hiro-go/mp4"
 )
 
 // downloaded returns a download that has all of b in already.
@@ -182,5 +185,43 @@ func TestFragmentedComingIn(t *testing.T) {
 	}
 	if d := maxDiff(buf[:n], got); d > 0.05 {
 		t.Errorf("off by up to %.4f", d)
+	}
+}
+
+// Real AAC packet data with an iTunes gapless tag must seek relative to the
+// audible start, and an existing edit list must not be applied twice.
+func TestAACGaplessMetadata(t *testing.T) {
+	for _, name := range []string{"seek-aac-frag.m4a", "seek-aac.m4a"} {
+		b := readFixture(t, name)
+		original := decodeAll(t, b)
+		start := bytes.Index(b, []byte("moov")) - 4
+		end := start + int(binary.BigEndian.Uint32(b[start:]))
+		const prime = 1024
+		const padding = 24
+		length := len(original)/2 - padding
+		offset := 0
+		if name == "seek-aac-frag.m4a" {
+			length -= prime
+			offset = prime
+		}
+		smpb := fmt.Sprintf(" 00000000 %08X %08X %016X", prime, padding, length)
+		moov, err := coremp4.ReplaceMoovMeta(b[start:end], coremp4.TrackTags{Custom: map[string]string{"iTunSMPB": smpb}}, coremp4.TagWriteOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tagged := bytes.Join([][]byte{b[:start], moov, b[end:]}, nil)
+		s, err := OpenMP4Stream(downloaded(tagged))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.Len() != int64(length) {
+			t.Fatalf("%s frames %d, want %d, header %+v err %v", name, s.Len(), length, s.header, s.headerErr)
+		}
+		s.Close()
+		got := decodeAll(t, tagged)
+		if len(got) != length*2 || snr(got, original[offset*2:]) < 20 {
+			t.Fatalf("%s cropped %d samples", name, len(got))
+		}
+		seekLands(t, tagged, got, .05, 0, 4096, 50921)
 	}
 }

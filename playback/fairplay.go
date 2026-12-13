@@ -27,6 +27,8 @@ const (
 )
 
 type streamPlan struct {
+	requested  string
+	reason     FallbackReason
 	id         string
 	kind       streamPlanKind
 	fairplay   *fairplayPrepared
@@ -50,23 +52,12 @@ type fairplayPrepared struct {
 }
 
 type qualityAsk struct {
-	level  string
-	atmos  string // "", "headphones", "speakers"
-	direct bool   // the quality itself was atmos-headphones/speakers
+	level string
+	atmos string // "", "headphones", "speakers"
 }
 
 func splitQuality(raw string) qualityAsk {
-	raw = strings.ToLower(strings.TrimSpace(raw))
-	switch raw {
-	case "atmos-headphones":
-		return qualityAsk{level: "high", atmos: "headphones", direct: true}
-	case "atmos-speakers":
-		return qualityAsk{level: "high", atmos: "speakers", direct: true}
-	}
-	level, atmos, _ := strings.Cut(raw, "+")
-	if atmos != "headphones" && atmos != "speakers" {
-		atmos = ""
-	}
+	level, atmos := SplitAsk(raw)
 	switch level {
 	case "efficient", "high", "lossless", "hires":
 	default:
@@ -161,6 +152,7 @@ func (r *Resolver) audioOf(ctx context.Context, id, token string) (audioInfo, bo
 			a.lossless = true
 		case "hi-res-lossless":
 			a.hiRes = true
+			a.lossless = true
 		case "atmos":
 			a.atmos = true
 		}
@@ -170,7 +162,8 @@ func (r *Resolver) audioOf(ctx context.Context, id, token string) (audioInfo, bo
 }
 
 func (r *Resolver) prepareFairPlay(ctx context.Context, req Request, c candidate, ahead, noAtmos bool) (*streamPlan, error) {
-	if r.noAudioKnown(req.ID, c.quality) {
+	missKey := c.quality + req.Policy.key()
+	if req.Policy.Mode != Strict && r.noAudioKnown(req.ID, missKey) {
 		return nil, errCandidateMissing
 	}
 	base, err := r.helperBaseURL(ctx)
@@ -186,6 +179,9 @@ func (r *Resolver) prepareFairPlay(ctx context.Context, req Request, c candidate
 	}
 	if c.maxBits > 0 {
 		q.Set("maxBits", strconv.Itoa(c.maxBits))
+	}
+	if req.Policy.MaxBitRate > 0 {
+		q.Set("maxBitRate", strconv.Itoa(req.Policy.MaxBitRate))
 	}
 	if ahead {
 		q.Set("ahead", "1")
@@ -205,8 +201,13 @@ func (r *Resolver) prepareFairPlay(ctx context.Context, req Request, c candidate
 	}
 	err = r.helperJSON(ctx, http.MethodGet, prepareURL, nil, &out)
 	if err != nil {
+		if helperErrorCode(err) == "audioLimit" {
+			return nil, unavailableQuality()
+		}
 		if helperErrorCode(err) == "noAudio" || helperErrorCode(err) == "noALAC" {
-			r.rememberNoAudio(req.ID, c.quality)
+			if req.Policy.Mode != Strict {
+				r.rememberNoAudio(req.ID, missKey)
+			}
 			return nil, errCandidateMissing
 		}
 		return nil, err
@@ -219,16 +220,28 @@ func (r *Resolver) prepareFairPlay(ctx context.Context, req Request, c candidate
 	if bitRate == 0 {
 		bitRate = out.Bandwidth
 	}
-	codec := c.codec
-	if codec == "" {
-		codec = out.Codec
+	if req.Policy.MaxBitRate > 0 && (bitRate <= 0 || bitRate > req.Policy.MaxBitRate) {
+		return nil, unavailableQuality()
+	}
+	if c.codec == "alac" {
+		if out.SampleRate > c.maxRate || out.BitDepth > c.maxBits ||
+			req.Policy.MaxSampleRate > 0 && out.SampleRate == 0 ||
+			req.Policy.MaxBitDepth > 0 && out.BitDepth == 0 {
+			return nil, unavailableQuality()
+		}
+		if c.quality == "hires" && out.SampleRate <= losslessMaxRate {
+			c.quality = "lossless"
+		}
+	}
+	if c.codec == "aac" && bitRate > 0 && bitRate <= 64000 {
+		c.quality, c.codec = "efficient", "he"
 	}
 	return &streamPlan{
 		id:         req.ID,
 		kind:       planFairPlay,
 		fairplay:   &fairplayPrepared{prepareQuery: q, songURL: songURL},
 		quality:    c.quality,
-		codec:      codec,
+		codec:      c.codec,
 		atmos:      c.atmos,
 		bitRate:    bitRate,
 		sampleRate: out.SampleRate,
@@ -243,51 +256,85 @@ var errCandidateMissing = errors.New("candidate missing")
 
 func (r *Resolver) executePrepare(ctx context.Context, req Request) (*streamPlan, error) {
 	if req.Kind == KindRadio || strings.HasPrefix(req.ID, "ra.") {
+		if req.Policy.Mode == Strict && req.Quality != "live" || req.Policy.limited() {
+			return nil, unavailableQuality()
+		}
 		sf := ""
 		if r.storefront != nil {
-			sf, _ = r.storefront(ctx)
+			var err error
+			sf, err = r.storefront(ctx)
+			if err != nil {
+				return nil, wrapError("storefront", err)
+			}
 		}
-		return &streamPlan{
-			id:         req.ID,
-			kind:       planRadio,
-			storefront: strings.ToLower(strings.TrimSpace(sf)),
-			quality:    "live",
-			codec:      "aac",
-		}, nil
+		return &streamPlan{id: req.ID, kind: planRadio, storefront: strings.ToLower(strings.TrimSpace(sf)),
+			requested: req.Quality, quality: "live", codec: "aac"}, nil
 	}
 	if req.Kind == KindUpload || (req.Kind == KindLibrary && strings.HasPrefix(req.ID, "i.")) {
+		fixed, err := req.Policy.FixedAAC(req.Quality, aacBitRate)
+		if err != nil {
+			return nil, err
+		}
 		link, err := r.resolveUpload(ctx, req.ID)
 		if err != nil {
 			return nil, err
 		}
-		return &streamPlan{id: req.ID, kind: planUpload, uploadURL: link, quality: "high", codec: "aac", bitRate: aacBitRate}, nil
+		return &streamPlan{id: req.ID, kind: planUpload, uploadURL: link, requested: fixed.RequestedQuality, quality: fixed.ActualQuality, codec: fixed.Codec, bitRate: fixed.BitRate, reason: fixed.FallbackReason}, nil
 	}
-
+	if req.Policy.Mode == Strict && req.Quality == "live" {
+		return nil, unavailableQuality()
+	}
 	ask := splitQuality(req.Quality)
 	var audio audioInfo
 	known := false
-	// Catalog traits are only needed as a negative hint for Atmos/ALAC requests.
-	if ask.atmos != "" || ask.level == "lossless" || ask.level == "hires" {
+	// Catalog data is only a hint. Strict requests go directly to the manifest.
+	if req.Policy.Mode != Strict && (ask.atmos != "" || IsLossless(ask.level)) {
 		tok, tokErr := r.userToken(ctx, false)
 		if tokErr == nil {
 			audio, known = r.audioOf(ctx, req.ID, tok)
 		}
 	}
 	noAtmos := ask.atmos != "" && known && !audio.atmos
-
+	cs, wanted := req.Policy.candidates(ask, audio, known)
 	var lastErr error
-	for _, c := range candidatesFor(ask, audio, known) {
+	limited := false
+	for _, c := range cs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		plan, err := r.prepareFairPlay(ctx, req, c, req.Ahead, noAtmos)
 		if err == nil {
+			plan.requested = req.Quality
+			if plan.quality != wanted {
+				switch {
+				case req.Policy.Mode == Strict:
+					return nil, unavailableQuality()
+				case lastErr != nil:
+					plan.reason = FallbackTemporary
+				case req.Policy.Mode == PreferStability && cs[0].quality != wanted:
+					plan.reason = FallbackStability
+				case limited || c.quality == "hires" && req.Policy.MaxSampleRate > 0 && req.Policy.MaxSampleRate <= losslessMaxRate:
+					plan.reason = FallbackLimit
+				default:
+					plan.reason = FallbackUnavailable
+				}
+			}
 			return plan, nil
+		}
+		if errors.Is(err, ErrQualityUnavailable) {
+			limited = true
+			continue
 		}
 		if errors.Is(err, errCandidateMissing) {
 			continue
 		}
+		if d := Diagnose(err); d.Code == "rateLimited" || d.RetryAfter > 0 {
+			return nil, errorf("fairplay", d.Code, err, "")
+		}
 		if helperErrorCode(err) == "engine" || helperErrorCode(err) == "account" {
 			return nil, errorf("fairplay", "signIn", err, "")
 		}
-		if CodeOf(err) == "setup" || CodeOf(err) == "signIn" || CodeOf(err) == "unsupported" {
+		if CodeOf(err) == "setup" || CodeOf(err) == "signIn" || CodeOf(err) == "unsupported" || InRegionError(err) {
 			return nil, wrapError("fairplay", err)
 		}
 		lastErr = err
@@ -295,7 +342,7 @@ func (r *Resolver) executePrepare(ctx context.Context, req Request) (*streamPlan
 	if lastErr != nil {
 		return nil, wrapError("fairplay", lastErr)
 	}
-	return nil, errorf("fairplay", "unavailable", nil, "no playable native audio variant for %s", req.ID)
+	return nil, unavailableQuality()
 }
 
 func (r *Resolver) materialize(ctx context.Context, plan *streamPlan) (*Stream, error) {
@@ -347,6 +394,7 @@ func (r *Resolver) NoteAudio(id string, traits []string) {
 			a.lossless = true
 		case "hi-res-lossless":
 			a.hiRes = true
+			a.lossless = true
 		case "atmos":
 			a.atmos = true
 		}

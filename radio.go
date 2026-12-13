@@ -599,21 +599,34 @@ func (m *Manager) RadioPlayAsset(ctx context.Context, selector string, playParam
 // manager's key cache, singleflight deduplication, and same-region account
 // pool load balancing when routed by region or default selector.
 func (m *Manager) RadioKey(ctx context.Context, selector, keyURI, certURL, keyServerURL, event string) (*fairplay.Key, error) {
+	return m.radioKey(ctx, selector, keyURI, certURL, keyServerURL, event, m.keys, nil)
+}
+
+func (m *Manager) radioKey(ctx context.Context, selector, keyURI, certURL, keyServerURL, event string, keys *KeyStore, bound *managedAccount) (*fairplay.Key, error) {
 	if !IsRadioKeyURI(keyURI) {
 		return nil, fmt.Errorf("amcore: radio key URI must start with %s", RadioKeyURIPrefix)
 	}
-	if k, ok := m.keys.Get(keyURI); ok {
+	if k, ok := keys.Get(keyURI); ok {
 		return k, nil
 	}
 	if selector == "" {
 		selector = accountFromContext(ctx)
 	}
-	pool, err := m.pickPlaybackPool(selector, "", false)
-	if err != nil {
-		return nil, err
+	var pool playbackPool
+	if bound != nil {
+		pool = bound.playbackPool()
+	} else {
+		var err error
+		pool, err = m.pickPlaybackPool(selector, "", false)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	flightKey := pool.scope + "\x00" + keyURI
+	if keys != m.keys {
+		flightKey = "bound\x00" + flightKey
+	}
 	m.flightMu.Lock()
 	if f, ok := m.flights[flightKey]; ok {
 		m.flightMu.Unlock()
@@ -640,7 +653,7 @@ func (m *Manager) RadioKey(ctx context.Context, selector, keyURI, certURL, keySe
 		})
 		if ferr == nil {
 			f.key = km.Key
-			m.keys.Put(keyURI, km.Key)
+			keys.Put(keyURI, km.Key)
 		} else {
 			f.err = ferr
 		}

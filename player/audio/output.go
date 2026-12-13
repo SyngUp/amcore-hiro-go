@@ -89,7 +89,7 @@ func wakeOutput() {
 func active() bool {
 	mu.Lock()
 	defer mu.Unlock()
-	return len(voices) > 0 && !testMode
+	return (len(voices) > 0 || pending != nil) && !testMode
 }
 
 // Why mixFor didn't mix.
@@ -189,6 +189,13 @@ func run() {
 		// the rate it ran at before.
 		lat := outputLatency()
 		rate, gen := outputRate()
+		route, change := outputPlan()
+		if route.rate != 0 {
+			rate = route.rate
+		}
+		if change != nil {
+			failed = nil
+		}
 		opened := rate
 		var (
 			dev device
@@ -197,12 +204,30 @@ func run() {
 		)
 		if failed != nil {
 			err, failed = failed, nil
-		} else if dev, n, err = openOutput(lat.ahead(), rate); err != nil && err != errUnsupported && rate != defaultRate {
+		} else if dev, n, err = openRoute(route, lat.ahead(), rate); err != nil && route.owner == nil && err != errUnsupported && rate != defaultRate {
 			opened = defaultRate
-			dev, n, err = openOutput(lat.ahead(), opened)
+			dev, n, err = openRoute(route, lat.ahead(), opened)
+		}
+		if !commitRoute(route, change, dev, opened, err) {
+			if dev != nil {
+				dev.close()
+			}
+			continue
+		}
+		if err != nil && route.id != "" {
+			// Never drain a pinned or exclusive stream into the silent fallback.
+			setErr(err)
+			select {
+			case <-wake:
+			case <-time.After(time.Second):
+			}
+			continue
 		}
 		setRate(opened)
-		seen := currentDevice()
+		seen := uint32(0)
+		if route.id == "" {
+			seen = currentDevice()
+		}
 		if err != nil {
 			setErr(err)
 			dev, n = standIn(err != errUnsupported, opened), nullFrames(opened)
@@ -265,7 +290,7 @@ func run() {
 						idled = true
 						break
 					}
-					if currentDevice() != seen {
+					if route.id == "" && currentDevice() != seen {
 						break
 					}
 					continue
@@ -293,8 +318,11 @@ func run() {
 				// Lost, or a null device trying the real one again; or
 				// one that never played, whose players go back to where
 				// they were before it took anything of them.
-				if real && written < held {
-					failed = err
+				if real {
+					setErr(err)
+					if written < held {
+						failed = err
+					}
 					rewindHeard(0)
 				}
 				break
@@ -316,13 +344,20 @@ func run() {
 			}
 			if checked += per; checked >= deviceCheck {
 				checked = 0
-				if currentDevice() != seen {
+				if route.id == "" && currentDevice() != seen {
 					break
 				}
 			}
 		}
 		setFlushes(false)
+		mu.Lock()
+		switching := gen != reopens
+		mu.Unlock()
+		if switching && real {
+			rewindHeard(0)
+		}
 		dev.close()
+		routeClosed()
 		if idled {
 			restoreDevice()
 		}

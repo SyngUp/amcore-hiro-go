@@ -36,7 +36,7 @@ func TestParseASC(t *testing.T) {
 	if _, ok := parseASC([]byte{0x13}); ok {
 		t.Error("read a config cut short")
 	}
-	if c, err := open([]byte{0x11, 0x90}); err != nil {
+	if c, err := NewCodec([]byte{0x11, 0x90}); err != nil {
 		t.Fatal(err)
 	} else if _, wasm := c.(*codec); wasm {
 		t.Error("AAC-LC went to the WebAssembly decoder, not MyGo's")

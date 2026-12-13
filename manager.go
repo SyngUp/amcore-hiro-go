@@ -122,6 +122,7 @@ type ManagerOptions struct {
 }
 
 type managedAccount struct {
+	loginRevision uint64
 	id            string
 	name          string
 	dir           string
@@ -224,11 +225,10 @@ type keyFlight struct {
 }
 
 type m3u8Flight struct {
-	done        chan struct{}
-	promoter    *ampapi.PriorityPromoter
-	invalidated atomic.Bool
-	url         string
-	err         error
+	done     chan struct{}
+	promoter *ampapi.PriorityPromoter
+	url      string
+	err      error
 }
 
 type leaseFlight struct {
@@ -258,6 +258,7 @@ type Manager struct {
 
 	mu              sync.RWMutex
 	accounts        []*managedAccount
+	poolRevision    uint64 // changes whenever a login is added, replaced or removed
 	accountOrder    []string
 	defaultAccount  string
 	logins          map[string]*pendingLogin
@@ -766,8 +767,19 @@ func (m *Manager) pick(selector string) (*managedAccount, error) {
 	return m.accounts[0], nil
 }
 
-func regionScopeKey(region string) string {
-	return "region:" + strings.ToLower(strings.TrimSpace(region))
+// Cache and flight keys must change together. A dispatch that finishes
+// after another login can only populate its original, now retired scope.
+func (a *managedAccount) playbackScope() string {
+	return fmt.Sprintf("account:%d:%s:%s", a.loginRevision, a.region, a.id)
+}
+
+// regionScopeLocked identifies a snapshot of the load-balanced pool.
+func (m *Manager) regionScopeLocked(region string) string {
+	return fmt.Sprintf("region:%d:%s", m.poolRevision, normRegion(region))
+}
+
+func (a *managedAccount) playbackPool() playbackPool {
+	return playbackPool{primary: []*managedAccount{a}, scope: a.playbackScope(), explicit: true}
 }
 
 type playbackPool struct {
@@ -801,11 +813,7 @@ func (m *Manager) pickPlaybackPool(selector, adamID string, allowCrossRegion boo
 	if sel != "" {
 		for _, a := range m.accounts {
 			if a.matches(sel) {
-				return playbackPool{
-					primary:  []*managedAccount{a},
-					scope:    a.id,
-					explicit: true,
-				}, nil
+				return a.playbackPool(), nil
 			}
 		}
 		for _, a := range m.accounts {
@@ -838,14 +846,14 @@ func (m *Manager) pickPlaybackPool(selector, adamID string, allowCrossRegion boo
 		if len(primary) == 0 {
 			return playbackPool{
 				primary: []*managedAccount{def},
-				scope:   def.id,
+				scope:   def.playbackScope(),
 			}, nil
 		}
 	}
 
 	pool := playbackPool{
 		primary: primary,
-		scope:   regionScopeKey(targetRegion),
+		scope:   m.regionScopeLocked(targetRegion),
 		region:  targetRegion,
 	}
 	if !allowCrossRegion || m.crossRegionMode == CrossRegionOff || targetRegion == "" {
@@ -1202,7 +1210,9 @@ func (m *Manager) StartLogin(ctx context.Context, username, password string) (Lo
 
 	profile, loadErr := account.LoadProfile(filepath.Join(acctDir, "device.json"))
 	if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
-		profile = nil
+		// Provisioning over an unreadable profile could consume another device
+		// slot and destroy the only copy of this device's state.
+		return LoginResult{}, fmt.Errorf("amcore: load login device: %w", loadErr)
 	}
 	devID, idErr := resolveLoginIdentity(acctDir, user, profile)
 	if idErr != nil {
@@ -1425,9 +1435,7 @@ func (m *Manager) SubmitTwoFactor(ctx context.Context, loginID, code string) (Lo
 
 func (m *Manager) finalizeAccount(ctx context.Context, id, username, dir string, profile *account.DeviceProfile, sess *account.StoreSession) (AccountInfo, error) {
 	if profile != nil && strings.TrimSpace(profile.Agent) != "" {
-		if profile.PlatformName == "" || strings.EqualFold(profile.PlatformName, "store") || strings.EqualFold(profile.PlatformName, "android") {
-			profile.Agent = fairplay.NormalizeAndroidUserAgent(profile.Agent)
-		}
+		profile.Agent = profile.UserAgent()
 	}
 	if err := account.SaveProfile(filepath.Join(dir, "device.json"), profile); err != nil {
 		return AccountInfo{}, err
@@ -1460,9 +1468,13 @@ func (m *Manager) finalizeAccount(ctx context.Context, id, username, dir string,
 
 	m.mu.Lock()
 	m.clearPendingLoginLocked(id)
+	m.poolRevision++
+	ma.loginRevision = m.poolRevision
 	replaced := false
 	for i, a := range m.accounts {
 		if a.id == id {
+			m.m3u8.DeleteAccount(a.playbackScope())
+			m.webPlayback.DeleteAccount(a.playbackScope())
 			m.accounts[i] = ma
 			replaced = true
 			break
@@ -1493,8 +1505,8 @@ func (m *Manager) RemoveAccount(selector string) error {
 			if a.dir != m.stateDir {
 				_ = os.RemoveAll(a.dir)
 			}
-			m.m3u8.DeleteAccount(a.id)
-			m.webPlayback.DeleteAccount(a.id)
+			m.m3u8.DeleteAccount(a.playbackScope())
+			m.webPlayback.DeleteAccount(a.playbackScope())
 			if a.region != "" {
 				stillHasRegion := false
 				for _, rem := range m.accounts {
@@ -1504,11 +1516,12 @@ func (m *Manager) RemoveAccount(selector string) error {
 					}
 				}
 				if !stillHasRegion {
-					m.m3u8.DeleteAccount(regionScopeKey(a.region))
-					m.webPlayback.DeleteAccount(regionScopeKey(a.region))
+					m.m3u8.DeleteAccount(m.regionScopeLocked(a.region))
+					m.webPlayback.DeleteAccount(m.regionScopeLocked(a.region))
 					m.crossRegion.deleteRegion(a.region)
 				}
 			}
+			m.poolRevision++
 			m.leaseMu.Lock()
 			if m.leaseGen == nil {
 				m.leaseGen = map[string]uint64{}
@@ -1577,6 +1590,10 @@ func (m *Manager) M3U8(ctx context.Context, adamID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return m.manifest(ctx, adamID, pool)
+}
+
+func (m *Manager) manifest(ctx context.Context, adamID string, pool playbackPool) (string, error) {
 	if u, noHLS, ok := m.m3u8.GetState(pool.scope, adamID); ok {
 		if noHLS {
 			return "", fmt.Errorf("amcore: %w", ErrNoHLSPlaylist)
@@ -1610,19 +1627,19 @@ func (m *Manager) M3U8(ctx context.Context, adamID string) (string, error) {
 		res, ferr := runWithPlaybackPool(fetchCtx, ctx, m, "m3u8", pool, adamID, func(a *managedAccount) (*DispatchResult, error) {
 			return a.client.Dispatch(fetchCtx, adamID)
 		})
+		f.err = ferr
 		if ferr == nil {
 			f.url = res.MasterURL
-			if !f.invalidated.Load() {
-				m.m3u8.Put(pool.scope, adamID, res.MasterURL)
-			}
-		} else {
-			if errors.Is(ferr, fairplay.ErrNoHLSPlaylist) && !f.invalidated.Load() {
-				m.m3u8.PutNoHLS(pool.scope, adamID)
-			}
-			f.err = ferr
 		}
+		// Publish only while we still own the flight. Invalidation removes
+		// it under the same lock before evicting the cache entry.
 		m.m3u8FlightMu.Lock()
 		if m.m3u8Flights[flightKey] == f {
+			if ferr == nil {
+				m.m3u8.Put(pool.scope, adamID, f.url)
+			} else if errors.Is(ferr, fairplay.ErrNoHLSPlaylist) {
+				m.m3u8.PutNoHLS(pool.scope, adamID)
+			}
 			delete(m.m3u8Flights, flightKey)
 		}
 		m.m3u8FlightMu.Unlock()
@@ -1651,18 +1668,16 @@ func (m *Manager) invalidateFlightsForScopes(scopes []string, adamID string) {
 		return false
 	}
 	m.m3u8FlightMu.Lock()
-	for k, f := range m.m3u8Flights {
+	for k := range m.m3u8Flights {
 		if matchKey(k) {
-			f.invalidated.Store(true)
 			delete(m.m3u8Flights, k)
 		}
 	}
 	m.m3u8FlightMu.Unlock()
 
 	m.wpFlightMu.Lock()
-	for k, f := range m.wpFlights {
+	for k := range m.wpFlights {
 		if matchKey(k) {
-			f.invalidated.Store(true)
 			delete(m.wpFlights, k)
 		}
 	}
@@ -1682,26 +1697,32 @@ func (m *Manager) InvalidateM3U8(ctx context.Context, adamID string) {
 		if pool, err := m.pickPlaybackPool(sel, "", false); err == nil {
 			scopes := make([]string, 0, 1+2*len(pool.primary))
 			scopes = append(scopes, pool.scope)
-			m.m3u8.Delete(pool.scope, adamID)
-			m.webPlayback.Delete(pool.scope, adamID)
+			m.mu.RLock()
 			for _, a := range pool.primary {
-				scopes = append(scopes, a.id)
-				m.m3u8.Delete(a.id, adamID)
-				m.webPlayback.Delete(a.id, adamID)
+				scopes = append(scopes, a.playbackScope())
 				if a.region != "" {
-					rs := regionScopeKey(a.region)
-					scopes = append(scopes, rs)
-					m.m3u8.Delete(rs, adamID)
-					m.webPlayback.Delete(rs, adamID)
+					scopes = append(scopes, m.regionScopeLocked(a.region))
 				}
 			}
-			m.invalidateFlightsForScopes(scopes, adamID)
+			m.mu.RUnlock()
+			m.invalidateManifests(scopes, adamID)
 			return
 		}
 	}
-	m.m3u8.DeleteAdamID(adamID)
-	m.webPlayback.DeleteAdamID(adamID)
-	m.invalidateFlightsForScopes(nil, adamID)
+	m.invalidateManifests(nil, adamID)
+}
+
+func (m *Manager) invalidateManifests(scopes []string, adamID string) {
+	m.invalidateFlightsForScopes(scopes, adamID)
+	if len(scopes) == 0 {
+		m.m3u8.DeleteAdamID(adamID)
+		m.webPlayback.DeleteAdamID(adamID)
+		return
+	}
+	for _, scope := range scopes {
+		m.m3u8.Delete(scope, adamID)
+		m.webPlayback.Delete(scope, adamID)
+	}
 }
 
 // Key returns a hardware-accelerated *fairplay.Key for (adamID, keyURI),
@@ -1710,25 +1731,38 @@ func (m *Manager) InvalidateM3U8(ctx context.Context, adamID string) {
 // verified cross-region when enabled) accounts when routed by region or default
 // selector.
 func (m *Manager) Key(ctx context.Context, adamID, keyURI string) (*fairplay.Key, error) {
+	return m.key(ctx, adamID, keyURI, m.keys, nil)
+}
+
+func (m *Manager) key(ctx context.Context, adamID, keyURI string, keys *KeyStore, bound *managedAccount) (*fairplay.Key, error) {
 	keyURI = strings.TrimSpace(keyURI)
 	if keyURI == "" {
 		return nil, errors.New("amcore: empty keyURI")
 	}
-	if k, ok := m.keys.Get(keyURI); ok {
+	if k, ok := keys.Get(keyURI); ok {
 		return k, nil
 	}
 	reqAdam := strings.TrimSpace(adamID)
 	if keyURI == PrefetchKeyURI {
 		reqAdam = PrefetchAdamID
 	}
-	pool, err := m.pickPlaybackPool(accountFromContext(ctx), reqAdam, true)
-	if err != nil {
-		return nil, err
+	var pool playbackPool
+	if bound != nil {
+		pool = bound.playbackPool()
+	} else {
+		var err error
+		pool, err = m.pickPlaybackPool(accountFromContext(ctx), reqAdam, true)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	flightKey := pool.scope + "\x00" + keyURI
 	if !pool.explicit {
 		flightKey = "global\x00" + keyURI
+	}
+	if keys != m.keys {
+		flightKey = "bound\x00" + flightKey
 	}
 	m.flightMu.Lock()
 	if f, ok := m.flights[flightKey]; ok {
@@ -1762,7 +1796,7 @@ func (m *Manager) Key(ctx context.Context, adamID, keyURI string) (*fairplay.Key
 		})
 		if ferr == nil {
 			f.key = km.Key
-			m.keys.Put(keyURI, km.Key)
+			keys.Put(keyURI, km.Key)
 		} else {
 			f.err = ferr
 		}
@@ -1912,6 +1946,10 @@ func (m *Manager) MediaUserToken(ctx context.Context, selector string, forceRefr
 	if err != nil {
 		return Token{}, err
 	}
+	return a.mediaUserToken(ctx, forceRefresh)
+}
+
+func (a *managedAccount) mediaUserToken(ctx context.Context, forceRefresh bool) (Token, error) {
 	tok, ref, exp, err := a.client.MediaUserToken(ctx, forceRefresh)
 	if err != nil {
 		return Token{}, err

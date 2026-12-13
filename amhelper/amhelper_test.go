@@ -1078,3 +1078,13 @@ song.mp4
 		t.Fatalf("DisableALACRepair unexpectedly modified damaged frame")
 	}
 }
+
+func TestHelperDoesNotEchoSignedMediaURLs(t *testing.T) {
+	r := httptest.NewRecorder()
+	fail(r, fmt.Errorf("fetch https://cdn.invalid/token-in-path?signature=private: %w", io.ErrUnexpectedEOF))
+	var got errorBody
+	if r.Code != http.StatusBadGateway || json.Unmarshal(r.Body.Bytes(), &got) != nil || got.Code != "failed" ||
+		strings.Contains(got.Message, "token-in-path") || strings.Contains(got.Message, "private") || !strings.Contains(got.Message, "unexpected EOF") {
+		t.Fatal("unsafe or unclassified helper error")
+	}
+}

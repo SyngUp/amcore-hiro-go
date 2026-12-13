@@ -14,6 +14,40 @@ import (
 	"time"
 )
 
+type blockedTransport struct{ err error }
+
+func (b blockedTransport) RoundTrip(*http.Request) (*http.Response, error) { return nil, b.err }
+
+func TestWrappedDefaultTransport(t *testing.T) {
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	blocked := errors.New("blocked by host")
+	http.DefaultTransport = blockedTransport{blocked}
+
+	var proxy string
+	current := func() string { return proxy }
+	edge := NewEdgeTransport(EdgeTransportOptions{ProxyURL: current})
+	p := NewProxyTransport(current, ProxyOptions{})
+	req, _ := http.NewRequest(http.MethodGet, "https://example.invalid", nil)
+	for _, rt := range []http.RoundTripper{edge, p} {
+		if _, err := rt.RoundTrip(req); !errors.Is(err, blocked) {
+			t.Fatalf("%T lost host policy: %v", rt, err)
+		}
+	}
+	proxy = "https://proxy.invalid"
+	pinned := NewEdgeTransport(EdgeTransportOptions{PinnedIPs: func() []netip.Addr {
+		return []netip.Addr{netip.MustParseAddr("192.0.2.1")}
+	}})
+	for _, rt := range []http.RoundTripper{edge, p, pinned} {
+		if _, err := rt.RoundTrip(req); err == nil || errors.Is(err, blocked) {
+			t.Fatalf("%T ignored explicit routing: %v", rt, err)
+		}
+	}
+	edge.MarkBadIP("example.invalid", "192.0.2.1")
+	edge.ClearBadIPs()
+	p.CloseIdleConnections()
+}
+
 func TestEdgeTransportDefaultsHTTP1(t *testing.T) {
 	t.Parallel()
 

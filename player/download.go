@@ -3,12 +3,13 @@ package player
 import (
 	"cmp"
 	"context"
-	"errors"
 	"io"
 	"net/http"
 	"os"
 	"sync"
 	"time"
+
+	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
 )
 
 // DefaultUserAgent is the agent downloads use where the caller doesn't give
@@ -21,6 +22,7 @@ type DownloadOptions struct {
 	Client    *http.Client
 	Header    http.Header
 	UserAgent string
+	Recovery  Recovery
 }
 
 // A Download fetches a song as it plays: readers wait for the bytes they
@@ -32,6 +34,7 @@ type Download struct {
 	cond   sync.Cond
 	file   *os.File // where the song is, or nil: then data
 	data   []byte
+	live   *liveStream
 	n      int64 // the bytes in so far
 	size   int64 // expected, or 0 if unknown
 	done   bool
@@ -64,6 +67,7 @@ func StartDownload(parent context.Context, url string, size int64, part *os.File
 	case size > 0:
 		d.data = make([]byte, 0, prealloc(size))
 	}
+	opts.Header = opts.Header.Clone()
 	go d.run(ctx, url, opts)
 	return d
 }
@@ -85,77 +89,24 @@ func opened(f *os.File, size int64) *Download {
 
 func (d *Download) run(ctx context.Context, url string, opts DownloadOptions) {
 	defer d.release()
-	finish := func(err error) {
-		d.mu.Lock()
-		d.done = true
-		if d.err == nil {
-			d.err = err
-		}
-		d.cond.Broadcast()
-		d.mu.Unlock()
+	err := errtext.Media(d.fetch(ctx, url, opts))
+	if err == nil && d.part != "" && d.keep != nil {
+		d.hand()
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		finish(err)
-		return
+	d.mu.Lock()
+	d.done = true
+	if d.err == nil {
+		d.err = err
 	}
-	agent := opts.UserAgent
-	if agent == "" {
-		agent = DefaultUserAgent
-	}
-	req.Header.Set("User-Agent", agent)
-	for k, vals := range opts.Header {
-		for _, v := range vals {
-			req.Header.Add(k, v)
-		}
-	}
-	client := opts.Client
-	if client == nil {
-		client = http.DefaultClient
-	}
-	res, err := client.Do(req)
-	if err != nil {
-		finish(err)
-		return
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusPartialContent {
-		finish(errors.New(res.Status))
-		return
-	}
-	if res.ContentLength > 0 {
-		d.mu.Lock()
-		if d.size <= 0 {
-			d.size = res.ContentLength
-		}
-		if d.file == nil && cap(d.data) == 0 {
-			d.data = make([]byte, 0, prealloc(d.size))
-		}
-		d.mu.Unlock()
-	}
-	buf := make([]byte, 64<<10)
-	for {
-		n, err := res.Body.Read(buf)
-		if n > 0 {
-			d.write(buf[:n])
-		}
-		if err == io.EOF {
-			if cerr := ctx.Err(); cerr != nil {
-				finish(cerr)
-				return
-			}
-			// Whole if as long as promised: the cache's.
-			if d.part != "" && (d.size <= 0 || d.n == d.size) {
-				d.hand()
-			}
-			finish(nil)
-			return
-		}
-		if err != nil {
-			finish(err)
-			return
-		}
-	}
+	d.cond.Broadcast()
+	d.mu.Unlock()
+}
+
+// Err reports a terminal transfer error, if any.
+func (d *Download) Err() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.err
 }
 
 // write adds b to what is in. Only run writes, so it reads the file and what

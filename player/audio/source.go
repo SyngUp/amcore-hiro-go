@@ -54,12 +54,14 @@ func (s *memSource) close() {}
 // the voice reads without waiting.
 type stream struct {
 	d        Decoder
-	channels int // of d
-	keep     int // channels kept: 1 or 2
+	linear   bool // a forward-only decoder must keep its ring across device flushes
+	channels int  // of d
+	keep     int  // channels kept: 1 or 2
 
 	mu     sync.Mutex
 	cond   sync.Cond
 	ring   []float32 // frames of keep channels
+	target int       // samples requested for a scheduled crossfade
 	r, n   int       // where the next sample is read, and how many there are
 	loop   bool
 	start  int64 // the frames looped, end 0 for all
@@ -67,6 +69,7 @@ type stream struct {
 	pos    int64 // the frame d decodes next
 	wrap   bool  // d decoded to the loop's end: it goes on from its start
 	atEOF  bool  // d reached its end
+	err    error // terminal decoder error, cleared by a seek
 	seekTo int64 // where to seek d next, or -1
 	gen    int   // counts seeks, to drop what was decoded before one
 	closed bool
@@ -75,12 +78,30 @@ type stream struct {
 func newStream(d Decoder) *stream {
 	ch := max(d.Channels(), 1)
 	s := &stream{d: d, channels: ch, keep: min(ch, 2), seekTo: -1}
+	if capability, ok := d.(interface{ Seekable() bool }); ok {
+		s.linear = !capability.Seekable()
+	}
 	s.cond.L = &s.mu
 	// About a second ahead.
 	frames := max(d.SampleRate(), 4096)
 	s.ring = make([]float32, frames*s.keep)
 	go s.decode()
 	return s
+}
+
+// reserveTail asks the decoder to hold the overlap plus its usual read-ahead.
+// At 192 kHz stereo the 16 MiB bound still covers a nine-second fade. Longer
+// requests can use the duration estimate until the decoder reaches EOF.
+func (s *stream) reserveTail(frames float64) bool {
+	const maxSamples = (16 << 20) / 4
+	if frames > float64(maxSamples/s.keep) {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.target = max(s.target, int(frames)*s.keep)
+	s.cond.Signal()
+	return true
 }
 
 func (s *stream) decode() {
@@ -97,7 +118,7 @@ func (s *stream) decode() {
 		}
 	}()
 	for {
-		for !s.closed && s.seekTo < 0 && !s.wrap && (s.atEOF && !s.loop || len(s.ring)-s.n < 2048*s.keep) {
+		for !s.closed && s.target <= len(s.ring) && s.seekTo < 0 && !s.wrap && (s.atEOF && !s.loop || len(s.ring)-s.n < 2048*s.keep) {
 			s.cond.Wait()
 		}
 		if s.closed {
@@ -105,6 +126,20 @@ func (s *stream) decode() {
 				c.Close()
 			}
 			return
+		}
+		if s.target > len(s.ring) {
+			// Allocate off the mixer thread. Reads and seeks may change the
+			// ring's unread span while the lock is released.
+			size := s.target
+			locked = false
+			s.mu.Unlock()
+			ring := make([]float32, size)
+			s.mu.Lock()
+			locked = true
+			n := copy(ring[:s.n], s.ring[s.r:])
+			copy(ring[n:s.n], s.ring[:s.n-n])
+			s.ring, s.r = ring, 0
+			continue
 		}
 		if s.seekTo >= 0 || s.wrap || s.atEOF {
 			// A seek, or a loop back to its start.
@@ -122,6 +157,7 @@ func (s *stream) decode() {
 			if gen == s.gen {
 				// Where it cannot go, the stream ends.
 				s.atEOF = err != nil
+				s.err = err
 				s.loop = s.loop && err == nil
 				s.pos = to
 			}
@@ -162,7 +198,11 @@ func (s *stream) decode() {
 		if err != nil || n == 0 {
 			// The end, or an error, which ends the stream as well.
 			s.atEOF = true
-			if err != io.EOF && err != nil || n == 0 && err == nil {
+			if err != io.EOF {
+				if err == nil {
+					err = io.ErrNoProgress
+				}
+				s.err = err
 				// A decoder that fails or makes no progress loops no more.
 				s.loop = false
 			}
@@ -193,6 +233,7 @@ func (s *stream) seek(frame int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.seekTo = frame
+	s.err = nil
 	s.atEOF, s.wrap = false, false
 	s.r, s.n = 0, 0
 	s.gen++

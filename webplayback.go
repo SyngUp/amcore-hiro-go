@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
@@ -161,11 +160,10 @@ func clampVariantBitrateKbps(kbps, fallback int) int {
 }
 
 type webPlaybackFlight struct {
-	done        chan struct{}
-	promoter    *ampapi.PriorityPromoter
-	invalidated atomic.Bool
-	variants    []hls.AudioVariant
-	err         error
+	done     chan struct{}
+	promoter *ampapi.PriorityPromoter
+	variants []hls.AudioVariant
+	err      error
 }
 
 type webPlaybackCacheItem struct {
@@ -347,16 +345,12 @@ func (m *Manager) WebPlaybackVariants(ctx context.Context, adamID string) ([]hls
 		variants, ferr := runWithPlaybackPool(fetchCtx, ctx, m, "webplayback", pool, adamID, func(a *managedAccount) ([]hls.AudioVariant, error) {
 			return a.client.WebPlaybackVariants(fetchCtx, adamID)
 		})
-		if ferr == nil {
-			f.variants = variants
-			if !f.invalidated.Load() {
-				m.webPlayback.Put(pool.scope, adamID, variants)
-			}
-		} else {
-			f.err = ferr
-		}
+		f.variants, f.err = variants, ferr
 		m.wpFlightMu.Lock()
 		if m.wpFlights[flightKey] == f {
+			if ferr == nil {
+				m.webPlayback.Put(pool.scope, adamID, variants)
+			}
 			delete(m.wpFlights, flightKey)
 		}
 		m.wpFlightMu.Unlock()

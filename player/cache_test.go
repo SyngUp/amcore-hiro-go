@@ -96,6 +96,7 @@ func TestCacheKeepsDolbyAtmosApart(t *testing.T) {
 	}
 	headphones, speakers := Ask("hires", AtmosHeadphones), Ask("hires", AtmosSpeakers)
 	keep("atmos", headphones, StreamInfo{Quality: "atmos-binaural"})
+	keep("speaker", speakers, StreamInfo{Quality: "atmos-downmix"})
 	keep("plain", headphones, StreamInfo{Quality: "hires", NoAtmos: true})
 	keep("before", "hires", StreamInfo{Quality: "hires"})
 	keep("efficient", "efficient", StreamInfo{Quality: "efficient"})
@@ -104,6 +105,15 @@ func TestCacheKeepsDolbyAtmosApart(t *testing.T) {
 		found   string
 	}{
 		{"atmos", headphones, "atmos-binaural"},
+		{"before", "atmos-headphones", ""},
+		{"before", "atmos-speakers", ""},
+		{"atmos", "atmos-headphones", "atmos-binaural"},
+		{"atmos", "atmos-binaural", "atmos-binaural"},
+		{"atmos", "atmos-speakers", ""},
+		{"speaker", "atmos-speakers", "atmos-downmix"},
+		{"speaker", "atmos-downmix", "atmos-downmix"},
+		{"speaker", "atmos-headphones", ""},
+		{"plain", "atmos-headphones", "hires"},
 		{"atmos", speakers, ""},
 		{"atmos", "hires", ""},
 		{"atmos", "high", ""},
@@ -182,5 +192,26 @@ func TestCacheNeverCommitsCanceledUnknownLengthDownload(t *testing.T) {
 		t.Fatalf("ReadDir: %v", err)
 	} else if len(entries) != 0 {
 		t.Fatalf("expected empty cache dir after canceled download, found %d entries", len(entries))
+	}
+}
+
+func TestCacheManagementLeavesUnrelatedFilesAndActiveParts(t *testing.T) {
+	dir := t.TempDir()
+	c := NewCache(dir, 1024)
+	for _, f := range []string{"music.m4a", "session.json", "active.part", cacheKey("1", "high") + ".json", cacheKey("1", "high") + ".m4a"} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("test"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := c.CacheStats(t.Context())
+	if err != nil || r.Total().Files != 2 || r.Total().Bytes != 8 {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if err := c.ClearCache(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	left, err := os.ReadDir(dir)
+	if err != nil || len(left) != 3 || c.Size() != 0 {
+		t.Fatalf("left %v: %v", left, err)
 	}
 }

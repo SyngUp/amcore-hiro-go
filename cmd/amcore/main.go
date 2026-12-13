@@ -17,6 +17,7 @@ import (
 
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/account"
+	"github.com/SyngUp/amcore-hiro-go/download"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 )
 
@@ -253,10 +254,10 @@ func cmdRun(args []string) error {
 	if outPath == "" {
 		outPath = adamID + ".m4a"
 	}
-	res, err := downloadAndDecrypt(context.Background(), cl, adamID, *quality, outPath)
+	res, err := download.Native(context.Background(), cl, adamID, *quality, download.File{Path: outPath, Overwrite: true})
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Saved %s (%d bytes, %s)\n", res.OutputPath, res.Bytes, res.Title)
+	fmt.Printf("Saved %s (%d bytes, %s)\n", res.Path, res.Bytes, res.Title)
 	return nil
 }

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/SyngUp/amcore-hiro-go/playback"
 )
 
 // Cache keeps the songs played on disk, so that they play again at once, and
@@ -81,6 +83,12 @@ func (c *Cache) Lookup(id, ask string) (*Download, *StreamInfo, bool) {
 	if !ok {
 		return nil, nil, false
 	}
+	// Metadata belongs to the stored rendition. A previous request's
+	// reason for falling back need not apply to this play.
+	st.RequestedQuality, st.FallbackReason = ask, ""
+	if _, spatial := SplitAsk(ask); spatial != AtmosOff && !IsAtmos(st.Quality) {
+		st.FallbackReason = playback.FallbackUnavailable
+	}
 	// Played now: the last to go.
 	now := time.Now()
 	os.Chtimes(f.Name(), now, now)
@@ -130,7 +138,7 @@ func (c *Cache) open(id, quality string) (*os.File, *StreamInfo, bool) {
 		return nil, nil, false
 	}
 	var st StreamInfo
-	if json.Unmarshal(meta, &st) != nil || !keepable(quality, st.Type) {
+	if json.Unmarshal(meta, &st) != nil || !keepable(quality, st.Type) || st.Quality != "" && st.Quality != quality {
 		return nil, nil, false
 	}
 	f, err := os.Open(filepath.Join(c.dir, key+"."+st.Type))
@@ -141,6 +149,7 @@ func (c *Cache) open(id, quality string) (*os.File, *StreamInfo, bool) {
 		f.Close()
 		return nil, nil, false
 	}
+	st.Quality = quality
 	return f, &st, true
 }
 
@@ -206,7 +215,7 @@ func (c *Cache) keep(id, ask string, st *StreamInfo, part string, n int64) (stri
 	}
 	kept.Size = n
 	// The URL is of no use once it's here, and a source may sign it.
-	kept.URL = ""
+	kept.URL, kept.RequestedQuality, kept.FallbackReason = "", "", ""
 	quality, _ := SplitAsk(ask)
 	if keepable(kept.Quality, kept.Type) {
 		quality = kept.Quality
@@ -214,6 +223,7 @@ func (c *Cache) keep(id, ask string, st *StreamInfo, part string, n int64) (stri
 	if !keepable(quality, kept.Type) {
 		return part, false
 	}
+	kept.Quality = quality
 	key := cacheKey(id, quality)
 	meta, _ := json.Marshal(kept)
 	path := filepath.Join(c.dir, key+"."+kept.Type)
@@ -236,9 +246,7 @@ func (c *Cache) Size() int64 {
 
 // Clear drops every song kept.
 func (c *Cache) Clear() {
-	for _, f := range c.songs() {
-		c.remove(f.path)
-	}
+	_ = c.ClearCache(context.Background())
 }
 
 type cachedSong struct {
@@ -252,7 +260,7 @@ func (c *Cache) songs() []cachedSong {
 	var out []cachedSong
 	for _, e := range entries {
 		ext := filepath.Ext(e.Name())
-		if ext == "" || !slices.Contains(songTypes, ext[1:]) {
+		if !audioCacheFile(e.Name()) || ext == "" || !slices.Contains(songTypes, ext[1:]) {
 			continue
 		}
 		info, err := e.Info()

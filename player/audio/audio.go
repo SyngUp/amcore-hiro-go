@@ -61,6 +61,8 @@ var mu sync.Mutex
 // A Decoder decodes audio as interleaved float32 samples in [-1, 1], one
 // per channel for each frame. Formats registered with RegisterFormat
 // return one; implement one to play sound an app generates itself.
+// Forward-only decoders can additionally implement Seekable() bool and
+// return false to disable seeks, rewinds and looping, even on a device flush.
 type Decoder interface {
 	// SampleRate returns the frames per second.
 	SampleRate() int
@@ -256,9 +258,11 @@ type closingDecoder struct {
 // ahead. d is used by one goroutine at a time. Closing the player closes d
 // if d is an io.Closer.
 func NewPlayer(d Decoder) *Player {
-	ch := min(d.Channels(), 2)
+	// A fragmented decoder can revise Len while reading the final fragment.
+	// Snapshot all metadata before the decode goroutine owns the decoder.
+	rate, ch, length := d.SampleRate(), min(d.Channels(), 2), d.Len()
 	s := newStream(d)
-	p := newPlayer(s, d.SampleRate(), ch, d.Len())
+	p := newPlayer(s, rate, ch, length)
 	// A player dropped while paused would leave its decoder waiting; one
 	// dropped while playing plays to its end, as a sound's do.
 	runtime.AddCleanup(p, func(v *voice) {
@@ -299,21 +303,40 @@ func newPlayer(src source, rate, ch int, length int64) *Player {
 }
 
 // Play plays from where the player is, or from the start if it ended.
-func (p *Player) Play() { p.play(0) }
+func (p *Player) Play() { _ = p.Start(0) }
 
 // PlayFadeIn plays from where the player is, or from the start if it ended,
 // fading its volume in from silence over d of audio rather than wall-clock
 // time, so output open or prefill bursts cannot distort the ramp.
-func (p *Player) PlayFadeIn(d time.Duration) { p.play(max(d, 0)) }
+func (p *Player) PlayFadeIn(d time.Duration) { _ = p.Start(max(d, 0)) }
 
-func (p *Player) play(fadeIn time.Duration) {
+// Start is PlayFadeIn with a synchronous error for an incompatible or
+// occupied exclusive output. A zero duration starts without a fade.
+func (p *Player) Start(fadeIn time.Duration) error {
 	mu.Lock()
 	defer mu.Unlock()
 	v := p.v
-	if v.closed || v.playing {
-		return
+	if v.closed || v.queued != nil {
+		return errors.New("audio: player closed or queued")
+	}
+	if v.playing {
+		return nil
+	}
+	if r := exclusiveRoute(); r.owner != nil {
+		if !v.exact(r) || fadeIn > 0 {
+			return ErrExclusive
+		}
+		for _, other := range voices {
+			if other != v && other.playing && !other.closed {
+				return ErrExclusive
+			}
+		}
 	}
 	if v.ended() {
+		if !v.seekable() {
+			return errors.New("audio: cannot restart a forward-only stream")
+		}
+		v.pinnedRate = 0
 		v.src.seek(0)
 		v.reset(0)
 	}
@@ -340,6 +363,7 @@ func (p *Player) play(fadeIn time.Duration) {
 	// Also for one still among the voices: the output may be waiting,
 	// holding nothing, for a player to play (PauseAtOnce).
 	wakeOutput()
+	return nil
 }
 
 // Pause pauses the player where it is.
@@ -347,6 +371,9 @@ func (p *Player) Pause() {
 	mu.Lock()
 	defer mu.Unlock()
 	p.v.playing = false
+	if t := p.v.link; t != nil {
+		t.next.v.playing = false
+	}
 	p.v.fadeInDur = 0
 }
 
@@ -366,6 +393,9 @@ func (p *Player) PauseAtOnce() bool {
 	}
 	v.playing = false
 	v.fadeInDur = 0
+	if t := v.link; t != nil {
+		t.next.v.playing = false
+	}
 	flushAsked = true
 	select {
 	case wake <- struct{}{}:
@@ -385,8 +415,14 @@ func (p *Player) Stop() {
 	v.playing = false
 	v.fadeInDur = 0
 	v.fadePos, v.fadeFrames = 0, 0
-	v.src.seek(0)
-	v.reset(0)
+	if v.link != nil {
+		v.link.cancel()
+	}
+	v.pinnedRate = 0
+	if v.seekable() {
+		v.src.seek(0)
+		v.reset(0)
+	}
 }
 
 // Playing reports whether the player plays: false once paused, stopped,
@@ -395,6 +431,23 @@ func (p *Player) Playing() bool {
 	mu.Lock()
 	defer mu.Unlock()
 	return p.v.playing
+}
+
+// Err reports a terminal decoder error, including a failed seek. Samples
+// decoded before an error are still played. OnEnd runs once they drain.
+func (p *Player) Err() error {
+	mu.Lock()
+	defer mu.Unlock()
+	return p.v.decodeError()
+}
+
+func (v *voice) decodeError() error {
+	if s, ok := v.src.(*stream); ok {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.err
+	}
+	return nil
 }
 
 // endListener is a function OnEnd registered.
@@ -420,17 +473,25 @@ func (p *Player) OnEnd(fn func()) (off func()) {
 	}
 }
 
-// Seek moves the player to t from the start.
+func (v *voice) seekable() bool {
+	s, ok := v.src.(*stream)
+	return !ok || !s.linear
+}
+
+// Seek moves the player to t from the start. Forward-only streams ignore it.
 func (p *Player) Seek(t time.Duration) {
 	mu.Lock()
 	defer mu.Unlock()
 	v := p.v
-	if v.closed {
+	if v.closed || !v.seekable() {
 		return
 	}
 	f := max(int64(math.Round(t.Seconds()*v.rate)), 0)
 	if v.length >= 0 {
 		f = min(f, v.length)
+	}
+	if v.link != nil {
+		v.link.rewind()
 	}
 	v.src.seek(f)
 	v.reset(f)
@@ -458,6 +519,9 @@ func (p *Player) Duration() time.Duration {
 func (p *Player) SetVolume(v float64) *Player {
 	mu.Lock()
 	defer mu.Unlock()
+	if p.v.direct() {
+		return p
+	}
 	p.v.volume = max(v, 0)
 	return p
 }
@@ -476,6 +540,9 @@ func (p *Player) Volume() float64 {
 func (p *Player) SetPan(pan float64) *Player {
 	mu.Lock()
 	defer mu.Unlock()
+	if p.v.direct() {
+		return p
+	}
 	p.v.pan = min(max(pan, -1), 1)
 	return p
 }
@@ -494,6 +561,9 @@ func (p *Player) Pan() float64 {
 func (p *Player) SetSpeed(s float64) *Player {
 	mu.Lock()
 	defer mu.Unlock()
+	if p.v.direct() {
+		return p
+	}
 	if s > 0 && !math.IsInf(s, 0) {
 		p.v.speed = min(s, 16)
 	}
@@ -518,6 +588,9 @@ func (p *Player) Speed() float64 {
 func (p *Player) SetPreservesPitch(on bool) *Player {
 	mu.Lock()
 	defer mu.Unlock()
+	if p.v.direct() {
+		return p
+	}
 	v := p.v
 	if v.closed {
 		return p
@@ -543,7 +616,7 @@ func (p *Player) PreservesPitch() bool {
 func (p *Player) SetLoop(loop bool) *Player {
 	mu.Lock()
 	defer mu.Unlock()
-	if !p.v.closed {
+	if !p.v.closed && p.v.seekable() {
 		p.v.loop = loop
 		p.v.src.setLoop(loop, p.v.loopStart, p.v.loopEnd)
 	}
@@ -558,7 +631,7 @@ func (p *Player) SetLoopRange(start, end time.Duration) *Player {
 	mu.Lock()
 	defer mu.Unlock()
 	v := p.v
-	if v.closed {
+	if v.closed || !v.seekable() {
 		return p
 	}
 	s := max(int64(math.Round(start.Seconds()*v.rate)), 0)
@@ -603,7 +676,9 @@ var (
 func SetVolume(v float64) {
 	mu.Lock()
 	defer mu.Unlock()
-	volume = max(v, 0)
+	if exclusiveRoute().owner == nil {
+		volume = max(v, 0)
+	}
 }
 
 // Volume returns the volume of everything played.

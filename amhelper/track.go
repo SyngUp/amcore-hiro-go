@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/hls"
+	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
+	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 	ammp4 "github.com/SyngUp/amcore-hiro-go/mp4"
 )
 
@@ -63,6 +65,7 @@ type Timings struct {
 }
 
 var errNoAudio = errors.New("the song has no such audio")
+var errAudioLimit = errors.New("audio rendition exceeds the requested limits")
 
 func normalizeKind(kind string) (string, bool) {
 	if kind == "" {
@@ -108,7 +111,7 @@ func resolveTrack(
 	ctx context.Context,
 	client *http.Client,
 	masterURL, hlsCodec string,
-	maxRate, maxBits int,
+	opts hls.SelectOptions,
 	tm *Timings,
 	onKeys func([]string),
 	onPrefix func(mediaURL string, p mediaPrefix),
@@ -120,12 +123,12 @@ func resolveTrack(
 		return Track{}, err
 	}
 	variants := hls.ParseAudioMaster(masterBody, masterURL)
-	best, err := hls.SelectAudioVariant(variants, hlsCodec, hls.SelectOptions{
-		MaxSampleRate: maxRate,
-		MaxBitDepth:   maxBits,
-	})
+	best, err := hls.SelectAudioVariant(variants, hlsCodec, opts)
 	if err != nil {
 		if errors.Is(err, hls.ErrCodecNotFound) {
+			if _, unlimitedErr := hls.SelectAudioVariant(variants, hlsCodec, hls.SelectOptions{}); unlimitedErr == nil {
+				return Track{}, errAudioLimit
+			}
 			return Track{}, errNoAudio
 		}
 		return Track{}, err
@@ -165,8 +168,11 @@ func resolveTrack(
 	var prefix *mediaPrefix
 	tr.Loudness, prefix, err = fetchLoudness(ctx, client, media.MediaURI, media.HeadLen, onPrefix != nil)
 	tm.Head = time.Since(start).Milliseconds()
+	if _, blocked := mediahttp.Cooldown(err); blocked {
+		return Track{}, err
+	}
 	if err != nil && ctx.Err() == nil {
-		log.Printf("amhelper: loudness probe for %s: %v", best.Audio, err)
+		log.Printf("amhelper: loudness probe for %s: %v", best.Audio, errtext.Media(err))
 	}
 	if prefix != nil && onPrefix != nil {
 		onPrefix(media.MediaURI, *prefix)
@@ -185,7 +191,7 @@ func getText(ctx context.Context, client *http.Client, rawURL string) (string, e
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("playlist: HTTP %d", res.StatusCode)
+		return "", mediahttp.Failure(res)
 	}
 	b, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	return string(b), err
@@ -210,7 +216,7 @@ func fetchLoudness(ctx context.Context, client *http.Client, mediaURL string, he
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusPartialContent && res.StatusCode != http.StatusOK {
-		return nil, nil, fmt.Errorf("media header: HTTP %d", res.StatusCode)
+		return nil, nil, mediahttp.Failure(res)
 	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, int64(probeLen)))
 	if err != nil {
@@ -345,6 +351,13 @@ func (s *trackStore) save(all func() map[string]cachedTrack) {
 			}
 		}
 		raw, err := json.Marshal(kept)
+		// A purge closes the store before deleting its file. A timer which
+		// took its snapshot before close must not republish it afterwards.
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closed {
+			return
+		}
 		if err == nil {
 			err = atomicWriteFile(filepath.Join(s.dir, "tracks.json"), raw)
 		}
@@ -368,11 +381,16 @@ func atomicWriteFile(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	tmp := path + ".part"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tracks-*.part")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(data)
+	if err := errors.Join(writeErr, tmp.Close()); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 // lru keeps the n most recently used values. Not safe for concurrent use.
