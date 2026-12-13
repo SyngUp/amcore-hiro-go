@@ -37,15 +37,18 @@ func (c *Client) Replay(ctx context.Context, mediaUserToken string) (ReplaySumma
 	if err := c.requireClientAndToken(mediaUserToken); err != nil {
 		return ReplaySummary{}, err
 	}
+	params := url.Values{
+		"filter[year]": {"latest"},
+		"views":        {"top-artists,top-albums,top-songs"},
+	}
+	if lang := c.api.Language(); lang != "" {
+		params.Set("l", lang)
+	}
 	raw, _, err := c.api.DoRaw(ctx, ampapi.RequestOptions{
 		Method:         http.MethodGet,
 		PathOrURL:      "/v1/me/music-summaries",
 		MediaUserToken: mediaUserToken,
-		Query: url.Values{
-			"filter[year]": {"latest"},
-			"views":        {"top-artists,top-albums,top-songs"},
-			"l":            {c.api.Language()},
-		},
+		Query:          params,
 	})
 	if err != nil {
 		return ReplaySummary{}, err

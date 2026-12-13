@@ -110,9 +110,18 @@ func (t *tokenCache) get(ctx context.Context) (string, error) {
 }
 
 func (t *tokenCache) forceRefresh(ctx context.Context, rejected string) (string, error) {
-	t.invalidate(rejected)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	t.refreshMu.Lock()
 	defer t.refreshMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	// Keep invalidation and refresh under the same lock. A concurrent cache
+	// miss must not fill the gap by asking the provider for the rejected JWT
+	// again with forceRefresh=false.
+	t.invalidate(rejected)
 	if token, ok := t.current(); ok {
 		return token, nil
 	}

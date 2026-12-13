@@ -172,7 +172,9 @@ func (c *Client) UploadAsset(ctx context.Context, mediaUserToken, libraryID stri
 	payload := map[string]any{
 		"universalLibraryId": libraryID,
 		"isLibrary":          true,
-		"language":           c.language,
+	}
+	if c.language != "" {
+		payload["language"] = c.language
 	}
 	if err := c.PostWebPlayback(ctx, c.webPlaybackURL, mediaUserToken, payload, &out); err != nil {
 		return "", fmt.Errorf("webPlayback upload: %w", err)
@@ -347,7 +349,7 @@ func parseFailureType(raw json.RawMessage) string {
 type LyricsOptions struct {
 	// Language sets l[lyrics]. When empty, the cached storefront
 	// DefaultLanguageTag (from AccountStorefront/Storefront) is preferred
-	// before falling back to "en".
+	// before falling back to "en" (omitted with Config.OmitDefaultLanguage).
 	Language string
 	// Script sets l[script] (e.g. "en-Latn", "ja-Latn"). When empty, l[script] is omitted.
 	Script string
@@ -375,12 +377,12 @@ func (c *Client) SongLyricsWithHint(ctx context.Context, storefront, songID, med
 	if lang == "" {
 		lang = c.cachedStorefrontLanguage(storefront)
 	}
-	if lang == "" {
+	if lang == "" && !c.omitDefaultLanguage {
 		lang = "en"
 	}
-	params := url.Values{
-		"l[lyrics]": {lang},
-		"extend":    {"ttmlLocalizations"},
+	params := url.Values{"extend": {"ttmlLocalizations"}}
+	if lang != "" {
+		params.Set("l[lyrics]", lang)
 	}
 	if script := strings.TrimSpace(opts.Script); script != "" {
 		params.Set("l[script]", script)

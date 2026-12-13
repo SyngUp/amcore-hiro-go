@@ -38,7 +38,9 @@ func (c *Client) Search(ctx context.Context, mediaUserToken, term string, kind K
 		"term":  {term},
 		"types": {typ},
 		"limit": {strconv.Itoa(min(limit, 25))},
-		"l":     {c.api.Language()},
+	}
+	if lang := c.api.Language(); lang != "" {
+		params.Set("l", lang)
 	}
 	if offset > 0 {
 		params.Set("offset", strconv.Itoa(offset))
