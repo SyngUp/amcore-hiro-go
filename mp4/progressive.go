@@ -286,7 +286,6 @@ type pendingEscapeSample struct {
 	pkt       []byte
 	meta      SampleMeta
 	sampleNum int
-	bodyEnd   int
 }
 
 // ProgressiveMuxer writes single-track fragmented MP4 audio samples directly

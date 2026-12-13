@@ -38,7 +38,7 @@ const (
 // non-escape packets (or unsupported bit depths / layouts).
 func ConcealALACEscapePacket(packet, nextPacket []byte, params ALACParams) bool {
 	st := inspectALACPacket(packet, &params)
-	if !st.DamagedEscape() || st.TrailingPadBits < 0 || st.TrailingPadBits > 8 {
+	if !st.DamagedEscape() || !st.NeedsRepair() {
 		return false
 	}
 	sampleBits := int(params.SampleSize)
@@ -859,7 +859,7 @@ func decodeALACPacketPrefix(pkt []byte, params *ALACParams, keep int) (left, rig
 	for ch := 0; ch < h.channels; ch++ {
 		pcm[ch] = make([]int32, keep)
 		if !h.escape {
-			d.res[ch] = make([]int32, h.residualCount(ch, keep))
+			d.res[ch] = make([]int32, keep)
 			d.pred[ch] = make([]int32, keep)
 		}
 	}

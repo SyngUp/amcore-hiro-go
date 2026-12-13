@@ -79,6 +79,14 @@ func TestALACApplePackets(t *testing.T) {
 			if repairer.report.PatchedPackets != 0 || !bytes.Equal(stream, packet) {
 				t.Fatal("stream repair changed a clean packet")
 			}
+			// A parsed body offset alone must not authorize the progressive
+			// muxer's fallback to clear or count an already clean terminator.
+			mux := ProgressiveMuxer{alacParams: params}
+			prog := bytes.Clone(packet)
+			mux.concealOrPatchALACPacket(prog, nil, 1)
+			if mux.repairedPackets != 0 || mux.unterminated != 0 || !bytes.Equal(packet, prog) {
+				t.Fatal("progressive fallback rewrote a clean packet")
+			}
 			song := buildMinimalALACMP4(t, params, params.SampleRate, [][]byte{packet})
 			out, report, err := RepairALAC(song)
 			if err != nil || report.PatchedPackets != 0 || !bytes.Equal(song, out) {
@@ -169,5 +177,20 @@ func TestALACVerbatimCookie(t *testing.T) {
 		if (decErr == nil) != tc.verbatim || (prefixErr == nil) != tc.verbatim || st.Valid() != tc.verbatim {
 			t.Fatalf("%s: decode=%v prefix=%v inspection=%+v", tc.name, decErr, prefixErr, st)
 		}
+	}
+}
+
+// The last Rice code from Apple's 61-sample mono silence packet is 0xf0.
+// For k=4 this encodes a run of 60 in exactly eight bits (11110 + 000).
+// The first bit of END is not part of the code.
+func TestALACRiceShortSuffix(t *testing.T) {
+	t.Parallel()
+	code := []byte{0xf0}
+	if n, next, err := decodeALACScalarExact(code, 0, 8, 4, 16, 14); err != nil || n != 60 || next != 8 {
+		t.Errorf("scalar = %d at bit %d, err = %v", n, next, err)
+	}
+	r := newALACBitReader(code)
+	if n, err := decodeALACScalar(r, 4, 16); err != nil || n != 60 || r.pos != 8 {
+		t.Errorf("slow scalar = %d at bit %d, err = %v", n, r.pos, err)
 	}
 }

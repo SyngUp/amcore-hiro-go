@@ -22,15 +22,6 @@ type alacPredictor struct {
 	riceMult     uint32
 }
 
-// A stereo prefix still needs the entire first residual stream to locate
-// the second channel. Mono and the last channel can stop at the prefix.
-func (h *alacElement) residualCount(ch, keep int) int {
-	if ch+1 < h.channels {
-		return h.samples
-	}
-	return keep
-}
-
 // Leave the reader on the first non-auxiliary tag, or on an incomplete tag.
 func (br *fastALACBitReader) skipAuxiliary() error {
 	for br.left() >= 3 {

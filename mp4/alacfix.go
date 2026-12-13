@@ -929,16 +929,22 @@ func decodeALACScalarExact(buf []byte, pos, totalBits, k, bps, limit int) (uint3
 	if k == 1 {
 		return x, pos + prefix, nil
 	}
-	if k < 1 || k > 32 || prefix+k > left {
+	if k < 1 || k > 32 {
 		return 0, pos, errALACBitEOF
 	}
+	// A zero remainder consumes k-1 bits. The optional lookahead bit may
+	// belong to END and need not be present at the packet boundary.
 	suffix := uint32((w << (uint(prefix) & 63)) >> (uint(64-k) & 63))
 	x = (x << uint(min(k, limit))) - x
+	consumed := prefix + k - 1
 	if suffix > 1 {
 		x += suffix - 1
-		return x, pos + prefix + k, nil
+		consumed++
 	}
-	return x, pos + prefix + k - 1, nil
+	if consumed > left {
+		return 0, pos, errALACBitEOF
+	}
+	return x, pos + consumed, nil
 }
 
 func findALACBodyEndBitSlow(packet []byte, params *ALACParams) int {
@@ -1000,17 +1006,20 @@ func decodeALACScalar(reader *alacBitReader, k int, bps int) (uint32, error) {
 		reader.pos += prefix
 		return x, nil
 	}
-	if k < 1 || k > 32 || prefix+k > left {
+	if k < 1 || k > 32 {
 		return 0, errALACBitEOF
 	}
 	suffix := uint32((w << uint(prefix)) >> uint(64-k))
 	x = (x << uint(k)) - x
+	consumed := prefix + k - 1
 	if suffix > 1 {
 		x += suffix - 1
-		reader.pos += prefix + k
-	} else {
-		reader.pos += prefix + k - 1
+		consumed++
 	}
+	if consumed > left {
+		return 0, errALACBitEOF
+	}
+	reader.pos += consumed
 	return x, nil
 }
 

@@ -225,11 +225,23 @@ func (d *ALACDecoder) decodeElement(br *fastALACBitReader, h *alacElement, dst [
 
 	for ch := 0; ch < elemCh; ch++ {
 		p := &h.pred[ch]
-		n := h.residualCount(ch, totalSamples)
-		if err := decodeALACRiceInto(br, d.res[ch][:n], h.samples, h.bps, p.riceMult, &d.params); err != nil {
-			return err
+		// When recovering a stereo prefix, locate the second channel with
+		// the scanner instead of allocating the entire first residual stream.
+		var nextChannel int
+		if ch+1 < elemCh && totalSamples < h.samples {
+			end, err := skipALACRiceFast(br, h.samples, h.bps, p.riceMult, &d.params)
+			if err != nil {
+				return err
+			}
+			nextChannel = end
 		}
 		resBuf := d.res[ch][:totalSamples]
+		if err := decodeALACRiceInto(br, resBuf, h.samples, h.bps, p.riceMult, &d.params); err != nil {
+			return err
+		}
+		if nextChannel != 0 {
+			br.pos = nextChannel
+		}
 		if p.delta {
 			alacLPCPredictDelta(resBuf, resBuf, h.bps)
 		}
