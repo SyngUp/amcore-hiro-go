@@ -340,6 +340,12 @@ func mapResourceToItem(doc *ampapi.Document, raw *ampapi.Resource) Item {
 		}
 		versionHash = a.PlayParams.VersionHash
 	}
+	if r.Type == "library-songs" {
+		catID = ampapi.ResolveSongID(r)
+		if !ampapi.IsCatalogID(catID) {
+			catID = ""
+		}
+	}
 	artURL := ""
 	var artColors ampapi.ArtworkColors
 	if a.Artwork != nil {

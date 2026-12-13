@@ -467,8 +467,18 @@ func ResolveSongID(res *Resource) string {
 		if play.CatalogID != "" {
 			return string(play.CatalogID)
 		}
+		if res.Type == "library-songs" && IsCatalogID(string(play.GlobalID)) {
+			return string(play.GlobalID)
+		}
 		if play.ReportingID != "" && IsCatalogID(play.ReportingID) {
 			return play.ReportingID
+		}
+	}
+	if res.Type == "library-songs" {
+		for _, ref := range res.Related("catalog").Data {
+			if ref != nil && ref.Type == "songs" && IsCatalogID(ref.ID) {
+				return ref.ID
+			}
 		}
 	}
 	return res.ID
@@ -476,7 +486,7 @@ func ResolveSongID(res *Resource) string {
 
 // IsUploadedLibrarySong reports whether res is an iCloud uploaded library song
 // with no catalog counterpart (type == "library-songs", playParams.kind == "song",
-// library playParams.id, and neither catalogId nor numeric reportingId).
+// library playParams.id, and no resolvable catalog counterpart).
 func IsUploadedLibrarySong(res *Resource) bool {
 	if res == nil || res.Type != "library-songs" {
 		return false
@@ -485,8 +495,7 @@ func IsUploadedLibrarySong(res *Resource) bool {
 	return play != nil &&
 		play.Kind == "song" &&
 		IsLibrarySongID(play.ID) &&
-		play.CatalogID == "" &&
-		!IsCatalogID(play.ReportingID)
+		!IsCatalogID(ResolveSongID(res))
 }
 
 // ContinueNextURL merges any query parameters from baseQuery that are absent

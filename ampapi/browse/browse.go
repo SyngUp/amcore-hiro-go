@@ -155,6 +155,7 @@ type Item struct {
 	Kind         ItemKind
 	ID           string
 	CatalogID    string
+	LibraryID    string // original library song ID even when ID is the catalog pairing
 	RawType      string
 	Title        string
 	Subtitle     string
@@ -386,6 +387,9 @@ func mapItem(doc *ampapi.Document, raw *ampapi.Resource) (Item, bool) {
 		}
 	case "songs", "library-songs":
 		it.Kind = ItemSong
+		if r.Type == "library-songs" {
+			it.LibraryID = r.ID
+		}
 		it.ID = ampapi.ResolveSongID(r)
 		if ampapi.IsCatalogID(it.ID) {
 			it.CatalogID = it.ID
