@@ -12,10 +12,14 @@ import (
 )
 
 type options struct {
-	quality string
-	policy  playback.QualityPolicy
-	overlap time.Duration
-	engine  []EngineOption
+	quality    string
+	policy     playback.QualityPolicy
+	overlap    time.Duration
+	engine     []EngineOption
+	next       func(current int, queue []amsdk.Song) int
+	noAhead    bool
+	qualityFor func(amsdk.Song) (string, playback.QualityPolicy)
+	recovery   Recovery
 }
 
 // Option configures a [Player].
@@ -24,8 +28,31 @@ type Option func(*options)
 // WithQuality sets the preferred rendition and constraints for all songs.
 // The default is high with the resolver's normal fallbacks.
 func WithQuality(quality string, policy playback.QualityPolicy) Option {
-	return func(o *options) { o.quality, o.policy = quality, policy }
+	return func(o *options) { o.quality, o.policy, o.qualityFor = quality, policy, nil }
 }
+
+// WithQualityFor selects quality per song at preparation time, including
+// prefetch. The callback may run concurrently for different tracks.
+func WithQualityFor(f func(amsdk.Song) (string, playback.QualityPolicy)) Option {
+	return func(o *options) { o.qualityFor = f }
+}
+
+// WithRetry sets the transfer retry budget (negative disables retries) and
+// an optional observer. Renewal stays bound to this session and rendition.
+func WithRetry(retries int, observe func(RetryEvent)) Option {
+	return func(o *options) { o.recovery = Recovery{Retries: retries, OnRetry: observe} }
+}
+
+// WithNext replaces automatic advancement only. Return an occurrence index
+// in playback order, or -1 to stop. The queue is a copy. Keep the callback
+// synchronous and do not call back into Player. Use SetUpcoming for async feeds.
+func WithNext(f func(current int, queue []amsdk.Song) int) Option {
+	return func(o *options) { o.next = f }
+}
+
+// WithoutPrefetch waits for a natural end before resolving the next song.
+// This also disables scheduled joins and crossfades.
+func WithoutPrefetch() Option { return func(o *options) { o.noAhead = true } }
 
 // WithCrossfade requests a positive overlap instead of gapless playback.
 func WithCrossfade(overlap time.Duration) Option {
@@ -167,6 +194,10 @@ func (p *Player) Queue() []amsdk.Song {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.checkLocked()
+	return p.queueLocked()
+}
+
+func (p *Player) queueLocked() []amsdk.Song {
 	songs := make([]amsdk.Song, len(p.queue.order))
 	for i := range songs {
 		songs[i] = p.queue.song(i)
@@ -217,12 +248,16 @@ func (p *Player) skip(ctx context.Context, delta int) error {
 }
 
 func (p *Player) prepare(ctx context.Context, key string, song amsdk.Song, ahead bool) (*TrackHandle, error) {
-	req, err := song.Request(p.opts.quality, p.opts.policy)
+	quality, policy := p.opts.quality, p.opts.policy
+	if p.opts.qualityFor != nil {
+		quality, policy = p.opts.qualityFor(song)
+	}
+	req, err := song.Request(quality, policy)
 	if err != nil {
 		return nil, err
 	}
 	req.Ahead = ahead
-	return p.engine.PrepareSong(ctx, p.life, p.session, key, req)
+	return p.engine.prepareSong(ctx, p.life, p.session, key, req, p.opts.recovery)
 }
 
 // startLocked temporarily releases mu while opening the selected occurrence.
@@ -287,9 +322,26 @@ func (p *Player) startLocked(parent context.Context, pos int) error {
 	return err
 }
 
+func (p *Player) nextLocked() int {
+	if p.next != nil {
+		return p.next.pos
+	}
+	if p.opts.next == nil {
+		return p.queue.step(1, true)
+	}
+	pos := p.opts.next(p.queue.pos, p.queueLocked())
+	if pos < 0 || pos >= len(p.queue.order) {
+		return -1
+	}
+	return pos
+}
+
 func (p *Player) prefetchLocked() {
-	pos := p.queue.step(1, true)
-	if pos < 0 || p.token == 0 || p.err != nil {
+	if p.opts.noAhead || p.token == 0 || p.err != nil {
+		return
+	}
+	pos := p.nextLocked()
+	if pos < 0 {
 		return
 	}
 	p.serial++
@@ -352,7 +404,7 @@ func (p *Player) ended(ev EndedEvent) {
 	if p.checkLocked() != nil || p.token != ev.Token || !p.engine.State().Ended {
 		return
 	}
-	if pos := p.queue.step(1, true); pos >= 0 {
+	if pos := p.nextLocked(); pos >= 0 {
 		p.startLocked(p.life, pos) // asynchronous errors surface in State
 	} else {
 		p.finished = true

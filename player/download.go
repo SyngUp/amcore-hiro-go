@@ -79,6 +79,19 @@ const maxPrealloc = 32 << 20
 
 func prealloc(size int64) int64 { return min(size, maxPrealloc) }
 
+// CachedFile transfers ownership of an open, complete file to a Download.
+// Callers retain ownership on error.
+func CachedFile(f *os.File) (*Download, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return nil, os.ErrInvalid
+	}
+	return opened(f, info.Size()), nil
+}
+
 // opened returns a download that has all of the file f in already, of size
 // bytes, as a song from the cache.
 func opened(f *os.File, size int64) *Download {

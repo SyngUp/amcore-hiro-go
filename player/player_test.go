@@ -98,6 +98,49 @@ func TestPlayerTransitionCommitsOccurrenceOnce(t *testing.T) {
 	}
 }
 
+type observingStore struct {
+	*Cache
+	downloads atomic.Int32
+}
+
+func (s *observingStore) Download(ctx context.Context, id, ask string, st *StreamInfo, opts DownloadOptions) *Download {
+	if id != "" && ask == "high" && opts.Recovery.Retries == -1 && opts.Recovery.Refresh != nil {
+		s.downloads.Add(1)
+	}
+	return StartDownload(ctx, st.URL, st.Size, nil, nil, opts)
+}
+
+func TestPlayerReplaceIndividualPolicies(t *testing.T) {
+	session := newSongSession(t)
+	store := &observingStore{Cache: NewCache(t.TempDir(), 1<<20)}
+	p := newTestPlayer(t, session, WithoutPrefetch(), WithEngineOptions(WithAudioStore(store)),
+		WithQualityFor(func(song amsdk.Song) (string, playback.QualityPolicy) {
+			return "high", playback.QualityPolicy{Mode: playback.Strict}
+		}), WithRetry(-1, nil), WithNext(func(pos int, songs []amsdk.Song) int {
+			songs[0].Title = "outside"
+			if pos == 0 {
+				return 2
+			}
+			return -1
+		}))
+	if err := p.Play(t.Context(), amsdk.Song{CatalogID: "1"}, amsdk.Song{CatalogID: "2"}, amsdk.Song{CatalogID: "3"}); err != nil {
+		t.Fatal(err)
+	}
+	if p.Engine().AheadKey() != "" || store.downloads.Load() != 1 {
+		t.Fatal("prepared an unrequested track or lost the transfer policy")
+	}
+	if err := p.Seek(p.State().Duration - 100*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "custom advance", 4*time.Second, func() bool {
+		st := p.State()
+		return st.Index == 2 && st.Playing
+	})
+	if p.Queue()[0].Title != "" || store.downloads.Load() != 2 {
+		t.Fatal("callback mutated the queue or unexpected transfer count")
+	}
+}
+
 func TestPlayerQueueTakeoverAndClaim(t *testing.T) {
 	s := newSongSession(t)
 	var calls atomic.Int32

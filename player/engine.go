@@ -186,7 +186,21 @@ type EngineOption func(*Engine)
 // WithCache makes the engine keep songs it downloads in cache, and serve them
 // from it before using their URLs.
 func WithCache(cache *Cache) EngineOption {
-	return func(e *Engine) { e.cache = cache }
+	return func(e *Engine) { e.SetCache(cache) }
+}
+
+// AudioStore owns finite audio storage, not queue or decoder state.
+// Keys are already scoped by login and rendition. Each hit must return
+// independently owned download and metadata handles.
+type AudioStore interface {
+	Lookup(id, ask string) (*Download, *StreamInfo, bool)
+	Download(context.Context, string, string, *StreamInfo, DownloadOptions) *Download
+}
+
+// WithAudioStore replaces just the cache. Use StartDownload for transfers
+// so cancellation, recovery and representation checks still apply.
+func WithAudioStore(store AudioStore) EngineOption {
+	return func(e *Engine) { e.cache = store }
 }
 
 // WithFades makes pauses, resumes, seeks and track changes move between
@@ -226,7 +240,7 @@ type Engine struct {
 	httpClient *http.Client
 	userAgent  string
 
-	cache          *Cache
+	cache          AudioStore
 	fades          bool
 	spectrum       bool
 	spectrumActive atomic.Bool
@@ -291,7 +305,10 @@ func (e *Engine) SetUserAgent(agent string) {
 // SetCache changes the cache later streams use.
 func (e *Engine) SetCache(cache *Cache) {
 	e.mu.Lock()
-	e.cache = cache
+	e.cache = nil
+	if cache != nil {
+		e.cache = cache
+	}
 	e.mu.Unlock()
 }
 
@@ -675,6 +692,12 @@ func (e *Engine) OpenTrack(ctx context.Context, req TrackRequest) (*TrackHandle,
 		dl = startLiveDownload(ctx, st.URL, opts)
 	} else if cache != nil && req.Quality != "" {
 		if kept, keptInfo, ok := cache.Lookup(cacheID, req.Quality); ok {
+			if kept == nil || keptInfo == nil {
+				if kept != nil {
+					kept.Close()
+				}
+				return nil, errors.New("player: incomplete audio store hit")
+			}
 			if st.RequestedQuality != "" {
 				keptInfo.RequestedQuality = st.RequestedQuality
 				if st.Quality == keptInfo.Quality {
@@ -692,6 +715,9 @@ func (e *Engine) OpenTrack(ctx context.Context, req TrackRequest) (*TrackHandle,
 		}
 		if cache != nil && req.Quality != "" {
 			dl = cache.Download(ctx, cacheID, req.Quality, st, opts)
+			if dl == nil {
+				return nil, errors.New("player: audio store returned no transfer")
+			}
 		} else {
 			dl = StartDownload(ctx, st.URL, st.Size, nil, nil, opts)
 		}

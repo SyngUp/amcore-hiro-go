@@ -32,6 +32,10 @@ func ready(s Session) bool {
 // for speculative work. As with PrepareTrack, ctx only bounds startup.
 // Close the handle or transfer it to the engine before closing the session.
 func (e *Engine) PrepareSong(ctx, lifetime context.Context, s Session, key string, req playback.Request) (*TrackHandle, error) {
+	return e.prepareSong(ctx, lifetime, s, key, req, Recovery{})
+}
+
+func (e *Engine) prepareSong(ctx, lifetime context.Context, s Session, key string, req playback.Request, recovery Recovery) (*TrackHandle, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -59,7 +63,10 @@ func (e *Engine) PrepareSong(ctx, lifetime context.Context, s Session, key strin
 		}
 		track := TrackRequestFromStream(key, req.ID, st)
 		track.CacheID = probe.CacheID // custom sessions may omit the redundant scope
-		track.Recovery.Refresh = RefreshStream(s, req, st)
+		track.Recovery = recovery
+		if track.Recovery.Refresh == nil {
+			track.Recovery.Refresh = RefreshStream(s, req, st)
+		}
 		h, err = e.PrepareTrack(ctx, lifetime, track)
 	}
 	if err != nil {
