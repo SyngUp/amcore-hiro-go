@@ -896,12 +896,12 @@ func (c *Client) MediaUserToken(ctx context.Context, forceRefresh bool) (token s
 		c.session.APIToken = tokens.APIToken
 		c.session.APITokenExpiresAt = tokens.APITokenExpiresAt
 		c.session.MediaUserTokenAcquiredAt = tokens.AcquiredAt
-		sessPath := c.sessionPath
-		c.tokMu.Unlock()
-
-		if sessPath != "" {
-			_ = account.UpdateSessionAMPTokens(sessPath, tokens)
+		// Replacement and logout hold the same lock while changing the
+		// on-disk login. Never retain a writable path across that boundary.
+		if c.sessionPath != "" {
+			_ = account.UpdateSessionAMPTokens(c.sessionPath, tokens)
 		}
+		c.tokMu.Unlock()
 		f.token = tokens.MediaUserToken
 		f.refreshed = now
 		f.nextExpiry = exp
