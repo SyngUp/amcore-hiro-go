@@ -49,6 +49,9 @@ func (e *Engine) prepareSong(ctx, lifetime context.Context, s Session, key strin
 	}
 	scope := s.Scope().AudioKey(req.Policy, req.Quality)
 	probe := TrackRequest{Key: key, TrackID: req.ID, Quality: req.Quality, CacheID: playback.ScopedID(scope, req.ID)}
+	if req.Kind == playback.KindRadio || req.Kind == "" && strings.HasPrefix(req.ID, "ra.") {
+		probe.Quality = "live" // skip offline song lookups even for a numeric station ID
+	}
 	h, err := e.PrepareTrack(ctx, lifetime, probe)
 	if errors.Is(err, ErrCacheMiss) {
 		st, resolveErr := s.Resolve(ctx, req)
@@ -63,9 +66,12 @@ func (e *Engine) prepareSong(ctx, lifetime context.Context, s Session, key strin
 		}
 		track := TrackRequestFromStream(key, req.ID, st)
 		track.CacheID = probe.CacheID // custom sessions may omit the redundant scope
-		track.Recovery = recovery
-		if track.Recovery.Refresh == nil {
-			track.Recovery.Refresh = RefreshStream(s, req, st)
+		if st.Quality != "live" {
+			track.Quality = req.Quality // the lookup uses the ask, not the returned rendition
+			track.Recovery = recovery
+			if track.Recovery.Refresh == nil {
+				track.Recovery.Refresh = RefreshStream(s, req, st)
+			}
 		}
 		h, err = e.PrepareTrack(ctx, lifetime, track)
 	}

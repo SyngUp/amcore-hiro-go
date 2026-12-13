@@ -546,6 +546,11 @@ func TestPrepareSongScopedOffline(t *testing.T) {
 	if !h.cached || h.Key != "b" || calls.Load() != 1 {
 		t.Fatal("missed offline cache")
 	}
+	station := req
+	station.Kind = playback.KindRadio
+	if _, err = e.PrepareSong(t.Context(), t.Context(), s, "live", station); !errors.Is(err, offline) {
+		t.Fatalf("numeric station used song cache: %v", err)
+	}
 	req.Policy = playback.QualityPolicy{}
 	if _, err = e.PrepareSong(t.Context(), t.Context(), s, "c", req); !errors.Is(err, offline) {
 		t.Fatal(err)
