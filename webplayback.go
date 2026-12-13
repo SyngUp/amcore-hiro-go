@@ -315,7 +315,7 @@ func (m *Manager) WebPlaybackVariants(ctx context.Context, adamID string) ([]hls
 	if adamID == "" {
 		return nil, errors.New("amcore: empty adamID")
 	}
-	pool, err := m.pickPlaybackPool(ctx, accountFromContext(ctx), adamID, true, assetWebPlayback)
+	pool, err := m.pickPlaybackPoolFromContext(ctx, adamID, true, assetWebPlayback)
 	if err != nil {
 		return nil, err
 	}

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/internal/teststate"
 )
 
 type fakeCatalogSong struct {
@@ -2323,4 +2324,180 @@ func TestSetSchedulingExcludedConcurrentRace(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+func TestWithRegionDisambiguatesStorefrontNamedAccountDirs(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	teststate.Seed(t, dir, "jp", "jp1@example.com", "143462-1,31", "20001")
+	teststate.Seed(t, dir, "jp-alt", "jp2@example.com", "143462-1,31", "20002")
+	teststate.Seed(t, dir, "cn", "cn@example.com", "143465-2,31", "30001")
+
+	var mu sync.Mutex
+	seenByDSID := map[string]int{}
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.Contains(r.URL.Path, "subPlaybackDispatch") {
+			dsid := r.Header.Get("X-Dsid")
+			mu.Lock()
+			seenByDSID[dsid]++
+			mu.Unlock()
+			return plistMasterResponse("https://cdn.example/" + dsid + "/master.m3u8"), nil
+		}
+		if strings.Contains(r.URL.Path, "/syllable-lyrics") || strings.Contains(r.URL.Path, "/lyrics") {
+			mut := r.Header.Get("Media-User-Token")
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"data":[{"attributes":{"ttml":"<tt>` + mut + `</tt>"}}]}`)),
+			}, nil
+		}
+		return &http.Response{
+			StatusCode: http.StatusNotFound,
+			Body:       io.NopCloser(strings.NewReader("{}")),
+		}, nil
+	})
+	amp := ampapi.NewClient(ampapi.Config{
+		APIBase:    "https://amp-api.test",
+		HTTPClient: &http.Client{Transport: rt},
+		DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) {
+			return "dev-tok", time.Now().Add(time.Hour), nil
+		},
+	})
+	mgr, err := Open(dir, ManagerOptions{
+		HTTPClient:          &http.Client{Transport: rt},
+		AMPClient:           amp,
+		DisableStoreGate:    true,
+		DisableDiskKeyCache: true,
+		CrossRegionMode:     CrossRegionEAFP,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range mgr.accounts {
+		a.client.session.MediaUserToken = "mut-" + a.id
+		a.client.cacheMediaToken(a.client.session.MediaUserToken, time.Now())
+	}
+	mgr.SetAccountOrder([]string{"jp", "jp-alt", "cn"})
+
+	var songs []ampapi.Song
+	for i := range 9 {
+		songs = append(songs, ampapi.Song{
+			ID:               strconv.Itoa(9800 + i),
+			DurationInMillis: 180000,
+			EnhancedHLS:      "https://aod.itunes.apple.com/itunes-assets/HLSMusic221/v4/aa/bb/cc/id/P100.m3u8",
+		})
+	}
+	mgr.NoteTargetCatalog("jp", songs)
+
+	// 1. WithRegion("jp") must build a multi-account regional + EAFP peer pool
+	// despite account directories literally named "jp" and "cn".
+	regCtx := WithCrossRegionScope(WithRegion(context.Background(), "jp"))
+	if AccountFromContext(regCtx) != "" || RegionFromContext(regCtx) != "jp" {
+		t.Fatalf("context selectors = (acct=%q, reg=%q), want (\"\", \"jp\")", AccountFromContext(regCtx), RegionFromContext(regCtx))
+	}
+	for _, s := range songs {
+		if _, err := mgr.M3U8(regCtx, s.ID); err != nil {
+			t.Fatalf("M3U8(%s): %v", s.ID, err)
+		}
+	}
+	mu.Lock()
+	c1, c2, cCN := seenByDSID["20001"], seenByDSID["20002"], seenByDSID["30001"]
+	mu.Unlock()
+	if c1 == 0 || c2 == 0 || cCN == 0 {
+		t.Fatalf("expected load balancing across jp(20001)=%d, jp-alt(20002)=%d, cn(30001)=%d", c1, c2, cCN)
+	}
+
+	// 2. Nested WithAccount overrides WithRegion for explicit single-account calls.
+	nestedExplicit := WithAccount(regCtx, "jp")
+	if AccountFromContext(nestedExplicit) != "jp" || RegionFromContext(nestedExplicit) != "" {
+		t.Fatalf("nested explicit selectors = (acct=%q, reg=%q), want (\"jp\", \"\")", AccountFromContext(nestedExplicit), RegionFromContext(nestedExplicit))
+	}
+	poolExplicit, err := mgr.pickPlaybackPoolFromContext(nestedExplicit, "9800", true, assetHLS)
+	if err != nil || !poolExplicit.explicit || len(poolExplicit.primary) != 1 || poolExplicit.primary[0].id != "jp" || len(poolExplicit.peers) != 0 {
+		t.Fatalf("nested explicit pool = %+v, err=%v", poolExplicit, err)
+	}
+
+	// 3. SetSchedulingExcluded(["jp"]) must omit the literal "jp" folder from
+	// WithRegion("jp") pools, Lyrics, and AccountForRegion.
+	mgr.SetSchedulingExcluded([]string{"jp"})
+	poolExcluded, err := mgr.pickPlaybackPoolFromContext(regCtx, "9800", true, assetHLS)
+	if err != nil {
+		t.Fatalf("pickPlaybackPoolFromContext with jp excluded: %v", err)
+	}
+	if poolExcluded.explicit || len(poolExcluded.primary) != 1 || poolExcluded.primary[0].id != "jp-alt" || len(poolExcluded.peers) != 1 || poolExcluded.peers[0].id != "cn" {
+		t.Fatalf("excluded pool primary=%v peers=%v explicit=%v", poolExcluded.primary, poolExcluded.peers, poolExcluded.explicit)
+	}
+	if _, info, err := mgr.AccountForRegion("jp"); err != nil || info.ID != "jp-alt" {
+		t.Fatalf("AccountForRegion(jp) = %+v, %v, want jp-alt", info, err)
+	}
+	if ttml, err := mgr.Lyrics(WithRegion(context.Background(), "jp"), "9800", LyricsOptions{}); err != nil || ttml != "<tt>mut-jp-alt</tt>" {
+		t.Fatalf("Lyrics(WithRegion(jp)) = (%q, %v), want <tt>mut-jp-alt</tt>", ttml, err)
+	}
+
+	// 4. Excluding all JP accounts must return ErrAccountNotFound for WithRegion("jp"),
+	// and InvalidateM3U8(WithRegion("jp"), ...) must NOT wipe CN's cached manifest.
+	cnOnlyCtx := WithRegion(context.Background(), "cn")
+	if _, err := mgr.M3U8(cnOnlyCtx, "777"); err != nil {
+		t.Fatalf("seed CN M3U8(777): %v", err)
+	}
+	mu.Lock()
+	cnCallsBefore := seenByDSID["30001"]
+	mu.Unlock()
+
+	mgr.SetSchedulingExcluded([]string{"jp", "jp-alt"})
+	if _, err := mgr.M3U8(regCtx, "9899"); !errors.Is(err, ErrAccountNotFound) {
+		t.Fatalf("all JP excluded M3U8 err = %v, want ErrAccountNotFound", err)
+	}
+	mgr.InvalidateM3U8(WithRegion(context.Background(), "jp"), "777")
+	if _, err := mgr.M3U8(cnOnlyCtx, "777"); err != nil {
+		t.Fatalf("cached CN M3U8(777) after JP invalidate: %v", err)
+	}
+	mu.Lock()
+	cnCallsAfter := seenByDSID["30001"]
+	mu.Unlock()
+	if cnCallsAfter != cnCallsBefore {
+		t.Fatalf("InvalidateM3U8(WithRegion(jp)) evicted CN cache: cnCalls %d -> %d", cnCallsBefore, cnCallsAfter)
+	}
+
+	// 5. Mid-flight SetSchedulingExcluded during primary failover must not hit newly excluded account.
+	var mgrRef atomic.Pointer[Manager]
+	failoverDir := t.TempDir()
+	teststate.Seed(t, failoverDir, "jp", "jp1@example.com", "143462-1,31", "20001")
+	teststate.Seed(t, failoverDir, "jp-alt", "jp2@example.com", "143462-1,31", "20002")
+	var failoverSeen []string
+	rtFailover := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		dsid := r.Header.Get("X-Dsid")
+		mu.Lock()
+		failoverSeen = append(failoverSeen, dsid)
+		mu.Unlock()
+		if dsid == "20001" {
+			if m := mgrRef.Load(); m != nil {
+				m.SetSchedulingExcluded([]string{"jp-alt"})
+			}
+			return &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Body:       io.NopCloser(strings.NewReader("unauthorized")),
+			}, nil
+		}
+		return plistMasterResponse("https://cdn.example/" + dsid + "/master.m3u8"), nil
+	})
+	mgrFailover, err := Open(failoverDir, ManagerOptions{
+		HTTPClient:          &http.Client{Transport: rtFailover},
+		DisableStoreGate:    true,
+		DisableDiskKeyCache: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgrFailover.SetAccountOrder([]string{"jp", "jp-alt"})
+	mgrRef.Store(mgrFailover)
+	if _, err := mgrFailover.Dispatch(WithRegion(context.Background(), "jp"), "9901"); err == nil {
+		t.Fatal("expected Dispatch failure when primary 401s and failover sibling is excluded mid-flight")
+	}
+	mu.Lock()
+	gotFailover := append([]string(nil), failoverSeen...)
+	mu.Unlock()
+	if len(gotFailover) != 1 || gotFailover[0] != "20001" {
+		t.Fatalf("failover hit excluded sibling: seen=%v, want [20001]", gotFailover)
+	}
 }

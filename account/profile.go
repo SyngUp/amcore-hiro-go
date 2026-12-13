@@ -1,6 +1,7 @@
 package account
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha1"
@@ -12,10 +13,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
@@ -285,28 +288,93 @@ func extractBytesField(doc map[string]any, key string) ([]byte, error) {
 	}
 }
 
-func doHTTP(ctx context.Context, hc *http.Client, method, rawURL string, headers map[string]string, body []byte) (int, http.Header, []byte, error) {
+func isTransientTransportEOF(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// nonReplayableEmptyBody marks an empty GET request as non-replayable to
+// net/http.Transport (Request.isReplayable requires Body == nil, NoBody, or
+// GetBody != nil). On HTTP/1.1, transferWriter.probeRequestBody reads (0, EOF)
+// immediately and omits both Content-Length and Transfer-Encoding so wire
+// headers stay identical to a nil-body GET, while preventing Transport from
+// silently replaying a stale X-Apple-ActionSignature SAP nonce on reused
+// keep-alive EOF before outer doSessionHTTP can mint a fresh signature.
+type nonReplayableEmptyBody struct{}
+
+func (nonReplayableEmptyBody) Read([]byte) (int, error) { return 0, io.EOF }
+func (nonReplayableEmptyBody) Close() error             { return nil }
+
+func doHTTPOnce(ctx context.Context, hc *http.Client, method, rawURL string, headers map[string]string, body []byte) (int, http.Header, []byte, int32, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, nil, nil, 0, err
+	}
 	if hc == nil {
 		hc = &http.Client{Timeout: 30 * time.Second}
 	}
+	var wireAttempts atomic.Int32
+	reqCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteRequest: func(httptrace.WroteRequestInfo) {
+			wireAttempts.Add(1)
+		},
+	})
 	var r io.Reader
 	if len(body) > 0 {
-		r = strings.NewReader(string(body))
+		r = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, rawURL, r)
+	req, err := http.NewRequestWithContext(reqCtx, method, rawURL, r)
 	if err != nil {
-		return 0, nil, nil, err
+		return 0, nil, nil, 0, err
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
+	if len(body) == 0 && strings.EqualFold(method, http.MethodGet) && req.Header.Get("X-Apple-ActionSignature") != "" {
+		req.Body = nonReplayableEmptyBody{}
+		req.GetBody = nil
+		req.ContentLength = 0
+	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return 0, nil, nil, err
+		return 0, nil, nil, wireAttempts.Load(), err
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	return resp.StatusCode, resp.Header, data, err
+	return resp.StatusCode, resp.Header, data, wireAttempts.Load(), err
+}
+
+func doHTTP(ctx context.Context, hc *http.Client, method, rawURL string, headers map[string]string, body []byte) (int, http.Header, []byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if hc == nil {
+		hc = &http.Client{Timeout: 30 * time.Second}
+	}
+	maxAttempts := 1
+	if strings.EqualFold(method, http.MethodGet) && len(body) == 0 {
+		maxAttempts = 2
+	}
+	var (
+		status       int
+		respHdr      http.Header
+		data         []byte
+		wireAttempts int32
+		err          error
+	)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		status, respHdr, data, wireAttempts, err = doHTTPOnce(ctx, hc, method, rawURL, headers, body)
+		if err != nil && attempt+1 < maxAttempts && wireAttempts < 2 && ctx.Err() == nil && isTransientTransportEOF(err) {
+			hc.CloseIdleConnections()
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		break
+	}
+	return status, respHdr, data, err
 }
 
 // ProvisionStoreOptions configures explicit GSA/GSD Store device provisioning.

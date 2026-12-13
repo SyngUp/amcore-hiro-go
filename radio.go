@@ -609,15 +609,16 @@ func (m *Manager) radioKey(ctx context.Context, selector, keyURI, certURL, keySe
 	if k, ok := keys.Get(keyURI); ok {
 		return k, nil
 	}
-	if selector == "" {
-		selector = accountFromContext(ctx)
+	regionOnly := false
+	if strings.TrimSpace(selector) == "" {
+		selector, regionOnly = selectorFromContext(ctx)
 	}
 	var pool playbackPool
 	if bound != nil {
 		pool = bound.playbackPool()
 	} else {
 		var err error
-		pool, err = m.pickPlaybackPool(ctx, selector, "", false, assetHLS)
+		pool, err = m.pickPlaybackPoolWithMode(ctx, selector, regionOnly, "", false, assetHLS)
 		if err != nil {
 			return nil, err
 		}

@@ -130,10 +130,41 @@ func TestLegacyPaddingMigrationOptIn(t *testing.T) {
 	}
 	protected := bytes.Clone(old)
 	copy(protected[bytes.Index(protected, []byte("mp4a")):], "enca")
-	for _, data := range [][]byte{protected, buildTestProgressiveFile(t, payload, spare, false)} {
+	// An 8-byte empty top-level free box on a tagged head-moov file (e.g.
+	// `ffmpeg -movflags +faststart`) carries zero payload bytes and cannot
+	// absorb even 1 byte of ilst growth, so RepackMetadataPadding must treat
+	// <= 8B as compliant while still flagging >= 16B (non-zero payload).
+	taggedBase, err := ReplaceMoovMeta(raw[start:], TrackTags{Title: "legacy"}, TagWriteOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taggedZeroPad, err := remapMoovChunkOffsetsForFaststart(taggedBase, int64(len(ftyp)), minMP4FreeBoxBytes,
+		[]topLevelMP4Box{{typ: "mdat", start: int64(len(ftyp)), size: int64(start - len(ftyp))}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ffmpegZeroFree := bytes.Join([][]byte{ftyp, taggedZeroPad, makeRawMP4Box("free", nil), raw[len(ftyp):start]}, nil)
+	tagged16Pad, err := remapMoovChunkOffsetsForFaststart(taggedBase, int64(len(ftyp)), 16,
+		[]topLevelMP4Box{{typ: "mdat", start: int64(len(ftyp)), size: int64(start - len(ftyp))}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonEmpty16Free := filepath.Join(t.TempDir(), "pad16.m4a")
+	if err := os.WriteFile(nonEmpty16Free, bytes.Join([][]byte{ftyp, tagged16Pad, makeRawMP4Box("free", make([]byte, 8)), raw[len(ftyp):start]}, nil), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := ProbeFaststartWithOptions(nonEmpty16Free, opts); err != nil || !s.NeedsMigration() {
+		t.Fatalf("16-byte top-level free probe = %+v, %v, want needs_migration", s, err)
+	}
+	for _, data := range [][]byte{protected, buildTestProgressiveFile(t, payload, spare, false), ffmpegZeroFree} {
 		skip := filepath.Join(t.TempDir(), "skip.m4a")
 		if err := os.WriteFile(skip, data, 0600); err != nil {
 			t.Fatal(err)
+		}
+		if bytes.Equal(data, ffmpegZeroFree) {
+			if s, err := ProbeFaststartWithOptions(skip, opts); err != nil || !s.Compliant() {
+				t.Fatalf("8-byte top-level free probe = %+v, %v, want compliant", s, err)
+			}
 		}
 		if res, err := MigrateFileToFaststartWithOptions(t.Context(), skip, opts); err != nil || res.Migrated {
 			t.Fatalf("unexpected migration: %+v %v", res, err)

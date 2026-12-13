@@ -71,3 +71,31 @@ func TestPoolHonorsHostHealthAndIgnoresRetiredOutcomes(t *testing.T) {
 		t.Fatal("late outcome poisoned the new login")
 	}
 }
+
+func TestRegionCandidatesIgnoresStorefrontIDCollision(t *testing.T) {
+	t.Parallel()
+	var health AccountHealth
+	now := time.Unix(3000, 0)
+	ordered := []AccountInfo{
+		{ID: "jp", Name: "jp1@example.org", DSID: "101", Region: "jp", Ready: true},
+		{ID: "jp-alt", Name: "jp2@example.org", DSID: "102", Region: "jp", Ready: true},
+		{ID: "cn", Name: "cn@example.org", DSID: "201", Region: "cn", Ready: true},
+	}
+
+	// Candidates("jp") treats literal ID=="jp" as an explicit single-account match,
+	// whereas RegionCandidates("jp") returns all healthy JP accounts in order.
+	if got, explicit := health.Candidates(ordered, "jp", now); !explicit || !slices.Equal(got, []string{"jp"}) {
+		t.Fatalf("Candidates(jp) = %v (explicit=%v), want [jp] explicit=true", got, explicit)
+	}
+	if got := health.RegionCandidates(ordered, "jp", now); !slices.Equal(got, []string{"jp", "jp-alt"}) {
+		t.Fatalf("RegionCandidates(jp) = %v, want [jp jp-alt]", got)
+	}
+	if got := health.RegionCandidates(ordered, "", now); !slices.Equal(got, []string{"jp", "jp-alt"}) {
+		t.Fatalf("RegionCandidates(empty) = %v, want [jp jp-alt]", got)
+	}
+
+	health.Observe("jp", ErrDeviceLimitReached, now, time.Minute)
+	if got := health.RegionCandidates(ordered, "jp", now); !slices.Equal(got, []string{"jp-alt"}) {
+		t.Fatalf("RegionCandidates(jp degraded) = %v, want [jp-alt]", got)
+	}
+}

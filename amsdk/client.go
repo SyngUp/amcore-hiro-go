@@ -99,11 +99,17 @@ func (c *Client) Session(ctx context.Context) (*Session, error) {
 	if c.closed {
 		return nil, ErrClosed
 	}
-	selector := amcore.AccountFromContext(ctx)
-	if selector == "" {
-		selector = c.account
+	var (
+		info amcore.AccountInfo
+		err  error
+	)
+	if selector := amcore.AccountFromContext(ctx); selector != "" {
+		_, info, err = c.manager.Account(selector)
+	} else if region := amcore.RegionFromContext(ctx); region != "" {
+		_, info, err = c.manager.AccountForRegion(region)
+	} else {
+		_, info, err = c.manager.Account(c.account)
 	}
-	_, info, err := c.manager.Account(selector)
 	if err != nil {
 		return nil, err
 	}

@@ -106,7 +106,29 @@ func (h *AccountHealth) Candidates(ordered []AccountInfo, selector string, now t
 			return ids, true
 		}
 	}
-	var degraded []string
+	return h.regionCandidates(ordered, region, now), false
+}
+
+// RegionCandidates selects ordered IDs in region for pooled storefront routing,
+// never matching account IDs, Apple IDs, or DSIDs that happen to collide with a
+// two-letter storefront code. When region is empty, the first ordered account's
+// region is used. An all-degraded region still returns its degraded logins.
+func (h *AccountHealth) RegionCandidates(ordered []AccountInfo, region string, now time.Time) []string {
+	if len(ordered) == 0 {
+		return nil
+	}
+	reg := strings.TrimSpace(region)
+	if reg == "" {
+		reg = ordered[0].Region
+		if reg == "" {
+			return []string{ordered[0].ID}
+		}
+	}
+	return h.regionCandidates(ordered, reg, now)
+}
+
+func (h *AccountHealth) regionCandidates(ordered []AccountInfo, region string, now time.Time) []string {
+	var ids, degraded []string
 	for _, a := range ordered {
 		if !strings.EqualFold(a.Region, region) {
 			continue
@@ -118,7 +140,7 @@ func (h *AccountHealth) Candidates(ordered []AccountInfo, selector string, now t
 		}
 	}
 	if len(ids) == 0 {
-		return degraded, false
+		return degraded
 	}
-	return ids, false
+	return ids
 }

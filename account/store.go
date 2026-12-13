@@ -1367,22 +1367,46 @@ func (c *StoreClient) RequestWithOptions(ctx context.Context, session *StoreSess
 			hdrs["Cookie"] = ch
 		}
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	c.mu.Lock()
 	sap := c.sap
 	c.mu.Unlock()
-	if !opts.NoSign && sap != nil && sap.Ready() {
-		signInput := body
-		if opts.HasSignData {
-			signInput = opts.SignData
-		}
-		sig, err := sap.Base64Sign(signInput)
-		if err != nil {
-			return 0, nil, nil, err
-		}
-		hdrs["X-Apple-ActionSignature"] = sig
+	maxAttempts := 1
+	if strings.EqualFold(method, http.MethodGet) && len(body) == 0 {
+		maxAttempts = 2
 	}
-
-	status, respHdr, respBody, err := doHTTP(ctx, c.http, method, rawURL, hdrs, body)
+	var (
+		status       int
+		respHdr      http.Header
+		respBody     []byte
+		wireAttempts int32
+	)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if !opts.NoSign && sap != nil && sap.Ready() {
+			signInput := body
+			if opts.HasSignData {
+				signInput = opts.SignData
+			}
+			sig, serr := sap.Base64Sign(signInput)
+			if serr != nil {
+				return 0, nil, nil, serr
+			}
+			hdrs["X-Apple-ActionSignature"] = sig
+		}
+		status, respHdr, respBody, wireAttempts, err = doHTTPOnce(ctx, c.http, method, rawURL, hdrs, body)
+		if err != nil && attempt+1 < maxAttempts && wireAttempts < 2 && ctx.Err() == nil && isTransientTransportEOF(err) {
+			if c.http != nil {
+				c.http.CloseIdleConnections()
+			}
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		break
+	}
 	if err == nil {
 		c.SyncClockFromResponse(rawURL, respHdr)
 		if session.Cookies != nil {
