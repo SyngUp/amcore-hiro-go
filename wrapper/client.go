@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
+	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
 
 var (
@@ -191,9 +192,9 @@ type Client struct {
 	http          *http.Client
 	customHTTP    *http.Client
 	timeout       time.Duration
-	dataLimit     *semaphore
-	playbackLimit *semaphore
-	manifestLimit *semaphore
+	dataLimit     *schedule.Semaphore
+	playbackLimit *schedule.Semaphore
+	manifestLimit *schedule.Semaphore
 
 	store       KeyStore
 	keys        *keyCache
@@ -241,9 +242,9 @@ func NewClient(cfg Config, options ...ClientOption) (*Client, error) {
 	c := &Client{
 		base:          base,
 		timeout:       timeout,
-		dataLimit:     newSemaphore(dataLimit),
-		playbackLimit: newSemaphore(DefaultPlaybackLimit),
-		manifestLimit: newSemaphore(DefaultManifestLimit),
+		dataLimit:     schedule.NewSemaphore(dataLimit),
+		playbackLimit: schedule.NewSemaphore(DefaultPlaybackLimit),
+		manifestLimit: schedule.NewSemaphore(DefaultManifestLimit),
 		store:         cfg.KeyStore,
 		keys:          newKeyCache(DefaultKeyCacheSize),
 		m3u8s:         newM3U8Cache(DefaultM3U8CacheSize, DefaultM3U8CacheTTL),
@@ -520,7 +521,7 @@ func (c *Client) M3U8(ctx context.Context, adamID string) (string, error) {
 	var body struct {
 		M3U8 string `json:"m3u8"`
 	}
-	err := c.withPlaybackPermits(ctx, "/m3u8", []*semaphore{c.manifestLimit, c.playbackLimit}, func() error {
+	err := c.withPlaybackPermits(ctx, "/m3u8", []*schedule.Semaphore{c.manifestLimit, c.playbackLimit}, func() error {
 		return c.get(ctx, "/m3u8", url.Values{"adamId": {adamID}}, &body)
 	})
 	if err != nil {
@@ -740,7 +741,7 @@ func (c *Client) withKeyPermits(ctx context.Context, needed <-chan struct{}, run
 			case <-stop:
 			}
 		}()
-		release, err := c.manifestLimit.acquire(laneCtx)
+		release, err := c.manifestLimit.Acquire(laneCtx)
 		close(stop)
 		leaveLane()
 		if err == nil {
@@ -749,7 +750,7 @@ func (c *Client) withKeyPermits(ctx context.Context, needed <-chan struct{}, run
 			return playbackWaitError(ctx, "/key", wait, err)
 		}
 	}
-	release, err := c.playbackLimit.acquire(waitCtx)
+	release, err := c.playbackLimit.Acquire(waitCtx)
 	if err != nil {
 		return playbackWaitError(ctx, "/key", wait, err)
 	}
@@ -757,12 +758,12 @@ func (c *Client) withKeyPermits(ctx context.Context, needed <-chan struct{}, run
 	return run()
 }
 
-func (c *Client) withPlaybackPermits(ctx context.Context, endpoint string, sems []*semaphore, run func() error) error {
+func (c *Client) withPlaybackPermits(ctx context.Context, endpoint string, sems []*schedule.Semaphore, run func() error) error {
 	wait := playbackWaitTimeouts * c.timeout
 	waitCtx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	for _, sem := range sems {
-		release, err := sem.acquire(waitCtx)
+		release, err := sem.Acquire(waitCtx)
 		if err != nil {
 			return playbackWaitError(ctx, endpoint, wait, err)
 		}
@@ -771,8 +772,8 @@ func (c *Client) withPlaybackPermits(ctx context.Context, endpoint string, sems 
 	return run()
 }
 
-func (c *Client) withPermit(ctx context.Context, limit *semaphore, run func() error) error {
-	release, err := limit.acquire(ctx)
+func (c *Client) withPermit(ctx context.Context, limit *schedule.Semaphore, run func() error) error {
+	release, err := limit.Acquire(ctx)
 	if err != nil {
 		return err
 	}
@@ -828,11 +829,12 @@ type keyEntry struct {
 }
 
 type keyFlight struct {
-	done   chan struct{}
-	needed chan struct{}
-	key    *fairplay.Key
-	err    error
-	gen    uint64
+	done     chan struct{}
+	needed   chan struct{}
+	promoter *schedule.PriorityPromoter
+	key      *fairplay.Key
+	err      error
+	gen      uint64
 }
 
 func newKeyCache(maxSize int) *keyCache {
@@ -863,6 +865,9 @@ func (c *keyCache) get(
 		return k, nil
 	}
 	if fl, ok := c.inflight[uri]; ok {
+		// Leaving the speculative manifest lane alone is not enough: the
+		// flight may already be queued for a playback permit.
+		fl.promoter.PromoteFromContext(ctx)
 		if needed {
 			promoteFlight(fl)
 		}
@@ -874,10 +879,13 @@ func (c *keyCache) get(
 			return nil, ctx.Err()
 		}
 	}
+	// Key warming outlives individual callers and is bounded by Client.Close.
+	promoter, fetchCtx := schedule.NewPriorityPromoter(context.WithoutCancel(ctx))
 	fl := &keyFlight{
-		done:   make(chan struct{}),
-		needed: make(chan struct{}),
-		gen:    c.gen,
+		promoter: promoter,
+		done:     make(chan struct{}),
+		needed:   make(chan struct{}),
+		gen:      c.gen,
 	}
 	if needed {
 		close(fl.needed)
@@ -886,7 +894,6 @@ func (c *keyCache) get(
 	c.mu.Unlock()
 
 	go func() {
-		fetchCtx := context.WithoutCancel(ctx)
 		k, err := fetch(fetchCtx, fl.needed)
 		c.mu.Lock()
 		fl.key, fl.err = k, err

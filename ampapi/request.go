@@ -274,7 +274,7 @@ func (c *Client) DoRaw(ctx context.Context, opts RequestOptions) ([]byte, http.H
 			}
 		}
 		retry := method == http.MethodGet || method == http.MethodHead || method == http.MethodPost && opts.ReadOnlyPost
-		return c.gate.doWithCooldown(ctx, c.http, req, true, c.retryDelay, retry)
+		return c.gate.DoWithCooldown(ctx, c.http, req, true, c.retryDelay, retry)
 	}
 
 	for {

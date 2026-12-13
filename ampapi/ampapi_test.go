@@ -142,9 +142,7 @@ func TestRequestGate429CooldownAndRetry(t *testing.T) {
 	// Verify Penalize clamps oversized Retry-After to MaxCooldown (60s).
 	gate := NewRequestGate(2, 10, 10)
 	gate.Penalize(10 * time.Minute)
-	gate.cooldownMu.Lock()
-	remaining := time.Until(gate.cooldownUntil)
-	gate.cooldownMu.Unlock()
+	remaining := gate.CooldownRemaining("")
 	if remaining > MaxCooldown+time.Second || remaining < MaxCooldown-2*time.Second {
 		t.Fatalf("clamped cooldown = %v, want ~%v", remaining, MaxCooldown)
 	}

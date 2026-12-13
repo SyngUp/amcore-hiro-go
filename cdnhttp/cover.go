@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
 
 const (
@@ -93,8 +93,8 @@ type CoverFetchOptions struct {
 	Headers http.Header
 	// CheckRedirect optionally overrides redirect validation on the cover client.
 	CheckRedirect func(req *http.Request, via []*http.Request) error
-	// Gate optionally paces cover requests through a shared ampapi.RequestGate.
-	Gate *ampapi.RequestGate
+	// Gate optionally paces cover requests through a shared schedule.RequestGate.
+	Gate *schedule.RequestGate
 	// RetryDelay optionally overrides 429 retry delay when Gate is set.
 	RetryDelay func(http.Header) time.Duration
 	// HTTPClient optionally overrides the HTTP client used when edge is nil.
@@ -480,11 +480,7 @@ func fetchCoverAttempt(
 
 	var resp *http.Response
 	if opts.Gate != nil {
-		retryDelay := opts.RetryDelay
-		if retryDelay == nil {
-			retryDelay = ampapi.DefaultRetryDelay
-		}
-		resp, err = opts.Gate.DoWith429Retry(reqCtx, client, req, false, retryDelay)
+		resp, err = opts.Gate.DoWith429Retry(reqCtx, client, req, false, opts.RetryDelay)
 	} else {
 		resp, err = client.Do(req)
 	}
