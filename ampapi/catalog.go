@@ -2,6 +2,7 @@ package ampapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -1328,18 +1329,22 @@ func pickMotionClip(clips ...rawMotionClip) rawMotionClip {
 	return rawMotionClip{}
 }
 
+// ErrRepeatedPage means a catalog listing looped before it could be completed.
+// Discard the partial result, not legitimate duplicate entries in a playlist.
+var ErrRepeatedPage = errors.New("ampapi: repeated catalog page")
+
 func (c *Client) allTrackPages(ctx context.Context, first rawSongPage, extendAssetURLs bool) ([]rawSong, error) {
 	tracks := append([]rawSong(nil), first.Data...)
 	seen := make(map[string]struct{})
 	for next := strings.TrimSpace(first.Next); next != ""; {
-		if _, dup := seen[next]; dup {
-			break
-		}
-		seen[next] = struct{}{}
 		nextURL, err := c.resolveTrackNextURL(next, extendAssetURLs)
 		if err != nil {
 			return nil, err
 		}
+		if _, dup := seen[nextURL]; dup {
+			return nil, ErrRepeatedPage
+		}
+		seen[nextURL] = struct{}{}
 		var page rawSongPage
 		if err := c.get(ctx, nextURL, nil, &page); err != nil {
 			return nil, err
@@ -1372,10 +1377,6 @@ func (c *Client) allAlbumPages(ctx context.Context, first rawAlbumPage, defaults
 	albums := append([]rawAlbum(nil), first.Data...)
 	seen := make(map[string]struct{})
 	for next := strings.TrimSpace(first.Next); next != ""; {
-		if _, dup := seen[next]; dup {
-			break
-		}
-		seen[next] = struct{}{}
 		nextURL, err := c.resolveNextURL(next)
 		if err != nil {
 			return nil, err
@@ -1383,6 +1384,10 @@ func (c *Client) allAlbumPages(ctx context.Context, first rawAlbumPage, defaults
 		if len(defaults) > 0 {
 			nextURL = ContinueNextURL(nextURL, defaults)
 		}
+		if _, dup := seen[nextURL]; dup {
+			return nil, ErrRepeatedPage
+		}
+		seen[nextURL] = struct{}{}
 		var page rawAlbumPage
 		if err := c.get(ctx, nextURL, nil, &page); err != nil {
 			if len(defaults) > 0 && IsNotFound(err) {
