@@ -375,6 +375,11 @@ func TestOpensAgainOnANewDevice(t *testing.T) {
 	defer func() { currentDevice = outputDevice }()
 	opened := make(chan int, 8)
 	openOutput = func(ahead time.Duration, rate int) (device, int, error) {
+		// The old code sampled the default after open returned and could
+		// permanently miss this switch while the backend was opening.
+		devMu.Lock()
+		dev = 2
+		devMu.Unlock()
 		opened <- rate
 		return newLoggedDevice(), nullFrames(rate), nil
 	}
@@ -391,9 +396,6 @@ func TestOpensAgainOnANewDevice(t *testing.T) {
 	p.Play()
 	defer p.Close()
 	waitFor(t, "the output to open", opened)
-	devMu.Lock()
-	dev = 2
-	devMu.Unlock()
 	if got := waitFor(t, "the output to open on the new device", opened); got != 96000 {
 		t.Errorf("opened again at %d, want 96000", got)
 	}

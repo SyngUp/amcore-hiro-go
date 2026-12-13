@@ -197,6 +197,12 @@ func run() {
 			failed = nil
 		}
 		opened := rate
+		// Capture the default before opening it. A change between the
+		// backend's device selection and return must trigger a reopen too.
+		seen := uint32(0)
+		if route.id == "" {
+			seen = currentDevice()
+		}
 		var (
 			dev device
 			n   int
@@ -224,10 +230,6 @@ func run() {
 			continue
 		}
 		setRate(opened)
-		seen := uint32(0)
-		if route.id == "" {
-			seen = currentDevice()
-		}
 		if err != nil {
 			setErr(err)
 			dev, n = standIn(err != errUnsupported, opened), nullFrames(opened)
