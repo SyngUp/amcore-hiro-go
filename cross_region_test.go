@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
@@ -486,6 +487,10 @@ func TestCrossRegionWarmWithTargetSkipsTargetBatchAndOnAccountOutcome(t *testing
 
 func TestCrossRegionSpilloverConcurrentBurstWithStoreGate(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, testCrossRegionSpilloverConcurrentBurstWithStoreGate)
+}
+
+func testCrossRegionSpilloverConcurrentBurstWithStoreGate(t *testing.T) {
 	dir := t.TempDir()
 	seedTestAccount(t, dir, "jp@example.com", "143462-1,31", "20001")
 	seedTestAccount(t, dir, "cn@example.com", "143465-2,31", "30001")
@@ -556,6 +561,10 @@ func TestCrossRegionSpilloverConcurrentBurstWithStoreGate(t *testing.T) {
 
 func TestRequestGatePriorityPromotionAndAIMD(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, testRequestGatePriorityPromotionAndAIMD)
+}
+
+func testRequestGatePriorityPromotionAndAIMD(t *testing.T) {
 	sem := ampapi.NewSemaphore(1)
 	relHold, err := sem.Acquire(context.Background())
 	if err != nil {
@@ -575,8 +584,9 @@ func TestRequestGatePriorityPromotionAndAIMD(t *testing.T) {
 		}
 	}()
 	// Wait until low waiter is queued.
-	for sem.Load() < 2 {
-		time.Sleep(time.Millisecond)
+	synctest.Wait()
+	if sem.Load() != 2 {
+		t.Fatal("waiter not queued")
 	}
 
 	medCtx := ampapi.WithPriority(context.Background(), 50)
@@ -587,8 +597,9 @@ func TestRequestGatePriorityPromotionAndAIMD(t *testing.T) {
 			rel()
 		}
 	}()
-	for sem.Load() < 3 {
-		time.Sleep(time.Millisecond)
+	synctest.Wait()
+	if sem.Load() != 3 {
+		t.Fatal("waiter not queued")
 	}
 
 	// Promote low waiter to highest priority (10 < 50) before releasing holder.
@@ -1143,70 +1154,72 @@ func TestCrossRegionEAFPSuspendsPeerOnExclusiveSerialBurstAndRecovers(t *testing
 
 	t.Run("concurrent_burst_cancels_queued_unverified_peer_waiters", func(t *testing.T) {
 		t.Parallel()
-		dir := t.TempDir()
-		seedTestAccount(t, dir, "jp@example.com", "143462-1,31", "20001")
-		seedTestAccount(t, dir, "cn@example.com", "143465-2,31", "30001")
+		synctest.Test(t, func(t *testing.T) {
+			dir := t.TempDir()
+			seedTestAccount(t, dir, "jp@example.com", "143462-1,31", "20001")
+			seedTestAccount(t, dir, "cn@example.com", "143465-2,31", "30001")
 
-		var jpHits, cnHits, refusals atomic.Int32
-		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			if r.Header.Get("X-Dsid") == "30001" {
-				cnHits.Add(1)
-				time.Sleep(15 * time.Millisecond)
-				refusal := `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>failureType</key><string>3076</string><key>m-allowed</key><false/></dict></plist>`
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": {"application/x-apple-plist"}},
-					Body:       io.NopCloser(strings.NewReader(refusal)),
-				}, nil
-			}
-			jpHits.Add(1)
-			time.Sleep(5 * time.Millisecond)
-			return plistMasterResponse("https://cdn.example/20001/ok.m3u8"), nil
-		})
-		mgr, err := Open(dir, ManagerOptions{
-			HTTPClient:             &http.Client{Transport: rt},
-			StoreMaxParallel:       1,
-			StoreRequestsPerSecond: 100,
-			StoreRequestBurst:      100,
-			CrossRegionMode:        CrossRegionEAFP,
-			OnCrossRegionRefusal: func(context.Context, CrossRegionRefusalEvent) {
-				refusals.Add(1)
-			},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		var ids []string
-		for i := range 20 {
-			ids = append(ids, strconv.Itoa(7200+i))
-		}
-		mgr.MarkTargetPlayable("jp", ids)
-		mgr.SetAccountOrder([]string{"jp@example.com", "cn@example.com"})
-		mgr.lbCursor.Store(1)
-
-		ctx := WithCrossRegionScope(WithAccount(context.Background(), "jp"))
-		var wg sync.WaitGroup
-		errCh := make(chan error, len(ids))
-		for _, id := range ids {
-			wg.Add(1)
-			go func(id string) {
-				defer wg.Done()
-				if _, err := mgr.Dispatch(ctx, id); err != nil {
-					errCh <- err
+			var jpHits, cnHits, refusals atomic.Int32
+			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Header.Get("X-Dsid") == "30001" {
+					cnHits.Add(1)
+					time.Sleep(15 * time.Millisecond)
+					refusal := `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>failureType</key><string>3076</string><key>m-allowed</key><false/></dict></plist>`
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/x-apple-plist"}},
+						Body:       io.NopCloser(strings.NewReader(refusal)),
+					}, nil
 				}
-			}(id)
-		}
-		wg.Wait()
-		close(errCh)
-		for err := range errCh {
-			t.Fatalf("burst Dispatch err: %v", err)
-		}
-		if cnHits.Load() > 1 || refusals.Load() > 1 {
-			t.Fatalf("burst 20-track exclusive hit CN %d times (refusals=%d), want <= 1", cnHits.Load(), refusals.Load())
-		}
-		if jpHits.Load() != 20 {
-			t.Fatalf("JP hits = %d, want 20", jpHits.Load())
-		}
+				jpHits.Add(1)
+				time.Sleep(5 * time.Millisecond)
+				return plistMasterResponse("https://cdn.example/20001/ok.m3u8"), nil
+			})
+			mgr, err := Open(dir, ManagerOptions{
+				HTTPClient:             &http.Client{Transport: rt},
+				StoreMaxParallel:       1,
+				StoreRequestsPerSecond: 100,
+				StoreRequestBurst:      100,
+				CrossRegionMode:        CrossRegionEAFP,
+				OnCrossRegionRefusal: func(context.Context, CrossRegionRefusalEvent) {
+					refusals.Add(1)
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ids []string
+			for i := range 20 {
+				ids = append(ids, strconv.Itoa(7200+i))
+			}
+			mgr.MarkTargetPlayable("jp", ids)
+			mgr.SetAccountOrder([]string{"jp@example.com", "cn@example.com"})
+			mgr.lbCursor.Store(1)
+
+			ctx := WithCrossRegionScope(WithAccount(context.Background(), "jp"))
+			var wg sync.WaitGroup
+			errCh := make(chan error, len(ids))
+			for _, id := range ids {
+				wg.Add(1)
+				go func(id string) {
+					defer wg.Done()
+					if _, err := mgr.Dispatch(ctx, id); err != nil {
+						errCh <- err
+					}
+				}(id)
+			}
+			wg.Wait()
+			close(errCh)
+			for err := range errCh {
+				t.Fatalf("burst Dispatch err: %v", err)
+			}
+			if cnHits.Load() > 1 || refusals.Load() > 1 {
+				t.Fatalf("burst 20-track exclusive hit CN %d times (refusals=%d), want <= 1", cnHits.Load(), refusals.Load())
+			}
+			if jpHits.Load() != 20 {
+				t.Fatalf("JP hits = %d, want 20", jpHits.Load())
+			}
+		})
 	})
 
 	t.Run("scope_isolation_verified_recovery_and_unscoped_ttl_recovery", func(t *testing.T) {

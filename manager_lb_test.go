@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -176,6 +177,10 @@ func TestManagerLoadBalancesLeastLoadedAndAvoidsCooldown(t *testing.T) {
 
 func TestManagerLoadBalancesSingleflightDeduplicatesSameRegion(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, testManagerLoadBalancesSingleflightDeduplicatesSameRegion)
+}
+
+func testManagerLoadBalancesSingleflightDeduplicatesSameRegion(t *testing.T) {
 	dir := t.TempDir()
 	seedTestAccount(t, dir, "jp1@example.com", "143462-1,31", "20001")
 	seedTestAccount(t, dir, "jp2@example.com", "143462-1,31", "20002")
@@ -212,7 +217,7 @@ func TestManagerLoadBalancesSingleflightDeduplicatesSameRegion(t *testing.T) {
 		}(i)
 	}
 	<-started
-	time.Sleep(15 * time.Millisecond)
+	synctest.Wait()
 	close(release)
 	wg.Wait()
 
@@ -381,6 +386,10 @@ func TestManagerKeyLoadBalancesAndHandlesFPSMinus1002(t *testing.T) {
 
 func TestClientMediaUserTokenDetachesFirstCallerCancel(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, testClientMediaUserTokenDetachesFirstCallerCancel)
+}
+
+func testClientMediaUserTokenDetachesFirstCallerCancel(t *testing.T) {
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 	var calls atomic.Int32
@@ -414,7 +423,7 @@ func TestClientMediaUserTokenDetachesFirstCallerCancel(t *testing.T) {
 		_, _, _, err := cl.MediaUserToken(context.Background(), true)
 		errCh2 <- err
 	}()
-	time.Sleep(15 * time.Millisecond)
+	synctest.Wait()
 
 	// Cancel caller 1 -> caller 1 gets context.Canceled, while caller 2's flight continues unaffected.
 	cancel1()
