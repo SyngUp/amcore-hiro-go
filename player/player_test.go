@@ -1,0 +1,380 @@
+package player
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/SyngUp/amcore-hiro-go/amsdk"
+	"github.com/SyngUp/amcore-hiro-go/playback"
+)
+
+type songSession struct {
+	url     string
+	done    chan struct{}
+	resolve func(context.Context, playback.Request) error
+}
+
+func newSongSession(t *testing.T) *songSession {
+	t.Helper()
+	srv, _, _ := m4aServer(t)
+	return &songSession{url: srv.URL, done: make(chan struct{})}
+}
+
+func (s *songSession) Ready() bool {
+	select {
+	case <-s.done:
+		return false
+	default:
+		return true
+	}
+}
+func (s *songSession) Done() <-chan struct{}     { return s.done }
+func (*songSession) HTTPClient() *http.Client    { return http.DefaultClient }
+func (*songSession) Scope() playback.Scope       { return playback.Scope{AccountID: "test"} }
+func (*songSession) Invalidate(playback.Request) {}
+func (s *songSession) Resolve(ctx context.Context, r playback.Request) (*playback.Stream, error) {
+	if s.resolve != nil {
+		if err := s.resolve(ctx, r); err != nil {
+			return nil, err
+		}
+	}
+	return &playback.Stream{URL: s.url, CacheScope: s.Scope().AudioKey(r.Policy, r.Quality), Type: "m4a", Quality: r.Quality, Codec: "aac"}, nil
+}
+
+func newTestPlayer(t *testing.T, s Session, opts ...Option) *Player {
+	t.Helper()
+	p, err := New(s, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	p.Engine().SetVolume(0)
+	return p
+}
+
+func waitScheduled(t *testing.T, p *Player) {
+	t.Helper()
+	e := p.Engine()
+	waitFor(t, "scheduled decoder", 3*time.Second, func() bool {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		return e.ahead != nil && e.ahead.next != nil
+	})
+}
+
+func TestPlayerTransitionCommitsOccurrenceOnce(t *testing.T) {
+	p := newTestPlayer(t, newSongSession(t), WithCrossfade(40*time.Millisecond))
+	songs := []amsdk.Song{{CatalogID: "1", Title: "first"}, {CatalogID: "1", Title: "second"}, {CatalogID: "3"}}
+	ctx, cancel := context.WithCancel(t.Context())
+	if err := p.Play(ctx, songs...); err != nil {
+		t.Fatal(err)
+	}
+	cancel() // startup deadline must not tear down playback or prefetch
+	songs[1].Title = "mutated"
+	first := p.State()
+	waitScheduled(t, p)
+	key := p.Engine().AheadKey()
+	if err := p.Seek(first.Duration - 120*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "real mixer handoff", 4*time.Second, func() bool { return p.State().Index == 1 })
+	waitScheduled(t, p)
+	second := p.State()
+	if second.Token != first.Token+1 || second.Song.Title != "second" || key == p.Engine().AheadKey() {
+		t.Fatalf("wrong occurrence: %+v", second)
+	}
+	// Late delivery cannot commit either a second transition or a natural end.
+	old := EndedEvent{Token: first.Token, TrackID: "1"}
+	p.transitioned(TransitionEvent{Previous: old, Key: key, Token: second.Token})
+	p.ended(old)
+	p.failed(ErrorEvent{Token: first.Token, Err: errors.New("old")})
+	if st := p.State(); st.Index != 1 || st.Err != nil || st.Token != second.Token {
+		t.Fatal(st)
+	}
+}
+
+func TestPlayerQueueTakeoverAndClaim(t *testing.T) {
+	s := newSongSession(t)
+	var calls atomic.Int32
+	s.resolve = func(_ context.Context, r playback.Request) error {
+		if r.ID == "3" {
+			calls.Add(1)
+			if !r.Ahead {
+				return errors.New("expected prefetch")
+			}
+		}
+		return nil
+	}
+	p := newTestPlayer(t, s)
+	if err := p.Play(t.Context(), amsdk.Song{CatalogID: "1"}, amsdk.Song{CatalogID: "2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Pause(); err != nil {
+		t.Fatal(err)
+	}
+	waitScheduled(t, p)
+	token := p.State().Token
+	if err := p.SetUpcoming(amsdk.Song{CatalogID: "3"}); err != nil {
+		t.Fatal(err)
+	}
+	waitScheduled(t, p)
+	if st := p.State(); st.Playing || st.Token != token || p.Queue()[1].CatalogID != "3" {
+		t.Fatal(st)
+	}
+	if err := p.Next(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if st := p.State(); st.TrackID != "3" || calls.Load() != 1 || st.Index != 1 {
+		t.Fatal(st, calls.Load())
+	}
+	if err := p.Next(t.Context()); !errors.Is(err, ErrQueueBoundary) {
+		t.Fatal(err)
+	}
+	if err := p.Previous(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.SetRepeat(RepeatOne); err != nil {
+		t.Fatal(err)
+	}
+	waitScheduled(t, p)
+	if err := p.Pause(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Seek(time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Resume(); err != nil {
+		t.Fatal(err)
+	}
+	if st := p.State(); st.TrackID != "1" || !st.Playing || st.Repeat != RepeatOne {
+		t.Fatal(st)
+	}
+}
+
+func TestPlayerSkipSupersedesBlockedClaim(t *testing.T) {
+	s := newSongSession(t)
+	blocked, canceled := make(chan struct{}), make(chan struct{})
+	s.resolve = func(ctx context.Context, r playback.Request) error {
+		if r.ID == "2" {
+			close(blocked)
+			<-ctx.Done()
+			close(canceled)
+			return ctx.Err()
+		}
+		return nil
+	}
+	p := newTestPlayer(t, s)
+	if err := p.Play(t.Context(), amsdk.Song{CatalogID: "1"}, amsdk.Song{CatalogID: "2"}, amsdk.Song{CatalogID: "3"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-blocked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no prefetch")
+	}
+	done := make(chan error, 1)
+	go func() { done <- p.Next(t.Context()) }()
+	waitFor(t, "claim", time.Second, func() bool { st := p.State(); return st.Loading && st.Index == 1 })
+	if err := p.Next(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("superseded prefetch not canceled")
+	}
+	if st := p.State(); st.Index != 2 || st.TrackID != "3" || st.Err != nil || st.AheadErr != nil {
+		t.Fatal(st)
+	}
+}
+
+func TestPlayerLateResolveCannotReplaceNewPlay(t *testing.T) {
+	s := newSongSession(t)
+	started, release := make(chan struct{}), make(chan struct{})
+	s.resolve = func(ctx context.Context, r playback.Request) error {
+		if r.ID == "1" {
+			close(started)
+			<-release // an upstream call that returns after cancellation
+			return errors.New("late failure")
+		}
+		if r.Quality != "lossless" || r.Policy.Mode != playback.Strict {
+			return errors.New("lost quality selection")
+		}
+		return nil
+	}
+	p := newTestPlayer(t, s, WithQuality("lossless", playback.QualityPolicy{Mode: playback.Strict}))
+	result := make(chan error, 1)
+	go func() { result <- p.Play(t.Context(), amsdk.Song{CatalogID: "1"}) }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("no resolution")
+	}
+	err := p.Play(t.Context(), amsdk.Song{CatalogID: "2"})
+	close(release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := p.Play(ctx, amsdk.Song{CatalogID: "3"}); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if st := p.State(); st.TrackID != "2" || st.Err != nil || !st.Playing {
+		t.Fatal(st)
+	}
+	p.Stop()
+	if st := p.State(); st.Playing || st.Index != -1 || st.Length != 0 || st.Closed {
+		t.Fatal(st)
+	}
+}
+
+func TestPlayerPrefetchFailureRetriesOnlyAtEnd(t *testing.T) {
+	s := newSongSession(t)
+	fail := errors.New("unavailable")
+	var attempts atomic.Int32
+	s.resolve = func(_ context.Context, r playback.Request) error {
+		if r.ID == "2" {
+			attempts.Add(1)
+			return fail
+		}
+		return nil
+	}
+	p := newTestPlayer(t, s)
+	if err := p.Play(t.Context(), amsdk.Song{CatalogID: "1"}, amsdk.Song{CatalogID: "2"}, amsdk.Song{CatalogID: "3"}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "prefetch failure", 2*time.Second, func() bool { return errors.Is(p.State().AheadErr, fail) })
+	first := p.State()
+	if first.Err != nil || !first.Playing || attempts.Load() != 1 {
+		t.Fatal(first)
+	}
+	if err := p.Seek(first.Duration - 100*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "foreground failure", 4*time.Second, func() bool { return errors.Is(p.State().Err, fail) })
+	if st := p.State(); st.Index != 1 || st.Playing || st.Loading || attempts.Load() != 2 {
+		t.Fatal(st)
+	}
+	if err := p.Next(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Seek(p.State().Duration - 100*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "queue finished", 4*time.Second, func() bool { return p.State().Ended })
+}
+
+func TestPlayerSessionRevocation(t *testing.T) {
+	s := newSongSession(t)
+	p := newTestPlayer(t, s)
+	if err := p.Play(t.Context(), amsdk.Song{CatalogID: "1"}, amsdk.Song{CatalogID: "2"}); err != nil {
+		t.Fatal(err)
+	}
+	waitScheduled(t, p)
+	close(s.done)
+	timer := time.After(2 * time.Second)
+	for {
+		select {
+		case _, ok := <-p.Changes():
+			if !ok {
+				if st := p.State(); !st.Closed || st.Playing || st.Index != -1 || !errors.Is(st.Err, amsdk.ErrStaleAccount) || p.Engine().AheadKey() != "" {
+					t.Fatal(st)
+				}
+				return
+			}
+		case <-timer:
+			t.Fatal("session closed with buffered audio still active")
+		}
+	}
+}
+
+func TestPlayerConcurrentClose(t *testing.T) {
+	s := newSongSession(t)
+	entered := make(chan struct{})
+	s.resolve = func(ctx context.Context, _ playback.Request) error {
+		close(entered)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	p := newTestPlayer(t, s)
+	result := make(chan error, 1)
+	go func() { result <- p.Play(t.Context(), amsdk.Song{CatalogID: "1"}) }()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no startup")
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			p.State()
+			p.SetShuffle(true)
+			p.Pause()
+			p.Close()
+			p.Stop()
+		})
+	}
+	wg.Wait()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if err := p.Play(t.Context(), amsdk.Song{CatalogID: "2"}); !errors.Is(err, amsdk.ErrClosed) {
+		t.Fatal(err)
+	}
+	if _, ok := <-p.Changes(); ok {
+		t.Fatal("stale event after Close")
+	}
+}
+
+func TestPrepareSongScopedOffline(t *testing.T) {
+	s := newSongSession(t)
+	policy := playback.QualityPolicy{Mode: playback.Strict}
+	var calls atomic.Int32
+	offline := errors.New("offline")
+	s.resolve = func(_ context.Context, r playback.Request) error {
+		if calls.Add(1) > 1 {
+			return offline
+		}
+		if r.Policy != policy || r.Quality != "high" {
+			return errors.New("wrong request")
+		}
+		return nil
+	}
+	cache := NewCache(t.TempDir(), 4<<20)
+	e := NewEngine(Events{}, WithCache(cache))
+	defer e.Close()
+	e.SetHTTPClient(s.HTTPClient())
+	req := playback.Request{ID: "1", Quality: "high", Policy: policy}
+	h, err := e.PrepareSong(t.Context(), t.Context(), s, "a", req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := playback.ScopedID(s.Scope().AudioKey(policy, "high"), "1")
+	waitFor(t, "scoped cache", 2*time.Second, func() bool { return cache.Has(key, "high") })
+	h.Close()
+	h, err = e.PrepareSong(t.Context(), t.Context(), s, "b", req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	if !h.cached || h.Key != "b" || calls.Load() != 1 {
+		t.Fatal("missed offline cache")
+	}
+	req.Policy = playback.QualityPolicy{}
+	if _, err = e.PrepareSong(t.Context(), t.Context(), s, "c", req); !errors.Is(err, offline) {
+		t.Fatal(err)
+	}
+}

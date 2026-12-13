@@ -11,6 +11,43 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/player"
 )
 
+func ExampleNew() {
+	ctx := context.Background()
+	client, err := amsdk.Open(amsdk.Config{StateDir: "./accounts"})
+	if err != nil {
+		log.Print(playback.Diagnose(err))
+		return
+	}
+	defer client.Close()
+	session, err := client.Session(ctx)
+	if err != nil {
+		log.Print(playback.Diagnose(err))
+		return
+	}
+	p, err := player.New(session, player.WithCrossfade(3*time.Second))
+	if err != nil {
+		log.Print(playback.Diagnose(err))
+		return
+	}
+	defer p.Close()
+	p.Engine().SetSoundCheck(true)
+	if err := p.Play(ctx, amsdk.Song{CatalogID: "123456789"}, amsdk.Song{CatalogID: "123456790"}); err != nil {
+		log.Print(playback.Diagnose(err))
+		return
+	}
+	for range p.Changes() {
+		state := p.State()
+		if state.Err != nil {
+			log.Print(playback.Diagnose(state.Err))
+			return
+		}
+		if state.Ended {
+			return
+		}
+		fmt.Println(state.Index, state.Song.CatalogID)
+	}
+}
+
 // This two-song example leaves the queue in the application. A handoff
 // replaces the first Ended event. The second track has its own token.
 func ExampleEngine_QueueNext() {
@@ -41,13 +78,7 @@ func ExampleEngine_QueueNext() {
 	engine.SetHTTPClient(session.HTTPClient())
 	prepare := func(id string) (*player.TrackHandle, error) {
 		req := playback.Request{ID: id, Quality: "lossless"}
-		stream, err := session.Resolve(ctx, req)
-		if err != nil {
-			return nil, err
-		}
-		track := player.TrackRequestFromStream(id, id, stream)
-		track.Recovery.Refresh = player.RefreshStream(session, req, stream)
-		return engine.OpenTrack(ctx, track)
+		return engine.PrepareSong(ctx, ctx, session, id, req)
 	}
 
 	first, err := prepare("123456789")

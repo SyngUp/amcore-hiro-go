@@ -1,0 +1,525 @@
+package player
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/SyngUp/amcore-hiro-go/amsdk"
+	"github.com/SyngUp/amcore-hiro-go/playback"
+)
+
+type options struct {
+	quality string
+	policy  playback.QualityPolicy
+	overlap time.Duration
+	engine  []EngineOption
+}
+
+// Option configures a [Player].
+type Option func(*options)
+
+// WithQuality sets the preferred rendition and constraints for all songs.
+// The default is high with the resolver's normal fallbacks.
+func WithQuality(quality string, policy playback.QualityPolicy) Option {
+	return func(o *options) { o.quality, o.policy = quality, policy }
+}
+
+// WithCrossfade requests a positive overlap instead of gapless playback.
+func WithCrossfade(overlap time.Duration) Option {
+	return func(o *options) { o.overlap = overlap }
+}
+
+// WithEngineOptions forwards WithCache, WithFades and WithSpectrum to NewEngine.
+func WithEngineOptions(opts ...EngineOption) Option {
+	return func(o *options) { o.engine = append(o.engine, opts...) }
+}
+
+// PlayerState includes the selected occurrence, even while loading or after
+// failure. Index is zero-based in Queue order, or -1 with no selection.
+// Ended means the queue finished. Err includes startup and playback errors;
+// AheadErr is speculative and never stops the current song.
+type PlayerState struct {
+	Snapshot
+	Song            amsdk.Song
+	Index, Length   int
+	Shuffle         bool
+	Repeat          RepeatMode
+	Loading, Closed bool
+	Err, AheadErr   error
+}
+
+// Player owns a queue and an Engine. It never changes the account, library
+// or listening history. Close it before switching sessions.
+type Player struct {
+	session Session
+	engine  *Engine
+	opts    options
+	life    context.Context
+	cancel  context.CancelFunc
+	changes chan struct{}
+
+	// Serialize commands and engine commits, not resolution or downloads.
+	mu            sync.Mutex
+	queue         songQueue
+	serial        uint64
+	loading       context.CancelFunc
+	paused        bool
+	finished      bool
+	token         uint64
+	next          *successor
+	err, aheadErr error
+	closed        bool
+}
+
+type successor struct {
+	pos int
+	key string
+}
+
+// New borrows a session. No audio cache is created unless requested.
+func New(s Session, opts ...Option) (*Player, error) {
+	if !ready(s) {
+		return nil, amsdk.ErrStaleAccount
+	}
+	p := &Player{session: s, changes: make(chan struct{}, 1), queue: songQueue{pos: -1}}
+	for _, opt := range opts {
+		opt(&p.opts)
+	}
+	if p.opts.overlap < 0 {
+		return nil, errors.New("player: negative crossfade")
+	}
+	p.life, p.cancel = context.WithCancel(context.Background())
+	p.engine = NewEngine(Events{Ended: p.ended, Transitioned: p.transitioned, Error: p.failed}, p.opts.engine...)
+	p.engine.SetHTTPClient(s.HTTPClient())
+	go func() {
+		select {
+		case <-s.Done():
+			p.mu.Lock()
+			p.closeLocked(amsdk.ErrStaleAccount)
+			p.mu.Unlock()
+		case <-p.life.Done():
+		}
+	}()
+	return p, nil
+}
+
+// Engine exposes output, DSP, Sound Check, volume, spectrum and diagnostics.
+// Leave transport, the ahead slot and Close to Player. For an entirely
+// host-managed queue use NewEngine and Engine.PrepareSong instead.
+func (p *Player) Engine() *Engine { return p.engine }
+
+// Changes wakes one observer to read State. Notifications coalesce, carry
+// no stale data, and stop on Close or session revocation. Poll State for
+// buffering and playback position.
+func (p *Player) Changes() <-chan struct{} { return p.changes }
+
+func (p *Player) notifyLocked() {
+	select {
+	case p.changes <- struct{}{}:
+	default:
+	}
+}
+
+func (p *Player) checkLocked() error {
+	if !p.closed && !p.session.Ready() {
+		p.closeLocked(amsdk.ErrStaleAccount)
+	}
+	if p.closed {
+		if p.err != nil {
+			return p.err
+		}
+		return amsdk.ErrClosed
+	}
+	return nil
+}
+
+// State returns a consistent view of the queue and engine.
+func (p *Player) State() PlayerState {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.checkLocked()
+	s := p.engine.State()
+	q := &p.queue
+	pos := q.pos
+	// Engine adoption precedes delivery of Transitioned.
+	if p.promoted(s) {
+		pos = p.next.pos
+	}
+	st := PlayerState{Snapshot: s, Index: pos, Length: len(q.order), Shuffle: q.shuffle, Repeat: q.repeat,
+		Loading: p.loading != nil, Closed: p.closed, Err: p.err, AheadErr: p.aheadErr}
+	if pos >= 0 {
+		st.Song = q.song(pos)
+	}
+	if p.token == 0 {
+		st.Token = 0 // Engine.Stop retires an activation by incrementing its token
+	}
+	// Only report an end when the queue, not just one decoder, finished.
+	st.Ended = p.finished
+	st.Failed = s.Failed || p.err != nil
+	return st
+}
+
+// Queue returns a copy of the songs in playback order.
+func (p *Player) Queue() []amsdk.Song {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.checkLocked()
+	songs := make([]amsdk.Song, len(p.queue.order))
+	for i := range songs {
+		songs[i] = p.queue.song(i)
+	}
+	return songs
+}
+
+// Play replaces the queue and starts its first song. The context bounds
+// startup only. A newer play, skip, Stop or Close cancels a pending start.
+func (p *Player) Play(ctx context.Context, songs ...amsdk.Song) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.checkLocked(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(songs) == 0 {
+		return ErrQueueBoundary
+	}
+	p.queue.reset(songs)
+	p.next = nil // positions in the old queue cannot be reused
+	return p.startLocked(ctx, 0)
+}
+
+// Next starts the following song. At a boundary playback is unchanged.
+func (p *Player) Next(ctx context.Context) error { return p.skip(ctx, 1) }
+
+// Previous starts the preceding song.
+func (p *Player) Previous(ctx context.Context) error { return p.skip(ctx, -1) }
+
+func (p *Player) skip(ctx context.Context, delta int) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.checkLocked(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p.syncLocked()
+	pos := p.queue.step(delta, false)
+	if pos < 0 {
+		return ErrQueueBoundary
+	}
+	return p.startLocked(ctx, pos)
+}
+
+func (p *Player) prepare(ctx context.Context, key string, song amsdk.Song, ahead bool) (*TrackHandle, error) {
+	req, err := song.Request(p.opts.quality, p.opts.policy)
+	if err != nil {
+		return nil, err
+	}
+	req.Ahead = ahead
+	return p.engine.PrepareSong(ctx, p.life, p.session, key, req)
+}
+
+// startLocked temporarily releases mu while opening the selected occurrence.
+func (p *Player) startLocked(parent context.Context, pos int) error {
+	if p.loading != nil {
+		p.loading()
+	}
+	p.engine.Stop() // unschedule the transition but keep a claimable decoder
+	plan := p.next
+	if plan == nil || plan.pos != pos {
+		p.engine.ClearAhead()
+		plan = nil
+	}
+	p.serial++
+	serial := p.serial
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	p.loading, p.paused, p.token, p.next = cancel, false, 0, nil
+	p.finished = false
+	p.err, p.aheadErr, p.queue.pos = nil, nil, pos
+	song := p.queue.song(pos)
+	p.notifyLocked()
+	p.mu.Unlock()
+
+	var h *TrackHandle
+	var err error
+	if plan != nil {
+		h = p.engine.ClaimAhead(ctx, plan.key)
+	}
+	if h == nil && ctx.Err() == nil {
+		h, err = p.prepare(ctx, strconv.FormatUint(serial, 10), song, false)
+	}
+
+	p.mu.Lock()
+	if p.closed || p.serial != serial {
+		h.Close()
+		return context.Canceled
+	}
+	if stale := p.checkLocked(); stale != nil {
+		h.Close()
+		return stale
+	}
+	p.loading = nil
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	if err == nil {
+		var act Activation
+		act, err = p.engine.Activate(h, ActivationRequest{Paused: p.paused})
+		if err == nil {
+			p.token = act.Token
+			p.prefetchLocked()
+		} else {
+			p.engine.Stop()
+		}
+	} else {
+		h.Close()
+		p.engine.ClearAhead()
+	}
+	p.err = err
+	p.notifyLocked()
+	return err
+}
+
+func (p *Player) prefetchLocked() {
+	pos := p.queue.step(1, true)
+	if pos < 0 || p.token == 0 || p.err != nil {
+		return
+	}
+	p.serial++
+	plan := &successor{pos: pos, key: strconv.FormatUint(p.serial, 10)}
+	p.next = plan
+	song := p.queue.song(pos)
+	done := p.engine.Prefetch(p.life, plan.key, func(ctx context.Context) (*TrackHandle, error) {
+		return p.prepare(ctx, plan.key, song, true)
+	})
+	go func() {
+		err := <-done
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.next != plan || p.checkLocked() != nil {
+			return
+		}
+		if err == nil {
+			err = p.engine.QueueAhead(p.token, plan.key, p.opts.overlap)
+		}
+		if err != nil && !p.engine.State().Ended {
+			p.aheadErr = err
+			p.notifyLocked()
+		}
+	}()
+}
+
+func (p *Player) promoted(s Snapshot) bool {
+	return p.next != nil && s.Token == p.token+1
+}
+
+// A command can win the race with Transitioned after the mixer has
+// committed. Only the owned ahead slot can change the token under our lock.
+func (p *Player) syncLocked() {
+	if p.adoptLocked() {
+		p.prefetchLocked()
+		p.notifyLocked()
+	}
+}
+
+func (p *Player) adoptLocked() bool {
+	s := p.engine.State()
+	if !p.promoted(s) {
+		return false
+	}
+	p.queue.pos, p.token, p.next, p.aheadErr = p.next.pos, s.Token, nil, nil
+	return true
+}
+
+func (p *Player) transitioned(ev TransitionEvent) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.checkLocked() == nil && ev.Previous.Token == p.token && p.next != nil && p.next.key == ev.Key {
+		p.syncLocked()
+	}
+}
+
+func (p *Player) ended(ev EndedEvent) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.checkLocked() != nil || p.token != ev.Token || !p.engine.State().Ended {
+		return
+	}
+	if pos := p.queue.step(1, true); pos >= 0 {
+		p.startLocked(p.life, pos) // asynchronous errors surface in State
+	} else {
+		p.finished = true
+		p.notifyLocked()
+	}
+}
+
+func (p *Player) failed(ev ErrorEvent) {
+	if ev.Token == 0 {
+		return // ordered by the per-prefetch result channel instead
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.checkLocked() == nil && p.token == ev.Token {
+		p.engine.ClearAhead()
+		p.err, p.next, p.aheadErr = ev.Err, nil, nil
+		p.notifyLocked()
+	}
+}
+
+// SetUpcoming replaces everything after the selected occurrence, preserving
+// the current decoder and history. With no songs it clears the upcoming list.
+func (p *Player) SetUpcoming(songs ...amsdk.Song) error {
+	return p.edit(func(q *songQueue) error {
+		if q.pos < 0 {
+			return ErrQueueBoundary
+		}
+		q.upcoming(songs)
+		return nil
+	})
+}
+
+// SetShuffle starts a shuffled cycle at the current occurrence. Turning it
+// off restores the original order without restarting the current song.
+func (p *Player) SetShuffle(on bool) error {
+	return p.edit(func(q *songQueue) error {
+		if on != q.shuffle {
+			q.shuffle = on
+			q.reorder()
+		}
+		return nil
+	})
+}
+
+// SetRepeat changes the handoff policy without interrupting playback.
+func (p *Player) SetRepeat(mode RepeatMode) error {
+	if mode > RepeatAll {
+		return errors.New("player: invalid repeat mode")
+	}
+	return p.edit(func(q *songQueue) error {
+		q.repeat = mode
+		return nil
+	})
+}
+
+func (p *Player) edit(change func(*songQueue) error) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.checkLocked(); err != nil {
+		return err
+	}
+	if p.next != nil {
+		// Freeze any pending handoff before deciding which song to keep.
+		p.engine.ClearAhead()
+		p.adoptLocked()
+		p.next, p.aheadErr = nil, nil
+	}
+	if err := change(&p.queue); err != nil {
+		return err
+	}
+	if !p.engine.State().Ended {
+		p.prefetchLocked()
+	}
+	p.notifyLocked()
+	return nil
+}
+
+// Pause also applies to a song still loading.
+func (p *Player) Pause() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.checkLocked(); err != nil {
+		return err
+	}
+	p.paused = true
+	p.engine.Pause()
+	p.notifyLocked()
+	return nil
+}
+
+// Resume starts a paused song, or replays a finished song.
+func (p *Player) Resume() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.checkLocked(); err != nil {
+		return err
+	}
+	if p.loading == nil {
+		if _, err := p.engine.Resume(); err != nil {
+			return err
+		}
+		if p.next == nil {
+			p.prefetchLocked()
+		}
+	}
+	p.paused, p.finished = false, false
+	p.notifyLocked()
+	return nil
+}
+
+// Seek moves within the current song.
+func (p *Player) Seek(position time.Duration) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.checkLocked(); err != nil {
+		return err
+	}
+	if _, err := p.engine.Seek(position); err != nil {
+		return err
+	}
+	p.finished = false
+	p.notifyLocked()
+	return nil
+}
+
+func (p *Player) resetLocked() {
+	if p.loading != nil {
+		p.loading()
+	}
+	p.serial++
+	p.loading, p.next, p.token = nil, nil, 0
+	p.finished = false
+	p.err, p.aheadErr = nil, nil
+	p.queue.reset(nil)
+}
+
+// Stop cancels startup, playback and prefetch, and clears the queue.
+func (p *Player) Stop() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return
+	}
+	p.resetLocked()
+	p.engine.Stop()
+	p.engine.ClearAhead()
+	p.notifyLocked()
+}
+
+// Close releases the engine and closes Changes. The caller owns the session.
+func (p *Player) Close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.closeLocked(nil)
+}
+
+func (p *Player) closeLocked(err error) {
+	if p.closed {
+		return
+	}
+	p.resetLocked()
+	p.closed, p.err = true, err
+	p.cancel()
+	p.engine.Close()
+	select {
+	case <-p.changes:
+	default:
+	}
+	close(p.changes)
+}
