@@ -19,7 +19,7 @@ import (
 func TestStreamCommitsOnlyCompleteAudio(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Test") != "ok" {
-			http.Error(w, "missing", 401)
+			http.Error(w, "missing", http.StatusUnauthorized)
 			return
 		}
 		w.Header().Set("Content-Length", "8")

@@ -3,22 +3,28 @@ package download
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	mp4ff "github.com/Eyevinn/mp4ff/mp4"
+	amcore "github.com/SyngUp/amcore-hiro-go"
+	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/hls"
 	"github.com/SyngUp/amcore-hiro-go/mp4"
 )
 
-// Even a complete moof/mdat pair at EOF is insufficient when the manifest
-// promised another one. A failed save must preserve the previous file.
-func TestNativeShortFileAtFragmentBoundary(t *testing.T) {
+func nativeTestAudio(t *testing.T) (*bytes.Buffer, int) {
+	t.Helper()
 	init := mp4ff.CreateEmptyInit()
 	track := init.AddEmptyTrack(44100, "audio", "und")
 	if err := track.SetAACDescriptor(2, 44100); err != nil {
@@ -39,6 +45,13 @@ func TestNativeShortFileAtFragmentBoundary(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	return &body, header
+}
+
+// Even a complete moof/mdat pair at EOF is insufficient when the manifest
+// promised another one. A failed save must preserve the previous file.
+func TestNativeShortFileAtFragmentBoundary(t *testing.T) {
+	body, header := nativeTestAudio(t)
 	size := (body.Len() - header) / 2
 	for _, mode := range []string{"complete", "partial", "short", "chunked"} {
 		t.Run(mode, func(t *testing.T) {
@@ -86,6 +99,135 @@ func TestNativeShortFileAtFragmentBoundary(t *testing.T) {
 				t.Fatalf("committed a short file: %d bytes, %v", len(installed), err)
 			}
 		})
+	}
+}
+
+type nativeTestClient struct {
+	*http.Client
+	master, media string
+	dispatch, web int
+	keys          []string
+	keyErr        error
+}
+
+func (c *nativeTestClient) HTTPClient() *http.Client { return c.Client }
+func (c *nativeTestClient) CDNHeaders() map[string]string {
+	return map[string]string{"X-Account": "test"}
+}
+
+func (c *nativeTestClient) Dispatch(context.Context, string) (*amcore.DispatchResult, error) {
+	c.dispatch++
+	if c.master == "" {
+		return nil, amcore.ErrNoHLSPlaylist
+	}
+	return &amcore.DispatchResult{Title: "Track", MasterURL: c.master}, nil
+}
+
+func (c *nativeTestClient) WebPlaybackVariants(context.Context, string) ([]hls.AudioVariant, error) {
+	c.web++
+	return []hls.AudioVariant{
+		{URI: c.media, Audio: "audio-stereo-256"},
+		{URI: c.media, Audio: "audio-HE-stereo-64"},
+	}, nil
+}
+
+func (c *nativeTestClient) FetchKey(_ context.Context, id, uri string) (*amcore.KeyMaterial, error) {
+	c.keys = append(c.keys, id+":"+uri)
+	if c.keyErr != nil {
+		return nil, c.keyErr
+	}
+	key, err := fairplay.NewKey(make([]byte, 16), make([]byte, 16))
+	return &amcore.KeyMaterial{Key: key}, err
+}
+
+func TestNativeSelectionTransferAndCancellation(t *testing.T) {
+	t.Parallel()
+	audio, initLen := nativeTestAudio(t)
+	const contentKey = "skd://itunes.apple.com/afs_test"
+	var master, media, files atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Account") != "test" {
+			t.Error("missing CDN headers")
+		}
+		switch r.URL.Path {
+		case "/master.m3u8":
+			master.Add(1)
+			io.WriteString(w, "#EXTM3U\n#EXT-X-STREAM-INF:AUDIO=\"audio-stereo-256\"\nmedia.m3u8\n")
+		case "/media.m3u8":
+			media.Add(1)
+			fmt.Fprintf(w, `#EXTM3U
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="%s"
+#EXT-X-MAP:URI="file.mp4",BYTERANGE="%d@0"
+#EXTINF:1,
+#EXT-X-BYTERANGE:%d@%d
+file.mp4
+`, contentKey, initLen, audio.Len()-initLen, initLen)
+		case "/file.mp4":
+			files.Add(1)
+			w.Write(audio.Bytes())
+		default:
+			t.Errorf("unexpected URL: %s", r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	for _, tc := range []struct {
+		quality, title string
+		legacy, cancel bool
+	}{
+		{"aac", "Track", false, false},
+		{"aac", "", true, false},
+		{"he", "", true, false},
+		{"aac", "", true, true},
+	} {
+		c := &nativeTestClient{Client: srv.Client(), media: srv.URL + "/media.m3u8"}
+		if !tc.legacy {
+			c.master = srv.URL + "/master.m3u8"
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		var written int64
+		dst := File{Path: filepath.Join(t.TempDir(), "track.m4a"), Progress: func(n, total int64) {
+			written = n
+			if tc.cancel {
+				cancel()
+			}
+		}}
+		res, err := native(ctx, c, "123", tc.quality, dst)
+		cancel()
+		if tc.cancel {
+			if _, statErr := os.Stat(dst.Path); !errors.Is(err, context.Canceled) || !os.IsNotExist(statErr) {
+				t.Fatalf("cancel: err=%v stat=%v", err, statErr)
+			}
+		} else if err != nil || res.Title != tc.title || res.Selection.Codec != tc.quality || res.Bytes != written || written == 0 {
+			t.Fatalf("res=%+v err=%v progress=%d", res, err, written)
+		}
+		if c.dispatch != 1 || (c.web == 1) != tc.legacy || !slices.Equal(c.keys, []string{"123:" + contentKey}) {
+			t.Fatalf("unexpected requests: %+v", c)
+		}
+	}
+	if master.Load() != 1 || media.Load() != 4 || files.Load() != 4 {
+		t.Fatalf("requests master=%d media=%d files=%d", master.Load(), media.Load(), files.Load())
+	}
+}
+
+func TestNativeStrictCodecAndPrefetchCooldown(t *testing.T) {
+	t.Parallel()
+	c := &nativeTestClient{master: "https://cdn.example/track.m4p?signature=test"}
+	if _, err := native(t.Context(), c, "123", "lossless", File{}); !errors.Is(err, hls.ErrCodecNotFound) || c.web != 0 {
+		t.Fatalf("legacy ALAC: err=%v web=%d", err, c.web)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/master") {
+			io.WriteString(w, "#EXTM3U\n#EXT-X-STREAM-INF:AUDIO=\"audio-alac-stereo-48000-24\"\nmedia.m3u8\n")
+			return
+		}
+		io.WriteString(w, "#EXTM3U\n#EXT-X-MAP:URI=\"file.mp4\"\n")
+	}))
+	defer srv.Close()
+	c.Client, c.master, c.keyErr = srv.Client(), srv.URL+"/master", ampapi.RequestError{StatusCode: 429}
+	_, err := native(t.Context(), c, "123", "lossless", File{})
+	if !errors.Is(err, c.keyErr) || len(c.keys) != 1 {
+		t.Fatalf("cooldown: err=%v key requests=%d", err, len(c.keys))
 	}
 }
 

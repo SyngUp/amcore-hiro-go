@@ -20,56 +20,100 @@ import (
 )
 
 // Native downloads a catalog song using a single authenticated client and
-// a concrete HLS codec (including ALAC, AC-3 or EC-3). Use amsdk.Download
-// for automatic tier selection, library uploads and account routing.
+// a concrete HLS codec (including ALAC, AC-3 or EC-3). Legacy AAC and HE-AAC
+// use WebPlayback on that same account. Use amsdk.Session.DownloadSong for
+// automatic tier selection, library uploads and account routing.
 func Native(ctx context.Context, c *amcore.Client, adamID, quality string, dst File) (_ *Result, err error) {
+	if c == nil {
+		return nil, errors.New("download: native client required")
+	}
 	defer func() { err = errtext.Media(err) }()
+	return native(ctx, c, adamID, quality, dst)
+}
+
+// Keep dispatch, optional WebPlayback and key acquisition on the same client.
+type nativeClient interface {
+	Dispatch(context.Context, string) (*amcore.DispatchResult, error)
+	WebPlaybackVariants(context.Context, string) ([]hls.AudioVariant, error)
+	FetchKey(context.Context, string, string) (*amcore.KeyMaterial, error)
+	CDNHeaders() map[string]string
+	HTTPClient() *http.Client
+}
+
+func native(ctx context.Context, c nativeClient, adamID, quality string, dst File) (*Result, error) {
 	if quality == "" {
 		quality = "alac"
 	}
-	codec, selOpts := resolveQuality(quality)
-
-	disp, err := c.Dispatch(ctx, adamID)
+	codec, limits := resolveQuality(quality)
+	hc := c.HTTPClient()
+	var title string
+	sel, err := playback.SelectEnhancedStream(ctx, playback.EnhancedSelectOptions{
+		SongID: adamID, Codec: codec, MaxSampleRate: limits.MaxSampleRate, MaxBitDepth: limits.MaxBitDepth,
+		DeviceManifest: func(ctx context.Context) (string, error) {
+			disp, err := c.Dispatch(ctx, adamID)
+			if err != nil {
+				return "", err
+			}
+			title = disp.Title
+			return disp.MasterURL, nil
+		},
+		WebPlaybackFallback: func(ctx context.Context) ([]hls.AudioVariant, error) {
+			return c.WebPlaybackVariants(ctx, adamID)
+		},
+		FetchText: func(ctx context.Context, uri string) (string, error) {
+			return mediahttp.Playlist(ctx, hc, uri, c.CDNHeaders(), 8<<20)
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("download: select %s stream: %w", quality, err)
+	}
+	keySource, err := nativeKeySource(ctx, c, adamID, sel)
 	if err != nil {
 		return nil, err
 	}
-	cdnHdrs := c.CDNHeaders()
-	hc := c.HTTPClient()
+	n, err := dst.save(ctx, func(out *os.File) error {
+		transfer, cancel := context.WithCancel(ctx)
+		defer cancel()
+		r := openHLSByteStream(transfer, hc, sel.Media, c.CDNHeaders())
+		defer r.Close()
+		w := &progressWriter{w: out, progress: dst.Progress}
+		return mp4.DecryptStream(transfer, r, w, keySource, mp4.StreamOptions{
+			Mode: mp4.OutputPassthrough, DurationSeconds: sel.Media.Duration, Check: mp4.PlausibilityChecker(codec),
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	variant := sel.Variant
+	actual := codec
+	if codec == hls.CodecALAC {
+		actual = "lossless"
+		if variant.SampleRate > 48000 {
+			actual = "hires"
+		}
+	}
+	return &Result{Path: dst.Path, Bytes: n, Title: title, Selection: playback.SelectionResult{
+		RequestedQuality: quality, ActualQuality: actual, Codec: codec, SampleRate: variant.SampleRate, BitDepth: variant.BitDepth, BitRate: variant.BitRate(),
+	}}, nil
+}
 
-	masterBody, err := fetchText(ctx, hc, disp.MasterURL, cdnHdrs)
-	if err != nil {
-		return nil, fmt.Errorf("amcore: fetch master playlist: %w", err)
+func nativeKeySource(ctx context.Context, c nativeClient, adamID string, sel *playback.EnhancedSelection) (mp4.KeySource, error) {
+	// The selector already removed unrelated codec keys and the synthetic
+	// WebPlayback prefetch key. Don't fetch unused keys for segmented media.
+	active := make(map[string]bool)
+	for _, seg := range sel.Media.Segments {
+		if seg.KeyURI != "" {
+			active[seg.KeyURI] = true
+		}
 	}
-	variants := hls.ParseAudioMaster(masterBody, disp.MasterURL)
-	variant, err := hls.SelectAudioVariant(variants, codec, selOpts)
-	if err != nil {
-		return nil, fmt.Errorf("amcore: select %s variant: %w", quality, err)
-	}
-
-	mediaBody, err := fetchText(ctx, hc, variant.URI, cdnHdrs)
-	if err != nil {
-		return nil, fmt.Errorf("amcore: fetch media playlist: %w", err)
-	}
-	media, err := hls.ParseMediaPlaylist(mediaBody, variant.URI)
-	if err != nil {
-		return nil, fmt.Errorf("amcore: parse media playlist: %w", err)
-	}
-
 	var uniqueURIs []string
-	seen := map[string]bool{}
-	for _, seg := range media.Segments {
-		if seg.KeyURI != "" && !seen[seg.KeyURI] {
-			seen[seg.KeyURI] = true
-			uniqueURIs = append(uniqueURIs, seg.KeyURI)
+	for _, uri := range sel.Keys {
+		if active[uri] {
+			uniqueURIs = append(uniqueURIs, uri)
 		}
 	}
 	if len(uniqueURIs) == 0 {
-		for _, k := range media.Keys {
-			if k != "" && !seen[k] {
-				seen[k] = true
-				uniqueURIs = append(uniqueURIs, k)
-			}
-		}
+		uniqueURIs = sel.Keys
 	}
 	if len(uniqueURIs) == 0 {
 		return nil, errors.New("amcore: media playlist has no FairPlay key URI")
@@ -77,12 +121,15 @@ func Native(ctx context.Context, c *amcore.Client, adamID, quality string, dst F
 
 	decrypters := make(map[string]mp4.SampleDecrypter, len(uniqueURIs))
 	for _, uri := range uniqueURIs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		reqAdam := adamID
 		if uri == hls.PrefetchKey {
 			reqAdam = amcore.PrefetchAdamID
 		}
 		km, err := c.FetchKey(ctx, reqAdam, uri)
-		if err != nil && reqAdam == amcore.PrefetchAdamID {
+		if _, cooldown := mediahttp.Cooldown(err); err != nil && reqAdam != adamID && !cooldown && ctx.Err() == nil {
 			km, err = c.FetchKey(ctx, adamID, uri)
 		}
 		if err != nil {
@@ -95,43 +142,17 @@ func Native(ctx context.Context, c *amcore.Client, adamID, quality string, dst F
 		decrypters[uri] = dec
 	}
 
-	keySource := func(sdi int, _ bool) (mp4.SampleDecrypter, error) {
-		if sdi >= 1 && sdi <= len(media.Keys) {
-			if d, ok := decrypters[media.Keys[sdi-1]]; ok {
+	return func(sdi int, _ bool) (mp4.SampleDecrypter, error) {
+		if sdi >= 1 && sdi <= len(sel.Keys) {
+			if d, ok := decrypters[sel.Keys[sdi-1]]; ok {
 				return d, nil
 			}
 		}
 		if sdi >= 1 && sdi <= len(uniqueURIs) {
-			if d, ok := decrypters[uniqueURIs[sdi-1]]; ok {
-				return d, nil
-			}
+			return decrypters[uniqueURIs[sdi-1]], nil
 		}
 		return decrypters[uniqueURIs[len(uniqueURIs)-1]], nil
-	}
-
-	n, err := dst.save(ctx, func(out *os.File) error {
-		transfer, cancel := context.WithCancel(ctx)
-		defer cancel()
-		r := openHLSByteStream(transfer, hc, media, cdnHdrs)
-		defer r.Close()
-		w := &progressWriter{w: out, progress: dst.Progress}
-		return mp4.DecryptStream(transfer, r, w, keySource, mp4.StreamOptions{
-			Mode: mp4.OutputPassthrough, DurationSeconds: media.Duration, Check: mp4.PlausibilityChecker(codec),
-		})
-	})
-	if err != nil {
-		return nil, err
-	}
-	actual := codec
-	if codec == hls.CodecALAC {
-		actual = "lossless"
-		if variant.SampleRate > 48000 {
-			actual = "hires"
-		}
-	}
-	return &Result{Path: dst.Path, Bytes: n, Title: disp.Title, Selection: playback.SelectionResult{
-		RequestedQuality: quality, ActualQuality: actual, Codec: codec, SampleRate: variant.SampleRate, BitDepth: variant.BitDepth, BitRate: variant.BitRate(),
-	}}, nil
+	}, nil
 }
 
 func resolveQuality(quality string) (string, hls.SelectOptions) {
@@ -146,33 +167,6 @@ func resolveQuality(quality string) (string, hls.SelectOptions) {
 	default:
 		return hls.NormalizeAudioCodec(q), hls.SelectOptions{}
 	}
-}
-
-func fetchText(ctx context.Context, hc *http.Client, rawURL string, headers map[string]string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return "", err
-	}
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-	resp, err := hc.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", mediahttp.Failure(resp)
-	}
-	const maxPlaylist = 8 << 20
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxPlaylist+1))
-	if len(raw) > maxPlaylist {
-		return "", errors.New("download: playlist too large")
-	}
-	if err != nil {
-		return "", err
-	}
-	return string(raw), nil
 }
 
 func openHLSByteStream(ctx context.Context, hc *http.Client, media hls.MediaPlaylist, headers map[string]string) io.ReadCloser {
