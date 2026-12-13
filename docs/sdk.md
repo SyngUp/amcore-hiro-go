@@ -6,6 +6,7 @@ Choose the smallest entry point that owns the work you want to delegate. These a
 | --- | --- | --- |
 | Catalog or a host-managed credential | [`amsdk.NewData`](../amsdk/example_test.go) | Identity and its lifetime |
 | Signed-in data, resolution or saving | `amsdk.Open` → `client.Session(ctx)` | Account selection, filenames and job scheduling |
+| Existing identity and playback backend | `amsdk.NewSession` | Login lifetime, engine and identity callbacks |
 | Play songs with a managed queue | [`player.New(session)`](../player/example_test.go) | UI, media keys and any policy overrides |
 | Control every handoff | `player.NewEngine(events)` | Queue, activation tokens, events and handle ownership |
 
@@ -70,7 +71,9 @@ return p.State().Err
 
 `Changes` wakes one observer and coalesces notifications. Read `State()` for the latest selection, startup status, error or queue end; poll for continuous position. `AheadErr` describes speculative preparation, not failure of the playing track. `Index` addresses an occurrence in `Queue()` even when adjacent songs have the same ID.
 
-`session.Library().Songs(ctx, library.ItemsOptions{Limit: 25})` returns the same `[]amsdk.Song` as a search. `BrowseSong`, `SongFromItem`, `LibrarySong` and `CatalogSong` convert individual results. A paired song plays and downloads by catalog ID; an unpaired upload uses its library ID and upload path. Library IDs belong to the originating account. Do not carry them to another account. `session.DownloadSong(ctx, song, dst)` uses the default quality; `song.Request(quality, policy)` builds a custom request for `Resolve` or `Download`.
+`session.Library().Songs(ctx, library.ItemsOptions{Limit: 25})` returns the same `[]amsdk.Song` as a search. `session.Playlists().Songs(ctx, id)` reads a catalog (`pl.`) or library (`p.`) queue, skipping videos but retaining duplicate songs. For edits use `AllTracks`, which includes the video positions. A repeated catalog continuation returns `ampapi.ErrRepeatedPage`, not a partial queue.
+
+`BrowseSong`, `SongFromItem`, `LibrarySong` and `CatalogSong` convert individual results. A paired song plays and downloads by catalog ID; an unpaired upload uses its library ID and upload path. Library IDs belong to the originating account. Do not carry them to another account. `session.DownloadSong(ctx, song, dst)` uses the default quality; `song.Request(quality, policy)` builds a custom request for `Resolve` or `Download`.
 
 ### Data without a player
 
@@ -92,6 +95,14 @@ Both `data` and `session` expose:
 - `Playlists().Tracks`, `Create`, `Add`, `Move`, `Remove`, `Rename` and `Delete`. Construct references from existing IDs with `amsdk.SongFromID`. Removal matches catalog or library IDs within that playlist and removes all matching occurrences.
 - `Radio` and `NextSongs` for a recommendation feed. These return finite songs, unlike a live stream.
 - `Replay` for the latest eligible annual summary and its top views. A successful response without an eligible year returns `library.ErrReplayUnavailable`; an HTTP refusal is a request error. The SDK does not substitute a playlist or estimate play counts.
+
+### Custom search and transport
+
+Use `data.SearchSongs` for audio or `data.Catalog().Search` for display groups. For a custom view, call `api.Search(ctx, "jp", term, ampapi.SearchOptions{Types: []string{"songs"}})` on the underlying `*ampapi.Client`. Each group has its own `NextOffset`. Resolve each hit through `result.Resolve` before inspecting its relationships. `Attrs().InLibraryKnown` distinguishes a missing mark from an explicit `InLibrary == false`. An absent mark is not a reason to clear previously known membership.
+
+Set `ampapi.Config.OmitDefaultLanguage` to let Apple pick the storefront language when no language is supplied. Explicit choices still win. A host sharing a developer token can read `api.CachedDeveloperToken()` without doing I/O, then use `RefreshDeveloperToken(ctx, rejected)` on rejection. Pass the rejected token, not an empty string, so a late rejection cannot remove a newer token.
+
+`ampapi.NewClient` installs its own API redirect policy. For a separate mixed artwork/API client, `ampapi.CheckAppleRedirect` permits public HTTP(S) redirects but never reinstates stripped credentials. It does not validate the initial destination. Keep authenticated requests on trusted HTTPS endpoints.
 
 ### Override only what differs
 
@@ -122,10 +133,15 @@ For full scheduling control start with a standalone engine instead. Neither path
 
 Use `stream.Selection()` for requested and actual tiers, codec, rate, precision, bitrate and fallback reason. For errors, `playback.Diagnose(err)` exposes a safe category, HTTP status, region flag, retryability and `RetryAfter`. Preserve the original error for `errors.Is` or `errors.As` and honor the cooldown before retrying.
 
+To list quality choices without preparing media, use `playback.ResolveEnhancedVariants(ctx, opts)` with an empty `Codec`. It lists one selected source, not a union of incompatible URLs. A usable catalog master can still be listed if it falls below the desired ceiling and the device has no master. `playback.SelectEnhancedStream` requires a concrete codec and also validates its media playlist. Both use the same source-selection logic. Keep `DeviceManifest`, `WebPlaybackFallback` and `InvalidateDeviceManifest` on the same login. Never log the returned URLs.
+
+When providing your own fetcher, return `playback.HTTPFailure(response)` on a rejected media request and close the response body. `playback.RedactURLs` preserves error identity while masking signed URLs in the error message; it is not a general-purpose credential scrubber.
+
 ## Saving a track
 
 | Entry point | Choose it when |
 | --- | --- |
+| `session.DownloadSong` | You have an `amsdk.Song` and want the default rendition. |
 | `client.Download` or `session.Download` | The SDK should resolve a song or upload and save it with the same quality policy as playback. |
 | `download.Stream` | The application already has a resolved finite stream and its matching HTTP client. |
 | `download.Native` | A single-account client needs a specific HLS codec. |

@@ -5,17 +5,19 @@
 ## Module Layout (2 Modules)
 
 - **Root module (`github.com/SyngUp/amcore-hiro-go`)**:
+  - `amsdk`: data-only services, scoped sessions, songs and playlist queues. `download`, `cache`, `schedule` and `cdnhttp` provide composable lower-level services.
   - `amcore` (root): multi-account `Manager`, single-account `Client`, memory+disk LRU `KeyStore`
   - `account`: Store provisioning, ADI/OTP, SAP signing, native Apple ID + 2FA login, signed-actions `/apiToken` -> `createMusicToken` exchange & `session.json` token cache, session expiry classification, subscription checks, remote device slots
   - `fairplay`: device identity/GUID, SPC v2, CKC unwrap, `sbsync`/`subPlaybackDispatch`, and hardware-accelerated AES-128-CBC kernels
   - `hls`, `lyrics`, `ampapi`, `mp4`, `amhelper`, `playback`, `activity`, `internal/plist`, `cmd/amcore`, `cmd/amhelper`
 - **Nested module (`github.com/SyngUp/amcore-hiro-go/player`)**:
-  - `player`, `player/audio`, `player/heaac` (isolates `purego`/`mygo`/`wazero`/`go-aac`/`simd` from root consumers)
+  - `player`, `player/audio`, `player/heaac`, `player/cmd/amplay` (isolates `purego`/`mygo`/`wazero`/`go-aac`/`simd` from root consumers)
 
 ## Ownership Boundary
 
 - Keep protocol, DRM, account/session, MP4, lyrics, playback resolution, and audio engine logic inside `amcore-hiro-go`; downstream apps (`ringo`, `apple-music-downloader`, `mygo-music-apple-music`) should consume cohesive high-level APIs (`*amcore.Manager`, `playback.Resolver`, `mp4.DecryptFragments`, etc.).
 - Do not export internal crypto/table/parsing primitives from `account` or `fairplay` solely for unit tests; use same-package `*_test.go` files instead.
+- Keep player imports on public root APIs. Check `docs/migration.md` for independent-version rehearsal; never commit simulated module sums.
 
 ## Checking a Change
 

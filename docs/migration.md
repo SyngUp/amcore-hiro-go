@@ -1,0 +1,60 @@
+# Moving to the layered SDK
+
+The root and player are independently versioned Go modules. Applications using only catalog data, library sync or downloads do not need the player. The APIs below describe the checkout, not the published `v1.4.0-rc.2` root and `player/v1.3.0-rc.2` pair.
+
+## Adopt one layer at a time
+
+| Existing integration | First change | Keep in the host |
+| --- | --- | --- |
+| `ampapi.Client` and a token provider | Pass both to `amsdk.NewData`. Use `SearchSongs`, `Library()` and `Playlists()` without opening a manager. | Account selection, token ownership and cancellation |
+| `amcore.Manager` | Pass `amsdk.Config{Manager: mgr}` to `amsdk.Open`. The manager is borrowed. | Login flow, application settings and the final `mgr.Close()` |
+| Manual song-ID conversions | Use `SongFromID`, `CatalogSong`, `BrowseSong` or `SongFromItem`. | Presentation metadata and occurrence IDs |
+| Custom playback queue | Use `Engine.PrepareSong` on the existing engine. | Activation tokens, handoffs and history |
+| No custom scheduling | Use `player.New(session)` and observe `Changes()`/`State()`. | UI and media controls, not a second queue |
+| Single-account `download.Native` | Keep it for a concrete codec. Use `Session.Download` for a quality policy or uploads. | Filenames, postprocessing and job retries |
+
+Public `ampapi` gate, flight and cache types remain compatible. New code can import `schedule` directly. `wrapper`, `ampapi` and `cdnhttp` now share priority context values: tag the context once, without copying ranks when switching transports. Share an actual gate instance if requests must share a budget.
+
+## Behavior to check
+
+- **Login changes.** A `Session` owns one login, not the manager's mutable default. On sign-out cancel outstanding host requests, close the player, then replace the session. With `NewData`, supply `DataConfig.Current` to reject late results and use a separate context to interrupt in-flight calls. Do not share library IDs, sync snapshots or audio cache directories across accounts.
+- **Host routing.** To coordinate a hybrid client, pass a shared `*amcore.AccountHealth` in `ManagerOptions.Health`. Feed `Observe` from `OnAccountOutcome` and from non-pooled calls using canonical IDs and your own device cooldown. Clear observations after re-login. `Candidates` expects an ordered account snapshot, default first. A matching explicit ID, name or DSID does not fail over. Remote routing remains host policy.
+- **Search.** The default client language stays `en-US`. Opt into `OmitDefaultLanguage` to omit the fallback. Use `ampapi.Client.Search` for resource relationships and presence-aware library marks. The display-oriented `browse` view still reports positive marks.
+- **Writes.** A 429 is returned to the caller without replaying a playlist edit. Reconcile before retrying partial operations. Incomplete library scans return `library.ErrUnstablePage`; repeated catalog continuations return `ampapi.ErrRepeatedPage`.
+- **Audio.** `playback.ResolveEnhancedVariants` lists choices, not a playable file. Use `SelectEnhancedStream` for an exact codec, or `Session.Resolve` for automatic selection. Check the actual rendition. Different containers can carry identical samples.
+
+See [the SDK guide](sdk.md) for cancellation, playback lifetime, downloads and cache ownership. The [root CLI](../cmd/amcore) and [player CLI](../player/cmd/amplay) use the public APIs.
+
+## Verify a checkout
+
+Run from the SDK root with Bash. The helper creates a temporary workspace and keeps the checkout clean.
+
+```sh
+bash scripts/with-local-sdk.sh player bash scripts/check-module-boundaries.sh
+CGO_ENABLED=0 go vet ./...
+go test -race ./...
+bash scripts/with-local-sdk.sh player env CGO_ENABLED=0 go -C player vet ./...
+bash scripts/with-local-sdk.sh player go -C player test -race ./...
+bash scripts/with-local-sdk.sh player go -C player test -tags noheaac ./...
+```
+
+For local integration, run `bash "$SDK/scripts/with-local-sdk.sh" . go test ./...` from a downstream module. For an app with a nested helper run `bash "$SDK/scripts/with-local-sdk.sh" helper npm run check` from the app root. This verifies source compatibility, not version selection.
+
+### Rehearse independent versions
+
+After committing each checkout and warming the Go download cache, run the following with `git`, `tar`, `zip` and Go installed. Pass actual module directories, including the helper subdirectory for a nested consumer.
+
+```sh
+COMPAT_PLAYERS="v1.2.0 v1.3.0-rc.2" \
+  bash scripts/check-candidate.sh v1.4.0-rc.3 v1.3.0-rc.3 \
+    "$RINGO" "$MYGO/helper" "$AMDL"
+```
+
+The script stages **committed HEADs only**. It uses an isolated local file proxy and module cache, pins temporary copies, disables workspaces, and builds a fresh consumer and the supplied modules with `-mod=readonly`. `COMPAT_PLAYERS` optionally tests older player versions already in your download cache against the staged root. No tag, registry write, checkout edit or local SDK replacement is involved. A successful rehearsal does not prove the published tags exist or verify their checksums.
+
+### Release order
+
+1. Publish the root version first. Fetch it through the normal private module transport.
+2. Run `GOWORK=off bash scripts/bump-submodules.sh "$ROOT_VERSION"` and review the player module's actual dependency and checksums. Test and commit before publishing the separate `player/` tag.
+3. Update each downstream to the published root and, only where needed, player versions. Run `GOWORK=off go build -mod=readonly ./...` and the application's tests. Never copy rehearsal checksums into a consumer.
+4. Verify old supported players against the new root as well. The older player RCs still need the compatibility packages under `internal/`. New players must import only the public SDK contracts.
