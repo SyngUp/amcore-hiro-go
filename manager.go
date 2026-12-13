@@ -1913,6 +1913,9 @@ func (m *Manager) finalizeAccount(ctx context.Context, id, username, dir string,
 		client: cl,
 	}
 
+	if reg == "" {
+		m.observeStorefront(ma)
+	}
 	m.clearPendingLoginLocked(loginID)
 	m.poolRevision++
 	ma.loginRevision = m.poolRevision

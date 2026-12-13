@@ -117,6 +117,7 @@ type Client struct {
 	tokFetched  time.Time
 	tokExpires  time.Time
 	regionCache string
+	onRegion    func(string)
 }
 
 type bytesFlight struct {
@@ -197,6 +198,9 @@ func newClient(profile *account.DeviceProfile, session *account.StoreSession, op
 	}
 	if session.GUID == "" && profile.GUID != "" {
 		session.GUID = profile.GUID
+	}
+	if sf := session.RecordedStorefront(profile); sf != "" {
+		session.Storefront = sf
 	}
 	cl := &Client{
 		store:            storeClient,
@@ -302,29 +306,27 @@ func (c *Client) lookupRegion(ctx context.Context) string {
 	if cached != "" {
 		return cached
 	}
-	if reg := account.RegionFromStorefront(c.session.Storefront); reg != "" {
-		c.tokMu.Lock()
-		c.regionCache = reg
-		c.tokMu.Unlock()
-		return reg
-	}
-	if reg := account.RegionFromStorefront(c.store.Profile().Storefront); reg != "" {
-		c.tokMu.Lock()
-		c.regionCache = reg
-		c.tokMu.Unlock()
-		return reg
-	}
-	if ctx != nil {
+	region := account.RegionFromStorefront(c.session.RecordedStorefront(c.store.Profile()))
+	if region == "" && ctx != nil {
 		if tok, _, _, err := c.MediaUserToken(ctx, false); err == nil {
 			if sf, err := c.amp.AccountStorefront(ctx, tok); err == nil && ampapi.ValidStorefront(sf) {
-				c.tokMu.Lock()
-				c.regionCache = strings.ToLower(sf)
-				c.tokMu.Unlock()
-				return strings.ToLower(sf)
+				region = sf
 			}
 		}
 	}
-	return ""
+	if region == "" {
+		return ""
+	}
+	c.tokMu.Lock()
+	if c.regionCache == "" && !c.tokRetired {
+		c.regionCache = region
+	}
+	cached = c.regionCache
+	c.tokMu.Unlock()
+	if cached != "" && c.onRegion != nil {
+		c.onRegion(cached)
+	}
+	return cached
 }
 
 // FPSCertificate returns the DER-encoded FairPlay Streaming certificate bundle,

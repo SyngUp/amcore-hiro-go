@@ -302,6 +302,7 @@ type StoreSession struct {
 	UserAgent                string
 	MachineID                string
 	Storefront               string
+	storefrontDefaulted      bool
 	DSID                     string
 	PasswordToken            string
 	Cookies                  *CookieJar
@@ -347,7 +348,9 @@ func UnmarshalStoreSession(raw []byte) (*StoreSession, error) {
 	s.GUID = stringField(doc, "guid")
 	s.UserAgent = fairplay.NormalizeAndroidUserAgent(firstNonEmpty(stringField(doc, "user_agent"), stringField(doc, "userAgent"), DefaultAgent))
 	s.MachineID = firstNonEmpty(stringField(doc, "machine_id"), stringField(doc, "machineId"))
-	s.Storefront = firstNonEmpty(stringField(doc, "storefront"), "143441")
+	sf := strings.TrimSpace(stringField(doc, "storefront"))
+	s.storefrontDefaulted = sf == ""
+	s.Storefront = firstNonEmpty(sf, "143441")
 	s.DSID = firstNonEmpty(stringField(doc, "dsid"), stringField(s.Account, "dsPersonId"))
 	s.PasswordToken = firstNonEmpty(
 		stringField(doc, "passwordToken"),
@@ -371,6 +374,18 @@ func UnmarshalStoreSession(raw []byte) (*StoreSession, error) {
 	return s, nil
 }
 
+// RecordedStorefront returns a routing hint only when the login or device
+// contains one. Protocol defaults for old files must not select an account.
+func (s *StoreSession) RecordedStorefront(profile *DeviceProfile) string {
+	if !(s.storefrontDefaulted && s.Storefront == "143441") && RegionFromStorefront(s.Storefront) != "" {
+		return s.Storefront
+	}
+	if profile != nil && !(profile.storefrontDefaulted && profile.Storefront == DefaultStorefront) && RegionFromStorefront(profile.Storefront) != "" {
+		return profile.Storefront
+	}
+	return ""
+}
+
 // SaveRunSession writes a flat Hiro-compatible session.json file atomically.
 func SaveRunSession(path string, s *StoreSession) error {
 	payload := map[string]any{
@@ -379,6 +394,9 @@ func SaveRunSession(path string, s *StoreSession) error {
 		"storefront":    firstNonEmpty(s.Storefront, "143441"),
 		"cookies":       s.Cookies.All(),
 		"userAgent":     firstNonEmpty(s.UserAgent, DefaultAgent),
+	}
+	if s.storefrontDefaulted && s.Storefront == "143441" {
+		delete(payload, "storefront")
 	}
 	if s.GUID != "" {
 		payload["guid"] = s.GUID

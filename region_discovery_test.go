@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -150,4 +151,50 @@ func TestUnknownRegionsLimitAndStopColdStoreRequests(t *testing.T) {
 			t.Errorf("active Store requests after shutdown %d", active.Load())
 		}
 	})
+}
+
+func TestLegacyMissingStorefrontUsesProfileAndRecoversAfterFailedDiscovery(t *testing.T) {
+	t.Parallel()
+	for _, sf := range []string{"143462-9,29", ""} {
+		root := t.TempDir()
+		user := "legacy@example.com"
+		seedTestAccount(t, root, user, sf, "123")
+		dir := filepath.Join(root, "accounts", AccountID(user))
+		for _, name := range []string{"identity.json", "session.json"} {
+			if err := os.Remove(filepath.Join(dir, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, "store.json"), []byte(`{"dsid":"123","passwordToken":"pt","media_user_token":"mut"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var calls atomic.Int32
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			code := 200
+			if calls.Add(1) == 1 {
+				code = 503
+			}
+			return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(`{"data":[{"id":"jp"}]}`)), Header: make(http.Header)}, nil
+		})}
+		api := ampapi.NewClient(ampapi.Config{HTTPClient: hc, DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) { return "dev", time.Time{}, nil }})
+		m, err := Open(root, ManagerOptions{HTTPClient: hc, AMPClient: api, DisableDiskKeyCache: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.Close()
+		m.discovery.Wait()
+		if sf == "" {
+			if calls.Load() != 1 || len(m.Regions()) != 0 {
+				t.Errorf("assigned unverified region %v, probes %d", m.Regions(), calls.Load())
+			}
+			if got := m.accounts[0].client.Region(t.Context()); got != "jp" {
+				t.Errorf("region after retry %q", got)
+			}
+		} else if calls.Load() != 0 {
+			t.Error("queried despite known profile")
+		}
+		if _, info, err := m.Account("jp"); err != nil || info.Region != "jp" {
+			t.Errorf("failed to select recovered JP account: %v, regions %v", err, m.Regions())
+		}
+	}
 }

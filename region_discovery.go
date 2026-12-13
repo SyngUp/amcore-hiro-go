@@ -18,6 +18,19 @@ func (a *managedAccount) regionCode() string {
 	return ""
 }
 
+// Keep subsequent on-demand lookups connected to the same login even if
+// the startup probe failed. Publish once and invalidate the old pool scope.
+func (m *Manager) observeStorefront(a *managedAccount) {
+	a.lifetime, a.retire = context.WithCancel(context.Background())
+	a.client.onRegion = func(region string) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if a.lifetime.Err() == nil && a.discovered.CompareAndSwap(nil, &region) {
+			m.poolRevision++
+		}
+	}
+}
+
 // Called before Open publishes the manager. Known storefronts need no I/O.
 // Do not let one slow account delay opening the rest of the local library.
 func (m *Manager) discoverStorefronts() {
@@ -26,7 +39,7 @@ func (m *Manager) discoverStorefronts() {
 		if a.region != "" {
 			continue
 		}
-		a.lifetime, a.retire = context.WithCancel(context.Background())
+		m.observeStorefront(a)
 		missing = append(missing, a)
 	}
 	if len(missing) == 0 {
@@ -46,16 +59,9 @@ func (m *Manager) discoverStorefronts() {
 				ctx, cancel := context.WithTimeout(a.lifetime, 15*time.Second)
 				region := a.client.lookupRegion(ctx)
 				cancel()
-				m.mu.Lock()
-				if a.lifetime.Err() == nil {
-					if region != "" {
-						a.discovered.Store(&region)
-						m.poolRevision++
-					} else {
-						slog.Warn("amcore: account storefront remains unknown")
-					}
+				if region == "" && a.lifetime.Err() == nil {
+					slog.Warn("amcore: account storefront remains unknown")
 				}
-				m.mu.Unlock()
 				// A media-token exchange may outlive its first waiter. Keep its
 				// worker occupied until the bounded exchange actually exits.
 				a.client.tokMu.Lock()
