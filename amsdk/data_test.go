@@ -342,3 +342,31 @@ func TestPublicPlaylistSkipsMediaToken(t *testing.T) {
 		t.Fatalf("token %d, GET %d, authenticated %d", token.Load(), get.Load(), auth.Load())
 	}
 }
+
+func TestCatalogPlaylistFallsBackWhenStorefrontCallbackReturnsEmpty(t *testing.T) {
+	t.Parallel()
+	var token, storefront, catalog atomic.Int32
+	api := testAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/me/storefront":
+			storefront.Add(1)
+			if r.Header.Get("Media-User-Token") != "account" {
+				t.Error("missing storefront credentials")
+			}
+			io.WriteString(w, `{"data":[{"id":"jp"}]}`)
+		case "/v1/catalog/jp/playlists/pl.1":
+			catalog.Add(1)
+			if r.Header.Get("Media-User-Token") != "" {
+				t.Error("sent a private token to a public playlist")
+			}
+			io.WriteString(w, `{"data":[{"id":"pl.1","type":"playlists","attributes":{"name":"x"}}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	d := NewData(DataConfig{API: api, Storefront: func(context.Context) (string, error) { return "", nil }, MediaUserToken: func(context.Context, bool) (string, error) { token.Add(1); return "account", nil }})
+	_, err := d.Catalog().Playlist(t.Context(), "pl.1")
+	if err != nil || token.Load() != 1 || storefront.Load() != 1 || catalog.Load() != 1 {
+		t.Fatalf("token %d, storefront %d, catalog %d, err %v", token.Load(), storefront.Load(), catalog.Load(), err)
+	}
+}
