@@ -267,6 +267,7 @@ func run() {
 		// soon as it's mixed, not behind what the device holds ahead.
 		// empty is its holding nothing still, until it is written to.
 		parked, empty := false, false
+		defaultChanged := false
 		for {
 			if takeFlush() && f != nil {
 				faded, err := f.flush()
@@ -293,6 +294,7 @@ func run() {
 						break
 					}
 					if route.id == "" && currentDevice() != seen {
+						defaultChanged = true
 						break
 					}
 					continue
@@ -347,13 +349,14 @@ func run() {
 			if checked += per; checked >= deviceCheck {
 				checked = 0
 				if route.id == "" && currentDevice() != seen {
+					defaultChanged = true
 					break
 				}
 			}
 		}
 		setFlushes(false)
 		mu.Lock()
-		switching := gen != reopens
+		switching := defaultChanged || gen != reopens
 		mu.Unlock()
 		if switching && real {
 			rewindHeard(0)

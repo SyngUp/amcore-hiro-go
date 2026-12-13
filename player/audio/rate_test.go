@@ -401,6 +401,55 @@ func TestOpensAgainOnANewDevice(t *testing.T) {
 	}
 }
 
+type switchingDevice struct {
+	player             *Player
+	firstWrite, closed chan time.Duration
+}
+
+func (d *switchingDevice) write([]float32) error {
+	if d.firstWrite != nil {
+		d.firstWrite <- d.player.Position()
+		d.firstWrite = nil
+		mu.Lock()
+		testMode = true
+		mu.Unlock()
+	}
+	return nil
+}
+
+func (d *switchingDevice) close() { d.closed <- d.player.Position() }
+
+func TestDefaultSwitchReplaysUnheardBuffer(t *testing.T) {
+	setup(t)
+	p := NewSound(defaultRate, 1, make([]float32, 5*defaultRate)).NewPlayer()
+	defer p.Close()
+	SetLatency(LatencyPlayback)
+	defer SetLatency(LatencyInteractive)
+	id := uint32(1)
+	currentDevice = func() uint32 { return id }
+	defer func() { currentDevice = outputDevice }()
+	closed, resumed := make(chan time.Duration, 2), make(chan time.Duration, 1)
+	openOutput = func(_ time.Duration, rate int) (device, int, error) {
+		d := &switchingDevice{player: p, closed: closed}
+		if id == 2 {
+			d.firstWrite = resumed
+		}
+		id = 2
+		return d, rate / 100, nil
+	}
+	defer func() { openOutput = openDevice }()
+	mu.Lock()
+	testMode = false
+	mu.Unlock()
+	p.Play()
+	before := waitFor(t, "old device to close", closed)
+	after := waitFor(t, "first write on new device", resumed)
+	waitFor(t, "new device to close", closed)
+	if delta := after - before; delta < 0 || delta > 10*time.Millisecond {
+		t.Fatalf("default switch moved clock from %v to %v", before, after)
+	}
+}
+
 // Told to leave the device, the output puts it back at once; told to set
 // it again, it opens again, which sets it for what plays.
 func TestSetMatchesDevice(t *testing.T) {
