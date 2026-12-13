@@ -9,6 +9,28 @@ import (
 	"time"
 )
 
+func TestSampleEntryBoundsAndEncryption(t *testing.T) {
+	for _, tc := range []struct {
+		typ                string
+		size               uint32
+		encrypted, invalid bool
+	}{
+		{"enca", 1, true, false},
+		{"encv", 1, true, false},
+		{"mp4a", 1, false, false},
+		{"mp4a", 0xffffffff, false, true},
+		{"mp4a", 0, false, true},
+	} {
+		entry := binary.BigEndian.AppendUint32(nil, tc.size)
+		entry = binary.BigEndian.AppendUint64(append(entry, tc.typ...), 16)
+		stsd := makeRawMP4Box("stsd", append(binary.BigEndian.AppendUint32(make([]byte, 4), 1), entry...))
+		got, err := containerHasEncryptedStsd(bytes.NewReader(stsd), 0, int64(len(stsd)), "stsd")
+		if got != tc.encrypted || (err != nil) != tc.invalid {
+			t.Errorf("%s size=%d: encrypted=%t, err=%v", tc.typ, tc.size, got, err)
+		}
+	}
+}
+
 func TestMigrateExtendedMetadataHeaders(t *testing.T) {
 	payload := []byte("sample")
 	for _, typ := range []string{"udta", "meta", "ilst"} {

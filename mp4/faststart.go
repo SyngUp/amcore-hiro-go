@@ -776,8 +776,8 @@ func containerHasEncryptedStsd(r io.ReaderAt, start, end int64, path ...string) 
 			if _, err := r.ReadAt(stsd, a); err != nil {
 				return false, err
 			}
-			if stsdHasEncryptedEntry(stsd, int(hdr)) {
-				return true, nil
+			if encrypted, err := stsdHasEncryptedEntry(stsd, int(hdr)); err != nil || encrypted {
+				return encrypted, err
 			}
 		}
 		start = b
@@ -785,24 +785,26 @@ func containerHasEncryptedStsd(r io.ReaderAt, start, end int64, path ...string) 
 	return false, nil
 }
 
-func stsdHasEncryptedEntry(stsd []byte, header int) bool {
+func stsdHasEncryptedEntry(stsd []byte, header int) (bool, error) {
 	cur := header + 8 // skip version/flags(4) + entry_count(4)
-	for cur+8 <= len(stsd) {
-		size32 := binary.BigEndian.Uint32(stsd[cur : cur+4])
-		typ := string(stsd[cur+4 : cur+8])
-		if size32 < 8 || int(size32) > len(stsd)-cur {
-			return false
-		}
-		if typ == "enca" || typ == "encv" {
-			return true
-		}
-		entry := stsd[cur : cur+int(size32)]
-		if bytes.Contains(entry, []byte("sinf")) {
-			return true
-		}
-		cur += int(size32)
+	if cur > len(stsd) {
+		return false, errInvalidTopLevelMP4
 	}
-	return false
+	count := binary.BigEndian.Uint32(stsd[cur-4 : cur])
+	for range count {
+		typ, end, hdr, err := nextMP4Box(stsd, cur, len(stsd))
+		if err != nil || binary.BigEndian.Uint32(stsd[cur:]) == 0 {
+			return false, errInvalidTopLevelMP4
+		}
+		if typ == "enca" || typ == "encv" || bytes.Contains(stsd[cur+hdr:end], []byte("sinf")) {
+			return true, nil
+		}
+		cur = end
+	}
+	if cur != len(stsd) {
+		return false, errInvalidTopLevelMP4
+	}
+	return false, nil
 }
 
 func encodeTopLevelBoxHeader(b topLevelMP4Box) []byte {
