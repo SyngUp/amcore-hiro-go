@@ -21,6 +21,10 @@ type DataConfig struct {
 	Scope          playback.Scope
 	MediaUserToken playback.MediaUserTokenFunc // optional for public catalog calls
 	Storefront     playback.StorefrontFunc     // used only when Scope has no storefront
+	// Current reports whether the borrowed identity is still selected.
+	// A false result rejects work, renewal and stale results. Use the call
+	// context to interrupt in-flight requests when the host signs out.
+	Current func() bool
 }
 
 // NewData does no I/O. A signed-out caller should set Scope.Storefront.
@@ -28,7 +32,7 @@ func NewData(cfg DataConfig) *Data {
 	if cfg.API == nil {
 		cfg.API = ampapi.NewClient(ampapi.Config{})
 	}
-	return &Data{services{api: cfg.API, identity: cfg.Scope, token: cfg.MediaUserToken, region: cfg.Storefront}}
+	return &Data{services{api: cfg.API, identity: cfg.Scope, token: cfg.MediaUserToken, region: cfg.Storefront, current: cfg.Current}}
 }
 
 // FixedToken is for hosts that already manage renewal. The SDK will not
@@ -43,6 +47,17 @@ type services struct {
 	identity playback.Scope
 	token    playback.MediaUserTokenFunc
 	region   playback.StorefrontFunc
+	current  func() bool
+}
+
+func (d *services) checkIdentity() error {
+	if d.owner != nil {
+		return d.owner.check()
+	}
+	if d.current != nil && !d.current() {
+		return ErrStaleAccount
+	}
+	return nil
 }
 
 type access int
@@ -57,10 +72,10 @@ const (
 // Replaying an entire playlist edit or a multi-page scan is not safe.
 func call[T any](ctx context.Context, d *services, auth access, fn func(context.Context, string) (T, error)) (T, error) {
 	var zero T
+	if err := d.checkIdentity(); err != nil {
+		return zero, err
+	}
 	if d.owner != nil {
-		if err := d.owner.check(); err != nil {
-			return zero, err
-		}
 		var done func()
 		ctx, done = d.owner.operation(ctx)
 		defer done()
@@ -71,13 +86,23 @@ func call[T any](ctx context.Context, d *services, auth access, fn func(context.
 	var token string
 	if d.token != nil && auth != public {
 		t, err := d.token(ctx, false)
+		if stale := d.checkIdentity(); stale != nil {
+			return zero, stale
+		}
 		if err != nil {
 			return zero, err
 		}
 		token = strings.TrimSpace(t)
 		if token != "" {
 			ctx = ampapi.WithUserTokenRefresh(ctx, token, func(ctx context.Context) (string, error) {
-				return d.token(ctx, true)
+				if err := d.checkIdentity(); err != nil {
+					return "", err
+				}
+				next, err := d.token(ctx, true)
+				if stale := d.checkIdentity(); stale != nil {
+					return "", stale
+				}
+				return next, err
 			})
 		}
 	}
@@ -85,10 +110,8 @@ func call[T any](ctx context.Context, d *services, auth access, fn func(context.
 		return zero, library.ErrMediaUserTokenRequired
 	}
 	result, err := fn(ctx, token)
-	if d.owner != nil {
-		if stale := d.owner.check(); stale != nil {
-			return zero, stale
-		}
+	if stale := d.checkIdentity(); stale != nil {
+		return zero, stale
 	}
 	if err != nil {
 		return zero, err

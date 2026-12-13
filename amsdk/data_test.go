@@ -263,3 +263,30 @@ func TestReporterSurfacesCredentialError(t *testing.T) {
 		t.Fatal("lost activity credential error")
 	}
 }
+
+func TestDataRejectsRetiredHostIdentity(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var retired atomic.Bool
+			api := testAPI(t, func(w http.ResponseWriter, r *http.Request) {
+				if retired.Swap(true) {
+					t.Error("sent another request after account switch")
+				}
+				w.WriteHeader(status)
+				io.WriteString(w, `{"data":[]}`)
+			})
+			d := NewData(DataConfig{API: api, Current: func() bool { return !retired.Load() },
+				MediaUserToken: func(_ context.Context, refresh bool) (string, error) {
+					if refresh || retired.Load() {
+						t.Error("requested credentials for a stale identity")
+					}
+					return "user", nil
+				}})
+			for range 2 {
+				if _, err := d.Library().Songs(t.Context(), library.ItemsOptions{}); !errors.Is(err, ErrStaleAccount) {
+					t.Fatalf("stale result: %v", err)
+				}
+			}
+		})
+	}
+}

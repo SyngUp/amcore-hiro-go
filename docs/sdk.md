@@ -81,7 +81,9 @@ data := amsdk.NewData(amsdk.DataConfig{
 songs, err := data.SearchSongs(ctx, "MyGO!!!!!")
 ```
 
-For a signed-in host supply `DataConfig.API` to reuse its `*ampapi.Client`, a stable `Scope.AccountID` for synchronization, and `MediaUserToken`. `amsdk.FixedToken(token)` leaves renewal to the host. A renewable provider takes `(ctx, refresh)` and must always represent the same login. The SDK can retry the **refused HTTP request** with a replacement token, not the surrounding multi-page read or playlist edit. A returned error does not roll back earlier successful writes. Reconcile before retrying a partially applied operation.
+For a signed-in host supply `DataConfig.API` to reuse its `*ampapi.Client`, a stable `Scope.AccountID` for synchronization, and `MediaUserToken`. `amsdk.FixedToken(token)` leaves renewal to the host. A renewable provider takes `(ctx, refresh)` and must always represent the same login. When a host can switch identities, set `DataConfig.Current` to check the captured login and cancel the request context on sign-out. A stale identity returns `amsdk.ErrStaleAccount`.
+
+The SDK can retry the **refused HTTP request** with a replacement token, not the surrounding multi-page read or playlist edit. A rate-limited write returns the error without resending. Album removal and playlist edits that scan tracks reject incomplete scans with `library.ErrUnstablePage`. A returned error does not roll back earlier successful writes. Reconcile before retrying a partially applied operation.
 
 Both `data` and `session` expose:
 
