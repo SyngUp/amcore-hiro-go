@@ -2175,8 +2175,8 @@ func TestSetSchedulingExcluded(t *testing.T) {
 
 	// 2. Exclude BOTH CN accounts:
 	// - JP requests never borrow CN, and WarmCrossRegionEligibility skips CN (0 AMP calls).
-	// - Direct CN requests still succeed on the single highest-priority CN account (cn-main)
-	//   without balancing across cn-alt, while enabled JP may still help if attested.
+	// - Direct CN requests fail with ErrAccountNotFound (strictly never touching disabled CN).
+	// - Unscoped default requests skip disabled CN and route to enabled JP.
 	mgr.SetSchedulingExcluded([]string{"cn-main@example.com", "cn-alt@example.com"})
 	ampCalls.Store(0)
 	if err := mgr.WarmCrossRegionEligibility(context.Background(), "jp", []string{"9500"}); err != nil {
@@ -2202,22 +2202,31 @@ func TestSetSchedulingExcluded(t *testing.T) {
 			getHits("10001"), getHits("10002"), getHits("20001"))
 	}
 
-	// Exclude JP too: all accounts excluded => CN uses only highest-priority cn-main
-	// (no cn-alt sibling balancing, no JP peer borrowing).
+	resetHits()
+	if _, err := mgr.M3U8(cnCtx, "9540"); !errors.Is(err, ErrAccountNotFound) {
+		t.Fatalf("cn M3U8 with all CN excluded = %v, want ErrAccountNotFound", err)
+	}
+	if getHits("10001") != 0 || getHits("10002") != 0 || getHits("20001") != 0 {
+		t.Fatalf("excluded CN still received Store hits: main=%d alt=%d jp=%d",
+			getHits("10001"), getHits("10002"), getHits("20001"))
+	}
+	// Empty selector skips disabled CN default and routes to enabled JP.
+	if _, err := mgr.M3U8(context.Background(), "9541"); err != nil {
+		t.Fatalf("default M3U8 with CN excluded: %v", err)
+	}
+	if getHits("20001") != 1 || getHits("10001") != 0 || getHits("10002") != 0 {
+		t.Fatalf("default M3U8 with CN excluded hits: main=%d alt=%d jp=%d, want 0/0/1",
+			getHits("10001"), getHits("10002"), getHits("20001"))
+	}
+
+	// Exclude JP too: all accounts excluded => default M3U8 returns ErrNoAccount, zero hits.
 	mgr.SetSchedulingExcluded([]string{"cn-main@example.com", "cn-alt@example.com", "jp@example.com"})
 	resetHits()
-	var cnSoleIDs []string
-	for i := range 4 {
-		cnSoleIDs = append(cnSoleIDs, strconv.Itoa(9540+i))
+	if _, err := mgr.M3U8(context.Background(), "9542"); !errors.Is(err, ErrNoAccount) {
+		t.Fatalf("default M3U8 with all accounts excluded = %v, want ErrNoAccount", err)
 	}
-	mgr.MarkTargetPlayable("cn", cnSoleIDs)
-	for _, id := range cnSoleIDs {
-		if _, err := mgr.M3U8(cnCtx, id); err != nil {
-			t.Fatalf("cn sole fallback M3U8(%s): %v", id, err)
-		}
-	}
-	if getHits("10001") != 4 || getHits("10002") != 0 || getHits("20001") != 0 {
-		t.Fatalf("cn sole fallback hits: main=%d alt=%d jp=%d, want 4/0/0",
+	if getHits("10001") != 0 || getHits("10002") != 0 || getHits("20001") != 0 {
+		t.Fatalf("all-excluded hits: main=%d alt=%d jp=%d, want 0/0/0",
 			getHits("10001"), getHits("10002"), getHits("20001"))
 	}
 

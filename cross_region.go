@@ -700,16 +700,26 @@ func (m *Manager) resolveTargetAndPeerRegions(targetRegion string) (target strin
 	}
 	target = normRegion(targetRegion)
 	if target == "" {
-		def := m.accounts[0]
+		var def *managedAccount
 		if m.defaultAccount != "" {
 			for _, a := range m.accounts {
-				if a.matches(m.defaultAccount) {
+				if a.matches(m.defaultAccount) && !m.isSchedulingExcludedLocked(a) {
 					def = a
 					break
 				}
 			}
 		}
-		target = normRegion(def.region)
+		if def == nil {
+			for _, a := range m.accounts {
+				if !m.isSchedulingExcludedLocked(a) {
+					def = a
+					break
+				}
+			}
+		}
+		if def != nil {
+			target = normRegion(def.region)
+		}
 	}
 	if target == "" {
 		return "", nil

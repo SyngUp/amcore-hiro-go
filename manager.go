@@ -868,15 +868,15 @@ func (m *Manager) applyAccountOrderLocked() {
 }
 
 // SetSchedulingExcluded marks the listed accounts (by account ID, Apple ID,
-// DSID, or legacy UUID) as opted out of pooled playback scheduling. Excluded
-// accounts are never selected as cross-region peers and are omitted from
-// same-region load balancing whenever another enabled account serves the same
-// region. When every account in a target storefront is excluded, direct
-// requests for that storefront fall back to a single highest-priority account
-// without sibling balancing. Explicit single-account selectors (including
-// [WithAccount] with an account ID and [Manager.BindPlayback]) are unaffected.
-// Calling SetSchedulingExcluded replaces the previous exclusion set; nil or an
-// empty slice re-enables scheduling for all accounts. Safe for concurrent use.
+// DSID, or legacy UUID) as disabled for pooled playback scheduling. Excluded
+// accounts are strictly omitted from both same-region primary pools and
+// cross-region peer pools (EAFP, Spillover, Active); if every account for a
+// requested storefront is excluded, pooled selection returns ErrAccountNotFound
+// (or ErrNoAccount when no selector is given and all accounts are excluded).
+// Explicit single-account selectors (including [WithAccount] with an account
+// ID and [Manager.BindPlayback]) are unaffected. Calling SetSchedulingExcluded
+// replaces the previous exclusion set; nil or an empty slice re-enables
+// scheduling for all accounts. Safe for concurrent use.
 func (m *Manager) SetSchedulingExcluded(ids []string) {
 	if m == nil {
 		return
@@ -910,39 +910,6 @@ func (m *Manager) isSchedulingExcludedLocked(a *managedAccount) bool {
 		}
 	}
 	return false
-}
-
-func (m *Manager) filterPrimaryForSchedulingLocked(all []*managedAccount, preferred *managedAccount, now time.Time) []*managedAccount {
-	if len(all) == 0 || len(m.schedulingExcluded) == 0 {
-		return all
-	}
-	enabled := make([]*managedAccount, 0, len(all))
-	for _, a := range all {
-		if !m.isSchedulingExcludedLocked(a) {
-			enabled = append(enabled, a)
-		}
-	}
-	if len(enabled) > 0 {
-		return enabled
-	}
-	if len(all) == 1 {
-		return all
-	}
-	healthy := func(a *managedAccount) bool {
-		return a != nil && !a.isDegraded(now) && !m.health.State(a.id).Degraded(now)
-	}
-	if healthy(preferred) {
-		return []*managedAccount{preferred}
-	}
-	for _, a := range all {
-		if healthy(a) {
-			return []*managedAccount{a}
-		}
-	}
-	if preferred != nil {
-		return []*managedAccount{preferred}
-	}
-	return []*managedAccount{all[0]}
 }
 
 func (m *Manager) pick(selector string) (*managedAccount, error) {
@@ -1076,7 +1043,6 @@ func (m *Manager) pickPlaybackPool(ctx context.Context, selector, adamID string,
 	now := m.now()
 	var targetRegion string
 	var primary []*managedAccount
-	var preferredPrimary *managedAccount
 	if sel != "" {
 		if i := m.accountIndexLocked(sel); i >= 0 {
 			p := m.accounts[i].playbackPool()
@@ -1084,6 +1050,9 @@ func (m *Manager) pickPlaybackPool(ctx context.Context, selector, adamID string,
 			return p, nil
 		}
 		for _, a := range m.accounts {
+			if m.isSchedulingExcludedLocked(a) {
+				continue
+			}
 			if strings.EqualFold(a.region, sel) {
 				primary = append(primary, a)
 			}
@@ -1093,18 +1062,31 @@ func (m *Manager) pickPlaybackPool(ctx context.Context, selector, adamID string,
 		}
 		targetRegion = normRegion(sel)
 	} else {
-		def := m.accounts[0]
+		var def *managedAccount
 		if m.defaultAccount != "" {
 			for _, a := range m.accounts {
-				if a.id == m.defaultAccount {
+				if a.id == m.defaultAccount && !m.isSchedulingExcludedLocked(a) {
 					def = a
 					break
 				}
 			}
 		}
-		preferredPrimary = def
+		if def == nil {
+			for _, a := range m.accounts {
+				if !m.isSchedulingExcludedLocked(a) {
+					def = a
+					break
+				}
+			}
+		}
+		if def == nil {
+			return playbackPool{}, ErrNoAccount
+		}
 		if reg := normRegion(def.region); reg != "" {
 			for _, a := range m.accounts {
+				if m.isSchedulingExcludedLocked(a) {
+					continue
+				}
 				if strings.EqualFold(a.region, reg) {
 					primary = append(primary, a)
 				}
@@ -1119,7 +1101,6 @@ func (m *Manager) pickPlaybackPool(ctx context.Context, selector, adamID string,
 			}, nil
 		}
 	}
-	primary = m.filterPrimaryForSchedulingLocked(primary, preferredPrimary, now)
 
 	pool := playbackPool{
 		primary: primary,
