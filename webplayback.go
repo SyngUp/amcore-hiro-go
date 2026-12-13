@@ -318,6 +318,23 @@ func (m *Manager) WebPlaybackVariants(ctx context.Context, adamID string) ([]hls
 	if err != nil {
 		return nil, err
 	}
+	return m.webVariants(ctx, adamID, pool)
+}
+
+// WebPlaybackVariants uses the same immutable login as the original manifest
+// request, even if the manager's default changes between calls.
+func (b *PlaybackAccount) WebPlaybackVariants(ctx context.Context, adamID string) ([]hls.AudioVariant, error) {
+	if _, err := b.Info(); err != nil {
+		return nil, err
+	}
+	adamID = strings.TrimSpace(adamID)
+	if adamID == "" {
+		return nil, errors.New("amcore: empty adamID")
+	}
+	return b.manager.webVariants(WithAccount(ctx, b.account.id), adamID, b.account.playbackPool())
+}
+
+func (m *Manager) webVariants(ctx context.Context, adamID string, pool playbackPool) ([]hls.AudioVariant, error) {
 	if variants, ok := m.webPlayback.Get(pool.scope, adamID); ok {
 		return variants, nil
 	}

@@ -153,12 +153,14 @@ func SelectEnhancedStream(ctx context.Context, opts EnhancedSelectOptions) (*Enh
 		if err != nil {
 			return nil, err
 		}
-		keys := hls.FilterKeysForCodec(media.Keys, codec)
+		var keys []string
 		if source == "webplayback" {
-			keys = stripPrefetchKey(keys)
+			keys = hls.WebPlaybackKeys(media.Keys, codec)
 			if len(keys) == 0 {
 				return nil, errors.New("webPlayback media playlist missing FairPlay content key")
 			}
+		} else {
+			keys = hls.FilterKeysForCodec(media.Keys, codec)
 		}
 		return &EnhancedSelection{
 			MasterURL: masterURL,
@@ -336,14 +338,4 @@ func fetchEnhancedText(ctx context.Context, hc *http.Client, rawURL string) (str
 		return "", fmt.Errorf("playlist %s exceeds %d bytes", rawURL, maxEnhancedPlaylistBytes)
 	}
 	return string(data), nil
-}
-
-func stripPrefetchKey(keys []string) []string {
-	out := make([]string, 0, len(keys))
-	for _, k := range keys {
-		if k != "" && k != hls.PrefetchKey {
-			out = append(out, k)
-		}
-	}
-	return out
 }

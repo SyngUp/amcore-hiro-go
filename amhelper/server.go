@@ -438,10 +438,29 @@ func (s *server) find(ctx context.Context, eng FairPlayEngine, req trackRequest,
 	start := time.Now()
 	master, err := eng.M3U8(ctx, req.id)
 	tm.M3U8 = time.Since(start).Milliseconds()
+	tm.Source = "native"
+	var variants []hls.AudioVariant
+	if errors.Is(err, amcore.ErrNoHLSPlaylist) {
+		fallback, ok := eng.(interface {
+			WebPlaybackVariants(context.Context, string) ([]hls.AudioVariant, error)
+		})
+		if !ok || req.hlsCodec != hls.CodecAAC && req.hlsCodec != hls.CodecHE {
+			return Track{}, errNoAudio
+		}
+		tm.Source = "webplayback"
+		variants, err = fallback.WebPlaybackVariants(ctx, req.id)
+	} else if err == nil {
+		start = time.Now()
+		var body string
+		body, err = getText(ctx, s.cdn, master)
+		tm.Master = time.Since(start).Milliseconds()
+		if err == nil {
+			variants = hls.ParseAudioMaster(body, master)
+		}
+	}
 	if err != nil {
 		return Track{}, err
 	}
-	tm.Source = "native"
 	var onKeys func([]string)
 	var onPrefix func(string, mediaPrefix)
 	if warm {
@@ -459,7 +478,7 @@ func (s *server) find(ctx context.Context, eng FairPlayEngine, req trackRequest,
 			s.mu.Unlock()
 		}
 	}
-	return resolveTrack(ctx, s.cdn, master, req.hlsCodec, hls.SelectOptions{MaxSampleRate: req.maxRate, MaxBitDepth: req.maxBits, MaxBitRate: req.maxBitRate}, tm, onKeys, onPrefix)
+	return resolveTrack(ctx, s.cdn, variants, req.hlsCodec, hls.SelectOptions{MaxSampleRate: req.maxRate, MaxBitDepth: req.maxBits, MaxBitRate: req.maxBitRate}, tm, onKeys, onPrefix)
 }
 
 func (s *server) findOnly(eng FairPlayEngine, w http.ResponseWriter, r *http.Request) {

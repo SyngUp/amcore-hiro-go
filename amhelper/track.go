@@ -101,7 +101,7 @@ type mediaPrefix struct {
 	at    time.Time
 }
 
-// resolveTrack downloads the master and selected media playlists via
+// resolveTrack downloads the selected media playlist via
 // amcore-go/hls and probes the MP4 header for ISO 14496-12 loudness (tlou+alou)
 // via amcore-go/mp4. When onKeys is non-nil it is called as soon as the media
 // playlist is parsed so key acquisition overlaps with the loudness probe. When
@@ -110,19 +110,12 @@ type mediaPrefix struct {
 func resolveTrack(
 	ctx context.Context,
 	client *http.Client,
-	masterURL, hlsCodec string,
+	variants []hls.AudioVariant, hlsCodec string,
 	opts hls.SelectOptions,
 	tm *Timings,
 	onKeys func([]string),
 	onPrefix func(mediaURL string, p mediaPrefix),
 ) (Track, error) {
-	start := time.Now()
-	masterBody, err := getText(ctx, client, masterURL)
-	tm.Master = time.Since(start).Milliseconds()
-	if err != nil {
-		return Track{}, err
-	}
-	variants := hls.ParseAudioMaster(masterBody, masterURL)
 	best, err := hls.SelectAudioVariant(variants, hlsCodec, opts)
 	if err != nil {
 		if errors.Is(err, hls.ErrCodecNotFound) {
@@ -134,7 +127,7 @@ func resolveTrack(
 		return Track{}, err
 	}
 
-	start = time.Now()
+	start := time.Now()
 	mediaBody, err := getText(ctx, client, best.URI)
 	tm.Media = time.Since(start).Milliseconds()
 	if err != nil {
@@ -143,6 +136,12 @@ func resolveTrack(
 	media, err := hls.ParseMediaPlaylist(mediaBody, best.URI)
 	if err != nil {
 		return Track{}, err
+	}
+	if tm.Source == "webplayback" {
+		media.Keys = hls.WebPlaybackKeys(media.Keys, hlsCodec)
+		if len(media.Keys) == 0 {
+			return Track{}, errors.New("webPlayback media playlist missing FairPlay content key")
+		}
 	}
 
 	if onKeys != nil && len(media.Keys) > 0 {
