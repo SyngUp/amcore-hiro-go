@@ -208,6 +208,12 @@ func (c Catalog) Artist(ctx context.Context, id string) (ampapi.Artist, error) {
 }
 
 func (c Catalog) Playlist(ctx context.Context, id string) (ampapi.Collection, error) {
+	// Only shared artwork and account-based storefront discovery need a token.
+	if library.ClassifyPlaylistKind(library.Item{CatalogID: id}) != library.PlaylistShared {
+		return metadata(ctx, c.d, id, func(ctx context.Context, sf, id string) (ampapi.Collection, error) {
+			return c.d.api.Playlist(ctx, sf, id, "")
+		})
+	}
 	return call(ctx, c.d, optionalUser, func(ctx context.Context, token string) (ampapi.Collection, error) {
 		sf, err := c.d.storefront(ctx, token)
 		if err != nil {

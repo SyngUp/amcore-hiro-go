@@ -323,3 +323,22 @@ func TestDataRejectsRetiredHostIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestPublicPlaylistSkipsMediaToken(t *testing.T) {
+	t.Parallel()
+	var get, auth, token atomic.Int32
+	api := testAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		get.Add(1)
+		if r.Header.Get("Media-User-Token") != "" {
+			auth.Add(1)
+		}
+		io.WriteString(w, `{"data":[{"id":"pl.1","type":"playlists","attributes":{"name":"x"}}]}`)
+	})
+	d := NewData(DataConfig{API: api, Scope: playback.Scope{Storefront: "jp"}, MediaUserToken: func(ctx context.Context, refresh bool) (string, error) { token.Add(1); return "offline", nil }})
+	if _, err := d.Catalog().Playlist(t.Context(), "pl.1"); err != nil {
+		t.Fatal(err)
+	}
+	if token.Load() != 0 || get.Load() != 1 || auth.Load() != 0 {
+		t.Fatalf("token %d, GET %d, authenticated %d", token.Load(), get.Load(), auth.Load())
+	}
+}
