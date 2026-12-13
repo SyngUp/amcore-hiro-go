@@ -54,8 +54,7 @@ func (b *PlaybackAccount) ClearCache(ctx context.Context, kinds ...cache.Kind) e
 		return err
 	}
 	if cache.Includes(kinds, cache.Manifests) {
-		b.manager.m3u8.DeleteAccount(b.account.playbackScope())
-		b.manager.webPlayback.DeleteAccount(b.account.playbackScope())
+		b.manager.clearManifestScope(b.account.playbackScope())
 	}
 	if cache.Includes(kinds, cache.Keys) {
 		b.keys.Clear()

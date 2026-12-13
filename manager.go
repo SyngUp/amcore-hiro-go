@@ -233,12 +233,7 @@ type keyFlight struct {
 	err      error
 }
 
-type m3u8Flight struct {
-	done     chan struct{}
-	promoter *ampapi.PriorityPromoter
-	url      string
-	err      error
-}
+type m3u8Flight = manifestFlight[string]
 
 type leaseFlight struct {
 	done  chan struct{}
@@ -279,9 +274,8 @@ type Manager struct {
 
 	flightMu     sync.Mutex
 	flights      map[string]*keyFlight
-	m3u8FlightMu sync.Mutex
+	manifestMu   sync.Mutex
 	m3u8Flights  map[string]*m3u8Flight
-	wpFlightMu   sync.Mutex
 	wpFlights    map[string]*webPlaybackFlight
 	leaseMu      sync.Mutex
 	leases       map[string]*LeaseState
@@ -1653,8 +1647,7 @@ func (m *Manager) retireAccountLocked(a *managedAccount) {
 		a.client.sessionPath = ""
 	}
 	m.stopLeaseLocked(a.id)
-	m.m3u8.DeleteAccount(a.playbackScope())
-	m.webPlayback.DeleteAccount(a.playbackScope())
+	m.clearManifestScope(a.playbackScope())
 }
 
 // RemoveAccount logs out the stored account matching selector. Keep the
@@ -1702,8 +1695,7 @@ func (m *Manager) RemoveAccount(selector string) error {
 			}
 		}
 		if !stillHasRegion {
-			m.m3u8.DeleteAccount(m.regionScopeLocked(a.region))
-			m.webPlayback.DeleteAccount(m.regionScopeLocked(a.region))
+			m.clearManifestScope(m.regionScopeLocked(a.region))
 			m.crossRegion.deleteRegion(a.region)
 		}
 	}
@@ -1767,64 +1759,28 @@ func (m *Manager) M3U8(ctx context.Context, adamID string) (string, error) {
 }
 
 func (m *Manager) manifest(ctx context.Context, adamID string, pool playbackPool) (string, error) {
-	if u, noHLS, ok := m.m3u8.GetState(pool.scope, adamID); ok {
-		if noHLS {
-			return "", fmt.Errorf("amcore: %w", ErrNoHLSPlaylist)
-		}
-		return u, nil
-	}
-
-	flightKey := m3u8CacheKey(pool.scope, adamID)
-	m.m3u8FlightMu.Lock()
-	if f, ok := m.m3u8Flights[flightKey]; ok {
-		m.m3u8FlightMu.Unlock()
-		f.promoter.PromoteFromContext(ctx)
-		select {
-		case <-f.done:
-			return f.url, f.err
-		case <-ctx.Done():
-			return "", ctx.Err()
-		}
-	}
-	baseFetchCtx, cancel := detachedFlightContext(ctx, detachedFlightTimeout)
-	promoter, fetchCtx := ampapi.NewPriorityPromoter(baseFetchCtx)
-	f := &m3u8Flight{done: make(chan struct{}), promoter: promoter}
-	m.m3u8Flights[flightKey] = f
-	m.m3u8FlightMu.Unlock()
-
-	go func() {
-		// Use a detached queue ceiling (preserving StoreGate priority and
-		// allowing coalesced higher-priority callers to promote this flight)
-		// while Client.doStoreRequest enforces the per-attempt 30s HTTP timeout.
-		defer cancel()
-		res, ferr := runWithPlaybackPool(fetchCtx, ctx, m, "m3u8", pool, adamID, func(a *managedAccount) (*DispatchResult, error) {
-			return a.client.Dispatch(fetchCtx, adamID)
-		})
-		f.err = ferr
-		if ferr == nil {
-			f.url = res.MasterURL
-		}
-		// Publish only while we still own the flight. Invalidation removes
-		// it under the same lock before evicting the cache entry.
-		m.m3u8FlightMu.Lock()
-		if m.m3u8Flights[flightKey] == f {
-			if ferr == nil {
-				m.m3u8.Put(pool.scope, adamID, f.url)
-			} else if errors.Is(ferr, fairplay.ErrNoHLSPlaylist) {
+	return resolveManifest(ctx, m, m.m3u8Flights, pool, adamID, "m3u8",
+		func() (string, error, bool) {
+			u, noHLS, hit := m.m3u8.GetState(pool.scope, adamID)
+			if noHLS {
+				return "", fmt.Errorf("amcore: %w", ErrNoHLSPlaylist), true
+			}
+			return u, nil, hit
+		},
+		func(work context.Context, a *managedAccount) (string, error) {
+			res, err := a.client.Dispatch(work, adamID)
+			if err != nil {
+				return "", err
+			}
+			return res.MasterURL, nil
+		},
+		func(url string, err error) {
+			if err == nil {
+				m.m3u8.Put(pool.scope, adamID, url)
+			} else if errors.Is(err, fairplay.ErrNoHLSPlaylist) {
 				m.m3u8.PutNoHLS(pool.scope, adamID)
 			}
-			delete(m.m3u8Flights, flightKey)
-		}
-		m.m3u8FlightMu.Unlock()
-		close(f.done)
-	}()
-
-	select {
-	case <-f.done:
-		return f.url, f.err
-	case <-ctx.Done():
-		return "", ctx.Err()
-	}
+		})
 }
 
 func (m *Manager) invalidateFlightsForScopes(scopes []string, adamID string) {
@@ -1840,21 +1796,7 @@ func (m *Manager) invalidateFlightsForScopes(scopes []string, adamID string) {
 		}
 		return false
 	}
-	m.m3u8FlightMu.Lock()
-	for k := range m.m3u8Flights {
-		if matchKey(k) {
-			delete(m.m3u8Flights, k)
-		}
-	}
-	m.m3u8FlightMu.Unlock()
-
-	m.wpFlightMu.Lock()
-	for k := range m.wpFlights {
-		if matchKey(k) {
-			delete(m.wpFlights, k)
-		}
-	}
-	m.wpFlightMu.Unlock()
+	m.forgetManifestFlightsLocked(matchKey)
 }
 
 // InvalidateM3U8 evicts cached master playlist URLs for adamID. When ctx carries
@@ -1886,6 +1828,8 @@ func (m *Manager) InvalidateM3U8(ctx context.Context, adamID string) {
 }
 
 func (m *Manager) invalidateManifests(scopes []string, adamID string) {
+	m.manifestMu.Lock()
+	defer m.manifestMu.Unlock()
 	m.invalidateFlightsForScopes(scopes, adamID)
 	if len(scopes) == 0 {
 		m.m3u8.DeleteAdamID(adamID)

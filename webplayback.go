@@ -159,12 +159,7 @@ func clampVariantBitrateKbps(kbps, fallback int) int {
 	return kbps
 }
 
-type webPlaybackFlight struct {
-	done     chan struct{}
-	promoter *ampapi.PriorityPromoter
-	variants []hls.AudioVariant
-	err      error
-}
+type webPlaybackFlight = manifestFlight[[]hls.AudioVariant]
 
 type webPlaybackCacheItem struct {
 	key       string
@@ -335,49 +330,18 @@ func (b *PlaybackAccount) WebPlaybackVariants(ctx context.Context, adamID string
 }
 
 func (m *Manager) webVariants(ctx context.Context, adamID string, pool playbackPool) ([]hls.AudioVariant, error) {
-	if variants, ok := m.webPlayback.Get(pool.scope, adamID); ok {
-		return variants, nil
-	}
-
-	flightKey := m3u8CacheKey(pool.scope, adamID)
-	m.wpFlightMu.Lock()
-	if f, ok := m.wpFlights[flightKey]; ok {
-		m.wpFlightMu.Unlock()
-		f.promoter.PromoteFromContext(ctx)
-		select {
-		case <-f.done:
-			return slices.Clone(f.variants), f.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	baseFetchCtx, cancel := detachedFlightContext(ctx, detachedFlightTimeout)
-	promoter, fetchCtx := ampapi.NewPriorityPromoter(baseFetchCtx)
-	f := &webPlaybackFlight{done: make(chan struct{}), promoter: promoter}
-	m.wpFlights[flightKey] = f
-	m.wpFlightMu.Unlock()
-
-	go func() {
-		defer cancel()
-		variants, ferr := runWithPlaybackPool(fetchCtx, ctx, m, "webplayback", pool, adamID, func(a *managedAccount) ([]hls.AudioVariant, error) {
-			return a.client.WebPlaybackVariants(fetchCtx, adamID)
-		})
-		f.variants, f.err = variants, ferr
-		m.wpFlightMu.Lock()
-		if m.wpFlights[flightKey] == f {
-			if ferr == nil {
-				m.webPlayback.Put(pool.scope, adamID, variants)
+	variants, err := resolveManifest(ctx, m, m.wpFlights, pool, adamID, "webplayback",
+		func() ([]hls.AudioVariant, error, bool) {
+			v, hit := m.webPlayback.Get(pool.scope, adamID)
+			return v, nil, hit
+		},
+		func(work context.Context, a *managedAccount) ([]hls.AudioVariant, error) {
+			return a.client.WebPlaybackVariants(work, adamID)
+		},
+		func(v []hls.AudioVariant, err error) {
+			if err == nil {
+				m.webPlayback.Put(pool.scope, adamID, v)
 			}
-			delete(m.wpFlights, flightKey)
-		}
-		m.wpFlightMu.Unlock()
-		close(f.done)
-	}()
-
-	select {
-	case <-f.done:
-		return slices.Clone(f.variants), f.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+		})
+	return slices.Clone(variants), err
 }
