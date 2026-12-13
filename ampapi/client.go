@@ -35,7 +35,9 @@ type Config struct {
 	// OmitDefaultLanguage lets Apple choose the storefront language instead
 	// of sending the built-in catalog ("en-US") and lyrics ("en") defaults.
 	// Explicit languages and cached lyrics languages still take precedence.
-	OmitDefaultLanguage    bool
+	OmitDefaultLanguage bool
+	// TokenTTL caps developer token reuse (default 12 hours). An earlier
+	// provider expiry or JWT exp claim takes precedence.
 	TokenTTL               time.Duration
 	MaxParallelRequests    int
 	RequestsPerSecond      int

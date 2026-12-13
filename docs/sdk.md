@@ -43,6 +43,14 @@ if err != nil {
 - Apps with an existing identity provider can use `amsdk.NewSession`. Set `Playback.Scope` to a stable opaque account ID and storefront. The zero scope preserves the previous single-user layout. Bind callbacks to one immutable login and replace the whole session on account changes. The session owns its helper host and borrows the supplied engine.
 - If the host wraps `http.DefaultTransport`, the SDK preserves that transport for external requests. The wrapper owns the TLS policy, dialer, timeouts and connection pool. To configure CDN proxy routing, pinned addresses or custom dials, supply a concrete `BaseTransport` to `cdnhttp`. A wrapped transport cannot apply those options and returns an error before sending a request.
 
+### Account state and token renewal
+
+`Manager.Accounts()` reports the storefront recorded for each login or device. If it is unknown, the region stays empty and `Manager.Regions()` omits it while up to two workers query Apple. A later successful `amcore.Client.Region(ctx)` lookup also updates the manager. Select by account ID while discovery is pending. The `"us"` fallback returned by `Region` after a failed lookup applies only to that request.
+
+The lower-level `amcore.Client.Session()` returns a snapshot of the session fields and the top-level account map. Treat the shared cookie jar and nested metadata as read-only. Use one writer process per state directory. In-process token updates check that the stored login still matches before updating its session file.
+
+`MediaUserToken(ctx, false)` returns a token, its acquisition time and the local refresh time. After 12 hours a read can still use that token while one background exchange runs. After 24 hours, on a cold start without a token, or on explicit renewal, callers wait for the shared exchange and may cancel independently. Legacy records without a trustworthy acquisition time use the time the client loaded them. A confirmed refusal invalidates the matching credential immediately. The SDK never extends the refresh window on a cache hit.
+
 ## From discovery to playback
 
 With a session open, play the first page of search results. Keep the player alive after `Play` returns; `ctx` bounds startup, not the playback lifetime.
@@ -86,7 +94,9 @@ songs, err := data.SearchSongs(ctx, "MyGO!!!!!")
 
 For a signed-in host supply `DataConfig.API` to reuse its `*ampapi.Client`, a stable `Scope.AccountID` for synchronization, and `MediaUserToken`. `amsdk.FixedToken(token)` leaves renewal to the host. A renewable provider takes `(ctx, refresh)` and must always represent the same login. When a host can switch identities, set `DataConfig.Current` to check the captured login and cancel the request context on sign-out. A stale identity returns `amsdk.ErrStaleAccount`.
 
-The SDK can retry the **refused HTTP request** with a replacement token, not the surrounding multi-page read or playlist edit. A rate-limited write returns the error without resending. Album removal and playlist edits that scan tracks reject incomplete scans with `library.ErrUnstablePage`. A returned error does not roll back earlier successful writes. Reconcile before retrying a partially applied operation.
+A catalog playlist with a known storefront can load without a personal token. The SDK requests one for shared playlist artwork or when the account must supply the storefront. Callers sharing a storefront request keep their own cancellation and renewal callbacks.
+
+The SDK can retry the **refused HTTP request** with a replacement token. Earlier pages and completed edits stay untouched. A rate-limited write returns the error without resending. A persistent rate limit during `Library().AlbumURLs` stops further chunks and preserves the retry delay. Album removal and playlist edits that scan tracks reject incomplete scans with `library.ErrUnstablePage`. A returned error does not roll back earlier successful writes. Reconcile before retrying a partially applied operation.
 
 Both `data` and `session` expose:
 
@@ -100,7 +110,9 @@ Both `data` and `session` expose:
 
 Use `data.SearchSongs` for audio or `data.Catalog().Search` for display groups. For a custom view, call `api.Search(ctx, "jp", term, ampapi.SearchOptions{Types: []string{"songs"}})` on the underlying `*ampapi.Client`. Each group has its own `NextOffset`. Resolve each hit through `result.Resolve` before inspecting its relationships. `Attrs().InLibraryKnown` distinguishes a missing mark from an explicit `InLibrary == false`. An absent mark is not a reason to clear previously known membership.
 
-Set `ampapi.Config.OmitDefaultLanguage` to let Apple pick the storefront language when no language is supplied. Explicit choices still win. A host sharing a developer token can read `api.CachedDeveloperToken()` without doing I/O, then use `RefreshDeveloperToken(ctx, rejected)` on rejection. Pass the rejected token, not an empty string, so a late rejection cannot remove a newer token.
+Set `ampapi.Config.OmitDefaultLanguage` to let Apple pick the storefront language when no language is supplied. Explicit choices still win. A host sharing a developer token can read `api.CachedDeveloperToken()` without doing I/O. Pass the exact refused token to `RefreshDeveloperToken(ctx, rejected)` so a late refusal cannot remove a newer token.
+
+Developer tokens can refresh in the background before expiry. The earliest of the JWT `exp` claim, the provider's stated expiry and `ampapi.Config.TokenTTL` (12 hours by default) is the hard limit. A refresh failure can leave the previous token available only until that limit.
 
 `ampapi.NewClient` installs its own API redirect policy. For a separate mixed artwork/API client, `ampapi.CheckAppleRedirect` permits public HTTP(S) redirects but never reinstates stripped credentials. It does not validate the initial destination. Keep authenticated requests on trusted HTTPS endpoints.
 

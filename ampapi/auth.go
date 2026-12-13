@@ -356,9 +356,8 @@ func (c *Client) scrapeWebToken(ctx context.Context) (webToken, error) {
 	return webToken{}, fmt.Errorf("ampapi: cannot find Apple Music authorization token in %d index bundles", len(seen))
 }
 
-// RunTokenRefresher proactively refreshes the cached web-player token shortly
-// before expiry. It only refreshes a token that has already been fetched at
-// least once and stops when ctx is cancelled.
+// RunTokenRefresher checks for an existing web-player token approaching its
+// local refresh time. It stops when ctx is cancelled.
 func (c *Client) RunTokenRefresher(ctx context.Context) {
 	c.runTokenRefresher(ctx, tokenRefreshInterval)
 }
