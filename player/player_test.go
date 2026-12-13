@@ -185,6 +185,30 @@ func TestPlayerReplaceIndividualPolicies(t *testing.T) {
 	}
 }
 
+func TestPlayerCustomStopDecisionSurvivesResumeAndEOF(t *testing.T) {
+	var calls atomic.Int32
+	p := newTestPlayer(t, newSongSession(t), WithNext(func(_ int, _ []amsdk.Song) int {
+		calls.Add(1)
+		return -1
+	}))
+	if err := p.Play(t.Context(), amsdk.Song{CatalogID: "1"}, amsdk.Song{CatalogID: "2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Pause(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Resume(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Seek(p.State().Duration - 100*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "custom stop", 4*time.Second, func() bool { return p.State().Ended })
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("selected a successor %d times for the same occurrence", n)
+	}
+}
+
 func TestPlayerQueueTakeoverAndClaim(t *testing.T) {
 	s := newSongSession(t)
 	var calls atomic.Int32

@@ -34,7 +34,6 @@ func (p *Player) reportLocked(event func(Activity)) {
 	p.draining = make(chan struct{})
 	go func() {
 		p.mu.Lock()
-		defer p.mu.Unlock()
 		for len(p.events) > 0 && p.session.Ready() {
 			next := p.events[0]
 			p.events = p.events[1:]
@@ -45,6 +44,7 @@ func (p *Player) reportLocked(event func(Activity)) {
 		p.events = nil
 		close(p.draining)
 		p.draining = nil
+		p.mu.Unlock()
 	}()
 }
 

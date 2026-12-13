@@ -107,7 +107,7 @@ type Player struct {
 }
 
 type successor struct {
-	pos int
+	pos int // -1 records a host decision to stop after this occurrence
 	key string
 }
 
@@ -355,6 +355,9 @@ func (p *Player) prefetchLocked() {
 	}
 	pos := p.nextLocked()
 	if pos < 0 {
+		if p.opts.next != nil {
+			p.next = &successor{pos: -1}
+		}
 		return
 	}
 	p.serial++
@@ -382,7 +385,7 @@ func (p *Player) prefetchLocked() {
 }
 
 func (p *Player) promoted(s Snapshot) bool {
-	return p.next != nil && s.Token == p.token+1
+	return p.next != nil && p.next.pos >= 0 && s.Token == p.token+1
 }
 
 // A command can win the race with Transitioned after the mixer has
@@ -423,6 +426,7 @@ func (p *Player) ended(ev EndedEvent) {
 	if pos := p.nextLocked(); pos >= 0 {
 		p.startLocked(p.life, pos, activity.EndNaturalEnd) // asynchronous errors surface in State
 	} else {
+		p.next = nil
 		p.finished = true
 		p.notifyLocked()
 	}
