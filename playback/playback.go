@@ -292,6 +292,9 @@ func New(cfg Config) (*Resolver, error) {
 	return r, nil
 }
 
+// AMPClient returns the shared API client, including the resolver's request gate.
+func (r *Resolver) AMPClient() *ampapi.Client { return r.api }
+
 func requestKey(req Request) string {
 	return string(req.Kind) + "|" + req.ID + "|" + strings.ToLower(strings.TrimSpace(req.Quality)) + req.Policy.key()
 }

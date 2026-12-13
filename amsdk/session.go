@@ -41,6 +41,7 @@ type SessionConfig struct {
 // Session owns a resolver, in-process host and HTTP transport for one account.
 // A session never closes the engine supplied in SessionConfig.Helper.
 type Session struct {
+	services
 	files    map[cache.Kind]diskCache
 	native   *amcore.PlaybackAccount
 	resolver *playback.Resolver
@@ -94,6 +95,7 @@ func NewSession(cfg SessionConfig) (*Session, error) {
 	if err != nil {
 		return nil, errors.Join(err, s.Close())
 	}
+	s.services = services{api: s.resolver.AMPClient(), owner: s, identity: scope, token: p.MediaUserToken, region: p.Storefront}
 	return s, nil
 }
 
