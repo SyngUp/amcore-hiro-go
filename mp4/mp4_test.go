@@ -1309,3 +1309,90 @@ func showBits(buf []byte, bitOffset, n int) uint32 {
 	}
 	return out
 }
+
+func TestPrepareInitAndDecryptLegacyCBC2(t *testing.T) {
+	t.Parallel()
+	keyBytes := bytes.Repeat([]byte{0x42}, 16)
+	ivBytes := bytes.Repeat([]byte{0x19}, 16)
+	fpKey, err := fairplay.NewKey(keyBytes, ivBytes)
+	if err != nil {
+		t.Fatalf("NewKey: %v", err)
+	}
+	fpDec, err := NewFairPlayDecrypter(fpKey)
+	if err != nil {
+		t.Fatalf("NewFairPlayDecrypter: %v", err)
+	}
+
+	// Build a legacy WebPlayback FairPlay AAC init segment:
+	// enca -> esds + sinf { frma="mp4a", schm="cbc2" (no tenc) }.
+	init := mp4ff.CreateEmptyInit()
+	trak := init.AddEmptyTrack(44100, "audio", "und")
+	entry := mp4ff.NewAudioSampleEntryBox("enca")
+	entry.SampleRate = 44100
+	entry.ChannelCount = 2
+	entry.SampleSize = 16
+	entry.AddChild(mp4ff.CreateEsdsBox([]byte{0x12, 0x10}))
+	sinf := &mp4ff.SinfBox{}
+	sinf.AddChild(&mp4ff.FrmaBox{DataFormat: "mp4a"})
+	sinf.AddChild(&mp4ff.SchmBox{SchemeType: "cbc2", SchemeVersion: 0x00010000})
+	entry.AddChild(sinf)
+	trak.Mdia.Minf.Stbl.Stsd.AddChild(entry)
+
+	pt := makeValidAACPacket(69, 7)
+	blk, err := aes.NewCipher(keyBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct := bytes.Clone(pt)
+	aligned := len(ct) &^ 15
+	cipher.NewCBCEncrypter(blk, ivBytes).CryptBlocks(ct[:aligned], ct[:aligned])
+
+	var encBuf bytes.Buffer
+	if err := init.Encode(&encBuf); err != nil {
+		t.Fatal(err)
+	}
+	frag, err := mp4ff.CreateFragment(1, trak.Tkhd.TrackID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frag.AddFullSample(mp4ff.FullSample{
+		Sample:     mp4ff.NewSample(mp4ff.SyncSampleFlags, 1024, uint32(len(ct)), 0),
+		DecodeTime: 0,
+		Data:       bytes.Clone(ct),
+	})
+	if err := frag.Encode(&encBuf); err != nil {
+		t.Fatal(err)
+	}
+
+	outPath := filepath.Join(t.TempDir(), "cbc2.m4a")
+	f, err := os.Create(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := DecryptToProgressiveM4A(context.Background(), bytes.NewReader(encBuf.Bytes()), f, func(descIndex int, _ bool) (SampleDecrypter, error) {
+		if descIndex != 1 {
+			t.Fatalf("unexpected descIndex=%d, want 1", descIndex)
+		}
+		return fpDec, nil
+	}, ProgressiveDecryptOptions{VerifyInline: true})
+	_ = f.Close()
+	if err != nil {
+		t.Fatalf("DecryptToProgressiveM4A(cbc2) = %v", err)
+	}
+	if !res.InlineVerify.Verified || res.InlineVerify.Err != nil {
+		t.Fatalf("InlineVerify = %+v, want Verified=true Err=nil", res.InlineVerify)
+	}
+	if res.Codec != "mp4a" {
+		t.Fatalf("res.Codec = %q, want mp4a", res.Codec)
+	}
+	if err := VerifyMP4FileLayout(context.Background(), outPath); err != nil {
+		t.Fatalf("VerifyMP4FileLayout(cbc2) = %v", err)
+	}
+	rawOut, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(rawOut, pt) {
+		t.Fatal("decrypted output does not contain expected plaintext AAC sample")
+	}
+}

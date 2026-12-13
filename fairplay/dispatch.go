@@ -4,10 +4,39 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/SyngUp/amcore-hiro-go/internal/plist"
 )
+
+// ErrNoHLSPlaylist reports that subPlaybackDispatch returned a song item
+// carrying only legacy non-HLS assets (for example .m4p) and no HLS master
+// playlist URL.
+var ErrNoHLSPlaylist = errors.New("subPlaybackDispatch returned no HLS playlist URL")
+
+func isExplicitNonHLSURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return true
+	}
+	p := strings.ToLower(u.Path)
+	for _, ext := range []string{".m4p", ".m4a", ".mp4", ".m4v", ".mov", ".aac", ".mp3", ".flac", ".alac", ".wav"} {
+		if strings.HasSuffix(p, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+func isHLSPlaylistURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	p := strings.ToLower(u.Path)
+	return strings.HasSuffix(p, ".m3u8") || strings.HasSuffix(p, ".m3u")
+}
 
 // BuildDispatchBody builds the XML plist body for subPlaybackDispatch.
 func BuildDispatchBody(guid, adamID string, sbsyncPkt, kbsyncPkt []byte) ([]byte, error) {
@@ -34,19 +63,38 @@ func DispatchPlaylistURL(doc map[string]any) (string, error) {
 	if item == nil {
 		return "", errors.New("subPlaybackDispatch returned no items")
 	}
+	hasNonHLSAsset := false
 	for _, key := range []string{"mp-hls-playlist-url", "hls-playlist-url"} {
-		if s, ok := item[key].(string); ok && s != "" {
+		if s, ok := item[key].(string); ok {
+			s = strings.TrimSpace(s)
+			if s == "" {
+				continue
+			}
+			if isExplicitNonHLSURL(s) {
+				hasNonHLSAsset = true
+				continue
+			}
 			return s, nil
 		}
 	}
 	if assets, ok := item["assets"].([]any); ok {
 		for _, a := range assets {
 			if m, ok := a.(map[string]any); ok {
-				if u, ok := m["URL"].(string); ok && u != "" {
-					return u, nil
+				if u, ok := m["URL"].(string); ok {
+					u = strings.TrimSpace(u)
+					if u == "" {
+						continue
+					}
+					if isHLSPlaylistURL(u) {
+						return u, nil
+					}
+					hasNonHLSAsset = true
 				}
 			}
 		}
+	}
+	if hasNonHLSAsset {
+		return "", ErrNoHLSPlaylist
 	}
 	return "", errors.New("subPlaybackDispatch returned no playlist URL")
 }

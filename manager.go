@@ -224,10 +224,11 @@ type keyFlight struct {
 }
 
 type m3u8Flight struct {
-	done     chan struct{}
-	promoter *ampapi.PriorityPromoter
-	url      string
-	err      error
+	done        chan struct{}
+	promoter    *ampapi.PriorityPromoter
+	invalidated atomic.Bool
+	url         string
+	err         error
 }
 
 type leaseFlight struct {
@@ -245,6 +246,7 @@ type Manager struct {
 	amp              *ampapi.Client
 	keys             *KeyStore
 	m3u8             *m3u8Cache
+	webPlayback      *webPlaybackCache
 	disableStoreGate bool
 	storeMaxParallel int
 	storeRPS         int
@@ -267,6 +269,8 @@ type Manager struct {
 	flights      map[string]*keyFlight
 	m3u8FlightMu sync.Mutex
 	m3u8Flights  map[string]*m3u8Flight
+	wpFlightMu   sync.Mutex
+	wpFlights    map[string]*webPlaybackFlight
 	leaseMu      sync.Mutex
 	leases       map[string]*LeaseState
 	leaseFlights map[string]*leaseFlight
@@ -305,8 +309,10 @@ func Open(stateDir string, opts ManagerOptions) (*Manager, error) {
 		ks.SetMaxDisk(opts.MaxDiskKeys)
 	}
 	var m3u8Store *m3u8Cache
+	var wpStore *webPlaybackCache
 	if !opts.DisableM3U8Cache {
 		m3u8Store = newM3U8Cache(opts.M3U8CacheSize, opts.M3U8CacheTTL)
+		wpStore = newWebPlaybackCache(opts.M3U8CacheSize, opts.M3U8CacheTTL)
 	}
 
 	hc := opts.HTTPClient
@@ -324,6 +330,7 @@ func Open(stateDir string, opts ManagerOptions) (*Manager, error) {
 		amp:              ampClient,
 		keys:             ks,
 		m3u8:             m3u8Store,
+		webPlayback:      wpStore,
 		disableStoreGate: opts.DisableStoreGate,
 		storeMaxParallel: opts.StoreMaxParallel,
 		storeRPS:         opts.StoreRequestsPerSecond,
@@ -335,6 +342,7 @@ func Open(stateDir string, opts ManagerOptions) (*Manager, error) {
 		logins:           map[string]*pendingLogin{},
 		flights:          map[string]*keyFlight{},
 		m3u8Flights:      map[string]*m3u8Flight{},
+		wpFlights:        map[string]*webPlaybackFlight{},
 		leases:           map[string]*LeaseState{},
 		leaseFlights:     map[string]*leaseFlight{},
 		leaseGen:         map[string]uint64{},
@@ -961,6 +969,10 @@ func isPoolFailoverError(ctx context.Context, err error) bool {
 	if errors.As(err, &se) {
 		return isRetryableStoreStatus(se.status)
 	}
+	var ampErr *ampapi.RequestError
+	if errors.As(err, &ampErr) {
+		return isRetryableStoreStatus(ampErr.StatusCode)
+	}
 	return isRetryableStoreError(ctx, err)
 }
 
@@ -1482,6 +1494,7 @@ func (m *Manager) RemoveAccount(selector string) error {
 				_ = os.RemoveAll(a.dir)
 			}
 			m.m3u8.DeleteAccount(a.id)
+			m.webPlayback.DeleteAccount(a.id)
 			if a.region != "" {
 				stillHasRegion := false
 				for _, rem := range m.accounts {
@@ -1492,6 +1505,7 @@ func (m *Manager) RemoveAccount(selector string) error {
 				}
 				if !stillHasRegion {
 					m.m3u8.DeleteAccount(regionScopeKey(a.region))
+					m.webPlayback.DeleteAccount(regionScopeKey(a.region))
 					m.crossRegion.deleteRegion(a.region)
 				}
 			}
@@ -1563,7 +1577,10 @@ func (m *Manager) M3U8(ctx context.Context, adamID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if u, ok := m.m3u8.Get(pool.scope, adamID); ok {
+	if u, noHLS, ok := m.m3u8.GetState(pool.scope, adamID); ok {
+		if noHLS {
+			return "", fmt.Errorf("amcore: %w", ErrNoHLSPlaylist)
+		}
 		return u, nil
 	}
 
@@ -1595,12 +1612,19 @@ func (m *Manager) M3U8(ctx context.Context, adamID string) (string, error) {
 		})
 		if ferr == nil {
 			f.url = res.MasterURL
-			m.m3u8.Put(pool.scope, adamID, res.MasterURL)
+			if !f.invalidated.Load() {
+				m.m3u8.Put(pool.scope, adamID, res.MasterURL)
+			}
 		} else {
+			if errors.Is(ferr, fairplay.ErrNoHLSPlaylist) && !f.invalidated.Load() {
+				m.m3u8.PutNoHLS(pool.scope, adamID)
+			}
 			f.err = ferr
 		}
 		m.m3u8FlightMu.Lock()
-		delete(m.m3u8Flights, flightKey)
+		if m.m3u8Flights[flightKey] == f {
+			delete(m.m3u8Flights, flightKey)
+		}
 		m.m3u8FlightMu.Unlock()
 		close(f.done)
 	}()
@@ -1611,6 +1635,38 @@ func (m *Manager) M3U8(ctx context.Context, adamID string) (string, error) {
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
+}
+
+func (m *Manager) invalidateFlightsForScopes(scopes []string, adamID string) {
+	all := len(scopes) == 0
+	matchKey := func(k string) bool {
+		if all {
+			return strings.HasSuffix(k, "\x00"+adamID)
+		}
+		for _, s := range scopes {
+			if k == m3u8CacheKey(s, adamID) {
+				return true
+			}
+		}
+		return false
+	}
+	m.m3u8FlightMu.Lock()
+	for k, f := range m.m3u8Flights {
+		if matchKey(k) {
+			f.invalidated.Store(true)
+			delete(m.m3u8Flights, k)
+		}
+	}
+	m.m3u8FlightMu.Unlock()
+
+	m.wpFlightMu.Lock()
+	for k, f := range m.wpFlights {
+		if matchKey(k) {
+			f.invalidated.Store(true)
+			delete(m.wpFlights, k)
+		}
+	}
+	m.wpFlightMu.Unlock()
 }
 
 // InvalidateM3U8 evicts cached master playlist URLs for adamID. When ctx carries
@@ -1624,17 +1680,28 @@ func (m *Manager) InvalidateM3U8(ctx context.Context, adamID string) {
 	}
 	if sel := accountFromContext(ctx); sel != "" {
 		if pool, err := m.pickPlaybackPool(sel, "", false); err == nil {
+			scopes := make([]string, 0, 1+2*len(pool.primary))
+			scopes = append(scopes, pool.scope)
 			m.m3u8.Delete(pool.scope, adamID)
+			m.webPlayback.Delete(pool.scope, adamID)
 			for _, a := range pool.primary {
+				scopes = append(scopes, a.id)
 				m.m3u8.Delete(a.id, adamID)
+				m.webPlayback.Delete(a.id, adamID)
 				if a.region != "" {
-					m.m3u8.Delete(regionScopeKey(a.region), adamID)
+					rs := regionScopeKey(a.region)
+					scopes = append(scopes, rs)
+					m.m3u8.Delete(rs, adamID)
+					m.webPlayback.Delete(rs, adamID)
 				}
 			}
+			m.invalidateFlightsForScopes(scopes, adamID)
 			return
 		}
 	}
 	m.m3u8.DeleteAdamID(adamID)
+	m.webPlayback.DeleteAdamID(adamID)
+	m.invalidateFlightsForScopes(nil, adamID)
 }
 
 // Key returns a hardware-accelerated *fairplay.Key for (adamID, keyURI),

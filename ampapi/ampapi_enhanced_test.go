@@ -19,12 +19,13 @@ import (
 func newTestClient(t *testing.T, baseURL string) *Client {
 	t.Helper()
 	return NewClient(Config{
-		APIBase:           baseURL,
-		WebPlaybackURL:    baseURL + "/webPlayback",
-		AllowInsecureHTTP: true,
-		RequestsPerSecond: 200,
-		RequestBurst:      200,
-		RetryDelay:        func(http.Header) time.Duration { return 5 * time.Millisecond },
+		APIBase:               baseURL,
+		WebPlaybackURL:        baseURL + "/webPlayback",
+		WebPlaybackLicenseURL: baseURL + "/acquireWebPlaybackLicense",
+		AllowInsecureHTTP:     true,
+		RequestsPerSecond:     200,
+		RequestBurst:          200,
+		RetryDelay:            func(http.Header) time.Duration { return 5 * time.Millisecond },
 		DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) {
 			return makeTestJWT("WebPlayKid", time.Now().Add(6*time.Hour)), time.Time{}, nil
 		},
@@ -653,5 +654,77 @@ func TestISRCAndCatalogEnhancements(t *testing.T) {
 	mb, err := c.MotionArtworkBatch(context.Background(), "us", "songs", []string{"10", "i.skip"})
 	if err != nil || mb["10"].Square != "https://mvod.example/song-album.m3u8" || len(mb) != 1 {
 		t.Fatalf("MotionArtworkBatch = %+v, %v", mb, err)
+	}
+}
+
+func TestWebPlaybackFairPlayAssetsAndAcquireLicense(t *testing.T) {
+	t.Parallel()
+	var gotLicensePayload map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/webPlayback":
+			_, _ = w.Write([]byte(`{"songList":[{
+				"hls-key-cert-url":"https://s.mzstatic.com/skdtool_2021_certbundle.bin",
+				"hls-key-server-url":"https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense",
+				"assets":[
+					{"flavor":"30:cbcp256","URL":"https://aod-ssl.itunes.apple.com/track.cphq.aac.wa.m3u8","metadata":{"bitRate":192,"sampleRate":44100}},
+					{"flavor":"34:cbcp64","URL":"https://aod-ssl.itunes.apple.com/track.cpsl.aac.wa.m3u8","metadata":{"bitRate":56,"sampleRate":44100}},
+					{"flavor":"28:ctrp256","URL":"https://aod-ssl.itunes.apple.com/track.rphq.aac.wa.m3u8","metadata":{"bitRate":192,"sampleRate":44100}},
+					{"flavor":"HQ","URL":"https://streamingaudio.itunes.apple.com/track.plus.aac.a.m4p","metadata":{"bitRate":192,"sampleRate":44100}}
+				]
+			}]}`))
+		case "/acquireWebPlaybackLicense":
+			_ = json.NewDecoder(r.Body).Decode(&gotLicensePayload)
+			if gotLicensePayload["adamId"] == "999" {
+				_, _ = w.Write([]byte(`{"status":2002,"customerMessage":"expired"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"status":0,"errorCode":0,"license":"AQIDBA=="}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv.URL)
+	assets, err := c.WebPlaybackFairPlayAssets(context.Background(), "mut-1", "1436643507")
+	if err != nil {
+		t.Fatalf("WebPlaybackFairPlayAssets = %v", err)
+	}
+	if len(assets) != 2 {
+		t.Fatalf("assets count = %d, want 2 (only :cbcp .m3u8 flavors): %+v", len(assets), assets)
+	}
+	if assets[0].Flavor != "30:cbcp256" || assets[0].BitRate != 192 || assets[0].SampleRate != 44100 {
+		t.Fatalf("asset[0] = %+v", assets[0])
+	}
+	if assets[1].Flavor != "34:cbcp64" || assets[1].BitRate != 56 {
+		t.Fatalf("asset[1] = %+v", assets[1])
+	}
+
+	ckc, err := c.AcquireWebPlaybackFairPlayLicense(context.Background(), "mut-1", "1436643507", "skd://itunes.apple.com/afs_1436643507_31", []byte("spc-bytes"))
+	if err != nil {
+		t.Fatalf("AcquireWebPlaybackFairPlayLicense = %v", err)
+	}
+	if string(ckc) != "\x01\x02\x03\x04" {
+		t.Fatalf("ckc = %x, want 01020304", ckc)
+	}
+	if gotLicensePayload["key-system"] != "com.apple.fps" || gotLicensePayload["user-initiated"] != true {
+		t.Fatalf("license payload = %+v", gotLicensePayload)
+	}
+
+	if _, err := c.AcquireWebPlaybackFairPlayLicense(context.Background(), "mut-1", "999", "skd://itunes.apple.com/afs_999", []byte("spc")); !IsUserTokenRejected(err) {
+		t.Fatalf("status=2002 err = %v, want IsUserTokenRejected", err)
+	}
+}
+
+func TestWebPlaybackFairPlayAssetsRejectsEmptySongList(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	c := newTestClient(t, srv.URL)
+	if _, err := c.WebPlaybackFairPlayAssets(context.Background(), "mut-1", "1436643507"); err == nil {
+		t.Fatalf("expected error on empty {} webPlayback response")
 	}
 }

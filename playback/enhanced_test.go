@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/hls"
 )
 
@@ -229,5 +230,170 @@ func TestSelectEnhancedStreamFastPathsEscalationAndRetry(t *testing.T) {
 	})
 	if !errors.Is(err, ErrNoEnhancedHLS) {
 		t.Fatalf("missing manifest err = %v, want ErrNoEnhancedHLS", err)
+	}
+}
+
+func TestSelectEnhancedStreamWebPlaybackFallback(t *testing.T) {
+	t.Parallel()
+	const afsKey = "skd://itunes.apple.com/afs_1436643507_31_a_Music128/v4/50/3f/ae/id"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/wp/aac.m3u8":
+			_, _ = io.WriteString(w, makeMediaPlaylist("mzaf.cmhq.aac.wa.mp4", afsKey))
+		case "/wp/he.m3u8":
+			_, _ = io.WriteString(w, makeMediaPlaylist("mzaf.cmsl.aac.wa.mp4", afsKey))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	wpVariants := []hls.AudioVariant{
+		{URI: srv.URL + "/wp/aac.m3u8", Audio: "audio-stereo-192", Codecs: "mp4a.40.2", Bandwidth: 192_000, SampleRate: 44100, Channels: "2"},
+		{URI: srv.URL + "/wp/he.m3u8", Audio: "audio-HE-stereo-56", Codecs: "mp4a.40.5", Bandwidth: 56_000, SampleRate: 44100, Channels: "2"},
+	}
+
+	var wpCalls atomic.Int32
+	deviceNoHLS := func(context.Context) (string, error) {
+		return "", fairplay.ErrNoHLSPlaylist
+	}
+	wpFallback := func(context.Context) ([]hls.AudioVariant, error) {
+		wpCalls.Add(1)
+		return wpVariants, nil
+	}
+
+	// 1. ALAC returns ErrCodecNotFound without invoking WebPlaybackFallback.
+	_, err := SelectEnhancedStream(context.Background(), EnhancedSelectOptions{
+		SongID:              "1436643507",
+		Codec:               "alac",
+		HTTPClient:          srv.Client(),
+		DeviceManifest:      deviceNoHLS,
+		WebPlaybackFallback: wpFallback,
+	})
+	if !errors.Is(err, hls.ErrCodecNotFound) || wpCalls.Load() != 0 {
+		t.Fatalf("alac on legacy track: err=%v wpCalls=%d, want ErrCodecNotFound / 0", err, wpCalls.Load())
+	}
+
+	// 2. AAC falls back to WebPlayback, strips PrefetchKey so descIndex 1 uses afsKey.
+	sel, err := SelectEnhancedStream(context.Background(), EnhancedSelectOptions{
+		SongID:              "1436643507",
+		Codec:               "aac",
+		HTTPClient:          srv.Client(),
+		DeviceManifest:      deviceNoHLS,
+		WebPlaybackFallback: wpFallback,
+	})
+	if err != nil {
+		t.Fatalf("aac webplayback fallback: %v", err)
+	}
+	if sel.Source != "webplayback" || sel.Variant.Audio != "audio-stereo-192" || !strings.HasSuffix(sel.MediaURI, "mzaf.cmhq.aac.wa.mp4") {
+		t.Fatalf("unexpected webplayback selection: %+v", sel)
+	}
+	if !slices.Equal(sel.Keys, []string{afsKey}) {
+		t.Fatalf("webplayback keys = %v, want [%s] (no PrefetchKey)", sel.Keys, afsKey)
+	}
+
+	// 3. HE-AAC selects 34:cbcp64 variant.
+	selHE, err := SelectEnhancedStream(context.Background(), EnhancedSelectOptions{
+		SongID:              "1436643507",
+		Codec:               "he",
+		HTTPClient:          srv.Client(),
+		DeviceManifest:      deviceNoHLS,
+		WebPlaybackFallback: wpFallback,
+	})
+	if err != nil {
+		t.Fatalf("he webplayback fallback: %v", err)
+	}
+	if selHE.Source != "webplayback" || selHE.Variant.Audio != "audio-HE-stereo-56" || !slices.Equal(selHE.Keys, []string{afsKey}) {
+		t.Fatalf("unexpected he webplayback selection: %+v", selHE)
+	}
+
+	// 4. Without WebPlaybackFallback, ErrNoHLSPlaylist maps to ErrNoEnhancedHLS.
+	_, err = SelectEnhancedStream(context.Background(), EnhancedSelectOptions{
+		SongID:         "1436643507",
+		Codec:          "aac",
+		HTTPClient:     srv.Client(),
+		DeviceManifest: deviceNoHLS,
+	})
+	if !errors.Is(err, ErrNoEnhancedHLS) {
+		t.Fatalf("without WebPlaybackFallback err = %v, want ErrNoEnhancedHLS", err)
+	}
+}
+
+func TestSelectEnhancedStreamWebPlaybackGuardsAndRefresh(t *testing.T) {
+	t.Parallel()
+	const afsKey = "skd://itunes.apple.com/afs_1436643507_31"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/nokey.m3u8":
+			_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4.0,\nseg0.m4s\n"))
+		case "/expired.m3u8":
+			w.WriteHeader(http.StatusForbidden)
+		case "/wp.m3u8":
+			_, _ = w.Write([]byte("#EXTM3U\n" +
+				"#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"" + afsKey + "\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n" +
+				"#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4.0,\nseg0.m4s\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. WebPlayback playlist without real FairPlay key must fail instead of falling back to PrefetchKey.
+	_, err := SelectEnhancedStream(context.Background(), EnhancedSelectOptions{
+		SongID:     "1436643507",
+		Codec:      "aac",
+		HTTPClient: srv.Client(),
+		DeviceManifest: func(context.Context) (string, error) {
+			return "", fairplay.ErrNoHLSPlaylist
+		},
+		WebPlaybackFallback: func(context.Context) ([]hls.AudioVariant, error) {
+			return []hls.AudioVariant{{Audio: "audio-stereo-192", URI: srv.URL + "/nokey.m3u8"}}, nil
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "missing FairPlay content key") {
+		t.Fatalf("expected missing FairPlay content key error, got %v", err)
+	}
+
+	// 2. Refreshing an expired device manifest that now returns ErrNoHLSPlaylist falls back to WebPlayback.
+	var deviceCalls atomic.Int32
+	sel, err := SelectEnhancedStream(context.Background(), EnhancedSelectOptions{
+		SongID:     "1436643507",
+		Codec:      "aac",
+		HTTPClient: srv.Client(),
+		DeviceManifest: func(context.Context) (string, error) {
+			if deviceCalls.Add(1) == 1 {
+				return srv.URL + "/expired.m3u8", nil
+			}
+			return "", fairplay.ErrNoHLSPlaylist
+		},
+		InvalidateDeviceManifest: func(context.Context) {},
+		WebPlaybackFallback: func(context.Context) ([]hls.AudioVariant, error) {
+			return []hls.AudioVariant{{Audio: "audio-stereo-192", URI: srv.URL + "/wp.m3u8"}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("refresh->webplayback fallback err = %v", err)
+	}
+	if sel.Source != "webplayback" || !slices.Equal(sel.Keys, []string{afsKey}) {
+		t.Fatalf("unexpected selection: %+v", sel)
+	}
+
+	// 3. Refresh error is surfaced rather than swallowed behind the old 403.
+	refreshErr := errors.New("session expired")
+	deviceCalls.Store(0)
+	_, err = SelectEnhancedStream(context.Background(), EnhancedSelectOptions{
+		SongID:     "1436643507",
+		Codec:      "aac",
+		HTTPClient: srv.Client(),
+		DeviceManifest: func(context.Context) (string, error) {
+			if deviceCalls.Add(1) == 1 {
+				return srv.URL + "/expired.m3u8", nil
+			}
+			return "", refreshErr
+		},
+		InvalidateDeviceManifest: func(context.Context) {},
+	})
+	if !errors.Is(err, refreshErr) {
+		t.Fatalf("refresh err = %v, want %v", err, refreshErr)
 	}
 }

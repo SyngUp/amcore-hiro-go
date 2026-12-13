@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/account"
+	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/hls"
 )
 
@@ -13,6 +14,10 @@ const (
 	// FairPlay key used for connectivity checks and opening segments.
 	PrefetchAdamID = "0"
 	PrefetchKeyURI = hls.PrefetchKey
+
+	// WebPlaybackKeyURIPrefix identifies Apple WebPlayback FairPlay content key
+	// URIs acquired via acquireWebPlaybackLicense rather than /music/fps.
+	WebPlaybackKeyURIPrefix = "skd://itunes.apple.com/afs_"
 
 	LoginStatusLoggedIn     = "logged_in"
 	LoginStatusNeedsTwoStep = "needs_2fa"
@@ -43,6 +48,7 @@ var (
 	ErrSubscriptionInactive  = account.ErrSubscriptionInactive
 	ErrReauthRequired        = account.ErrReauthRequired
 	ErrRegionalUnavailable   = errors.New("amcore: track unavailable in storefront")
+	ErrNoHLSPlaylist         = fairplay.ErrNoHLSPlaylist
 )
 
 // ErrorCategory classifies err into a UI-agnostic semantic category:

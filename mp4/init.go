@@ -155,6 +155,7 @@ func PrepareInit(init *mp4ff.InitSegment, opts ...InitOptions) (InitEncryption, 
 		return InitEncryption{}, errors.New("mp4: init segment has no moov box")
 	}
 	info := InspectInitEncryption(init)
+	normalizeLegacyCBC2Init(init)
 
 	if _, err := mp4ff.DecryptInit(init); err != nil {
 		return info, fmt.Errorf("mp4: decrypt init: %w", err)
@@ -195,6 +196,34 @@ func PrepareInit(init *mp4ff.InitSegment, opts ...InitOptions) (InitEncryption, 
 		}
 	}
 	return info, nil
+}
+
+// normalizeLegacyCBC2Init rewrites Apple's legacy FairPlay audio scheme
+// ("cbc2", whole-block CBC without tenc, used on WebPlayback 30:cbcp256 and
+// 34:cbcp64 AAC streams) to "cbcs" on enca sample entries right before
+// mp4ff.DecryptInit so mp4ff strips sinf and restores the original codec box
+// while InspectInitEncryption preserves the original "cbc2" scheme metadata.
+func normalizeLegacyCBC2Init(init *mp4ff.InitSegment) {
+	if init == nil || init.Moov == nil {
+		return
+	}
+	for _, trak := range init.Moov.Traks {
+		if trak.Mdia == nil || trak.Mdia.Minf == nil || trak.Mdia.Minf.Stbl == nil || trak.Mdia.Minf.Stbl.Stsd == nil {
+			continue
+		}
+		for _, child := range trak.Mdia.Minf.Stbl.Stsd.Children {
+			entry, ok := child.(*mp4ff.AudioSampleEntryBox)
+			if !ok || entry.Type() != "enca" {
+				continue
+			}
+			for _, sub := range entry.Children {
+				sinf, ok := sub.(*mp4ff.SinfBox)
+				if ok && sinf.Schm != nil && sinf.Schm.SchemeType == "cbc2" {
+					sinf.Schm.SchemeType = "cbcs"
+				}
+			}
+		}
+	}
 }
 
 // FilterEncryptionSampleGroups removes sbgp/sgpd boxes that describe

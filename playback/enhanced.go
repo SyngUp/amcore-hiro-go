@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/hls"
 )
 
@@ -84,6 +85,13 @@ type EnhancedSelectOptions struct {
 	// (e.g. via amcore.Manager.InvalidateM3U8) so SelectEnhancedStream can retry
 	// once with a fresh URL.
 	InvalidateDeviceManifest func(ctx context.Context)
+
+	// WebPlaybackFallback optionally resolves FairPlay HLS AAC media playlist
+	// variants (via webPlayback 30:cbcp256 / 34:cbcp64) when neither catalog
+	// EnhancedHLS nor DeviceManifest supplies an HLS master playlist. Invoked
+	// only for AAC / HE-AAC codecs; other codecs return hls.CodecNotFoundError
+	// so callers can fall back cleanly to AAC.
+	WebPlaybackFallback func(ctx context.Context) ([]hls.AudioVariant, error)
 }
 
 // EnhancedSelection holds the chosen HLS audio rendition and parsed media playlist.
@@ -93,7 +101,7 @@ type EnhancedSelection struct {
 	Media     hls.MediaPlaylist
 	MediaURI  string
 	Keys      []string // Filtered via hls.FilterKeysForCodec
-	Source    string   // "catalog" or "device"
+	Source    string   // "catalog", "device", or "webplayback"
 }
 
 // SelectEnhancedStream selects an HLS audio stream and parses its media playlist.
@@ -143,6 +151,12 @@ func SelectEnhancedStream(ctx context.Context, opts EnhancedSelectOptions) (*Enh
 			return nil, err
 		}
 		keys := hls.FilterKeysForCodec(media.Keys, codec)
+		if source == "webplayback" {
+			keys = stripPrefetchKey(keys)
+			if len(keys) == 0 {
+				return nil, errors.New("webPlayback media playlist missing FairPlay content key")
+			}
+		}
 		return &EnhancedSelection{
 			MasterURL: masterURL,
 			Variant:   selected,
@@ -200,6 +214,45 @@ func SelectEnhancedStream(ctx context.Context, opts EnhancedSelectOptions) (*Enh
 		}
 	}
 
+	noEnhancedErr := func() error {
+		if opts.SongID != "" {
+			return fmt.Errorf("song %s: %w", opts.SongID, ErrNoEnhancedHLS)
+		}
+		return ErrNoEnhancedHLS
+	}
+
+	tryWebPlayback := func() (*EnhancedSelection, error) {
+		if opts.WebPlaybackFallback == nil {
+			return nil, noEnhancedErr()
+		}
+		if codec != hls.CodecAAC && codec != hls.CodecHE {
+			return nil, fmt.Errorf("select %s media: %w", codec, hls.CodecNotFoundError{Codec: codec})
+		}
+		variants, wpErr := opts.WebPlaybackFallback(ctx)
+		if wpErr != nil {
+			return nil, fmt.Errorf("request webPlayback variants: %w", wpErr)
+		}
+		if len(variants) == 0 {
+			return nil, noEnhancedErr()
+		}
+		sel, selErr := extractFromVariants("", "webplayback", variants)
+		if selErr != nil && ctx.Err() == nil && !errors.Is(selErr, hls.ErrCodecNotFound) && opts.InvalidateDeviceManifest != nil {
+			opts.InvalidateDeviceManifest(ctx)
+			freshVariants, freshErr := opts.WebPlaybackFallback(ctx)
+			if freshErr != nil {
+				return nil, fmt.Errorf("request webPlayback variants: %w", freshErr)
+			}
+			if len(freshVariants) == 0 {
+				return nil, noEnhancedErr()
+			}
+			sel, selErr = extractFromVariants("", "webplayback", freshVariants)
+		}
+		if selErr != nil {
+			return nil, fmt.Errorf("select %s media: %w", codec, selErr)
+		}
+		return sel, nil
+	}
+
 	if opts.DeviceManifest == nil {
 		if webVariants != nil {
 			sel, err := extractFromVariants(webURL, "catalog", webVariants)
@@ -208,22 +261,19 @@ func SelectEnhancedStream(ctx context.Context, opts EnhancedSelectOptions) (*Enh
 			}
 			return nil, fmt.Errorf("select %s media: %w", codec, err)
 		}
-		if opts.SongID != "" {
-			return nil, fmt.Errorf("song %s: %w", opts.SongID, ErrNoEnhancedHLS)
-		}
-		return nil, ErrNoEnhancedHLS
+		return tryWebPlayback()
 	}
 
 	masterURL, err := opts.DeviceManifest(ctx)
 	if err != nil {
+		if errors.Is(err, fairplay.ErrNoHLSPlaylist) {
+			return tryWebPlayback()
+		}
 		return nil, fmt.Errorf("request device m3u8: %w", err)
 	}
 	masterURL = strings.TrimSpace(masterURL)
 	if masterURL == "" {
-		if opts.SongID != "" {
-			return nil, fmt.Errorf("song %s: %w", opts.SongID, ErrNoEnhancedHLS)
-		}
-		return nil, ErrNoEnhancedHLS
+		return tryWebPlayback()
 	}
 
 	var sel *EnhancedSelection
@@ -236,13 +286,21 @@ func SelectEnhancedStream(ctx context.Context, opts EnhancedSelectOptions) (*Enh
 	if err != nil && ctx.Err() == nil && !errors.Is(err, hls.ErrCodecNotFound) && opts.InvalidateDeviceManifest != nil {
 		// Cached device master URL may have expired; invalidate and retry once.
 		opts.InvalidateDeviceManifest(ctx)
-		if freshURL, freshErr := opts.DeviceManifest(ctx); freshErr == nil {
-			freshURL = strings.TrimSpace(freshURL)
-			if freshURL != "" && freshURL != masterURL {
-				sel, err = extractFromMaster(freshURL, "device")
-				if err != nil && ctx.Err() == nil && !errors.Is(err, hls.ErrCodecNotFound) {
-					opts.InvalidateDeviceManifest(ctx)
-				}
+		freshURL, freshErr := opts.DeviceManifest(ctx)
+		if freshErr != nil {
+			if errors.Is(freshErr, fairplay.ErrNoHLSPlaylist) {
+				return tryWebPlayback()
+			}
+			return nil, fmt.Errorf("request device m3u8: %w", freshErr)
+		}
+		freshURL = strings.TrimSpace(freshURL)
+		if freshURL == "" {
+			return tryWebPlayback()
+		}
+		if freshURL != masterURL {
+			sel, err = extractFromMaster(freshURL, "device")
+			if err != nil && ctx.Err() == nil && !errors.Is(err, hls.ErrCodecNotFound) {
+				opts.InvalidateDeviceManifest(ctx)
 			}
 		}
 	}
@@ -275,4 +333,14 @@ func fetchEnhancedText(ctx context.Context, hc *http.Client, rawURL string) (str
 		return "", fmt.Errorf("playlist %s exceeds %d bytes", rawURL, maxEnhancedPlaylistBytes)
 	}
 	return string(data), nil
+}
+
+func stripPrefetchKey(keys []string) []string {
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if k != "" && k != hls.PrefetchKey {
+			out = append(out, k)
+		}
+	}
+	return out
 }
