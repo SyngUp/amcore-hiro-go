@@ -97,7 +97,9 @@ done
 for consumer in "$@"; do
   dest=$(mktemp -d "$tmp/consumer.XXXXXX")
   commit=$(git -C "$consumer" rev-parse HEAD)
+  top=$(git -C "$consumer" rev-parse --show-toplevel)
   echo "Checking $consumer ($commit)"
-  git -C "$consumer" archive "$commit" | tar -xf - -C "$dest"
+  # Archive from the repository root so a nested module keeps its prefix.
+  git -C "$top" archive "$commit" | tar -xf - -C "$dest"
   check_consumer "$dest/$(git -C "$consumer" rev-parse --show-prefix)"
 done
