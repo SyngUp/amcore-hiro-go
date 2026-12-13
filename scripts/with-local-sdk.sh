@@ -2,16 +2,35 @@
 # Run a consumer's command with this checkout, without editing either go.mod.
 set -euo pipefail
 
+with_player=0
+if [[ ${1:-} == --player ]]; then
+  with_player=1
+  shift
+fi
+
 if [[ $# -lt 2 || ! -f "$1/go.mod" ]]; then
-  echo "usage: bash $0 <consumer module directory> <command> [args...]" >&2
+  echo "usage: bash $0 [--player] <consumer module directory> <command> [args...]" >&2
   exit 2
 fi
 sdk=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 consumer=$(realpath "$1")
 shift
 module=github.com/SyngUp/amcore-hiro-go
-modules=("$sdk" "$consumer")
-if awk -v m="$module/player" '$1 == m { found=1 } END { exit !found }' "$consumer/go.mod"; then
+
+# go mod edit writes a standalone "require path version" for the first
+# dependency of a new module. Also support the usual grouped require block.
+sdk_requirements() {
+  awk -v m="$module" '
+    $1 == "require" && $2 == "(" { group=1; next }
+    $1 == ")" { group=0; next }
+    group || $1 == "require" {
+      i = group ? 1 : 2
+      if ($i == m || $i == m "/player") print $i, $(i+1)
+    }' "$1/go.mod"
+}
+modules=("$sdk")
+if [[ $consumer != "$sdk" ]]; then modules+=("$consumer"); fi
+if [[ $consumer != "$sdk/player" ]] && { (( with_player )) || grep -qF "$module/player " <<<"$(sdk_requirements "$consumer")"; }; then
   modules+=("$sdk/player")
 fi
 
@@ -24,6 +43,6 @@ go -C "$tmp" work init "${modules[@]}"
 for dir in "${modules[@]}"; do
   while read -r name version; do
     go work edit "-replace=$name@$version=$sdk${name#"$module"}"
-  done < <(awk -v m="$module" '$1 == m || $1 == m "/player" { print $1, $2 }' "$dir/go.mod")
+  done < <(sdk_requirements "$dir")
 done
 "$@"

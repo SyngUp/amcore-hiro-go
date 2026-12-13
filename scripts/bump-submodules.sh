@@ -19,14 +19,17 @@ esac
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 export GOPRIVATE="${GOPRIVATE:-github.com/SyngUp/*}"
+export GOWORK=off
 
 echo "=== bumping player -> github.com/SyngUp/amcore-hiro-go@$ROOT_TAG ==="
 (
   cd "$REPO_ROOT/player"
   go get "github.com/SyngUp/amcore-hiro-go@$ROOT_TAG"
   go mod tidy
-  CGO_ENABLED=0 go vet ./...
-  go test -race ./...
+  CGO_ENABLED=0 go vet -mod=readonly ./...
+  CGO_ENABLED=0 go build -mod=readonly ./...
+  go test -mod=readonly -race ./...
+  go test -mod=readonly -tags noheaac ./...
 )
 
 echo "Done. Review 'git diff', commit with -s, and tag player/vX.Y.Z if needed."
