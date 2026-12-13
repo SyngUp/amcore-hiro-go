@@ -619,13 +619,7 @@ func (a *managedAccount) matches(selector string) bool {
 	if s == "" {
 		return false
 	}
-	if strings.EqualFold(a.id, s) || strings.EqualFold(a.name, s) {
-		return true
-	}
-	if a.dsid != "" && a.dsid == s {
-		return true
-	}
-	if a.name != "" && matchesLoginID(s, a.name) {
+	if matchesAccountSelector(a.id, a.name, a.dsid, s) {
 		return true
 	}
 	for _, dir := range a.duplicateDirs {
@@ -633,7 +627,15 @@ func (a *managedAccount) matches(selector string) bool {
 			return true
 		}
 	}
-	return a.name == a.dsid && matchesLoginID(a.id, s)
+	return false
+}
+
+// Keep selectors derived from account snapshots consistent with Manager,
+// including legacy directories and logins that lack identity.json.
+func matchesAccountSelector(id, name, dsid, sel string) bool {
+	return strings.EqualFold(id, sel) || strings.EqualFold(name, sel) ||
+		(dsid != "" && dsid == sel) || (name != "" && matchesLoginID(sel, name)) ||
+		(name == dsid && matchesLoginID(id, sel))
 }
 
 // An actual directory ID takes precedence over derived aliases. Never

@@ -75,7 +75,9 @@ func (h *AccountHealth) Observe(id string, err error, now time.Time, deviceCoold
 
 // Candidates selects ordered IDs for host-managed same-region fallback.
 // Put the default account first. Explicit logins are never substituted,
-// even if unhealthy. An all-degraded region may still probe its own logins.
+// even if unhealthy. An ambiguous alias returns no IDs and explicit=true:
+// do not substitute a regional or remote login. An all-degraded region may
+// still probe its own logins.
 func (h *AccountHealth) Candidates(ordered []AccountInfo, selector string, now time.Time) (ids []string, explicit bool) {
 	if len(ordered) == 0 {
 		return nil, false
@@ -93,9 +95,15 @@ func (h *AccountHealth) Candidates(ordered []AccountInfo, selector string, now t
 			}
 		}
 		for _, a := range ordered {
-			if strings.EqualFold(a.Name, region) || a.DSID == region {
-				return []string{a.ID}, true
+			if matchesAccountSelector(a.ID, a.Name, a.DSID, region) {
+				if len(ids) != 0 {
+					return nil, true
+				}
+				ids = []string{a.ID}
 			}
+		}
+		if len(ids) != 0 {
+			return ids, true
 		}
 	}
 	var degraded []string

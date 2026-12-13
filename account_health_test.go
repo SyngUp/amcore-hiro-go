@@ -27,7 +27,7 @@ func TestHostHealthRespectsSelectorsAndCooldown(t *testing.T) {
 	health.Observe("a", fmt.Errorf("fetch: %w", ErrDeviceLimitReached), now, time.Minute)
 	health.Observe("a", context.Canceled, now, 0)
 	check("JP", false, "c")
-	for _, sel := range []string{"a", "a@example.org", "1"} {
+	for _, sel := range []string{"a", "a@example.org", "1", AccountID("a@example.org"), legacyInstanceUUID("a@example.org")} {
 		check(sel, true, "a")
 	}
 	health.Observe("c", ErrSessionExpired, now, time.Minute)
@@ -37,6 +37,14 @@ func TestHostHealthRespectsSelectorsAndCooldown(t *testing.T) {
 	health.Observe("c", nil, now, 0)
 	check("", false, "a", "c")
 	check("unknown", false)
+
+	// A stale selector must never pick a different account by ordering.
+	ordered = []AccountInfo{{ID: "one", Name: "duplicate"}, {ID: "two", Name: "duplicate"}}
+	check("duplicate", true)
+	ordered = append(ordered, AccountInfo{ID: "duplicate"})
+	check("duplicate", true, "duplicate")
+	ordered = []AccountInfo{{ID: AccountID("missing@example.org"), Name: "2", DSID: "2"}}
+	check("missing@example.org", true, ordered[0].ID)
 }
 
 func TestPoolHonorsHostHealthAndIgnoresRetiredOutcomes(t *testing.T) {
