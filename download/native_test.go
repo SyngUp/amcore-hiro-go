@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -112,7 +113,7 @@ type nativeTestClient struct {
 
 func (c *nativeTestClient) HTTPClient() *http.Client { return c.Client }
 func (c *nativeTestClient) CDNHeaders() map[string]string {
-	return map[string]string{"X-Account": "test"}
+	return map[string]string{"User-Agent": "test", "Cookie": "store=fake", "Authorization": "fake"}
 }
 
 func (c *nativeTestClient) Dispatch(context.Context, string) (*amcore.DispatchResult, error) {
@@ -145,10 +146,19 @@ func TestNativeSelectionTransferAndCancellation(t *testing.T) {
 	audio, initLen := nativeTestAudio(t)
 	const contentKey = "skd://itunes.apple.com/afs_test"
 	var master, media, files atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Account") != "test" {
-			t.Error("missing CDN headers")
+	checkHeaders := func(r *http.Request) {
+		if r.UserAgent() != "test" || r.Header.Get("Cookie") != "" || r.Header.Get("Authorization") != "" {
+			t.Errorf("%s: expected user agent without account credentials", r.URL.Path)
 		}
+	}
+	content := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		checkHeaders(r)
+		files.Add(1)
+		w.Write(audio.Bytes())
+	}))
+	defer content.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		checkHeaders(r)
 		switch r.URL.Path {
 		case "/master.m3u8":
 			master.Add(1)
@@ -157,20 +167,27 @@ func TestNativeSelectionTransferAndCancellation(t *testing.T) {
 			media.Add(1)
 			fmt.Fprintf(w, `#EXTM3U
 #EXT-X-KEY:METHOD=SAMPLE-AES,URI="%s"
-#EXT-X-MAP:URI="file.mp4",BYTERANGE="%d@0"
+#EXT-X-MAP:URI="%s/file.mp4",BYTERANGE="%d@0"
 #EXTINF:1,
 #EXT-X-BYTERANGE:%d@%d
-file.mp4
-`, contentKey, initLen, audio.Len()-initLen, initLen)
-		case "/file.mp4":
-			files.Add(1)
-			w.Write(audio.Bytes())
+%s/file.mp4
+`, contentKey, content.URL, initLen, audio.Len()-initLen, initLen, content.URL)
 		default:
 			t.Errorf("unexpected URL: %s", r.URL)
 			http.NotFound(w, r)
 		}
 	}))
 	defer srv.Close()
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jar.SetCookies(req.URL, []*http.Cookie{{Name: "session", Value: "fake"}})
+	srv.Client().Jar = jar
 	for _, tc := range []struct {
 		quality, title string
 		legacy, cancel bool
@@ -207,6 +224,9 @@ file.mp4
 	}
 	if master.Load() != 1 || media.Load() != 4 || files.Load() != 4 {
 		t.Fatalf("requests master=%d media=%d files=%d", master.Load(), media.Load(), files.Load())
+	}
+	if srv.Client().Jar != jar {
+		t.Fatal("media transfer modified the account client")
 	}
 }
 

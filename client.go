@@ -971,19 +971,14 @@ func (c *Client) RemoveDeviceSlot(ctx context.Context, guid string) error {
 	return c.store.RemoveDeviceSlot(ctx, c.session, guid)
 }
 
-// CDNHeaders returns the User-Agent and Cookie headers used when fetching CDN playlists/segments.
+// CDNHeaders returns the public headers for CDN playlists and segments.
+// Media URLs can point outside the Store's origin. Never send Store cookies.
 func (c *Client) CDNHeaders() map[string]string {
 	ua := c.session.UserAgent
 	if ua == "" {
 		ua = account.DefaultAgent
 	}
-	h := map[string]string{"User-Agent": ua}
-	if c.session.Cookies != nil {
-		if ch := c.session.Cookies.CDNHeader(); ch != "" {
-			h["Cookie"] = ch
-		}
-	}
-	return h
+	return map[string]string{"User-Agent": ua}
 }
 
 func extractTrackTitle(doc map[string]any) string {

@@ -15,6 +15,17 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 )
 
+func TestCDNHeadersExcludeStoreCookies(t *testing.T) {
+	t.Parallel()
+	jar := new(account.CookieJar)
+	jar.UpdateFromHeaders(DispatchURL, http.Header{"Set-Cookie": {"session=test; Path=/"}})
+	c := Client{session: &account.StoreSession{UserAgent: "device", Cookies: jar}}
+	h := c.CDNHeaders()
+	if len(jar.All()) != 1 || len(h) != 1 || h["User-Agent"] != "device" {
+		t.Fatal("CDN headers must carry only the device user agent")
+	}
+}
+
 func TestManagerPrefetchKeyDoesNotRestartExhaustedStoreCooldown(t *testing.T) {
 	t.Parallel()
 	cert := makeTestFPSCertDER(t)

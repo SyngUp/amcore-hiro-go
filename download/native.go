@@ -46,6 +46,14 @@ func native(ctx context.Context, c nativeClient, adamID, quality string, dst Fil
 	}
 	codec, limits := resolveQuality(quality)
 	hc := c.HTTPClient()
+	// A playlist can switch origins at every level. Preserve the host's
+	// transport and timeouts but never reuse its Store jar or credentials.
+	if hc != nil && hc.Jar != nil {
+		mediaClient := *hc
+		mediaClient.Jar = nil
+		hc = &mediaClient
+	}
+	headers := map[string]string{"User-Agent": c.CDNHeaders()["User-Agent"]}
 	var title string
 	sel, err := playback.SelectEnhancedStream(ctx, playback.EnhancedSelectOptions{
 		SongID: adamID, Codec: codec, MaxSampleRate: limits.MaxSampleRate, MaxBitDepth: limits.MaxBitDepth,
@@ -61,7 +69,7 @@ func native(ctx context.Context, c nativeClient, adamID, quality string, dst Fil
 			return c.WebPlaybackVariants(ctx, adamID)
 		},
 		FetchText: func(ctx context.Context, uri string) (string, error) {
-			return mediahttp.Playlist(ctx, hc, uri, c.CDNHeaders(), 8<<20)
+			return mediahttp.Playlist(ctx, hc, uri, headers, 8<<20)
 		},
 	})
 	if err != nil {
@@ -74,7 +82,7 @@ func native(ctx context.Context, c nativeClient, adamID, quality string, dst Fil
 	n, err := dst.save(ctx, func(out *os.File) error {
 		transfer, cancel := context.WithCancel(ctx)
 		defer cancel()
-		r := openHLSByteStream(transfer, hc, sel.Media, c.CDNHeaders())
+		r := openHLSByteStream(transfer, hc, sel.Media, headers)
 		defer r.Close()
 		w := &progressWriter{w: out, progress: dst.Progress}
 		return mp4.DecryptStream(transfer, r, w, keySource, mp4.StreamOptions{
