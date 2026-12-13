@@ -1,8 +1,10 @@
 package mp4
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"math"
 )
 
@@ -12,17 +14,24 @@ type metadataSlot struct {
 	udta, udtaEnd, meta, children, metaEnd, ilst, ilstEnd int
 }
 
-func findMetadataSlot(moov []byte) (s metadataSlot, err error) {
-	start, end := 8, len(moov)
+func findMetadataSlot(moov []byte) (metadataSlot, error) {
+	return findMetadataSlotAt(bytes.NewReader(moov), len(moov))
+}
+
+// The reader is relative to the beginning of moov. Library scans must not
+// load embedded artwork or padding just to decide if the file is eligible.
+func findMetadataSlotAt(moov io.ReaderAt, size int) (s metadataSlot, err error) {
+	start, end := 8, size
 	for _, name := range []string{"udta", "meta", "ilst"} {
-		off, next, hdr, ok, err := findMP4ChildBox(moov, start, end, name)
+		a, b, hdr, ok, err := findMP4ChildBoxAt(moov, int64(start), int64(end), name)
 		if err != nil || !ok {
 			return s, err
 		}
 		if hdr != 8 {
 			return metadataSlot{}, fmt.Errorf("%w: non-32-bit %s", errUnsupportedMP4TagLayout, name)
 		}
-		start, end = off+hdr, next
+		off, next := int(a), int(b)
+		start, end = off+8, next
 		switch name {
 		case "udta":
 			s.udta, s.udtaEnd = off, next
@@ -30,7 +39,13 @@ func findMetadataSlot(moov []byte) (s metadataSlot, err error) {
 			s.meta, s.metaEnd = off, next
 			// QuickTime metadata starts directly with hdlr, without the
 			// FullBox version/flags. Migration preserves either encoding.
-			if start+8 > end || string(moov[start+4:start+8]) != "hdlr" {
+			var typ [4]byte
+			if end-start >= 8 {
+				if _, err := moov.ReadAt(typ[:], int64(start+4)); err != nil {
+					return metadataSlot{}, err
+				}
+			}
+			if string(typ[:]) != "hdlr" {
 				start += 4
 			}
 			if start > end {

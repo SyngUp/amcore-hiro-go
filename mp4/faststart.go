@@ -57,9 +57,8 @@ type FaststartState string
 const (
 	// FaststartCompliant means moov already precedes all mdat boxes.
 	FaststartCompliant FaststartState = "compliant"
-	// FaststartNeedsMigration means the file is a valid progressive MP4 with
-	// tail-placed moov (mdat precedes moov) that can be losslessly rewritten to
-	// ftyp -> moov -> mdat with a 16 KiB editing cushion.
+	// FaststartNeedsMigration means a tail moov, or an explicitly requested
+	// upgrade of legacy top-level metadata padding.
 	FaststartNeedsMigration FaststartState = "needs_migration"
 	// FaststartUnsupported means the file should not be rewritten (symlink,
 	// fragmented moof, encrypted sample entries, malformed boxes, or non-MP4).
@@ -75,11 +74,10 @@ type FaststartStatus struct {
 	MdatSize int64
 }
 
-// Compliant reports whether the file already has moov preceding all mdat boxes.
+// Compliant reports whether the file meets the requested faststart policy.
 func (s FaststartStatus) Compliant() bool { return s.State == FaststartCompliant }
 
-// NeedsMigration reports whether the file is a valid progressive tail-moov MP4
-// that can be losslessly migrated to faststart layout.
+// NeedsMigration reports whether the requested faststart policy needs a rewrite.
 func (s FaststartStatus) NeedsMigration() bool { return s.State == FaststartNeedsMigration }
 
 // Unsupported reports whether the file is unsuitable for faststart migration.
@@ -87,6 +85,9 @@ func (s FaststartStatus) Unsupported() bool { return s.State == FaststartUnsuppo
 
 // FaststartMigrateOptions configures [MigrateFileToFaststartWithOptions].
 type FaststartMigrateOptions struct {
+	// RepackMetadataPadding also upgrades tagged head-moov files with legacy
+	// free/skip space following moov. Disabled by default for v1 callers.
+	RepackMetadataPadding bool
 	// PreserveModTime restores the source file's modification time after atomic
 	// replacement.
 	PreserveModTime bool
@@ -362,6 +363,12 @@ func writeTagsWithMode(ctx context.Context, path string, tags TrackTags, opts Ta
 // payload bytes and classifies whether it is already faststart-compliant,
 // needs migration, or is unsupported.
 func ProbeFaststart(path string) (FaststartStatus, error) {
+	return ProbeFaststartWithOptions(path, FaststartMigrateOptions{})
+}
+
+// ProbeFaststartWithOptions uses the same eligibility rules as migration.
+// Only RepackMetadataPadding affects scanning; no disk-space callback runs.
+func ProbeFaststartWithOptions(path string, opts FaststartMigrateOptions) (FaststartStatus, error) {
 	lstat, err := os.Lstat(path)
 	if err != nil {
 		return FaststartStatus{}, err
@@ -389,11 +396,11 @@ func ProbeFaststart(path string) (FaststartStatus, error) {
 	if err != nil {
 		return FaststartStatus{}, err
 	}
-	res, _, _, err := probeFaststartFile(f, stat.Size())
+	res, _, _, err := probeFaststartFile(f, stat.Size(), opts.RepackMetadataPadding)
 	return res, err
 }
 
-func probeFaststartFile(f *os.File, fileSize int64) (FaststartStatus, []topLevelMP4Box, progressiveMP4Layout, error) {
+func probeFaststartFile(f *os.File, fileSize int64, repack bool) (FaststartStatus, []topLevelMP4Box, progressiveMP4Layout, error) {
 	boxes, err := readTopLevelMP4Boxes(f, fileSize)
 	if err != nil {
 		if errors.Is(err, errInvalidTopLevelMP4) {
@@ -446,28 +453,41 @@ func probeFaststartFile(f *os.File, fileSize int64) (FaststartStatus, []topLevel
 		}, boxes, progressiveMP4Layout{}, nil
 	}
 
-	if allMdatAfterMoov(boxes, layout.moov) {
-		return FaststartStatus{
-			State:    FaststartCompliant,
-			FileSize: fileSize,
-			MdatSize: mdatPayload,
-		}, boxes, layout, nil
+	head := allMdatAfterMoov(boxes, layout.moov)
+	compliant := FaststartStatus{State: FaststartCompliant, FileSize: fileSize, MdatSize: mdatPayload}
+	if head && (!repack || !layout.isHeadSlot || layout.headSlotEnd == layout.moov.start+layout.moov.size ||
+		layout.headSlotEnd-layout.moov.start > maxHeadReserveBytes+8) {
+		return compliant, boxes, layout, nil
 	}
 
-	// Guard against rewriting encrypted MP4 containers by inspecting only moov.
-	if layout.moov.size > 0 && layout.moov.size <= 64<<20 {
-		moovBytes := make([]byte, layout.moov.size)
-		if _, err := io.ReadFull(io.NewSectionReader(f, layout.moov.start, layout.moov.size), moovBytes); err != nil {
+	moov := io.NewSectionReader(f, layout.moov.start, layout.moov.size)
+	encrypted, err := containerHasEncryptedStsd(moov, 8, layout.moov.size, "trak", "mdia", "minf", "stbl", "stsd")
+	if err != nil {
+		return FaststartStatus{}, nil, progressiveMP4Layout{}, err
+	}
+	if encrypted {
+		return FaststartStatus{
+			State: FaststartUnsupported, Reason: "encrypted",
+			FileSize: fileSize, MdatSize: mdatPayload,
+		}, boxes, layout, nil
+	}
+	if head {
+		slot, err := findMetadataSlotAt(moov, int(layout.moov.size))
+		if errors.Is(err, errUnsupportedMP4TagLayout) {
+			// Opaque trees use the legacy top-level slot, including files
+			// just migrated from a tail moov with extended metadata headers.
+			return compliant, boxes, layout, nil
+		}
+		if err != nil {
 			return FaststartStatus{}, nil, progressiveMP4Layout{}, err
 		}
-		if moovHasEncryptedMarker(moovBytes) {
-			return FaststartStatus{
-				State:    FaststartUnsupported,
-				Reason:   "encrypted",
-				FileSize: fileSize,
-				MdatSize: mdatPayload,
-			}, boxes, layout, nil
+		if slot.ilstEnd-slot.ilst <= 8 {
+			return compliant, boxes, layout, nil
 		}
+		return FaststartStatus{
+			State: FaststartNeedsMigration, Reason: "legacy_metadata_padding",
+			FileSize: fileSize, MdatSize: mdatPayload,
+		}, boxes, layout, nil
 	}
 
 	return FaststartStatus{
@@ -551,7 +571,7 @@ func MigrateFileToFaststartWithOptions(ctx context.Context, path string, opts Fa
 	oldMode := stat.Mode().Perm()
 	oldModTime := stat.ModTime()
 
-	probe, boxes, layout, err := probeFaststartFile(source, oldSize)
+	probe, boxes, layout, err := probeFaststartFile(source, oldSize, opts.RepackMetadataPadding)
 	if err != nil {
 		return FaststartMigrateResult{}, err
 	}
@@ -591,16 +611,7 @@ func MigrateFileToFaststartWithOptions(ctx context.Context, path string, opts Fa
 		return FaststartMigrateResult{}, err
 	}
 
-	keptBoxes := keptBoxesForFaststart(boxes)
-	slot, err := findMetadataSlot(origMoovBytes)
-	if err != nil {
-		return FaststartMigrateResult{}, err
-	}
-	compact, err := slot.compact(origMoovBytes)
-	if err != nil {
-		return FaststartMigrateResult{}, err
-	}
-	patchedMoov, err := faststartHead(compact, layout.ftyp.size, keptBoxes)
+	patchedMoov, keptBoxes, err := migrationHead(origMoovBytes, boxes, layout)
 	if err != nil {
 		return FaststartMigrateResult{}, fmt.Errorf("mp4: remap chunk offsets: %w", err)
 	}
@@ -660,11 +671,11 @@ func MigrateFileToFaststartWithOptions(ctx context.Context, path string, opts Fa
 
 	// Pre-rename structural verification: confirm moov precedes mdat and total
 	// mdat payload bytes match the source file byte-for-byte.
-	verifyProbe, err := ProbeFaststart(tmpPath)
+	verifyProbe, err := ProbeFaststartWithOptions(tmpPath, opts)
 	if err != nil {
 		return FaststartMigrateResult{}, fmt.Errorf("mp4: verify staged faststart file: %w", err)
 	}
-	if verifyProbe.State != FaststartCompliant || verifyProbe.MdatSize != probe.MdatSize {
+	if verifyProbe.State != FaststartCompliant || verifyProbe.MdatSize != probe.MdatSize || (layout.isHeadSlot && newSize != oldSize) {
 		return FaststartMigrateResult{}, fmt.Errorf("mp4: staged faststart verification failed: state=%s mdat=%d want=%d",
 			verifyProbe.State, verifyProbe.MdatSize, probe.MdatSize)
 	}
@@ -693,6 +704,40 @@ func MigrateFileToFaststartWithOptions(ctx context.Context, path string, opts Fa
 	}, nil
 }
 
+func migrationHead(moov []byte, boxes []topLevelMP4Box, layout progressiveMP4Layout) ([]byte, []topLevelMP4Box, error) {
+	slot, err := findMetadataSlot(moov)
+	if errors.Is(err, errUnsupportedMP4TagLayout) && !layout.isHeadSlot {
+		// Older versions migrated extended or non-iTunes trees as opaque
+		// bytes. Keep that behavior instead of patching 64-bit size fields.
+		kept := keptBoxesForFaststart(boxes)
+		patched, err := remapMoovChunkOffsetsForFaststart(moov, layout.ftyp.size, faststartFreePaddingBytes, kept)
+		if err != nil {
+			return nil, nil, err
+		}
+		return append(patched, makeRawMP4Box("free", make([]byte, faststartFreePaddingBytes-8))...), kept, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	compact, err := slot.compact(moov)
+	if err != nil {
+		return nil, nil, err
+	}
+	if layout.isHeadSlot {
+		// Repack only the contiguous slot. Keep every later box, even a
+		// non-adjacent free, and never convert co64 or change any offset.
+		i := layout.moovIdx + 1
+		for i < len(boxes) && boxes[i].start < layout.headSlotEnd {
+			i++
+		}
+		padded, err := paddedMoov(compact, int(layout.headSlotEnd-layout.moov.start)-len(compact))
+		return padded, boxes[i:], err
+	}
+	kept := keptBoxesForFaststart(boxes)
+	patched, err := faststartHead(compact, layout.ftyp.size, kept)
+	return patched, kept, err
+}
+
 func stagingTempPattern(path string) string {
 	base := filepath.Base(path)
 	if len(base) > 120 {
@@ -711,52 +756,33 @@ func allMdatAfterMoov(boxes []topLevelMP4Box, moov topLevelMP4Box) bool {
 	return true
 }
 
-func moovHasEncryptedMarker(moov []byte) bool {
-	return containerHasEncryptedStsd(moov, 8, "trak", "mdia", "minf", "stbl", "stsd")
-}
-
-func containerHasEncryptedStsd(box []byte, start int, path ...string) bool {
-	if len(path) == 0 || start < 0 || start >= len(box) {
-		return false
-	}
-	cur := start
-	for cur+8 <= len(box) {
-		size32 := binary.BigEndian.Uint32(box[cur : cur+4])
-		typ := string(box[cur+4 : cur+8])
-		header := 8
-		var size int
-		switch size32 {
-		case 0:
-			size = len(box) - cur
-		case 1:
-			if cur+16 > len(box) {
-				return false
-			}
-			s64 := binary.BigEndian.Uint64(box[cur+8 : cur+16])
-			if s64 < 16 || s64 > uint64(len(box)-cur) {
-				return false
-			}
-			header = 16
-			size = int(s64)
-		default:
-			if int(size32) < 8 || int(size32) > len(box)-cur {
-				return false
-			}
-			size = int(size32)
+// Walk all tracks, reading only box headers and sample descriptions. Loading
+// moov here would multiply the cost of large covers by the scan concurrency.
+func containerHasEncryptedStsd(r io.ReaderAt, start, end int64, path ...string) (bool, error) {
+	for start < end {
+		a, b, hdr, ok, err := findMP4ChildBoxAt(r, start, end, path[0])
+		if err != nil || !ok {
+			return false, err
 		}
-		child := box[cur : cur+size]
-		if typ == path[0] {
-			if len(path) == 1 {
-				if typ == "stsd" && stsdHasEncryptedEntry(child, header) {
-					return true
-				}
-			} else if containerHasEncryptedStsd(child, header, path[1:]...) {
-				return true
+		if len(path) > 1 {
+			if encrypted, err := containerHasEncryptedStsd(r, a+hdr, b, path[1:]...); err != nil || encrypted {
+				return encrypted, err
+			}
+		} else {
+			if b-a > maxHeadReserveBytes {
+				return false, fmt.Errorf("%w: oversized stsd", errUnsupportedMP4TagLayout)
+			}
+			stsd := make([]byte, b-a)
+			if _, err := r.ReadAt(stsd, a); err != nil {
+				return false, err
+			}
+			if stsdHasEncryptedEntry(stsd, int(hdr)) {
+				return true, nil
 			}
 		}
-		cur += size
+		start = b
 	}
-	return false
+	return false, nil
 }
 
 func stsdHasEncryptedEntry(stsd []byte, header int) bool {

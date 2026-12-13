@@ -164,7 +164,7 @@ func replaceMoovMetaCompact(moovRaw []byte, tags TrackTags, opts TagWriteOptions
 	if err != nil {
 		return nil, err
 	}
-	newIlst, err := mergeIlstBox(moovRaw[slot.ilst:slot.ilstEnd], tags, opts)
+	newIlst, err := mergeIlstBox(moovRaw, slot, tags, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -249,7 +249,49 @@ func replaceMetaIlst(origMeta []byte, children int, newIlst []byte) ([]byte, err
 	return out, nil
 }
 
-func mergeIlstBox(existingIlst []byte, tags TrackTags, opts TagWriteOptions) ([]byte, error) {
+// FFmpeg's use_metadata_tags stores ilst items by 1-based index in keys.
+// Suppress an indexed value only if this edit replaces its iTunes counterpart.
+// Keep the table itself intact so unrelated vendor indices remain valid.
+func markReplacedMDTA(moov []byte, slot metadataSlot, replaced map[string]bool) error {
+	h, end, hdr, ok, err := findMP4ChildBox(moov, slot.children, slot.metaEnd, "hdlr")
+	if err != nil || !ok || end < h+hdr+12 || string(moov[h+hdr+8:h+hdr+12]) != "mdta" {
+		return err
+	}
+	k, end, hdr, ok, err := findMP4ChildBox(moov, slot.children, slot.metaEnd, "keys")
+	if err != nil || !ok {
+		return err
+	}
+	off := k + hdr + 8 // FullBox flags, entry_count
+	if off > end {
+		return errInvalidTopLevelMP4
+	}
+	names := map[string]string{
+		"title": "\xa9nam", "artist": "\xa9ART", "album": "\xa9alb", "album_artist": "aART",
+		"genre": "\xa9gen", "composer": "\xa9wrt", "date": "\xa9day", "lyrics": "\xa9lyr",
+		"track": "trkn", "disc": "disk", "copyright": "cprt", "publisher": "\xa9pub",
+	}
+	count := binary.BigEndian.Uint32(moov[off-4:])
+	for i := uint32(1); i <= count; i++ {
+		if end-off < 8 {
+			return errInvalidTopLevelMP4
+		}
+		size := int(binary.BigEndian.Uint32(moov[off:]))
+		if size < 8 || size > end-off {
+			return errInvalidTopLevelMP4
+		}
+		if string(moov[off+4:off+8]) == "mdta" {
+			field := names[strings.ToLower(string(moov[off+8:off+size]))]
+			if field != "" && replaced[field] {
+				replaced[string(binary.BigEndian.AppendUint32(nil, i))] = true
+			}
+		}
+		off += size
+	}
+	return nil
+}
+
+func mergeIlstBox(moov []byte, slot metadataSlot, tags TrackTags, opts TagWriteOptions) ([]byte, error) {
+	existingIlst := moov[slot.ilst:slot.ilstEnd]
 	newAtoms := encodeTrackTagAtoms(tags)
 	if opts.ReplaceAll || len(existingIlst) == 0 {
 		total := int64(8)
@@ -274,6 +316,9 @@ func mergeIlstBox(existingIlst []byte, tags TrackTags, opts TagWriteOptions) ([]
 	}
 	for _, typ := range populatedStandardAtomTypes(tags) {
 		replacedTypes[typ] = true
+	}
+	if err := markReplacedMDTA(moov, slot, replacedTypes); err != nil {
+		return nil, err
 	}
 
 	replacedCustom := make(map[string]bool, len(opts.ReplaceCustomKeys)+len(tags.Custom)+len(tags.MultiCustom))
