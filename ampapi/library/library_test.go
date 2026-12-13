@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -386,5 +387,32 @@ func TestRatingsFavoritesInLibraryAndSafeDeleteAndPlaylistCRUD(t *testing.T) {
 	cont, err := c.ContinuousStation(context.Background(), "mut", []string{"1000"}, 10)
 	if err != nil || cont.StationID != "ra.cont1" || len(cont.Tracks) != 1 || cont.Tracks[0].ID != "901" {
 		t.Fatalf("ContinuousStation = %+v, %v", cont, err)
+	}
+}
+
+func TestAlbumBatchStopsAtRateLimit(t *testing.T) {
+	t.Parallel()
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.Header().Set("Retry-After", "20")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+	c := New(ampapi.NewClient(ampapi.Config{
+		APIBase: srv.URL, AllowInsecureHTTP: true,
+		RetryDelay: func(http.Header) time.Duration { return 0 },
+		DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) {
+			return "dev-token", time.Now().Add(time.Hour), nil
+		},
+	}))
+	ids := make([]string, maxLibraryAlbumBatchSize+1)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("l.%d", i)
+	}
+	_, err := c.AlbumsCatalogURLs(t.Context(), "mut", ids)
+	var re *ampapi.RequestError
+	if !errors.As(err, &re) || re.StatusCode != http.StatusTooManyRequests || re.RetryAfter != 20*time.Second || attempts.Load() != 2 {
+		t.Fatalf("requests=%d, want only the first chunk and its retry, with Retry-After preserved, got %v", attempts.Load(), err)
 	}
 }

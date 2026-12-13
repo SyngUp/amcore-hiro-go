@@ -200,9 +200,9 @@ func (c *Client) AlbumCatalogURL(ctx context.Context, mediaUserToken, libraryAlb
 
 // AlbumsCatalogURLs resolves multiple library album IDs in chunks of 25 via
 // GET /v1/me/library/albums?ids=...&include=catalog. Each returned album maps
-// to its catalog URL (or "" when it has no catalog counterpart). Non-auth chunk
-// errors leave that chunk absent from the returned map so callers can fall back
-// per album.
+// to its catalog URL (or "" when it has no catalog counterpart). Cancellation,
+// token rejection and a persistent rate limit stop the batch. Other chunk errors
+// leave those IDs absent so callers can fall back per album.
 func (c *Client) AlbumsCatalogURLs(ctx context.Context, mediaUserToken string, libraryAlbumIDs []string) (map[string]string, error) {
 	if err := c.requireClientAndToken(mediaUserToken); err != nil {
 		return nil, err
@@ -225,7 +225,7 @@ func (c *Client) AlbumsCatalogURLs(ctx context.Context, mediaUserToken string, l
 			MediaUserToken: mediaUserToken,
 		}, &doc)
 		if err != nil {
-			if ctx.Err() != nil || ampapi.IsUserTokenRejected(err) {
+			if ctx.Err() != nil || ampapi.IsUserTokenRejected(err) || isStatusCode(err, http.StatusTooManyRequests, nil) {
 				return nil, err
 			}
 			continue
