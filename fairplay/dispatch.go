@@ -4,10 +4,24 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/SyngUp/amcore-hiro-go/internal/plist"
 )
+
+// ErrNoHLSPlaylist reports that subPlaybackDispatch returned a song item
+// carrying only legacy non-HLS assets (for example .m4p) and no HLS master
+// playlist URL.
+var ErrNoHLSPlaylist = errors.New("subPlaybackDispatch returned no HLS playlist URL")
+
+func isHLSPlaylistURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	return strings.HasSuffix(strings.ToLower(u.Path), ".m3u8")
+}
 
 // BuildDispatchBody builds the XML plist body for subPlaybackDispatch.
 func BuildDispatchBody(guid, adamID string, sbsyncPkt, kbsyncPkt []byte) ([]byte, error) {
@@ -39,14 +53,21 @@ func DispatchPlaylistURL(doc map[string]any) (string, error) {
 			return s, nil
 		}
 	}
+	hasNonHLSAsset := false
 	if assets, ok := item["assets"].([]any); ok {
 		for _, a := range assets {
 			if m, ok := a.(map[string]any); ok {
 				if u, ok := m["URL"].(string); ok && u != "" {
-					return u, nil
+					if isHLSPlaylistURL(u) {
+						return u, nil
+					}
+					hasNonHLSAsset = true
 				}
 			}
 		}
+	}
+	if hasNonHLSAsset {
+		return "", ErrNoHLSPlaylist
 	}
 	return "", errors.New("subPlaybackDispatch returned no playlist URL")
 }

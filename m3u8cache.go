@@ -17,6 +17,7 @@ type m3u8CacheItem struct {
 	accountID string
 	adamID    string
 	url       string
+	noHLS     bool
 	expires   time.Time
 }
 
@@ -52,33 +53,57 @@ func m3u8CacheKey(accountID, adamID string) string {
 }
 
 func (c *m3u8Cache) Get(accountID, adamID string) (string, bool) {
-	if c == nil || adamID == "" {
+	u, noHLS, ok := c.GetState(accountID, adamID)
+	if !ok || noHLS {
 		return "", false
+	}
+	return u, true
+}
+
+// GetState returns the cached entry for (accountID, adamID), distinguishing a
+// resolved master playlist URL from a negative no-HLS-playlist cache entry.
+func (c *m3u8Cache) GetState(accountID, adamID string) (masterURL string, noHLS bool, ok bool) {
+	if c == nil || adamID == "" {
+		return "", false, false
 	}
 	k := m3u8CacheKey(accountID, adamID)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	el, ok := c.items[k]
-	if !ok {
-		return "", false
+	el, found := c.items[k]
+	if !found {
+		return "", false, false
 	}
 	item := el.Value.(*m3u8CacheItem)
 	if !c.now().Before(item.expires) {
 		c.ll.Remove(el)
 		delete(c.items, k)
-		return "", false
+		return "", false, false
 	}
 	c.ll.MoveToFront(el)
-	return item.url, true
+	return item.url, item.noHLS, true
 }
 
 func (c *m3u8Cache) Put(accountID, adamID, masterURL string) {
+	masterURL = strings.TrimSpace(masterURL)
+	if masterURL == "" {
+		return
+	}
+	c.putEntry(accountID, adamID, masterURL, false)
+}
+
+// PutNoHLS caches that (accountID, adamID) returned no HLS master playlist
+// (e.g. legacy .m4p-only assets) so subsequent codec attempts do not repeat
+// subPlaybackDispatch.
+func (c *m3u8Cache) PutNoHLS(accountID, adamID string) {
+	c.putEntry(accountID, adamID, "", true)
+}
+
+func (c *m3u8Cache) putEntry(accountID, adamID, masterURL string, noHLS bool) {
 	if c == nil {
 		return
 	}
 	adamID = strings.TrimSpace(adamID)
-	masterURL = strings.TrimSpace(masterURL)
-	if adamID == "" || masterURL == "" {
+	if adamID == "" || (!noHLS && masterURL == "") {
 		return
 	}
 	k := m3u8CacheKey(accountID, adamID)
@@ -90,6 +115,7 @@ func (c *m3u8Cache) Put(accountID, adamID, masterURL string) {
 	if el, ok := c.items[k]; ok {
 		item := el.Value.(*m3u8CacheItem)
 		item.url = masterURL
+		item.noHLS = noHLS
 		item.expires = exp
 		c.ll.MoveToFront(el)
 		return
@@ -99,6 +125,7 @@ func (c *m3u8Cache) Put(accountID, adamID, masterURL string) {
 		accountID: accountID,
 		adamID:    adamID,
 		url:       masterURL,
+		noHLS:     noHLS,
 		expires:   exp,
 	})
 	c.items[k] = el

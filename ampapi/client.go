@@ -18,9 +18,12 @@ const (
 	DefaultAPIBase = "https://amp-api.music.apple.com"
 	// DefaultWebPlayerBase is the Apple Music web player origin used for JWT scraping.
 	DefaultWebPlayerBase = "https://music.apple.com"
-	// DefaultWebPlaybackURL is the endpoint used by UploadAsset to resolve
-	// unencrypted iCloud Music Library upload blobstore URLs.
+	// DefaultWebPlaybackURL is the endpoint used by UploadAsset and
+	// WebPlaybackFairPlayAssets.
 	DefaultWebPlaybackURL = "https://play.music.apple.com/WebObjects/MZPlay.woa/wa/webPlayback"
+	// DefaultWebPlaybackLicenseURL is the FairPlay license endpoint used by
+	// AcquireWebPlaybackFairPlayLicense for WebPlayback HLS assets.
+	DefaultWebPlaybackLicenseURL = "https://play.music.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense"
 )
 
 // Config configures a Client. Zero fields receive safe production defaults.
@@ -37,11 +40,12 @@ type Config struct {
 	RetryDelay             func(http.Header) time.Duration
 
 	// Optional endpoint overrides (useful for testing or custom gateways).
-	APIBase           string
-	WebPlayerBase     string
-	WebPlaybackURL    string
-	AllowedAPIHosts   []string
-	AllowInsecureHTTP bool
+	APIBase               string
+	WebPlayerBase         string
+	WebPlaybackURL        string
+	WebPlaybackLicenseURL string
+	AllowedAPIHosts       []string
+	AllowInsecureHTTP     bool
 }
 
 // Client is a concurrent-safe Apple Music AMP API & WebPlayback client.
@@ -54,11 +58,12 @@ type Client struct {
 	retryDelay       func(http.Header) time.Duration
 	devTokenProvider DeveloperTokenProvider
 
-	apiBase           string
-	webPlayerBase     string
-	webPlaybackURL    string
-	allowedHosts      map[string]struct{}
-	allowInsecureHTTP bool
+	apiBase               string
+	webPlayerBase         string
+	webPlaybackURL        string
+	webPlaybackLicenseURL string
+	allowedHosts          map[string]struct{}
+	allowInsecureHTTP     bool
 
 	webToken tokenCache
 
@@ -92,6 +97,7 @@ func NewClient(cfg Config) *Client {
 	apiBase := strings.TrimRight(firstNonEmpty(cfg.APIBase, DefaultAPIBase), "/")
 	webBase := strings.TrimRight(firstNonEmpty(cfg.WebPlayerBase, DefaultWebPlayerBase), "/")
 	playbackURL := firstNonEmpty(cfg.WebPlaybackURL, DefaultWebPlaybackURL)
+	licenseURL := firstNonEmpty(cfg.WebPlaybackLicenseURL, DefaultWebPlaybackLicenseURL)
 
 	allowedHosts := make(map[string]struct{}, len(DefaultAllowedAPIHosts)+len(cfg.AllowedAPIHosts)+4)
 	for _, h := range DefaultAllowedAPIHosts {
@@ -102,7 +108,7 @@ func NewClient(cfg Config) *Client {
 			allowedHosts[h] = struct{}{}
 		}
 	}
-	for _, raw := range []string{apiBase, playbackURL} {
+	for _, raw := range []string{apiBase, playbackURL, licenseURL} {
 		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
 			allowedHosts[strings.ToLower(u.Hostname())] = struct{}{}
 		}
@@ -139,23 +145,24 @@ func NewClient(cfg Config) *Client {
 	}
 
 	c := &Client{
-		http:               &hc,
-		logger:             logger,
-		language:           lang,
-		tokenTTL:           ttl,
-		gate:               gate,
-		retryDelay:         retryDelay,
-		devTokenProvider:   cfg.DeveloperTokenProvider,
-		apiBase:            apiBase,
-		webPlayerBase:      webBase,
-		webPlaybackURL:     playbackURL,
-		allowedHosts:       allowedHosts,
-		allowInsecureHTTP:  cfg.AllowInsecureHTTP,
-		accountStorefronts: make(map[[sha256.Size]byte]AccountStorefrontInfo),
-		accountFlight:      NewFlightGroup[[sha256.Size]byte, AccountStorefrontInfo](),
-		storefronts:        make(map[string]StorefrontInfo),
-		storefrontFlight:   NewFlightGroup[string, StorefrontInfo](),
-		storefrontLangs:    make(map[string]string),
+		http:                  &hc,
+		logger:                logger,
+		language:              lang,
+		tokenTTL:              ttl,
+		gate:                  gate,
+		retryDelay:            retryDelay,
+		devTokenProvider:      cfg.DeveloperTokenProvider,
+		apiBase:               apiBase,
+		webPlayerBase:         webBase,
+		webPlaybackURL:        playbackURL,
+		webPlaybackLicenseURL: licenseURL,
+		allowedHosts:          allowedHosts,
+		allowInsecureHTTP:     cfg.AllowInsecureHTTP,
+		accountStorefronts:    make(map[[sha256.Size]byte]AccountStorefrontInfo),
+		accountFlight:         NewFlightGroup[[sha256.Size]byte, AccountStorefrontInfo](),
+		storefronts:           make(map[string]StorefrontInfo),
+		storefrontFlight:      NewFlightGroup[string, StorefrontInfo](),
+		storefrontLangs:       make(map[string]string),
 	}
 	c.webToken.fetch = c.fetchWebToken
 	return c

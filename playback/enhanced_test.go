@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/hls"
 )
 
@@ -229,5 +230,91 @@ func TestSelectEnhancedStreamFastPathsEscalationAndRetry(t *testing.T) {
 	})
 	if !errors.Is(err, ErrNoEnhancedHLS) {
 		t.Fatalf("missing manifest err = %v, want ErrNoEnhancedHLS", err)
+	}
+}
+
+func TestSelectEnhancedStreamWebPlaybackFallback(t *testing.T) {
+	t.Parallel()
+	const afsKey = "skd://itunes.apple.com/afs_1436643507_31_a_Music128/v4/50/3f/ae/id"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/wp/aac.m3u8":
+			_, _ = io.WriteString(w, makeMediaPlaylist("mzaf.cmhq.aac.wa.mp4", afsKey))
+		case "/wp/he.m3u8":
+			_, _ = io.WriteString(w, makeMediaPlaylist("mzaf.cmsl.aac.wa.mp4", afsKey))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	wpVariants := []hls.AudioVariant{
+		{URI: srv.URL + "/wp/aac.m3u8", Audio: "audio-stereo-192", Codecs: "mp4a.40.2", Bandwidth: 192_000, SampleRate: 44100, Channels: "2"},
+		{URI: srv.URL + "/wp/he.m3u8", Audio: "audio-HE-stereo-56", Codecs: "mp4a.40.5", Bandwidth: 56_000, SampleRate: 44100, Channels: "2"},
+	}
+
+	var wpCalls atomic.Int32
+	deviceNoHLS := func(context.Context) (string, error) {
+		return "", fairplay.ErrNoHLSPlaylist
+	}
+	wpFallback := func(context.Context) ([]hls.AudioVariant, error) {
+		wpCalls.Add(1)
+		return wpVariants, nil
+	}
+
+	// 1. ALAC returns ErrCodecNotFound without invoking WebPlaybackFallback.
+	_, err := SelectEnhancedStream(context.Background(), EnhancedSelectOptions{
+		SongID:              "1436643507",
+		Codec:               "alac",
+		HTTPClient:          srv.Client(),
+		DeviceManifest:      deviceNoHLS,
+		WebPlaybackFallback: wpFallback,
+	})
+	if !errors.Is(err, hls.ErrCodecNotFound) || wpCalls.Load() != 0 {
+		t.Fatalf("alac on legacy track: err=%v wpCalls=%d, want ErrCodecNotFound / 0", err, wpCalls.Load())
+	}
+
+	// 2. AAC falls back to WebPlayback, strips PrefetchKey so descIndex 1 uses afsKey.
+	sel, err := SelectEnhancedStream(context.Background(), EnhancedSelectOptions{
+		SongID:              "1436643507",
+		Codec:               "aac",
+		HTTPClient:          srv.Client(),
+		DeviceManifest:      deviceNoHLS,
+		WebPlaybackFallback: wpFallback,
+	})
+	if err != nil {
+		t.Fatalf("aac webplayback fallback: %v", err)
+	}
+	if sel.Source != "webplayback" || sel.Variant.Audio != "audio-stereo-192" || !strings.HasSuffix(sel.MediaURI, "mzaf.cmhq.aac.wa.mp4") {
+		t.Fatalf("unexpected webplayback selection: %+v", sel)
+	}
+	if !slices.Equal(sel.Keys, []string{afsKey}) {
+		t.Fatalf("webplayback keys = %v, want [%s] (no PrefetchKey)", sel.Keys, afsKey)
+	}
+
+	// 3. HE-AAC selects 34:cbcp64 variant.
+	selHE, err := SelectEnhancedStream(context.Background(), EnhancedSelectOptions{
+		SongID:              "1436643507",
+		Codec:               "he",
+		HTTPClient:          srv.Client(),
+		DeviceManifest:      deviceNoHLS,
+		WebPlaybackFallback: wpFallback,
+	})
+	if err != nil {
+		t.Fatalf("he webplayback fallback: %v", err)
+	}
+	if selHE.Source != "webplayback" || selHE.Variant.Audio != "audio-HE-stereo-56" || !slices.Equal(selHE.Keys, []string{afsKey}) {
+		t.Fatalf("unexpected he webplayback selection: %+v", selHE)
+	}
+
+	// 4. Without WebPlaybackFallback, ErrNoHLSPlaylist maps to ErrNoEnhancedHLS.
+	_, err = SelectEnhancedStream(context.Background(), EnhancedSelectOptions{
+		SongID:         "1436643507",
+		Codec:          "aac",
+		HTTPClient:     srv.Client(),
+		DeviceManifest: deviceNoHLS,
+	})
+	if !errors.Is(err, ErrNoEnhancedHLS) {
+		t.Fatalf("without WebPlaybackFallback err = %v, want ErrNoEnhancedHLS", err)
 	}
 }
