@@ -55,7 +55,7 @@ The script stages **committed HEADs only**. It uses an isolated local file proxy
 
 ### Release order
 
-1. Publish the root version first. Fetch it through the normal private module transport.
+1. Publish the root version first. Verify that Go can fetch the tag with `GOWORK=off go mod download github.com/SyngUp/amcore-hiro-go@"$ROOT_VERSION"`.
 2. Run `GOWORK=off bash scripts/bump-submodules.sh "$ROOT_VERSION"` and review the player module's actual dependency and checksums. Test and commit before publishing the separate `player/` tag.
 3. Update each downstream to the published root and, only where needed, player versions. Run `GOWORK=off go build -mod=readonly ./...` and the application's tests. Never copy rehearsal checksums into a consumer.
 4. Verify old supported players against the new root as well. The older player RCs still need the compatibility packages under `internal/`. New players must import only the public SDK contracts.

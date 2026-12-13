@@ -39,7 +39,7 @@ trap 'rm -rf "$tmp"' EXIT
 export GOWORK="$tmp/go.work"
 go -C "$tmp" work init "${modules[@]}"
 # A consumer and the nested player can require different releases. Pin both
-# explicitly so graph loading never needs to fetch private SDK versions.
+# explicitly so graph loading never needs to fetch either SDK version.
 for dir in "${modules[@]}"; do
   while read -r name version; do
     go work edit "-replace=$name@$version=$sdk${name#"$module"}"

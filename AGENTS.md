@@ -1,6 +1,6 @@
 # amcore-hiro-go
 
-`github.com/SyngUp/amcore-hiro-go` is the private, pure-Go (`CGO_ENABLED=0`) native Apple Music core library fusing the Hiro/Kotone protocol stack directly into `amcore-go`.
+`github.com/SyngUp/amcore-hiro-go` is a pure-Go (`CGO_ENABLED=0`) Apple Music SDK that integrates the Hiro/Kotone protocol stack into `amcore-go`.
 
 ## Module Layout (2 Modules)
 
