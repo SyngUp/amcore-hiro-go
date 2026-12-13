@@ -112,6 +112,14 @@ var serviceErrorHints = map[string][2]string{
 		"AMD device/OTP verification rejected on subPlaybackDispatch",
 		"check system clock synchronization, verify the store device profile, or re-authenticate",
 	},
+	"AMD-Action::SM": {
+		"AMD device/clock sync rejected during sign-in",
+		"check system clock synchronization and retry provisioning",
+	},
+	"AMD-Action::RP": {
+		"AMD device profile mismatch",
+		"re-provision the device profile and sign in again",
+	},
 	"5113": {
 		"FairPlay subscription keybag/sbsync refresh refused",
 		"verify the store device profile User-Agent carries (dt:66) and the account has an active subscription, then re-authenticate",
@@ -147,6 +155,14 @@ func ServiceErrorHint(codes ...any) string {
 		}
 		if strings.HasPrefix(key, "AMD-Action:subPlaybackDispatch") {
 			entry := serviceErrorHints["AMD-Action:subPlaybackDispatch:SM"]
+			return fmt.Sprintf("[%s] %s. Next: %s", key, entry[0], entry[1])
+		}
+		if strings.HasPrefix(key, "AMD-Action::SM") {
+			entry := serviceErrorHints["AMD-Action::SM"]
+			return fmt.Sprintf("[%s] %s. Next: %s", key, entry[0], entry[1])
+		}
+		if strings.HasPrefix(key, "AMD-Action::RP") {
+			entry := serviceErrorHints["AMD-Action::RP"]
 			return fmt.Sprintf("[%s] %s. Next: %s", key, entry[0], entry[1])
 		}
 	}

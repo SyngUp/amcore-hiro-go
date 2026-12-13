@@ -1544,15 +1544,30 @@ func resolveLoginIdentity(acctDir, username string, existingProfile *account.Dev
 }
 
 func (m *Manager) attachLoginProvisioner(sc *account.StoreClient, devID fairplay.DeviceIdentity, acctDir string) {
-	sc.SetProvisioner(func(ctx context.Context, spim []byte, _ map[string]any, _ http.Header) (*account.DeviceProfile, error) {
+	sc.SetProvisioner(func(ctx context.Context, spim []byte, _ map[string]any, hdr http.Header) (*account.DeviceProfile, error) {
 		finishURL := ""
 		if bag, err := sc.LoadBag(ctx); err == nil {
 			finishURL, _ = bag["amd-finish-provisioning"].(string)
 		}
+		spStorefront := ""
+		if hdr != nil {
+			if v := strings.TrimSpace(hdr.Get("X-Set-Apple-Store-Front")); v != "" {
+				spStorefront = v
+			} else if v := strings.TrimSpace(hdr.Get("X-Apple-Store-Front")); v != "" {
+				spStorefront = v
+			}
+		}
+		if spStorefront == "" {
+			spStorefront = strings.TrimSpace(sc.Storefront())
+		}
+		if spStorefront == "" {
+			spStorefront = account.DefaultStorefront
+		}
 		prof, err := account.ProvisionStoreFromChallenge(ctx, m.http, devID, spim, account.ProvisionChallengeOptions{
-			Storefront: account.DefaultStorefront,
+			Storefront: spStorefront,
 			FinishURL:  finishURL,
 			UserAgent:  sc.UserAgent(),
+			Now:        sc.ServerNow(),
 		})
 		if err != nil {
 			return nil, err
@@ -1631,7 +1646,8 @@ func (m *Manager) StartLogin(ctx context.Context, username, password string) (Lo
 	}
 	// An existing provisioned profile must NOT be given a login-time provisioner:
 	// an unexpected SP challenge would otherwise overwrite a working device.json (Hiro 5b25dbe).
-	if profile == nil {
+	hadExistingProfile := profile != nil
+	if !hadExistingProfile {
 		m.attachLoginProvisioner(sc, devID, acctDir)
 	}
 
@@ -1667,12 +1683,19 @@ func (m *Manager) StartLogin(ctx context.Context, username, password string) (Lo
 		}, nil
 	}
 	if err != nil {
+		if !hadExistingProfile && profile != nil &&
+			(strings.Contains(err.Error(), "AMD-Action::SM") || strings.Contains(err.Error(), "AMD-Action::RP")) {
+			_ = os.Remove(filepath.Join(acctDir, "device.json"))
+		}
 		return LoginResult{}, fmt.Errorf("%w: %v", ErrAuthenticationFailed, err)
 	}
 	if profile == nil {
 		// Fallback to explicit GSA/GSD provisioning only if login succeeded
 		// without Apple issuing an AMD-Action::SP challenge.
-		profile, err = account.ProvisionStore(ctx, m.http, devID, sess.Storefront)
+		profile, err = account.ProvisionStoreWithOptions(ctx, m.http, devID, account.ProvisionStoreOptions{
+			Storefront: sess.Storefront,
+			Now:        sc.ServerNow(),
+		})
 		if err != nil {
 			return LoginResult{}, fmt.Errorf("amcore: provision device: %w", err)
 		}
@@ -1816,7 +1839,11 @@ func (m *Manager) SubmitTwoFactor(ctx context.Context, loginID, code string) (Lo
 		return LoginResult{}, ErrLoginSessionNotFound
 	}
 	if profile == nil {
-		profile, err = account.ProvisionStore(ctx, m.http, devID, sess.Storefront)
+		provOpts := account.ProvisionStoreOptions{Storefront: sess.Storefront}
+		if client != nil {
+			provOpts.Now = client.ServerNow()
+		}
+		profile, err = account.ProvisionStoreWithOptions(ctx, m.http, devID, provOpts)
 		if err != nil {
 			return LoginResult{}, fmt.Errorf("amcore: provision device: %w", err)
 		}

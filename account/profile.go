@@ -344,9 +344,13 @@ func ProvisionStoreWithOptions(ctx context.Context, hc *http.Client, id fairplay
 	if err != nil {
 		return nil, err
 	}
-	now := opts.Now.UTC()
-	if now.IsZero() {
-		now = time.Now().UTC()
+	fixedNow := !opts.Now.IsZero()
+	var clockOffset time.Duration
+	currentNow := func() time.Time {
+		if fixedNow {
+			return opts.Now.UTC()
+		}
+		return time.Now().UTC().Add(clockOffset)
 	}
 
 	storeAgent := fairplay.AndroidUserAgent(id.AndroidID)
@@ -365,15 +369,18 @@ func ProvisionStoreWithOptions(ctx context.Context, hc *http.Client, id fairplay
 		"X-Mme-Device-Id":         deviceID,
 		"X-Apple-I-MD-LU":         localUserHash,
 		"X-Apple-Client-App-Name": "Music",
-		"X-Apple-I-Client-Time":   now.Format("2006-01-02T15:04:05Z"),
+		"X-Apple-I-Client-Time":   currentNow().Format("2006-01-02T15:04:05Z"),
 		"X-Apple-I-TimeZone":      tzName,
 		"X-Apple-Locale":          locale,
 		"X-MMe-Client-Info":       fairplay.AndroidClientInfo(id.AndroidID),
 	}
 
-	status, _, body, err := doHTTP(ctx, hc, http.MethodGet, StoreBagURL, adiHeaders, nil)
+	status, bagHdr, body, err := doHTTP(ctx, hc, http.MethodGet, StoreBagURL, adiHeaders, nil)
 	if err != nil {
 		return nil, fmt.Errorf("auth: bag request: %w", err)
+	}
+	if !fixedNow && updateClockOffsetFromResponse(StoreBagURL, bagHdr, &clockOffset) {
+		controlHeaders["X-Apple-I-Client-Time"] = currentNow().Format("2006-01-02T15:04:05Z")
 	}
 	if status != http.StatusOK {
 		return nil, fmt.Errorf("auth: bag request failed (HTTP %d)", status)
@@ -398,12 +405,16 @@ func ProvisionStoreWithOptions(ctx context.Context, hc *http.Client, id fairplay
 
 	startURL := strings.TrimSpace(opts.StartURL)
 	if startURL == "" {
-		status, _, body, err = doHTTP(ctx, gsaHC, http.MethodGet, GSALookupURL, controlHeaders, nil)
+		var lookupHdr http.Header
+		status, lookupHdr, body, err = doHTTP(ctx, gsaHC, http.MethodGet, GSALookupURL, controlHeaders, nil)
 		if err != nil {
 			return nil, fmt.Errorf("auth: GSA lookup: %w", annotateGSATLSError(err))
 		}
 		if status != http.StatusOK {
 			return nil, fmt.Errorf("auth: GSA lookup failed (HTTP %d)", status)
+		}
+		if !fixedNow && updateClockOffsetFromResponse(GSALookupURL, lookupHdr, &clockOffset) {
+			controlHeaders["X-Apple-I-Client-Time"] = currentNow().Format("2006-01-02T15:04:05Z")
 		}
 		lookup, err := decodePlistOrJSON(body)
 		if err != nil {
@@ -448,7 +459,8 @@ func ProvisionStoreWithOptions(ctx context.Context, hc *http.Client, id fairplay
 	if useGSARoots {
 		startHC = gsaHC
 	}
-	status, _, body, err = doHTTP(ctx, startHC, http.MethodPost, startURL, controlHeaders, emptyReq)
+	var startHdr http.Header
+	status, startHdr, body, err = doHTTP(ctx, startHC, http.MethodPost, startURL, controlHeaders, emptyReq)
 	if err != nil {
 		if useGSARoots {
 			err = annotateGSATLSError(err)
@@ -457,6 +469,9 @@ func ProvisionStoreWithOptions(ctx context.Context, hc *http.Client, id fairplay
 	}
 	if status != http.StatusOK {
 		return nil, fmt.Errorf("auth: start provisioning failed (HTTP %d)", status)
+	}
+	if !fixedNow {
+		updateClockOffsetFromResponse(startURL, startHdr, &clockOffset)
 	}
 	startDoc, err := decodePlistOrJSON(body)
 	if err != nil {
@@ -476,7 +491,7 @@ func ProvisionStoreWithOptions(ctx context.Context, hc *http.Client, id fairplay
 		return nil, err
 	}
 
-	sess, err := startStoreProvisioningSession(spim, hwHash, now)
+	sess, err := startStoreProvisioningSession(spim, hwHash, currentNow())
 	if err != nil {
 		return nil, err
 	}
@@ -498,9 +513,13 @@ func ProvisionStoreFromChallenge(ctx context.Context, hc *http.Client, id fairpl
 	if err != nil {
 		return nil, err
 	}
-	now := opts.Now.UTC()
-	if now.IsZero() {
-		now = time.Now().UTC()
+	fixedNow := !opts.Now.IsZero()
+	var clockOffset time.Duration
+	currentNow := func() time.Time {
+		if fixedNow {
+			return opts.Now.UTC()
+		}
+		return time.Now().UTC().Add(clockOffset)
 	}
 
 	agent := strings.TrimSpace(opts.UserAgent)
@@ -526,9 +545,12 @@ func ProvisionStoreFromChallenge(ctx context.Context, hc *http.Client, id fairpl
 
 	finishURL := strings.TrimSpace(opts.FinishURL)
 	if finishURL == "" {
-		status, _, body, err := doHTTP(ctx, hc, http.MethodGet, StoreBagURL, adiHeaders, nil)
+		status, bagHdr, body, err := doHTTP(ctx, hc, http.MethodGet, StoreBagURL, adiHeaders, nil)
 		if err != nil {
 			return nil, fmt.Errorf("auth: bag request: %w", err)
+		}
+		if !fixedNow {
+			updateClockOffsetFromResponse(StoreBagURL, bagHdr, &clockOffset)
 		}
 		if status != http.StatusOK {
 			return nil, fmt.Errorf("auth: bag request failed (HTTP %d)", status)
@@ -549,11 +571,27 @@ func ProvisionStoreFromChallenge(ctx context.Context, hc *http.Client, id fairpl
 		return nil, err
 	}
 
-	sess, err := startStoreProvisioningSession(spim, hwHash, now)
+	sess, err := startStoreProvisioningSession(spim, hwHash, currentNow())
 	if err != nil {
 		return nil, err
 	}
 	return finishStoreSession(ctx, hc, sess, finishURL, adiHeaders, storeGUID, id, storefront, deviceID, "", agent)
+}
+
+func updateClockOffsetFromResponse(rawURL string, hdr http.Header, offset *time.Duration) bool {
+	if hdr == nil || !IsClockAuthoritativeResponse(rawURL, hdr) {
+		return false
+	}
+	rawDate := strings.TrimSpace(hdr.Get("Date"))
+	if rawDate == "" {
+		return false
+	}
+	serverTime, err := http.ParseTime(rawDate)
+	if err != nil {
+		return false
+	}
+	*offset = serverTime.UTC().Sub(time.Now().UTC())
+	return true
 }
 
 func validateAppleHTTPSURL(rawURL, label string) error {
