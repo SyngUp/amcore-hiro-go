@@ -283,15 +283,24 @@ func (c *Client) DoRaw(ctx context.Context, opts RequestOptions) ([]byte, http.H
 			return nil, nil, err
 		}
 		if resp.StatusCode == http.StatusUnauthorized && !refreshedDev {
-			_, _ = io.CopyN(io.Discard, resp.Body, maxErrorBodyExcerptBytes)
+			excerpt, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyExcerptBytes))
 			_ = resp.Body.Close()
 			refreshedDev = true
-			freshDev, ferr := c.webToken.forceRefresh(ctx, devToken)
+			mode := replaceRejected
+			if userToken != "" {
+				mode = recheckPair
+			}
+			freshDev, ferr := c.webToken.load(ctx, mode, devToken, 0)
 			if ferr != nil {
 				return nil, nil, ferr
 			}
-			devToken = freshDev
-			continue
+			if freshDev != devToken {
+				devToken = freshDev
+				continue
+			}
+			// The developer JWT was independently confirmed. Do not replay
+			// the identical pair before trying the user-token recovery below.
+			resp.Body = io.NopCloser(bytes.NewReader(excerpt))
 		}
 		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && userToken != "" {
 			if opts.OnUserTokenRejected != nil && !refreshedUser {

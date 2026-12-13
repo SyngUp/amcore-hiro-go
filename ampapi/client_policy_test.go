@@ -255,3 +255,67 @@ func TestDeveloperTokenBackgroundFailureDoesNotExtendExpiry(t *testing.T) {
 		}
 	})
 }
+
+func TestRejectionJoinsHardExpiredDeveloperRefresh(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		calls := 0
+		c := NewClient(Config{TokenTTL: time.Minute, DeveloperTokenProvider: func(ctx context.Context, force bool) (string, time.Time, error) {
+			calls++
+			if force {
+				return "B", time.Time{}, nil
+			}
+			if calls > 1 {
+				<-release
+			}
+			return "A", time.Time{}, nil
+		}})
+		if _, err := c.DeveloperToken(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute)
+		results := make(chan string, 2)
+		go func() { v, _ := c.DeveloperToken(t.Context()); results <- v }()
+		synctest.Wait()
+		go func() { v, _ := c.RefreshDeveloperToken(t.Context(), "A"); results <- v }()
+		synctest.Wait()
+		close(release)
+		for range 2 {
+			if <-results != "B" {
+				t.Error("republished rejected JWT")
+			}
+		}
+		if calls != 3 {
+			t.Errorf("provider calls: %d", calls)
+		}
+	})
+}
+
+func TestRefreshedDeveloperTokenMustDifferAfterExplicitRejection(t *testing.T) {
+	t.Parallel()
+	c := NewClient(Config{DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) { return "A", time.Time{}, nil }})
+	if _, err := c.DeveloperToken(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := c.RefreshDeveloperToken(t.Context(), "A"); err == nil || v != "" {
+		t.Fatal("reused rejected value")
+	}
+	if _, ok := c.CachedDeveloperToken(); ok {
+		t.Fatal("rejected JWT in cache")
+	}
+}
+
+func TestWebPlayerSkipsExpiredCandidates(t *testing.T) {
+	t.Parallel()
+	valid := makeTestJWT("WebPlayKid", time.Now().Add(time.Hour))
+	for _, exp := range []int64{-1, 0, 1} {
+		stale := makeTestJWT("WebPlayKid", time.Unix(exp, 0))
+		if got := extractWebPlayerJWT(stale + " " + valid); got != valid {
+			t.Errorf("selected expired exp=%d", exp)
+		}
+		if _, err := newWebToken(time.Now(), stale, time.Time{}, time.Hour); err == nil {
+			t.Errorf("accepted exp=%d", exp)
+		}
+	}
+}

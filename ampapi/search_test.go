@@ -230,3 +230,27 @@ func TestSearchPreservesUserRenewalError(t *testing.T) {
 		t.Fatalf("lost user renewal failure: %v", err)
 	}
 }
+
+func TestSearchRechecksDeveloperWithoutReplayingSamePair(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		switch r.Header.Get("Media-User-Token") {
+		case "old":
+			w.WriteHeader(http.StatusUnauthorized)
+		case "fresh":
+			io.WriteString(w, `{"results":{}}`)
+		default:
+			t.Error("unexpected anonymous request")
+			w.WriteHeader(400)
+		}
+	}))
+	defer srv.Close()
+	c := NewClient(Config{APIBase: srv.URL, AllowInsecureHTTP: true, DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) { return "unchanged", time.Time{}, nil }})
+	ctx := WithUserTokenRefresh(t.Context(), "old", func(context.Context) (string, error) { return "fresh", nil })
+	_, err := c.Search(ctx, "jp", "term", SearchOptions{MediaUserToken: "old"})
+	if err != nil || calls.Load() != 2 {
+		t.Fatalf("calls=%d err=%v", calls.Load(), err)
+	}
+}

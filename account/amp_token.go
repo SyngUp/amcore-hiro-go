@@ -64,7 +64,7 @@ func ParseJWTExp(token string) (float64, bool) {
 		return 0, false
 	}
 	exp, ok := claims["exp"].(float64)
-	if !ok || exp <= 0 {
+	if !ok {
 		return 0, false
 	}
 	return exp, true
@@ -76,12 +76,12 @@ func IsAPITokenFresh(token string, expiresAt float64, now time.Time, skew time.D
 		return false
 	}
 	exp := expiresAt
-	if exp <= 0 {
-		parsed, ok := ParseJWTExp(token)
-		if !ok {
-			return true
+	if parsed, ok := ParseJWTExp(token); ok {
+		if exp <= 0 || parsed < exp {
+			exp = parsed
 		}
-		exp = parsed
+	} else if exp <= 0 {
+		return true
 	}
 	if now.IsZero() {
 		now = time.Now()

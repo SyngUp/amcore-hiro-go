@@ -228,3 +228,14 @@ func TestStoreClientGETContentTypeAndNoSignAndExchange(t *testing.T) {
 		t.Fatalf("refusal err = %v, want errors.Is(_, ErrSessionExpired)", err)
 	}
 }
+
+func TestAPITokenHonorsEarlierEmbeddedExpiry(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1700000000, 0)
+	for _, exp := range []int64{-1, 0, now.Unix() - 1} {
+		token := makeTestJWT(t, map[string]any{"exp": exp})
+		if IsAPITokenFresh(token, float64(now.Add(time.Hour).Unix()), now, 0) {
+			t.Errorf("accepted expired JWT with exp %d", exp)
+		}
+	}
+}

@@ -46,12 +46,12 @@ func ParseJWTExpiry(jwt string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	var claims struct {
-		Exp float64 `json:"exp"`
+		Exp *float64 `json:"exp"`
 	}
-	if json.Unmarshal(raw, &claims) != nil || claims.Exp <= 0 {
+	if json.Unmarshal(raw, &claims) != nil || claims.Exp == nil {
 		return time.Time{}, false
 	}
-	return time.UnixMilli(int64(claims.Exp * 1000)), true
+	return time.UnixMilli(int64(*claims.Exp * 1000)), true
 }
 
 func jwtHasWebPlayKid(jwt string) bool {
@@ -76,15 +76,20 @@ func jwtHasWebPlayKid(jwt string) bool {
 // token) and falls back to the first well-formed JWT in jsBody.
 func extractWebPlayerJWT(jsBody string) string {
 	all := jwtPattern.FindAllString(jsBody, -1)
-	if len(all) == 0 {
-		return ""
-	}
+	now := time.Now()
+	var fallback string
 	for _, candidate := range all {
+		if exp, ok := ParseJWTExpiry(candidate); ok && !now.Before(exp) {
+			continue
+		}
 		if jwtHasWebPlayKid(candidate) {
 			return candidate
 		}
+		if fallback == "" {
+			fallback = candidate
+		}
 	}
-	return all[0]
+	return fallback
 }
 
 // Keep the refresh hint separate from the earliest expiry we can trust.
@@ -123,12 +128,12 @@ type webTokenFlight struct {
 // The caller starting a cold or forced lookup supplies its context. Other
 // callers can leave the wait without blocking on a mutex held across I/O.
 type tokenCache struct {
-	fetch   func(context.Context, bool) (webToken, error)
-	mu      sync.Mutex
-	cached  webToken
-	pending *webTokenFlight
-	retryAt time.Time
-	force   bool
+	fetch    func(context.Context, bool) (webToken, error)
+	mu       sync.Mutex
+	cached   webToken
+	pending  *webTokenFlight
+	retryAt  time.Time
+	rejected string
 }
 
 func (t *tokenCache) current() (string, bool) {
@@ -140,20 +145,29 @@ func (t *tokenCache) current() (string, bool) {
 	return "", false
 }
 
+type tokenLookup uint8
+
+const (
+	readToken tokenLookup = iota
+	replaceRejected
+	recheckPair
+	proactiveRefresh
+)
+
 func (t *tokenCache) get(ctx context.Context) (string, error) {
-	return t.load(ctx, false, "", 0)
+	return t.load(ctx, readToken, "", 0)
 }
 
 func (t *tokenCache) forceRefresh(ctx context.Context, rejected string) (string, error) {
-	return t.load(ctx, true, rejected, 0)
+	return t.load(ctx, replaceRejected, rejected, 0)
 }
 
 func (t *tokenCache) refreshIfExpiring(ctx context.Context, lead time.Duration) error {
-	_, err := t.load(ctx, true, "", lead)
+	_, err := t.load(ctx, proactiveRefresh, "", lead)
 	return err
 }
 
-func (t *tokenCache) load(ctx context.Context, force bool, rejected string, lead time.Duration) (string, error) {
+func (t *tokenCache) load(ctx context.Context, mode tokenLookup, previous string, lead time.Duration) (string, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -161,32 +175,34 @@ func (t *tokenCache) load(ctx context.Context, force bool, rejected string, lead
 		t.mu.Lock()
 		now := time.Now()
 		c := t.cached
-		if lead > 0 {
+		switch {
+		case mode == proactiveRefresh:
 			if c.value == "" || now.Add(lead).Before(c.refreshAt) || now.Before(t.retryAt) {
 				t.mu.Unlock()
 				return "", nil
 			}
-		} else if now.Before(c.expiresAt) {
-			if force && c.value == rejected {
-				// Do not let a prior proactive lookup put the rejected JWT back.
-				if t.pending != nil {
-					t.pending.rejected = rejected
-				}
-				t.cached = webToken{}
-				t.force = true
-			} else {
-				if !force && !now.Before(c.refreshAt) && !now.Before(t.retryAt) && t.pending == nil {
-					f := &webTokenFlight{done: make(chan struct{})}
-					t.pending = f
-					bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-					go func() {
-						defer cancel()
-						t.refresh(bg, f, true)
-					}()
-				}
-				t.mu.Unlock()
-				return c.value, nil
+		case mode == replaceRejected && previous != "" && (c.value == previous || c.value == ""):
+			// Record a concurrent rejection even if the old token has just
+			// expired. A refresh started before the rejection may return it.
+			if t.pending != nil && t.rejected != previous {
+				t.pending.rejected = previous
 			}
+			t.rejected = previous
+			t.cached = webToken{}
+		case mode == recheckPair && previous == c.value:
+			// A 401 with two credentials does not identify which failed.
+		case now.Before(c.expiresAt):
+			if mode == readToken && !now.Before(c.refreshAt) && !now.Before(t.retryAt) && t.pending == nil {
+				f := &webTokenFlight{done: make(chan struct{})}
+				t.pending = f
+				bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				go func() {
+					defer cancel()
+					t.refresh(bg, f, true)
+				}()
+			}
+			t.mu.Unlock()
+			return c.value, nil
 		}
 		f := t.pending
 		owner := f == nil
@@ -194,7 +210,7 @@ func (t *tokenCache) load(ctx context.Context, force bool, rejected string, lead
 			f = &webTokenFlight{done: make(chan struct{})}
 			t.pending = f
 		}
-		forceFetch := force || t.force
+		forceFetch := mode != readToken || t.rejected != ""
 		t.mu.Unlock()
 		if owner {
 			t.refresh(ctx, f, forceFetch)
@@ -213,7 +229,7 @@ func (t *tokenCache) load(ctx context.Context, force bool, rejected string, lead
 		}
 		// Recheck visibility in case this result has already been rejected.
 		// Only an overlapping rejection can require another lookup.
-		if lead > 0 {
+		if mode == proactiveRefresh {
 			return "", nil
 		}
 		if value, ok := t.current(); ok {
@@ -234,6 +250,9 @@ func (t *tokenCache) refresh(ctx context.Context, f *webTokenFlight, force bool)
 	defer t.mu.Unlock()
 	t.pending = nil
 	defer close(f.done)
+	if err == nil && c.value == t.rejected && f.rejected == "" {
+		err = errors.New("ampapi: developer token provider returned the rejected token")
+	}
 	if err != nil {
 		f.err = err
 		t.retryAt = time.Now().Add(10 * time.Second)
@@ -244,7 +263,7 @@ func (t *tokenCache) refresh(ctx context.Context, f *webTokenFlight, force bool)
 	}
 	t.cached = c
 	t.retryAt = time.Time{}
-	t.force = false
+	t.rejected = ""
 }
 
 func (c *Client) fetchWebToken(ctx context.Context, forceRefresh bool) (webToken, error) {
