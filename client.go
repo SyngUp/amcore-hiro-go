@@ -215,16 +215,29 @@ func newClient(profile *account.DeviceProfile, session *account.StoreSession, op
 		radioCertFlights: map[string]*bytesFlight{},
 	}
 	if mut := strings.TrimSpace(session.MediaUserToken); mut != "" {
-		cl.mediaToken = mut
+		var fetched time.Time
 		if session.MediaUserTokenAcquiredAt > 0 {
-			cl.tokFetched = time.UnixMilli(int64(session.MediaUserTokenAcquiredAt * 1000))
+			fetched = time.UnixMilli(int64(session.MediaUserTokenAcquiredAt * 1000))
 		}
+		cl.cacheMediaToken(mut, fetched)
 		if account.IsAPITokenFresh(session.APIToken, session.APITokenExpiresAt, time.Now(), account.DefaultTokenExpirySkew) {
 			cl.apiToken = strings.TrimSpace(session.APIToken)
 			cl.apiTokenExp = session.APITokenExpiresAt
 		}
 	}
 	return cl, nil
+}
+
+// Anchor the deadline once, even for legacy sessions without an acquisition
+// time. A future timestamp must not extend the lifetime beyond a full TTL.
+// Caller holds tokMu once the client is shared.
+func (c *Client) cacheMediaToken(token string, fetched time.Time) {
+	c.mediaToken, c.tokFetched = token, fetched
+	base := time.Now()
+	if !fetched.IsZero() && fetched.Before(base) {
+		base = fetched
+	}
+	c.tokExpires = base.Add(mediaTokenTTL)
 }
 
 // OpenStateDir loads device.json and session.json (falling back to store.json)
@@ -863,12 +876,9 @@ func (c *Client) DeveloperToken(ctx context.Context) (string, error) {
 // persisted atomically to session.json when available.
 func (c *Client) MediaUserToken(ctx context.Context, forceRefresh bool) (token string, refreshedAt, nextRefreshAt time.Time, err error) {
 	c.tokMu.Lock()
-	if !forceRefresh && c.mediaToken != "" && (c.tokExpires.IsZero() || time.Now().Before(c.tokExpires)) {
+	if !forceRefresh && c.mediaToken != "" && time.Now().Before(c.tokExpires) {
 		tok, ref, exp := c.mediaToken, c.tokFetched, c.tokExpires
 		c.tokMu.Unlock()
-		if exp.IsZero() {
-			exp = time.Now().Add(mediaTokenTTL)
-		}
 		return tok, ref, exp, nil
 	}
 	if f := c.tokFlight; f != nil {
@@ -907,14 +917,11 @@ func (c *Client) MediaUserToken(ctx context.Context, forceRefresh bool) (token s
 		if tokens.AcquiredAt > 0 {
 			now = time.UnixMilli(int64(tokens.AcquiredAt * 1000))
 		}
-		exp := now.Add(mediaTokenTTL)
 
 		c.tokMu.Lock()
-		c.mediaToken = tokens.MediaUserToken
+		c.cacheMediaToken(tokens.MediaUserToken, now)
 		c.apiToken = tokens.APIToken
 		c.apiTokenExp = tokens.APITokenExpiresAt
-		c.tokFetched = now
-		c.tokExpires = exp
 		c.session.MediaUserToken = tokens.MediaUserToken
 		c.session.APIToken = tokens.APIToken
 		c.session.APITokenExpiresAt = tokens.APITokenExpiresAt
@@ -924,6 +931,7 @@ func (c *Client) MediaUserToken(ctx context.Context, forceRefresh bool) (token s
 		if c.sessionPath != "" {
 			_ = account.UpdateSessionAMPTokens(c.sessionPath, tokens)
 		}
+		exp := c.tokExpires
 		c.tokMu.Unlock()
 		f.token = tokens.MediaUserToken
 		f.refreshed = now

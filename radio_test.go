@@ -133,7 +133,7 @@ func TestRadioStationPlayAssetCertAndKeyRequestValidation(t *testing.T) {
 
 	// Seed cached Android AMP tokens directly so the mock exercises the radio endpoints.
 	cl.tokMu.Lock()
-	cl.mediaToken = "TEST_MUT"
+	cl.cacheMediaToken("TEST_MUT", time.Now())
 	cl.apiToken = "TEST_API_JWT"
 	cl.apiTokenExp = float64(time.Now().Add(time.Hour).Unix())
 	cl.tokMu.Unlock()
