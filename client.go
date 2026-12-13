@@ -285,6 +285,15 @@ func (c *Client) HTTPClient() *http.Client { return c.http }
 // Region returns the 2-letter lowercase region code derived from storefront
 // (falling back to AMP AccountStorefront when unknown).
 func (c *Client) Region(ctx context.Context) string {
+	if region := c.lookupRegion(ctx); region != "" {
+		return region
+	}
+	return "us"
+}
+
+// A nil context limits discovery to local state. Never use the public
+// Region fallback as evidence of an account's storefront.
+func (c *Client) lookupRegion(ctx context.Context) string {
 	c.tokMu.Lock()
 	cached := c.regionCache
 	c.tokMu.Unlock()
@@ -305,7 +314,7 @@ func (c *Client) Region(ctx context.Context) string {
 	}
 	if ctx != nil {
 		if tok, _, _, err := c.MediaUserToken(ctx, false); err == nil {
-			if sf, err := c.amp.AccountStorefront(ctx, tok); err == nil && sf != "" {
+			if sf, err := c.amp.AccountStorefront(ctx, tok); err == nil && ampapi.ValidStorefront(sf) {
 				c.tokMu.Lock()
 				c.regionCache = strings.ToLower(sf)
 				c.tokMu.Unlock()
@@ -313,7 +322,7 @@ func (c *Client) Region(ctx context.Context) string {
 			}
 		}
 	}
-	return "us"
+	return ""
 }
 
 // FPSCertificate returns the DER-encoded FairPlay Streaming certificate bundle,

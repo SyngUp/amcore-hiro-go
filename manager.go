@@ -145,7 +145,7 @@ type ManagerOptions struct {
 }
 
 type managedAccount struct {
-	// Created on the first playback binding under Manager.mu. Each login
+	// Created for pending discovery or the first playback binding. Each login
 	// owns a different lifetime, even if the storefront and ID are unchanged.
 	lifetime      context.Context
 	retire        context.CancelFunc
@@ -154,7 +154,8 @@ type managedAccount struct {
 	name          string
 	dir           string
 	duplicateDirs []string // older managers could persist both canonical and legacy sessions
-	region        string
+	region        string   // fixed for the lifetime of the account's cache scope
+	discovered    atomic.Pointer[string]
 	dsid          string
 	client        *Client
 	degradedUntil atomic.Int64 // UnixNano deadline when marked degraded on account-level errors
@@ -284,6 +285,7 @@ type Manager struct {
 
 	mu                 sync.RWMutex
 	bindingsClosed     bool
+	discovery          sync.WaitGroup
 	accounts           []*managedAccount
 	poolRevision       uint64 // changes whenever a login is added, replaced or removed
 	accountOrder       []string
@@ -381,6 +383,7 @@ func Open(stateDir string, opts ManagerOptions) (*Manager, error) {
 	}
 	m.loadAccounts()
 	m.loadDefaultAccount()
+	m.discoverStorefronts()
 	return m, nil
 }
 
@@ -462,6 +465,7 @@ func (m *Manager) Close() error {
 	clear(m.leaseFlights)
 	m.leaseMu.Unlock()
 	m.mu.Unlock()
+	m.discovery.Wait()
 	return nil
 }
 
@@ -592,7 +596,7 @@ func (m *Manager) loadAccount(dir, id string) {
 		}
 	}
 	m.accounts = append(m.accounts, &managedAccount{
-		id: id, name: name, dir: dir, region: cl.Region(context.Background()),
+		id: id, name: name, dir: dir, region: cl.lookupRegion(nil),
 		dsid: dsid, client: cl,
 	})
 }
@@ -636,7 +640,7 @@ func (m *Manager) infoOf(a *managedAccount, defSel string) AccountInfo {
 	return AccountInfo{
 		ID:      a.id,
 		Name:    a.name,
-		Region:  a.region,
+		Region:  a.regionCode(),
 		DSID:    a.dsid,
 		Ready:   true,
 		Default: defSel != "" && a.id == defSel,
@@ -791,8 +795,8 @@ func (m *Manager) Regions() []string {
 	defer m.mu.RUnlock()
 	var regions []string
 	for _, a := range m.accounts {
-		if a.region != "" && !slices.Contains(regions, a.region) {
-			regions = append(regions, a.region)
+		if region := a.regionCode(); region != "" && !slices.Contains(regions, region) {
+			regions = append(regions, region)
 		}
 	}
 	if regions == nil {
@@ -933,7 +937,7 @@ func (m *Manager) pickLocked(selector string) (*managedAccount, error) {
 		}
 		var firstRegion *managedAccount
 		for _, a := range m.accounts {
-			if !strings.EqualFold(a.region, sel) {
+			if !strings.EqualFold(a.regionCode(), sel) {
 				continue
 			}
 			if m.defaultAccount != "" && a.id == m.defaultAccount {
@@ -1057,7 +1061,7 @@ func (m *Manager) pickPlaybackPool(ctx context.Context, selector, adamID string,
 			if m.isSchedulingExcludedLocked(a) {
 				continue
 			}
-			if strings.EqualFold(a.region, sel) {
+			if strings.EqualFold(a.regionCode(), sel) {
 				primary = append(primary, a)
 			}
 		}
@@ -1086,12 +1090,12 @@ func (m *Manager) pickPlaybackPool(ctx context.Context, selector, adamID string,
 		if def == nil {
 			return playbackPool{}, ErrNoAccount
 		}
-		if reg := normRegion(def.region); reg != "" {
+		if reg := normRegion(def.regionCode()); reg != "" {
 			for _, a := range m.accounts {
 				if m.isSchedulingExcludedLocked(a) {
 					continue
 				}
-				if strings.EqualFold(a.region, reg) {
+				if strings.EqualFold(a.regionCode(), reg) {
 					primary = append(primary, a)
 				}
 			}
@@ -1124,7 +1128,7 @@ func (m *Manager) pickPlaybackPool(ctx context.Context, selector, adamID string,
 		if m.isSchedulingExcludedLocked(a) {
 			continue
 		}
-		peerReg := normRegion(a.region)
+		peerReg := normRegion(a.regionCode())
 		if peerReg == "" || peerReg == targetRegion {
 			continue
 		}
@@ -1295,7 +1299,7 @@ func (m *Manager) notifyPlaybackRoute(ctx context.Context, op, adamID string, po
 		TargetRegion:  pool.region,
 		AccountID:     a.id,
 		AccountName:   a.name,
-		AccountRegion: a.region,
+		AccountRegion: a.regionCode(),
 		PoolSize:      total,
 		PrimaryCount:  len(pool.primary),
 		CrossRegion:   crossRegion,
@@ -1313,7 +1317,7 @@ func (m *Manager) notifyCrossRegionRefusal(ctx context.Context, op, adamID strin
 		TargetRegion:  pool.region,
 		AccountID:     a.id,
 		AccountName:   a.name,
-		AccountRegion: a.region,
+		AccountRegion: a.regionCode(),
 	})
 }
 
@@ -1370,11 +1374,11 @@ func runWithPlaybackPool[T any](
 				return false
 			}
 			now := m.now()
-			if m.crossRegion.isEligible(now, pool.region, a.region, id, crAsset) {
+			if m.crossRegion.isEligible(now, pool.region, a.regionCode(), id, crAsset) {
 				return false
 			}
-			return m.crossRegion.isDenied(now, pool.region, a.region, id, crAsset) ||
-				m.isPeerBlindBlocked(eafpScope, now, pool.region, a.region, crAsset)
+			return m.crossRegion.isDenied(now, pool.region, a.regionCode(), id, crAsset) ||
+				m.isPeerBlindBlocked(eafpScope, now, pool.region, a.regionCode(), crAsset)
 		}
 	}
 
@@ -1397,8 +1401,8 @@ func runWithPlaybackPool[T any](
 		var ownsProbe bool
 		if m.crossRegionMode == CrossRegionEAFP && isPeer[a.id] && id != "" && id != PrefetchAdamID {
 			now := m.now()
-			if !m.crossRegion.isEligible(now, pool.region, a.region, id, crAsset) {
-				watchCh, probe, allowed := m.tryEnterPeerBlindTrial(eafpScope, now, pool.region, a.region, crAsset)
+			if !m.crossRegion.isEligible(now, pool.region, a.regionCode(), id, crAsset) {
+				watchCh, probe, allowed := m.tryEnterPeerBlindTrial(eafpScope, now, pool.region, a.regionCode(), crAsset)
 				if !allowed {
 					a.poolInFlight.Add(-1)
 					peerRegionalRefused = true
@@ -1433,10 +1437,10 @@ func runWithPlaybackPool[T any](
 		a.poolInFlight.Add(-1)
 		if err != nil && ctx.Err() == nil && errors.Is(context.Cause(attemptCtx), errPeerBlindTrialSuspended) {
 			if ownsProbe {
-				m.releasePeerBlindProbe(eafpScope, pool.region, a.region, crAsset)
+				m.releasePeerBlindProbe(eafpScope, pool.region, a.regionCode(), crAsset)
 			}
 			if isPeer[a.id] && errors.Is(err, ErrRegionalUnavailable) && id != "" && id != PrefetchAdamID {
-				m.crossRegion.markDeniedStore(m.now(), pool.region, a.region, id, crAsset)
+				m.crossRegion.markDeniedStore(m.now(), pool.region, a.regionCode(), id, crAsset)
 			}
 			peerRegionalRefused = true
 			continue
@@ -1444,7 +1448,7 @@ func runWithPlaybackPool[T any](
 		m.recordOutcome(a, err)
 		if err == nil {
 			if unverifiedPeerTrial {
-				m.markPeerBlindProven(eafpScope, pool.region, a.region, crAsset)
+				m.markPeerBlindProven(eafpScope, pool.region, a.regionCode(), crAsset)
 			}
 			if !isPeer[a.id] && id != "" && id != PrefetchAdamID && pool.region != "" {
 				m.crossRegion.markTargetPlayableStore(m.now(), pool.region, id, crAsset)
@@ -1453,7 +1457,7 @@ func runWithPlaybackPool[T any](
 			return res, nil
 		}
 		if ownsProbe && !errors.Is(err, ErrRegionalUnavailable) {
-			m.releasePeerBlindProbe(eafpScope, pool.region, a.region, crAsset)
+			m.releasePeerBlindProbe(eafpScope, pool.region, a.regionCode(), crAsset)
 		}
 		lastErr = err
 		if !isPeer[a.id] {
@@ -1472,9 +1476,9 @@ func runWithPlaybackPool[T any](
 			peerRegionalRefused = true
 			now := m.now()
 			if id != "" && id != PrefetchAdamID {
-				m.crossRegion.markDeniedStore(now, pool.region, a.region, id, crAsset)
+				m.crossRegion.markDeniedStore(now, pool.region, a.regionCode(), id, crAsset)
 				if m.crossRegionMode == CrossRegionEAFP {
-					m.suspendPeerBlindTrial(eafpScope, now, pool.region, a.region, crAsset)
+					m.suspendPeerBlindTrial(eafpScope, now, pool.region, a.regionCode(), crAsset)
 				}
 			}
 			m.notifyCrossRegionRefusal(callerCtx, op, adamID, pool, a)
@@ -1841,7 +1845,7 @@ func (m *Manager) finalizeAccount(ctx context.Context, id, username, dir string,
 	if err != nil {
 		return AccountInfo{}, err
 	}
-	reg := cl.Region(ctx)
+	reg := cl.lookupRegion(ctx)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1976,18 +1980,18 @@ func (m *Manager) RemoveAccount(selector string) error {
 	}
 	m.retireAccountLocked(a)
 	m.accounts = append(m.accounts[:i], m.accounts[i+1:]...)
-	if a.region != "" {
+	if a.regionCode() != "" {
 		stillHasRegion := false
 		for _, rem := range m.accounts {
-			if strings.EqualFold(rem.region, a.region) {
+			if strings.EqualFold(rem.regionCode(), a.regionCode()) {
 				stillHasRegion = true
 				break
 			}
 		}
 		if !stillHasRegion {
-			m.clearManifestScope(m.regionScopeLocked(a.region))
-			m.crossRegion.deleteRegion(a.region)
-			m.peerHolds.deleteRegion(a.region)
+			m.clearManifestScope(m.regionScopeLocked(a.regionCode()))
+			m.crossRegion.deleteRegion(a.regionCode())
+			m.peerHolds.deleteRegion(a.regionCode())
 		}
 	}
 	m.poolRevision++
@@ -2106,8 +2110,8 @@ func (m *Manager) InvalidateM3U8(ctx context.Context, adamID string) {
 			m.mu.RLock()
 			for _, a := range pool.primary {
 				scopes = append(scopes, a.playbackScope())
-				if a.region != "" {
-					scopes = append(scopes, m.regionScopeLocked(a.region))
+				if a.regionCode() != "" {
+					scopes = append(scopes, m.regionScopeLocked(a.regionCode()))
 				}
 			}
 			m.mu.RUnlock()
@@ -2128,7 +2132,7 @@ func (m *Manager) evictTargetManifestCache(targetRegion, adamID string, asset pl
 	scopes := make([]string, 0, 1+len(m.accounts))
 	scopes = append(scopes, m.regionScopeLocked(reg))
 	for _, a := range m.accounts {
-		if strings.EqualFold(a.region, reg) {
+		if strings.EqualFold(a.regionCode(), reg) {
 			scopes = append(scopes, a.playbackScope())
 		}
 	}
@@ -2399,7 +2403,7 @@ func (a *managedAccount) mediaUserToken(ctx context.Context, forceRefresh bool) 
 	}
 	return Token{
 		MusicToken:    tok,
-		Region:        a.region,
+		Region:        a.regionCode(),
 		AccountID:     a.id,
 		AccountName:   a.name,
 		RefreshedAt:   ref,
@@ -2428,7 +2432,7 @@ func (m *Manager) Check(ctx context.Context, selector string) (CheckResult, erro
 	}
 	return CheckResult{
 		AccountID: a.id,
-		Region:    a.region,
+		Region:    a.regionCode(),
 		Latency:   time.Since(start),
 	}, nil
 }

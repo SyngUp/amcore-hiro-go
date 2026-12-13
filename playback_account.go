@@ -40,8 +40,11 @@ func (m *Manager) BindPlayback(selector string) (*PlaybackAccount, error) {
 	m.keys.mu.Lock()
 	dir, mem, disk := m.keys.diskDir, m.keys.maxMem, m.keys.maxDisk
 	m.keys.mu.Unlock()
-	if dir != "" {
-		h := sha256.Sum256([]byte(a.id + "\x00" + a.region))
+	if region := a.regionCode(); region == "" {
+		// No disk namespace until the bound account's storefront is known.
+		dir = ""
+	} else if dir != "" {
+		h := sha256.Sum256([]byte(a.id + "\x00" + region))
 		dir = filepath.Join(dir, hex.EncodeToString(h[:16]))
 	}
 	keys := NewKeyStore(dir, mem)

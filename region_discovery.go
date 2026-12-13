@@ -1,0 +1,62 @@
+package amcore
+
+import (
+	"context"
+	"log/slog"
+	"time"
+)
+
+// A missing storefront can become known once. Dispatches also read this
+// outside Manager.mu. Leave each bound login's original cache scope stable.
+func (a *managedAccount) regionCode() string {
+	if a.region != "" {
+		return a.region
+	}
+	if p := a.discovered.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+// Called before Open publishes the manager. Known storefronts need no I/O.
+// Do not let one slow account delay opening the rest of the local library.
+func (m *Manager) discoverStorefronts() {
+	var missing []*managedAccount
+	for _, a := range m.accounts {
+		if a.region != "" {
+			continue
+		}
+		a.lifetime, a.retire = context.WithCancel(context.Background())
+		missing = append(missing, a)
+	}
+	if len(missing) == 0 {
+		return
+	}
+	jobs := make(chan *managedAccount, len(missing))
+	for _, a := range missing {
+		jobs <- a
+	}
+	close(jobs)
+	for range min(2, len(missing)) {
+		m.discovery.Go(func() {
+			for a := range jobs {
+				if a.lifetime.Err() != nil {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(a.lifetime, 15*time.Second)
+				region := a.client.lookupRegion(ctx)
+				cancel()
+				m.mu.Lock()
+				if a.lifetime.Err() == nil {
+					if region != "" {
+						a.discovered.Store(&region)
+						m.poolRevision++
+					} else {
+						slog.Warn("amcore: account storefront remains unknown")
+					}
+				}
+				m.mu.Unlock()
+			}
+		})
+	}
+}
