@@ -42,7 +42,7 @@ type SessionConfig struct {
 // A session never closes the engine supplied in SessionConfig.Helper.
 type Session struct {
 	services
-	files    map[cache.Kind]diskCache
+	files    map[cache.Kind]cache.Files
 	native   *amcore.PlaybackAccount
 	resolver *playback.Resolver
 	host     Host

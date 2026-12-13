@@ -23,7 +23,7 @@ func TestSelectiveCachePurgePreservesOtherAccountsAndUnrelatedFiles(t *testing.T
 	}
 	s.NoteAudio("1", []string{"lossless"})
 	other.NoteAudio("1", []string{"atmos"})
-	dir := s.files[cache.Playback].dir
+	dir := s.files[cache.Playback].Dir
 	otherFile := filepath.Join(dir, "session.json")
 	if err := os.WriteFile(otherFile, []byte("keep"), 0600); err != nil {
 		t.Fatal(err)

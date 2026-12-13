@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/SyngUp/amcore-hiro-go/cache"
-	"github.com/SyngUp/amcore-hiro-go/internal/cachefiles"
 )
 
 func isKeyFile(name string) bool {
@@ -22,7 +21,7 @@ func (b *PlaybackAccount) CacheStats(ctx context.Context) (cache.Report, error) 
 	b.keys.mu.Lock()
 	n, dir := len(b.keys.items), b.keys.diskDir
 	b.keys.mu.Unlock()
-	keys, err := cachefiles.Scan(ctx, dir, isKeyFile, false)
+	keys, err := (cache.Files{Dir: dir, Match: isKeyFile}).Usage(ctx)
 	keys.Entries = n
 	var manifests cache.Usage
 	if m := b.manager.m3u8; m != nil {
@@ -60,7 +59,7 @@ func (b *PlaybackAccount) ClearCache(ctx context.Context, kinds ...cache.Kind) e
 	}
 	if cache.Includes(kinds, cache.Keys) {
 		b.keys.Clear()
-		_, err := cachefiles.Scan(ctx, b.keys.diskDir, isKeyFile, true)
+		_, err := (cache.Files{Dir: b.keys.diskDir, Match: isKeyFile}).Clear(ctx)
 		return err
 	}
 	return nil

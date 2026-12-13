@@ -2,14 +2,27 @@ package playback
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
 )
+
+func TestMediaFailureCanCrossModuleBoundary(t *testing.T) {
+	cause := HTTPFailure(&http.Response{StatusCode: 429, Status: "429 private", Header: http.Header{"Retry-After": {"12"}}})
+	err := RedactURLs(fmt.Errorf("fetch https://example.org/private: %w", cause))
+	if strings.Contains(err.Error(), "private") || !errors.Is(err, cause) {
+		t.Fatal("unexpected redaction or error chain")
+	}
+	if got := Diagnose(err); got.Status != 429 || got.RetryAfter != 12*time.Second {
+		t.Fatalf("diagnosis %+v", got)
+	}
+}
 
 func TestDiagnosePreservesCausesWithoutPayloads(t *testing.T) {
 	for _, tc := range []struct {

@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
+	"github.com/SyngUp/amcore-hiro-go/playback"
 )
 
 // DefaultUserAgent is the agent downloads use where the caller doesn't give
@@ -102,7 +102,7 @@ func opened(f *os.File, size int64) *Download {
 
 func (d *Download) run(ctx context.Context, url string, opts DownloadOptions) {
 	defer d.release()
-	err := errtext.Media(d.fetch(ctx, url, opts))
+	err := playback.RedactURLs(d.fetch(ctx, url, opts))
 	if err == nil && d.part != "" && d.keep != nil {
 		d.hand()
 	}

@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/SyngUp/amcore-hiro-go/cache"
-	"github.com/SyngUp/amcore-hiro-go/internal/cachefiles"
 )
 
 func audioCacheFile(name string) bool {
@@ -25,7 +24,7 @@ func audioCacheFile(name string) bool {
 func (c *Cache) CacheStats(ctx context.Context) (cache.Report, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	u, err := cachefiles.Scan(ctx, c.dir, audioCacheFile, false)
+	u, err := (cache.Files{Dir: c.dir, Match: audioCacheFile}).Usage(ctx)
 	return cache.Report{cache.Audio: u}, err
 }
 
@@ -39,6 +38,6 @@ func (c *Cache) ClearCache(ctx context.Context, kinds ...cache.Kind) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	_, err := cachefiles.Scan(ctx, c.dir, audioCacheFile, true)
+	_, err := (cache.Files{Dir: c.dir, Match: audioCacheFile}).Clear(ctx)
 	return err
 }

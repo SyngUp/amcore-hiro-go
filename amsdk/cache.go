@@ -6,20 +6,14 @@ import (
 	"strings"
 
 	"github.com/SyngUp/amcore-hiro-go/cache"
-	"github.com/SyngUp/amcore-hiro-go/internal/cachefiles"
 )
 
-type diskCache struct {
-	dir   string
-	match func(string) bool
-}
-
-func cacheFiles(playback, tracks, covers, uploads string) map[cache.Kind]diskCache {
-	return map[cache.Kind]diskCache{
-		cache.Playback:  {playback, func(n string) bool { return n == "playback.json" }},
-		cache.Manifests: {tracks, func(n string) bool { return n == "tracks.json" }},
-		cache.Covers:    {covers, func(n string) bool { return strings.HasPrefix(n, "cover-") && strings.HasSuffix(n, ".jpg") }},
-		cache.Uploads:   {uploads, func(n string) bool { return strings.HasPrefix(n, "upload-") && strings.HasSuffix(n, ".m4a") }},
+func cacheFiles(playback, tracks, covers, uploads string) map[cache.Kind]cache.Files {
+	return map[cache.Kind]cache.Files{
+		cache.Playback:  {Dir: playback, Match: func(n string) bool { return n == "playback.json" }},
+		cache.Manifests: {Dir: tracks, Match: func(n string) bool { return n == "tracks.json" }},
+		cache.Covers:    {Dir: covers, Match: func(n string) bool { return strings.HasPrefix(n, "cover-") && strings.HasSuffix(n, ".jpg") }},
+		cache.Uploads:   {Dir: uploads, Match: func(n string) bool { return strings.HasPrefix(n, "upload-") && strings.HasSuffix(n, ".m4a") }},
 	}
 }
 
@@ -71,7 +65,7 @@ func (s *Session) CacheStats(ctx context.Context) (cache.Report, error) {
 		}
 	}
 	for k, files := range s.files {
-		u, err := cachefiles.Scan(ctx, files.dir, files.match, false)
+		u, err := files.Usage(ctx)
 		if err != nil {
 			errs = append(errs, err)
 		}
@@ -113,7 +107,7 @@ func (s *Session) ClearCache(ctx context.Context, kinds ...cache.Kind) error {
 	}
 	for k, files := range s.files {
 		if cache.Includes(kinds, k) {
-			if _, err := cachefiles.Scan(ctx, files.dir, files.match, true); err != nil {
+			if _, err := files.Clear(ctx); err != nil {
 				errs = append(errs, err)
 			}
 		}

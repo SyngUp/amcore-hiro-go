@@ -11,7 +11,18 @@ import (
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/hls"
+	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
+	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 )
+
+// RedactURLs hides signed media and local capability URLs in err.Error().
+// The original cause is still available to errors.Is/As; do not log it.
+func RedactURLs(err error) error { return errtext.Media(err) }
+
+// HTTPFailure turns a rejected media response into an error for Diagnose.
+// It preserves status and retry delay, not URLs, response text or payloads.
+// The caller still owns the body.
+func HTTPFailure(res *http.Response) error { return mediahttp.Failure(res) }
 
 // Diagnostic is a credential-free classification for UI, logs and retry
 // decisions. The original error stays with the caller for errors.Is/As.

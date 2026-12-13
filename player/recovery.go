@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 	"github.com/SyngUp/amcore-hiro-go/playback"
 )
 
@@ -160,7 +159,7 @@ func (d *Download) transfer(ctx context.Context, url string, opts DownloadOption
 			return err
 		}
 	default:
-		return mediahttp.Failure(res)
+		return playback.HTTPFailure(res)
 	}
 	if d.live != nil {
 		return d.live.receive(ctx, res.Body)
