@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"os"
@@ -566,6 +567,9 @@ func (m *Manager) loadAccounts() {
 func (m *Manager) loadAccount(dir, id string) {
 	cl, err := OpenStateDir(dir, m.clientOptions(dir))
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("amcore: cannot load saved account", "error", err)
+		}
 		return
 	}
 	name, dsid := readAccountName(dir, cl), cl.Session().DSID

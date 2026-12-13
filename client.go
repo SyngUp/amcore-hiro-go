@@ -165,6 +165,19 @@ func defaultStoreHTTPClient() *http.Client {
 
 // NewClient creates a Client from an in-memory Store DeviceProfile and StoreSession.
 func NewClient(profile *account.DeviceProfile, session *account.StoreSession, opts ClientOptions) (*Client, error) {
+	var path string
+	if opts.StateDir != "" {
+		cand := filepath.Join(opts.StateDir, "session.json")
+		if _, err := os.Stat(cand); err == nil {
+			path = cand
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("amcore: inspect session: %w", err)
+		}
+	}
+	return newClient(profile, session, opts, path)
+}
+
+func newClient(profile *account.DeviceProfile, session *account.StoreSession, opts ClientOptions, sessionPath string) (*Client, error) {
 	if profile == nil || session == nil {
 		return nil, errors.New("amcore: profile and session are required")
 	}
@@ -197,14 +210,9 @@ func NewClient(profile *account.DeviceProfile, session *account.StoreSession, op
 		retryBackoff:     defaultStoreRetryBackoff,
 		retryDelay:       ampapi.DefaultRetryDelay,
 		stateDir:         opts.StateDir,
+		sessionPath:      sessionPath,
 		certPath:         opts.CertPath,
 		radioCertFlights: map[string]*bytesFlight{},
-	}
-	if opts.StateDir != "" {
-		cand := filepath.Join(opts.StateDir, "session.json")
-		if _, err := os.Stat(cand); err == nil {
-			cl.sessionPath = cand
-		}
 	}
 	if mut := strings.TrimSpace(session.MediaUserToken); mut != "" {
 		cl.mediaToken = mut
@@ -227,22 +235,18 @@ func OpenStateDir(stateDir string, opts ClientOptions) (*Client, error) {
 		return nil, fmt.Errorf("amcore: load device.json: %w", err)
 	}
 	sessPath := filepath.Join(stateDir, "session.json")
-	if _, err := os.Stat(sessPath); err != nil {
-		sessPath = filepath.Join(stateDir, "store.json")
-	}
 	session, err := account.LoadStoreSession(sessPath)
+	if errors.Is(err, os.ErrNotExist) {
+		sessPath = filepath.Join(stateDir, "store.json")
+		session, err = account.LoadStoreSession(sessPath)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("amcore: load session: %w", err)
 	}
 	if opts.StateDir == "" {
 		opts.StateDir = stateDir
 	}
-	cl, err := NewClient(profile, session, opts)
-	if err != nil {
-		return nil, err
-	}
-	cl.sessionPath = sessPath
-	return cl, nil
+	return newClient(profile, session, opts, sessPath)
 }
 
 // Profile returns the underlying DeviceProfile.
