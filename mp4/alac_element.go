@@ -45,6 +45,43 @@ func (br *fastALACBitReader) skipAuxiliary() error {
 	return nil
 }
 
+// skipTrailingAuxiliary consumes auxiliary elements after all audio channels.
+// Once the remaining tail fits a single byte-aligned END slot (<= 10 bits:
+// 3-bit ID_END plus 0..7 pad bits), a 7-bit empty FIL(0) is only accepted
+// when immediately followed by a valid ID_END (the exact 10-bit boundary);
+// otherwise those <= 10 bits belong to an overwritten END slot and must stay
+// intact for InspectALACPacket, ConcealALACEscapePacket, and RepairALAC.
+func (br *fastALACBitReader) skipTrailingAuxiliary() error {
+	for br.left() >= 3 {
+		if br.left() <= 10 {
+			start := br.pos
+			tag, _ := br.read(3)
+			if tag == 6 && skipALACFIL(br) == nil && alacEndTagAt(br.buf, br.pos) {
+				return nil
+			}
+			br.pos = start
+			return nil
+		}
+		start := br.pos
+		tag, _ := br.read(3)
+		var err error
+		switch tag {
+		case 4: // ID_DSE
+			err = skipALACDSE(br)
+		case 6: // ID_FIL
+			err = skipALACFIL(br)
+		default:
+			br.pos = start
+			return nil
+		}
+		if err != nil {
+			br.pos = start
+			return err
+		}
+	}
+	return nil
+}
+
 // readElement reads one audio element up to the PCM or shifted low bits.
 // Inspection passes nil to skip the coefficient table without copying it.
 func (br *fastALACBitReader) readElement(params *ALACParams, coefs *[2][32]int16) (alacElement, error) {
@@ -172,7 +209,7 @@ func (br *fastALACBitReader) readPacket(params *ALACParams, d *ALACDecoder, slow
 
 	// After all audio, at most an END tag and its byte alignment can be
 	// missing or overwritten. Never interpret a larger payload as padding.
-	err = br.skipAuxiliary()
+	err = br.skipTrailingAuxiliary()
 	if br.left() > 10 {
 		if err != nil {
 			return 0, false, err

@@ -194,3 +194,71 @@ func TestALACRiceShortSuffix(t *testing.T) {
 		t.Errorf("slow scalar = %d at bit %d, err = %v", n, r.pos, err)
 	}
 }
+
+func TestALACOverwrittenTailLookingLikeEmptyFILRemainsRepairable(t *testing.T) {
+	t.Parallel()
+	const fl = 4096
+	params := ALACParams{
+		MaxSamplesPerFrame: fl,
+		SampleSize:         16,
+		RiceHistoryMult:    40,
+		RiceInitialHistory: 10,
+		RiceLimit:          14,
+		Channels:           2,
+		SampleRate:         44100,
+	}
+	l0, r0 := makeSmoothWave(fl, 16, 0)
+	pkt := buildTestEscapePacket(t, 16, 2, l0, r0, nil)
+	audioEnd := 23 + fl*2*16
+	if rem := len(pkt)*8 - audioEnd; rem != 9 {
+		t.Fatalf("escape packet tail bits = %d, want 9", rem)
+	}
+	// Overwrite the 9-bit END+padding tail with 110_0000_00 (an empty FIL(0)
+	// header followed by 2 bits, leaving no room for ID_END).
+	writeALACBits(pkt, audioEnd, 0b110_0000_00, 9)
+
+	st := InspectALACPacket(pkt, params)
+	if st.BodyEndBit != audioEnd || st.TrailingPadBits != 6 || !st.DamagedEscape() || !st.NeedsRepair() {
+		t.Fatalf("9-bit FIL(0)-lookalike tail inspection = %+v, want BodyEndBit=%d TrailingPadBits=6 NeedsRepair=true", st, audioEnd)
+	}
+	if end := findALACBodyEndBitSlow(pkt, &params); end != audioEnd {
+		t.Fatalf("slow oracle BodyEndBit = %d, want %d", end, audioEnd)
+	}
+
+	// Verify both RepairALAC and ConcealALACEscapePacket repair and pass VerifyMP4Layout.
+	song := buildMinimalALACMP4(t, params, params.SampleRate, [][]byte{pkt})
+	repaired, report, err := RepairALAC(song)
+	if err != nil || report.PatchedPackets != 1 || report.DamagedEscapeFrames != 1 {
+		t.Fatalf("RepairALAC = (report=%+v, err=%v), want 1 patched escape packet", report, err)
+	}
+	if err := VerifyMP4Layout(t.Context(), bytes.NewReader(repaired), int64(len(repaired))); err != nil {
+		t.Fatalf("VerifyMP4Layout after RepairALAC: %v", err)
+	}
+
+	concealed := bytes.Clone(pkt)
+	if !ConcealALACEscapePacket(concealed, nil, params) || !InspectALACPacket(concealed, params).CleanTerminator() {
+		t.Fatal("ConcealALACEscapePacket failed on 9-bit FIL(0)-lookalike damaged tail")
+	}
+
+	// Also check the 10-bit boundary (audioEnd % 8 == 6):
+	// SCE(23 + 3*16 = 71) + CPE(23 + 3*2*16 = 119) -> audioEnd = 190 (10 bits left in 25 bytes).
+	// 110_0000_111 is a valid empty FIL(0) + ID_END; 110_0000_000 is an overwritten 10-bit END slot.
+	p3Params := ALACParams{MaxSamplesPerFrame: 3, SampleSize: 16, Channels: 3, SampleRate: 44100}
+	pkt10 := make([]byte, 25) // 200 bits; audioEnd = 190 -> 10 bits remaining!
+	writeALACBits(pkt10, 0, (0<<20)|1, 23)
+	writeALACBits(pkt10, 71, (1<<20)|1, 23)
+
+	validFil0End := bytes.Clone(pkt10)
+	writeALACBits(validFil0End, 190, 0b110_0000_111, 10)
+	stValid10 := InspectALACPacket(validFil0End, p3Params)
+	if stValid10.BodyEndBit != 197 || !stValid10.CleanTerminator() || stValid10.NeedsRepair() {
+		t.Fatalf("valid 10-bit FIL(0)+END inspection = %+v, want clean END at 197", stValid10)
+	}
+
+	damaged10 := bytes.Clone(pkt10)
+	writeALACBits(damaged10, 190, 0b110_0000_000, 10)
+	stDamaged10 := InspectALACPacket(damaged10, p3Params)
+	if stDamaged10.BodyEndBit != 190 || stDamaged10.TrailingPadBits != 7 || !stDamaged10.NeedsRepair() {
+		t.Fatalf("overwritten 10-bit FIL(0)+000 inspection = %+v, want BodyEndBit=190 TrailingPadBits=7 NeedsRepair=true", stDamaged10)
+	}
+}
