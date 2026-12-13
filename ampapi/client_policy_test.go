@@ -319,3 +319,44 @@ func TestWebPlayerSkipsExpiredCandidates(t *testing.T) {
 		}
 	}
 }
+
+func TestNestedTokenRevalidationDoesNotRejectAnUnchangedJWT(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	inner := NewClient(Config{DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) {
+		calls.Add(1)
+		return "A", time.Time{}, nil
+	}})
+	var outer tokenCache
+	outer.fetch = func(ctx context.Context, force bool) (webToken, error) {
+		var v string
+		var err error
+		if force {
+			v, err = inner.RefreshDeveloperToken(ctx, "A")
+		} else {
+			v, err = inner.DeveloperToken(ctx)
+		}
+		if err != nil {
+			return webToken{}, err
+		}
+		return newWebToken(time.Now(), v, time.Time{}, time.Hour)
+	}
+	if _, err := outer.get(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := outer.refreshIfExpiring(t.Context(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outer.load(t.Context(), recheckPair, "A", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := inner.CachedDeveloperToken(); !ok || calls.Load() != 3 {
+		t.Fatalf("valid=%v calls=%d", ok, calls.Load())
+	}
+	if _, err := outer.forceRefresh(t.Context(), "A"); err == nil {
+		t.Fatal("explicit refusal failed to invalidate nested JWT")
+	}
+	if _, ok := inner.CachedDeveloperToken(); ok {
+		t.Fatal("explicitly rejected JWT in upstream cache")
+	}
+}

@@ -158,7 +158,15 @@ func (t *tokenCache) get(ctx context.Context) (string, error) {
 	return t.load(ctx, readToken, "", 0)
 }
 
+// A host can delegate its provider to another AMP client. The provider's
+// boolean requests a fresh lookup for both revalidation and rejection. Keep
+// a nested lookup from blacklisting a still-valid, unchanged JWT.
+type revalidationKey struct{}
+
 func (t *tokenCache) forceRefresh(ctx context.Context, rejected string) (string, error) {
+	if ctx.Value(revalidationKey{}) != nil {
+		return t.load(ctx, recheckPair, rejected, 0)
+	}
 	return t.load(ctx, replaceRejected, rejected, 0)
 }
 
@@ -198,7 +206,7 @@ func (t *tokenCache) load(ctx context.Context, mode tokenLookup, previous string
 				bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 				go func() {
 					defer cancel()
-					t.refresh(bg, f, true)
+					t.refresh(context.WithValue(bg, revalidationKey{}, true), f, true)
 				}()
 			}
 			t.mu.Unlock()
@@ -213,7 +221,11 @@ func (t *tokenCache) load(ctx context.Context, mode tokenLookup, previous string
 		forceFetch := mode != readToken || t.rejected != ""
 		t.mu.Unlock()
 		if owner {
-			t.refresh(ctx, f, forceFetch)
+			fetchCtx := ctx
+			if mode == recheckPair || mode == proactiveRefresh {
+				fetchCtx = context.WithValue(ctx, revalidationKey{}, true)
+			}
+			t.refresh(fetchCtx, f, forceFetch)
 		} else {
 			select {
 			case <-ctx.Done():
