@@ -684,3 +684,265 @@ func TestOnPlaybackRouteReportsSameRegionAndCrossRegion(t *testing.T) {
 		t.Fatalf("event[1] = %+v, want cross-region CN spillover", events[1])
 	}
 }
+
+func TestCrossRegionActiveBalancesVerifiedPeersEqually(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	seedTestAccount(t, dir, "jp@example.com", "143462-1,31", "20001")
+	seedTestAccount(t, dir, "cn@example.com", "143465-2,31", "30001")
+
+	baseHLS := "https://aod.itunes.apple.com/itunes-assets/HLSMusic221/v4/aa/bb/cc/uuid/P950_default.m3u8"
+	catalog := map[string]map[string]fakeCatalogSong{
+		"jp": {},
+		"cn": {},
+	}
+	var sharedIDs []string
+	for i := range 6 {
+		id := strconv.Itoa(9500 + i)
+		sharedIDs = append(sharedIDs, id)
+		s := fakeCatalogSong{ID: id, ISRC: "ISRC" + id, DurationMs: 200000, AudioTraits: []string{"lossless"}, EnhancedHLS: baseHLS}
+		catalog["jp"][id] = s
+		catalog["cn"][id] = s
+	}
+	catalog["jp"]["9599"] = fakeCatalogSong{ID: "9599", ISRC: "ISRC9599", DurationMs: 200000, AudioTraits: []string{"lossless"}, EnhancedHLS: baseHLS}
+
+	var mu sync.Mutex
+	hits := map[string]int{}
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		dsid := r.Header.Get("X-Dsid")
+		mu.Lock()
+		hits[dsid]++
+		mu.Unlock()
+		return plistMasterResponse("https://cdn.example/" + dsid + "/m.m3u8"), nil
+	})
+	mgr, err := Open(dir, ManagerOptions{
+		HTTPClient:       &http.Client{Transport: rt},
+		AMPClient:        makeAMPTestClient(t, catalog, nil),
+		DisableStoreGate: true,
+		CrossRegionMode:  CrossRegionActive,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.WarmCrossRegionEligibility(context.Background(), "jp", append(sharedIDs, "9599")); err != nil {
+		t.Fatal(err)
+	}
+
+	jpCtx := WithAccount(context.Background(), "jp")
+	for _, id := range sharedIDs {
+		if _, err := mgr.M3U8(jpCtx, id); err != nil {
+			t.Fatalf("M3U8(%s): %v", id, err)
+		}
+	}
+	mu.Lock()
+	jpHits, cnHits := hits["20001"], hits["30001"]
+	mu.Unlock()
+	if jpHits != 3 || cnHits != 3 {
+		t.Fatalf("CrossRegionActive verified hits: jp=%d cn=%d, want 3/3", jpHits, cnHits)
+	}
+
+	// Unverified/ineligible track stays strictly on JP.
+	if _, err := mgr.M3U8(jpCtx, "9599"); err != nil {
+		t.Fatalf("M3U8(9599): %v", err)
+	}
+	mu.Lock()
+	if hits["20001"] != 4 || hits["30001"] != 3 {
+		t.Fatalf("after JP-only track: jp=%d cn=%d, want 4/3", hits["20001"], hits["30001"])
+	}
+	mu.Unlock()
+}
+
+func TestCrossRegionEAFPBalancesWithoutWarmupAndRespectsExplicitIsolation(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	seedTestAccount(t, dir, "jp@example.com", "143462-1,31", "20001")
+	seedTestAccount(t, dir, "cn@example.com", "143465-2,31", "30001")
+
+	var ampCalls atomic.Int32
+	var mu sync.Mutex
+	hits := map[string]int{}
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		dsid := r.Header.Get("X-Dsid")
+		mu.Lock()
+		hits[dsid]++
+		mu.Unlock()
+		return plistMasterResponse("https://cdn.example/" + dsid + "/m.m3u8"), nil
+	})
+	mgr, err := Open(dir, ManagerOptions{
+		HTTPClient:       &http.Client{Transport: rt},
+		AMPClient:        makeAMPTestClient(t, nil, &ampCalls),
+		DisableStoreGate: true,
+		CrossRegionMode:  CrossRegionEAFP,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Without any WarmCrossRegionEligibility call, traffic balances 50/50 immediately.
+	jpCtx := WithAccount(context.Background(), "jp")
+	for i := range 6 {
+		if _, err := mgr.M3U8(jpCtx, strconv.Itoa(8100+i)); err != nil {
+			t.Fatalf("EAFP M3U8(%d): %v", i, err)
+		}
+	}
+	if ampCalls.Load() != 0 {
+		t.Fatalf("EAFP made %d upfront AMP calls, want 0", ampCalls.Load())
+	}
+	mu.Lock()
+	jpHits, cnHits := hits["20001"], hits["30001"]
+	mu.Unlock()
+	if jpHits != 3 || cnHits != 3 {
+		t.Fatalf("EAFP light-load hits: jp=%d cn=%d, want 3/3", jpHits, cnHits)
+	}
+
+	// Explicit single-account selector remains strictly isolated.
+	explicitCtx := WithAccount(context.Background(), "jp@example.com")
+	for i := range 3 {
+		if _, err := mgr.M3U8(explicitCtx, strconv.Itoa(8200+i)); err != nil {
+			t.Fatalf("explicit M3U8(%d): %v", i, err)
+		}
+	}
+	mu.Lock()
+	if hits["20001"] != 6 || hits["30001"] != 3 {
+		t.Fatalf("after explicit calls: jp=%d cn=%d, want 6/3", hits["20001"], hits["30001"])
+	}
+	mu.Unlock()
+}
+
+func TestCrossRegionEAFPRefusalFallsBackToPrimaryFirstAndOnDemandPeerCheck(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	seedTestAccount(t, dir, "jp@example.com", "143462-1,31", "20001")
+	seedTestAccount(t, dir, "cn@example.com", "143465-2,31", "30001")
+	seedTestAccount(t, dir, "us@example.com", "143441-1,29", "10001")
+
+	baseHLS := "https://aod.itunes.apple.com/itunes-assets/HLSMusic221/v4/aa/bb/cc/uuid/P880_default.m3u8"
+	catalog := map[string]map[string]fakeCatalogSong{
+		"jp": {
+			"8801": {ID: "8801", ISRC: "ISRC8801", DurationMs: 200000, AudioTraits: []string{"lossless"}, EnhancedHLS: baseHLS},
+			"8802": {ID: "8802", ISRC: "ISRC8802", DurationMs: 200000, AudioTraits: []string{"lossless"}, EnhancedHLS: baseHLS},
+			"8803": {ID: "8803", ISRC: "ISRC8803", DurationMs: 200000, AudioTraits: []string{"lossless"}, EnhancedHLS: baseHLS},
+			"8804": {ID: "8804", ISRC: "ISRC8804", DurationMs: 200000, AudioTraits: []string{"lossless"}, EnhancedHLS: baseHLS},
+		},
+		// CN only carries 8804 (8801..8803 are JP-exclusive).
+		"cn": {
+			"8804": {ID: "8804", ISRC: "ISRC8804", DurationMs: 200000, AudioTraits: []string{"lossless"}, EnhancedHLS: baseHLS},
+		},
+		// US also misses 8801..8803.
+		"us": {
+			"8804": {ID: "8804", ISRC: "ISRC8804", DurationMs: 200000, AudioTraits: []string{"lossless"}, EnhancedHLS: baseHLS},
+		},
+	}
+
+	targetSongs := []ampapi.Song{
+		{ID: "8801", ISRC: "ISRC8801", DurationInMillis: 200000, AudioTraits: []string{"lossless"}, EnhancedHLS: baseHLS},
+		{ID: "8802", ISRC: "ISRC8802", DurationInMillis: 200000, AudioTraits: []string{"lossless"}, EnhancedHLS: baseHLS},
+		{ID: "8803", ISRC: "ISRC8803", DurationInMillis: 200000, AudioTraits: []string{"lossless"}, EnhancedHLS: baseHLS},
+		{ID: "8804", ISRC: "ISRC8804", DurationInMillis: 200000, AudioTraits: []string{"lossless"}, EnhancedHLS: baseHLS},
+	}
+
+	var ampCalls atomic.Int32
+	var mu sync.Mutex
+	var trace []string
+	var refusals []CrossRegionRefusalEvent
+
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		dsid := r.Header.Get("X-Dsid")
+		bodyBytes, _ := io.ReadAll(r.Body)
+		bodyStr := string(bodyBytes)
+		adamID := "8801"
+		for _, id := range []string{"8801", "8802", "8803", "8804"} {
+			if strings.Contains(bodyStr, "<string>"+id+"</string>") {
+				adamID = id
+				break
+			}
+		}
+		mu.Lock()
+		trace = append(trace, dsid+":"+adamID)
+		mu.Unlock()
+		if (dsid == "30001" || dsid == "10001") && adamID != "8804" {
+			refusal := `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>failureType</key><string>3076</string><key>m-allowed</key><false/></dict></plist>`
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/x-apple-plist"}},
+				Body:       io.NopCloser(strings.NewReader(refusal)),
+			}, nil
+		}
+		return plistMasterResponse("https://cdn.example/" + dsid + "/" + adamID + ".m3u8"), nil
+	})
+
+	var mgr *Manager
+	var err error
+	mgr, err = Open(dir, ManagerOptions{
+		HTTPClient:       &http.Client{Transport: rt},
+		AMPClient:        makeAMPTestClient(t, catalog, &ampCalls),
+		DisableStoreGate: true,
+		CrossRegionMode:  CrossRegionEAFP,
+		OnCrossRegionRefusal: func(ctx context.Context, ev CrossRegionRefusalEvent) {
+			mu.Lock()
+			refusals = append(refusals, ev)
+			mu.Unlock()
+			_ = mgr.WarmCrossRegionPeerWithTarget(ctx, ev.TargetRegion, ev.AccountRegion, targetSongs)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Arrange order so pool is [jp, cn, us] and point lbCursor at index 1 (cn)
+	// to deterministically exercise peer refusal -> primary-first fallback.
+	mgr.SetAccountOrder([]string{"jp@example.com", "cn@example.com", "us@example.com"})
+	mgr.lbCursor.Store(1)
+
+	jpCtx := WithAccount(context.Background(), "jp")
+	u, err := mgr.M3U8(jpCtx, "8801")
+	if err != nil {
+		t.Fatalf("M3U8(8801) err = %v", err)
+	}
+	if !strings.Contains(u, "/20001/8801.m3u8") {
+		t.Fatalf("M3U8(8801) = %q, want JP primary fallback", u)
+	}
+
+	// Verify 8801 hit CN once, skipped US completely, and jumped straight to JP!
+	mu.Lock()
+	gotTrace := append([]string(nil), trace...)
+	gotRefusals := append([]CrossRegionRefusalEvent(nil), refusals...)
+	mu.Unlock()
+	if len(gotTrace) != 2 || gotTrace[0] != "30001:8801" || gotTrace[1] != "20001:8801" {
+		t.Fatalf("8801 trace = %v, want [30001:8801 20001:8801] (must skip US and jump to JP)", gotTrace)
+	}
+	if len(gotRefusals) != 1 || gotRefusals[0].AccountRegion != "cn" || gotRefusals[0].TargetRegion != "jp" || gotRefusals[0].Op != "m3u8" {
+		t.Fatalf("refusals = %+v, want 1 cn refusal", gotRefusals)
+	}
+	// On-demand WarmCrossRegionPeerWithTarget must have queried ONLY CN (1 AMP call, 0 JP, 0 US).
+	if ampCalls.Load() != 1 {
+		t.Fatalf("on-demand peer AMP calls = %d, want 1 (CN only)", ampCalls.Load())
+	}
+	// CN must now be negative-cached for 8802/8803, while still allowed for 8804, and not degraded.
+	now := mgr.now()
+	if !mgr.crossRegion.isDenied(now, "jp", "cn", "8802") || !mgr.crossRegion.isDenied(now, "jp", "cn", "8803") {
+		t.Fatal("expected 8802 and 8803 to be negative-cached for CN after on-demand check")
+	}
+	if mgr.crossRegion.isDenied(now, "jp", "cn", "8804") {
+		t.Fatal("expected shared track 8804 to remain allowed for CN")
+	}
+	for _, a := range mgr.accounts {
+		if a.region == "cn" && a.isDegraded(now) {
+			t.Fatal("CN account should not be degraded by regional 3076")
+		}
+	}
+
+	// Subsequent requests for 8802 & 8803 must never touch CN again.
+	for _, id := range []string{"8802", "8803"} {
+		if _, err := mgr.M3U8(jpCtx, id); err != nil {
+			t.Fatalf("M3U8(%s): %v", id, err)
+		}
+	}
+	mu.Lock()
+	for _, entry := range trace[2:] {
+		if strings.HasPrefix(entry, "30001:") {
+			t.Fatalf("CN was hit again after on-demand peer check: %v", trace)
+		}
+	}
+	mu.Unlock()
+}

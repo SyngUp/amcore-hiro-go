@@ -27,6 +27,15 @@ const (
 	// CrossRegionActive balances playback traffic equally across healthy
 	// accounts in the target region and catalog-verified peer regions.
 	CrossRegionActive
+	// CrossRegionEAFP balances playback traffic equally across healthy accounts
+	// in the target region and all non-denied peer regions without requiring
+	// upfront catalog verification (Easier to Ask for Forgiveness than
+	// Permission). When a peer returns [ErrRegionalUnavailable], the
+	// (target, peer, adamID) entry is negative-cached without degrading peer
+	// health, the request immediately falls back to primary accounts first, and
+	// [ManagerOptions.OnCrossRegionRefusal] is invoked so batch callers can
+	// verify remaining tracks on demand.
+	CrossRegionEAFP
 )
 
 const (
@@ -142,6 +151,11 @@ func (c *crossRegionCache) isEligible(now time.Time, targetRegion, peerRegion, a
 	return known && allowed
 }
 
+func (c *crossRegionCache) isDenied(now time.Time, targetRegion, peerRegion, adamID string) bool {
+	allowed, known := c.lookup(now, targetRegion, peerRegion, adamID)
+	return known && !allowed
+}
+
 func (c *crossRegionCache) set(now time.Time, targetRegion, peerRegion, adamID string, allowed bool) {
 	if c == nil {
 		return
@@ -255,13 +269,20 @@ func (m *Manager) resolveTargetAndPeerRegions(targetRegion string) (target strin
 // This is a no-op when CrossRegionMode is CrossRegionOff or fewer than two
 // distinct storefronts are loaded.
 func (m *Manager) WarmCrossRegionEligibility(ctx context.Context, targetRegion string, adamIDs []string) error {
-	return m.warmCrossRegionEligibility(ctx, targetRegion, adamIDs, nil)
+	return m.warmCrossRegionEligibility(ctx, targetRegion, "", adamIDs, nil)
 }
 
 // WarmCrossRegionEligibilityWithTarget behaves like [WarmCrossRegionEligibility]
 // but reuses already-fetched target-storefront catalog songs (when they carry
 // EnhancedHLS and DurationInMillis), saving the target-region AMP batch call.
 func (m *Manager) WarmCrossRegionEligibilityWithTarget(ctx context.Context, targetRegion string, targetSongs []ampapi.Song) error {
+	return m.WarmCrossRegionPeerWithTarget(ctx, targetRegion, "", targetSongs)
+}
+
+// WarmCrossRegionPeerWithTarget behaves like [WarmCrossRegionEligibilityWithTarget]
+// but restricts verification to a single peer storefront when peerRegion is
+// non-empty (ideal for on-demand EAFP verification after a peer refusal).
+func (m *Manager) WarmCrossRegionPeerWithTarget(ctx context.Context, targetRegion, peerRegion string, targetSongs []ampapi.Song) error {
 	if len(targetSongs) == 0 {
 		return nil
 	}
@@ -277,12 +298,13 @@ func (m *Manager) WarmCrossRegionEligibilityWithTarget(ctx context.Context, targ
 			knownTarget[id] = fp
 		}
 	}
-	return m.warmCrossRegionEligibility(ctx, targetRegion, ids, knownTarget)
+	return m.warmCrossRegionEligibility(ctx, targetRegion, peerRegion, ids, knownTarget)
 }
 
 func (m *Manager) warmCrossRegionEligibility(
 	ctx context.Context,
 	targetRegion string,
+	onlyPeer string,
 	adamIDs []string,
 	knownTarget map[string]songFingerprint,
 ) error {
@@ -292,6 +314,12 @@ func (m *Manager) warmCrossRegionEligibility(
 	target, peerRegions := m.resolveTargetAndPeerRegions(targetRegion)
 	if target == "" || len(peerRegions) == 0 {
 		return nil
+	}
+	if wantPeer := normRegion(onlyPeer); wantPeer != "" {
+		if wantPeer == target || !slices.Contains(peerRegions, wantPeer) {
+			return nil
+		}
+		peerRegions = []string{wantPeer}
 	}
 
 	now := m.now()

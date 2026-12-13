@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -45,6 +46,19 @@ type PlaybackRouteEvent struct {
 	PrimaryCount  int  // candidates in TargetRegion
 	CrossRegion   bool // true when served by a peer-storefront account
 	Failover      bool // true when an earlier candidate failed before success
+}
+
+// CrossRegionRefusalEvent describes a peer-storefront regional refusal
+// (3076/3077/3046/-1002) observed during pooled playback dispatch, allowing
+// callers (such as EAFP batch downloaders) to trigger on-demand eligibility
+// verification for remaining tracks after a failure.
+type CrossRegionRefusalEvent struct {
+	Op            string // "dispatch", "m3u8", "webplayback", or "key"
+	AdamID        string
+	TargetRegion  string
+	AccountID     string
+	AccountName   string
+	AccountRegion string
 }
 
 type accountContextKey struct{}
@@ -124,6 +138,9 @@ type ManagerOptions struct {
 	// call (Dispatch, M3U8, or Key) succeeds, carrying caller ctx and routing
 	// details for same-region and cross-region load balancing observability.
 	OnPlaybackRoute func(ctx context.Context, ev PlaybackRouteEvent)
+	// OnCrossRegionRefusal is an optional callback invoked when a peer-region
+	// account returns [ErrRegionalUnavailable] during pooled playback dispatch.
+	OnCrossRegionRefusal func(ctx context.Context, ev CrossRegionRefusalEvent)
 }
 
 type managedAccount struct {
@@ -246,21 +263,22 @@ type leaseFlight struct {
 // It replaces all out-of-process wrapper clients, runtime hosts, and loopback
 // HTTP shims with direct Go method calls and hardware-accelerated decryption.
 type Manager struct {
-	stateDir         string
-	http             *http.Client
-	amp              *ampapi.Client
-	keys             *KeyStore
-	m3u8             *m3u8Cache
-	webPlayback      *webPlaybackCache
-	disableStoreGate bool
-	storeMaxParallel int
-	storeRPS         int
-	storeBurst       int
-	crossRegionMode  CrossRegionMode
-	crossRegion      *crossRegionCache
-	health           *AccountHealth
-	onAccountOutcome func(accountID string, err error)
-	onPlaybackRoute  func(ctx context.Context, ev PlaybackRouteEvent)
+	stateDir             string
+	http                 *http.Client
+	amp                  *ampapi.Client
+	keys                 *KeyStore
+	m3u8                 *m3u8Cache
+	webPlayback          *webPlaybackCache
+	disableStoreGate     bool
+	storeMaxParallel     int
+	storeRPS             int
+	storeBurst           int
+	crossRegionMode      CrossRegionMode
+	crossRegion          *crossRegionCache
+	health               *AccountHealth
+	onAccountOutcome     func(accountID string, err error)
+	onPlaybackRoute      func(ctx context.Context, ev PlaybackRouteEvent)
+	onCrossRegionRefusal func(ctx context.Context, ev CrossRegionRefusalEvent)
 
 	mu              sync.RWMutex
 	bindingsClosed  bool
@@ -331,27 +349,31 @@ func Open(stateDir string, opts ManagerOptions) (*Manager, error) {
 	}
 
 	m := &Manager{
-		stateDir:         absDir,
-		http:             hc,
-		amp:              ampClient,
-		keys:             ks,
-		m3u8:             m3u8Store,
-		webPlayback:      wpStore,
-		disableStoreGate: opts.DisableStoreGate,
-		storeMaxParallel: opts.StoreMaxParallel,
-		storeRPS:         opts.StoreRequestsPerSecond,
-		storeBurst:       opts.StoreRequestBurst,
-		crossRegionMode:  opts.CrossRegionMode,
-		crossRegion:      newCrossRegionCache(),
-		health:           opts.Health,
-		onAccountOutcome: opts.OnAccountOutcome,
-		onPlaybackRoute:  opts.OnPlaybackRoute,
-		logins:           map[string]*pendingLogin{},
-		flights:          map[string]*keyFlight{},
-		m3u8Flights:      map[string]*m3u8Flight{},
-		wpFlights:        map[string]*webPlaybackFlight{},
-		leases:           map[string]*LeaseState{},
-		leaseFlights:     map[string]*leaseFlight{},
+		stateDir:             absDir,
+		http:                 hc,
+		amp:                  ampClient,
+		keys:                 ks,
+		m3u8:                 m3u8Store,
+		webPlayback:          wpStore,
+		disableStoreGate:     opts.DisableStoreGate,
+		storeMaxParallel:     opts.StoreMaxParallel,
+		storeRPS:             opts.StoreRequestsPerSecond,
+		storeBurst:           opts.StoreRequestBurst,
+		crossRegionMode:      opts.CrossRegionMode,
+		crossRegion:          newCrossRegionCache(),
+		health:               opts.Health,
+		onAccountOutcome:     opts.OnAccountOutcome,
+		onPlaybackRoute:      opts.OnPlaybackRoute,
+		onCrossRegionRefusal: opts.OnCrossRegionRefusal,
+		logins:               map[string]*pendingLogin{},
+		flights:              map[string]*keyFlight{},
+		m3u8Flights:          map[string]*m3u8Flight{},
+		wpFlights:            map[string]*webPlaybackFlight{},
+		leases:               map[string]*LeaseState{},
+		leaseFlights:         map[string]*leaseFlight{},
+	}
+	if m.crossRegionMode == CrossRegionEAFP {
+		m.lbCursor.Store(rand.Uint64())
 	}
 	m.loadAccounts()
 	m.loadDefaultAccount()
@@ -817,7 +839,9 @@ func (m *Manager) SetAccountOrder(ids []string) {
 	m.accountOrder = order
 	m.applyAccountOrderLocked()
 	m.mu.Unlock()
-	m.lbCursor.Store(0)
+	if m.crossRegionMode != CrossRegionEAFP {
+		m.lbCursor.Store(0)
+	}
 }
 
 func (m *Manager) applyAccountOrderLocked() {
@@ -980,8 +1004,15 @@ func (m *Manager) pickPlaybackPool(selector, adamID string, allowCrossRegion boo
 		if peerReg == "" || peerReg == targetRegion {
 			continue
 		}
-		if isGlobalPrefetch || (id != "" && m.crossRegion.isEligible(now, targetRegion, peerReg, id)) {
-			pool.peers = append(pool.peers, a)
+		switch m.crossRegionMode {
+		case CrossRegionEAFP:
+			if isGlobalPrefetch || (id != "" && !m.crossRegion.isDenied(now, targetRegion, peerReg, id)) {
+				pool.peers = append(pool.peers, a)
+			}
+		default:
+			if isGlobalPrefetch || (id != "" && m.crossRegion.isEligible(now, targetRegion, peerReg, id)) {
+				pool.peers = append(pool.peers, a)
+			}
 		}
 	}
 	return pool, nil
@@ -1045,12 +1076,21 @@ func (m *Manager) selectPoolCandidateLocked(cands []*managedAccount, tried map[s
 	return best
 }
 
-func (m *Manager) claimPoolCandidate(pool playbackPool, allCands []*managedAccount, tried map[string]bool) *managedAccount {
+func (m *Manager) claimPoolCandidate(pool playbackPool, allCands []*managedAccount, tried map[string]bool, preferPrimary bool) *managedAccount {
 	m.lbMu.Lock()
 	defer m.lbMu.Unlock()
 	now := m.now()
 	var chosen *managedAccount
-	if len(pool.peers) > 0 && m.crossRegionMode == CrossRegionSpillover {
+	switch {
+	case preferPrimary:
+		// After a peer regional refusal, jump straight to untried primary-region
+		// accounts first so an exclusive track incurs at most one wasted peer
+		// attempt even when several peer regions are loaded.
+		chosen = m.selectPoolCandidateLocked(pool.primary, tried, now, false)
+		if chosen == nil {
+			chosen = m.selectPoolCandidateLocked(allCands, tried, now, false)
+		}
+	case len(pool.peers) > 0 && m.crossRegionMode == CrossRegionSpillover:
 		// Spillover: keep traffic on unsaturated primary accounts first; spill
 		// over to unsaturated verified peers only when all primaries are busy,
 		// cooling down, degraded, or already tried. When every candidate is
@@ -1062,7 +1102,7 @@ func (m *Manager) claimPoolCandidate(pool playbackPool, allCands []*managedAccou
 		if chosen == nil {
 			chosen = m.selectPoolCandidateLocked(allCands, tried, now, false)
 		}
-	} else {
+	default:
 		chosen = m.selectPoolCandidateLocked(allCands, tried, now, false)
 	}
 	if chosen != nil {
@@ -1124,6 +1164,20 @@ func (m *Manager) notifyPlaybackRoute(ctx context.Context, op, adamID string, po
 	})
 }
 
+func (m *Manager) notifyCrossRegionRefusal(ctx context.Context, op, adamID string, pool playbackPool, a *managedAccount) {
+	if m == nil || m.onCrossRegionRefusal == nil || a == nil || pool.explicit || op == "" {
+		return
+	}
+	m.onCrossRegionRefusal(ctx, CrossRegionRefusalEvent{
+		Op:            op,
+		AdamID:        adamID,
+		TargetRegion:  pool.region,
+		AccountID:     a.id,
+		AccountName:   a.name,
+		AccountRegion: a.region,
+	})
+}
+
 // runWithPlaybackPool executes fn against the healthiest/least-loaded candidate
 // in pool, transparently failing over to untried same-region or verified
 // peer-region candidates on account-level, transient, or peer regional-refusal
@@ -1164,11 +1218,12 @@ func runWithPlaybackPool[T any](
 
 	tried := make(map[string]bool, total)
 	var (
-		lastErr        error
-		lastPrimaryErr error
+		lastErr             error
+		lastPrimaryErr      error
+		peerRegionalRefused bool
 	)
 	for len(tried) < total {
-		a := m.claimPoolCandidate(pool, allCands, tried)
+		a := m.claimPoolCandidate(pool, allCands, tried, peerRegionalRefused)
 		if a == nil {
 			break
 		}
@@ -1186,11 +1241,13 @@ func runWithPlaybackPool[T any](
 		}
 		// Peer regional refusal (3076/3077/3046/-1002): negative-cache this
 		// (target, peer, adamID) without penalizing the peer account's health
-		// and transparently fall back to remaining peers or primary accounts.
+		// and transparently fall back to primary accounts first.
 		if isPeer[a.id] && errors.Is(err, ErrRegionalUnavailable) {
+			peerRegionalRefused = true
 			if id := strings.TrimSpace(adamID); id != "" && id != PrefetchAdamID {
 				m.crossRegion.markDenied(m.now(), pool.region, a.region, id)
 			}
+			m.notifyCrossRegionRefusal(callerCtx, op, adamID, pool, a)
 			continue
 		}
 		if !isPoolFailoverError(ctx, err) {
