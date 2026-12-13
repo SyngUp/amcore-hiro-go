@@ -21,20 +21,12 @@
 
 ## Checking a Change
 
-Always test with a temporary `GOWORK` so `player` builds and tests against the current checkout of the root module (never commit `go.work` or local `replace` directives):
+Run the single-source CI check script (which sets up a temporary `GOWORK` so `player` builds and tests against the current checkout of the root module; never commit `go.work` or local `replace` directives):
 
 ```bash
-GOWORK=$(mktemp /tmp/amcore-hiro-go.XXXXXX.work)
-trap 'rm -f "$GOWORK"' EXIT
-ROOT_VER=$(awk '$1 == "github.com/SyngUp/amcore-hiro-go" { print $2; exit }' player/go.mod)
-printf 'go 1.27.5\n\nuse (\n\t%s\n\t%s/player\n)\n\nreplace github.com/SyngUp/amcore-hiro-go %s => %s\n' "$PWD" "$PWD" "$ROOT_VER" "$PWD" > "$GOWORK"
-
-GOWORK="$GOWORK" CGO_ENABLED=0 go vet ./...
-(cd player && GOWORK="$GOWORK" CGO_ENABLED=0 go vet ./...)
-unformatted=$(gofmt -l . | while IFS= read -r f; do head -n 5 "$f" | grep -qE '^// Code generated .* DO NOT EDIT\.$' || echo "$f"; done)
-test -z "$unformatted" || { echo "$unformatted" >&2; exit 1; }
-GOWORK="$GOWORK" go test -race ./...
-(cd player && GOWORK="$GOWORK" go test -race ./... && GOWORK="$GOWORK" go test -tags noheaac ./...)
+bash scripts/ci-check.sh
 ```
+
+This runs `gofmt` verification, `scripts/check-module-boundaries.sh`, workspace `go vet`, `-tags purego`, `-tags noheaac`, cross-platform `CGO_ENABLED=0` builds, and parallel `-race` tests for both `.` and `player` (matching `.github/workflows/ci.yml`). Pass `--job lint-build` or `--job race` to run a single stage.
 
 If `hiro-parity` is installed in `PATH`, also run `hiro-parity` after auth, login, provisioning, storefront, or session/subscription changes.
