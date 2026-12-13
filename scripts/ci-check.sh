@@ -133,9 +133,12 @@ run_race_module() {
 import json, re, sys
 
 json_log, plan_file, test_rc = sys.argv[1], sys.argv[2], int(sys.argv[3])
+NON_RETRYABLE_RE = re.compile(r"(?:WARNING:\s*DATA RACE|panic:\s*test timed out|fatal error:|SIGQUIT:|SIGSEGV:|SIGABRT:)")
+
 pkg_failed = set()
 pkg_passed = []
 pkg_tests_failed = {}
+pkg_tests_pending = {}
 pkg_outputs = {}
 raw_non_json = []
 
@@ -153,8 +156,16 @@ with open(json_log, "r", encoding="utf-8", errors="replace") as fh:
         test = ev.get("Test", "")
         action = ev.get("Action", "")
         out = ev.get("Output", "")
-        if out and pkg:
-            pkg_outputs.setdefault(pkg, []).append(out)
+        if out:
+            if pkg:
+                pkg_outputs.setdefault(pkg, []).append(out)
+            else:
+                raw_non_json.append(out)
+        if test and pkg:
+            if action == "run":
+                pkg_tests_pending.setdefault(pkg, set()).add(test)
+            elif action in ("pass", "fail", "skip"):
+                pkg_tests_pending.setdefault(pkg, set()).discard(test)
         if action == "pass" and not test and pkg:
             elapsed = ev.get("Elapsed", 0.0)
             pkg_passed.append((pkg, elapsed))
@@ -178,11 +189,23 @@ for pkg in sorted(pkg_failed):
     for out in pkg_outputs.get(pkg, []):
         sys.stderr.write(out)
 
-# Only allow rerun when every failed package has explicit failing top-level tests
-# (never mask build failures, TestMain crashes, or package-level panics).
+# Only allow rerun when every failed package completed cleanly with named test failures
+# (never mask data races, timeouts, hung/incomplete tests, build errors, or TestMain crashes).
 if not pkg_failed:
     sys.exit(2)
-for pkg in pkg_failed:
+if NON_RETRYABLE_RE.search("".join(raw_non_json)):
+    sys.stderr.write("[ci-check] non-retryable diagnostic in raw output; refusing rerun\n")
+    sys.exit(2)
+for pkg in sorted(pkg_failed):
+    pkg_out = "".join(pkg_outputs.get(pkg, []))
+    m = NON_RETRYABLE_RE.search(pkg_out)
+    if m:
+        sys.stderr.write(f"[ci-check] non-retryable diagnostic ({m.group(0)}) in {pkg}; refusing rerun\n")
+        sys.exit(2)
+    incomplete = sorted(pkg_tests_pending.get(pkg, set()))
+    if incomplete:
+        sys.stderr.write(f"[ci-check] incomplete/hung test(s) in {pkg}: {', '.join(incomplete)}; refusing rerun\n")
+        sys.exit(2)
     if not pkg_tests_failed.get(pkg):
         sys.stderr.write(f"[ci-check] package-level failure without test name in {pkg}; refusing rerun\n")
         sys.exit(2)
