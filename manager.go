@@ -281,16 +281,17 @@ type Manager struct {
 	onPlaybackRoute      func(ctx context.Context, ev PlaybackRouteEvent)
 	onCrossRegionRefusal func(ctx context.Context, ev CrossRegionRefusalEvent)
 
-	mu              sync.RWMutex
-	bindingsClosed  bool
-	accounts        []*managedAccount
-	poolRevision    uint64 // changes whenever a login is added, replaced or removed
-	accountOrder    []string
-	defaultAccount  string
-	logins          map[string]*pendingLogin
-	nowFn           func() time.Time
-	pendingLoginTTL time.Duration
-	pendingMaxFails int
+	mu                 sync.RWMutex
+	bindingsClosed     bool
+	accounts           []*managedAccount
+	poolRevision       uint64 // changes whenever a login is added, replaced or removed
+	accountOrder       []string
+	schedulingExcluded []string
+	defaultAccount     string
+	logins             map[string]*pendingLogin
+	nowFn              func() time.Time
+	pendingLoginTTL    time.Duration
+	pendingMaxFails    int
 
 	flightMu     sync.Mutex
 	flights      map[string]*keyFlight
@@ -866,6 +867,84 @@ func (m *Manager) applyAccountOrderLocked() {
 	})
 }
 
+// SetSchedulingExcluded marks the listed accounts (by account ID, Apple ID,
+// DSID, or legacy UUID) as opted out of pooled playback scheduling. Excluded
+// accounts are never selected as cross-region peers and are omitted from
+// same-region load balancing whenever another enabled account serves the same
+// region. When every account in a target storefront is excluded, direct
+// requests for that storefront fall back to a single highest-priority account
+// without sibling balancing. Explicit single-account selectors (including
+// [WithAccount] with an account ID and [Manager.BindPlayback]) are unaffected.
+// Calling SetSchedulingExcluded replaces the previous exclusion set; nil or an
+// empty slice re-enables scheduling for all accounts. Safe for concurrent use.
+func (m *Manager) SetSchedulingExcluded(ids []string) {
+	if m == nil {
+		return
+	}
+	excluded := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		key := strings.ToLower(id)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		excluded = append(excluded, id)
+	}
+	m.mu.Lock()
+	m.schedulingExcluded = excluded
+	m.mu.Unlock()
+}
+
+func (m *Manager) isSchedulingExcludedLocked(a *managedAccount) bool {
+	if a == nil || len(m.schedulingExcluded) == 0 {
+		return false
+	}
+	for _, sel := range m.schedulingExcluded {
+		if a.matches(sel) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) filterPrimaryForSchedulingLocked(all []*managedAccount, preferred *managedAccount, now time.Time) []*managedAccount {
+	if len(all) == 0 || len(m.schedulingExcluded) == 0 {
+		return all
+	}
+	enabled := make([]*managedAccount, 0, len(all))
+	for _, a := range all {
+		if !m.isSchedulingExcludedLocked(a) {
+			enabled = append(enabled, a)
+		}
+	}
+	if len(enabled) > 0 {
+		return enabled
+	}
+	if len(all) == 1 {
+		return all
+	}
+	healthy := func(a *managedAccount) bool {
+		return a != nil && !a.isDegraded(now) && !m.health.State(a.id).Degraded(now)
+	}
+	if healthy(preferred) {
+		return []*managedAccount{preferred}
+	}
+	for _, a := range all {
+		if healthy(a) {
+			return []*managedAccount{a}
+		}
+	}
+	if preferred != nil {
+		return []*managedAccount{preferred}
+	}
+	return []*managedAccount{all[0]}
+}
+
 func (m *Manager) pick(selector string) (*managedAccount, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -994,8 +1073,10 @@ func (m *Manager) pickPlaybackPool(ctx context.Context, selector, adamID string,
 		return playbackPool{}, ErrNoAccount
 	}
 	sel := strings.TrimSpace(selector)
+	now := m.now()
 	var targetRegion string
 	var primary []*managedAccount
+	var preferredPrimary *managedAccount
 	if sel != "" {
 		if i := m.accountIndexLocked(sel); i >= 0 {
 			p := m.accounts[i].playbackPool()
@@ -1021,6 +1102,7 @@ func (m *Manager) pickPlaybackPool(ctx context.Context, selector, adamID string,
 				}
 			}
 		}
+		preferredPrimary = def
 		if reg := normRegion(def.region); reg != "" {
 			for _, a := range m.accounts {
 				if strings.EqualFold(a.region, reg) {
@@ -1037,6 +1119,7 @@ func (m *Manager) pickPlaybackPool(ctx context.Context, selector, adamID string,
 			}, nil
 		}
 	}
+	primary = m.filterPrimaryForSchedulingLocked(primary, preferredPrimary, now)
 
 	pool := playbackPool{
 		primary: primary,
@@ -1049,11 +1132,13 @@ func (m *Manager) pickPlaybackPool(ctx context.Context, selector, adamID string,
 	}
 	id := strings.TrimSpace(adamID)
 	isGlobalPrefetch := id == PrefetchAdamID
-	now := m.now()
 	eafpScope := crossRegionScopeFromContext(ctx)
 	crAsset := m.crossRegionAsset(asset)
 	targetAttested := isGlobalPrefetch || (id != "" && m.crossRegion.isTargetPlayable(now, targetRegion, id, crAsset))
 	for _, a := range m.accounts {
+		if m.isSchedulingExcludedLocked(a) {
+			continue
+		}
 		peerReg := normRegion(a.region)
 		if peerReg == "" || peerReg == targetRegion {
 			continue

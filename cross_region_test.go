@@ -2095,3 +2095,213 @@ func TestCrossRegionLegacyActiveSpilloverSharedWebEligibilityAndRefusal(t *testi
 		})
 	}
 }
+
+func TestSetSchedulingExcluded(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	seedTestAccount(t, dir, "cn-main@example.com", "143465-2,31", "10001")
+	seedTestAccount(t, dir, "cn-alt@example.com", "143465-2,31", "10002")
+	seedTestAccount(t, dir, "jp@example.com", "143462-1,31", "20001")
+
+	var ampCalls atomic.Int32
+	var mu sync.Mutex
+	hits := map[string]int{}
+	resetHits := func() {
+		mu.Lock()
+		clear(hits)
+		mu.Unlock()
+	}
+	getHits := func(dsid string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return hits[dsid]
+	}
+
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		dsid := r.Header.Get("X-Dsid")
+		mu.Lock()
+		hits[dsid]++
+		mu.Unlock()
+		return plistMasterResponse("https://cdn.example/" + dsid + "/m.m3u8"), nil
+	})
+	catalog := map[string]map[string]fakeCatalogSong{
+		"cn": {"9500": {ID: "9500", DurationMs: 200000, EnhancedHLS: "https://cdn.example/9500.m3u8"}},
+		"jp": {"9500": {ID: "9500", DurationMs: 200000, EnhancedHLS: "https://cdn.example/9500.m3u8"}},
+	}
+	mgr, err := Open(dir, ManagerOptions{
+		HTTPClient:       &http.Client{Transport: rt},
+		AMPClient:        makeAMPTestClient(t, catalog, &ampCalls),
+		DisableStoreGate: true,
+		CrossRegionMode:  CrossRegionEAFP,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.SetAccountOrder([]string{"cn-main@example.com", "cn-alt@example.com", "jp@example.com"})
+
+	// 1. Exclude cn-main: cn-alt (same-region) and jp (cross-region) share load,
+	// while cn-main receives zero pooled requests for either cn or jp.
+	mgr.SetSchedulingExcluded([]string{"cn-main@example.com"})
+	var cnIDs, jpIDs []string
+	for i := range 4 {
+		cnIDs = append(cnIDs, strconv.Itoa(9510+i))
+		jpIDs = append(jpIDs, strconv.Itoa(9520+i))
+	}
+	mgr.MarkTargetPlayable("cn", cnIDs)
+	mgr.MarkTargetPlayable("jp", jpIDs)
+
+	cnCtx := WithCrossRegionScope(WithAccount(context.Background(), "cn"))
+	for _, id := range cnIDs {
+		if _, err := mgr.M3U8(cnCtx, id); err != nil {
+			t.Fatalf("cn M3U8(%s): %v", id, err)
+		}
+	}
+	if getHits("10001") != 0 || getHits("10002") == 0 || getHits("20001") == 0 {
+		t.Fatalf("cn hits with cn-main excluded: main=%d alt=%d jp=%d, want main=0 alt>0 jp>0",
+			getHits("10001"), getHits("10002"), getHits("20001"))
+	}
+
+	resetHits()
+	jpCtx := WithCrossRegionScope(WithAccount(context.Background(), "jp"))
+	for _, id := range jpIDs {
+		if _, err := mgr.M3U8(jpCtx, id); err != nil {
+			t.Fatalf("jp M3U8(%s): %v", id, err)
+		}
+	}
+	if getHits("10001") != 0 || getHits("10002") == 0 || getHits("20001") == 0 {
+		t.Fatalf("jp hits with cn-main excluded: main=%d alt=%d jp=%d, want main=0 alt>0 jp>0",
+			getHits("10001"), getHits("10002"), getHits("20001"))
+	}
+
+	// 2. Exclude BOTH CN accounts:
+	// - JP requests never borrow CN, and WarmCrossRegionEligibility skips CN (0 AMP calls).
+	// - Direct CN requests still succeed on the single highest-priority CN account (cn-main)
+	//   without balancing across cn-alt, while enabled JP may still help if attested.
+	mgr.SetSchedulingExcluded([]string{"cn-main@example.com", "cn-alt@example.com"})
+	ampCalls.Store(0)
+	if err := mgr.WarmCrossRegionEligibility(context.Background(), "jp", []string{"9500"}); err != nil {
+		t.Fatalf("WarmCrossRegionEligibility(jp): %v", err)
+	}
+	if ampCalls.Load() != 0 {
+		t.Fatalf("WarmCrossRegionEligibility queried fully-excluded peer region (%d AMP calls), want 0", ampCalls.Load())
+	}
+
+	resetHits()
+	var jpOnlyIDs []string
+	for i := range 4 {
+		jpOnlyIDs = append(jpOnlyIDs, strconv.Itoa(9530+i))
+	}
+	mgr.MarkTargetPlayable("jp", jpOnlyIDs)
+	for _, id := range jpOnlyIDs {
+		if _, err := mgr.M3U8(jpCtx, id); err != nil {
+			t.Fatalf("jp M3U8(%s) with CN excluded: %v", id, err)
+		}
+	}
+	if getHits("10001") != 0 || getHits("10002") != 0 || getHits("20001") != 4 {
+		t.Fatalf("jp hits with all CN excluded: main=%d alt=%d jp=%d, want 0/0/4",
+			getHits("10001"), getHits("10002"), getHits("20001"))
+	}
+
+	// Exclude JP too: all accounts excluded => CN uses only highest-priority cn-main
+	// (no cn-alt sibling balancing, no JP peer borrowing).
+	mgr.SetSchedulingExcluded([]string{"cn-main@example.com", "cn-alt@example.com", "jp@example.com"})
+	resetHits()
+	var cnSoleIDs []string
+	for i := range 4 {
+		cnSoleIDs = append(cnSoleIDs, strconv.Itoa(9540+i))
+	}
+	mgr.MarkTargetPlayable("cn", cnSoleIDs)
+	for _, id := range cnSoleIDs {
+		if _, err := mgr.M3U8(cnCtx, id); err != nil {
+			t.Fatalf("cn sole fallback M3U8(%s): %v", id, err)
+		}
+	}
+	if getHits("10001") != 4 || getHits("10002") != 0 || getHits("20001") != 0 {
+		t.Fatalf("cn sole fallback hits: main=%d alt=%d jp=%d, want 4/0/0",
+			getHits("10001"), getHits("10002"), getHits("20001"))
+	}
+
+	// 3. Explicit single-account selector and BindPlayback still work on an excluded account.
+	resetHits()
+	if _, err := mgr.M3U8(WithAccount(context.Background(), "cn-alt@example.com"), "9550"); err != nil {
+		t.Fatalf("explicit M3U8 on excluded cn-alt: %v", err)
+	}
+	bound, err := mgr.BindPlayback("cn-alt@example.com")
+	if err != nil {
+		t.Fatalf("BindPlayback(cn-alt): %v", err)
+	}
+	if _, err := bound.M3U8(context.Background(), "9551"); err != nil {
+		t.Fatalf("bound M3U8 on excluded cn-alt: %v", err)
+	}
+	if getHits("10002") != 2 || getHits("10001") != 0 || getHits("20001") != 0 {
+		t.Fatalf("explicit/bound hits on excluded cn-alt: main=%d alt=%d jp=%d, want 0/2/0",
+			getHits("10001"), getHits("10002"), getHits("20001"))
+	}
+
+	// 4. Clearing exclusions immediately restores full EAFP balancing.
+	mgr.SetSchedulingExcluded(nil)
+	resetHits()
+	var restoredIDs []string
+	for i := range 6 {
+		restoredIDs = append(restoredIDs, strconv.Itoa(9560+i))
+	}
+	mgr.MarkTargetPlayable("jp", restoredIDs)
+	for _, id := range restoredIDs {
+		if _, err := mgr.M3U8(jpCtx, id); err != nil {
+			t.Fatalf("restored jp M3U8(%s): %v", id, err)
+		}
+	}
+	if getHits("10001") == 0 || getHits("10002") == 0 || getHits("20001") == 0 {
+		t.Fatalf("restored hits after clearing exclusions: main=%d alt=%d jp=%d, want all > 0",
+			getHits("10001"), getHits("10002"), getHits("20001"))
+	}
+}
+
+func TestSetSchedulingExcludedConcurrentRace(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	seedTestAccount(t, dir, "jp@example.com", "143462-1,31", "20001")
+	seedTestAccount(t, dir, "cn@example.com", "143465-2,31", "30001")
+
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return plistMasterResponse("https://cdn.example/" + r.Header.Get("X-Dsid") + "/m.m3u8"), nil
+	})
+	mgr, err := Open(dir, ManagerOptions{
+		HTTPClient:       &http.Client{Transport: rt},
+		AMPClient:        makeAMPTestClient(t, nil, nil),
+		DisableStoreGate: true,
+		CrossRegionMode:  CrossRegionEAFP,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for i := range 20 {
+		ids = append(ids, strconv.Itoa(9600+i))
+	}
+	mgr.MarkTargetPlayable("jp", ids)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := range 40 {
+			if i%2 == 0 {
+				mgr.SetSchedulingExcluded([]string{"cn@example.com"})
+			} else {
+				mgr.SetSchedulingExcluded(nil)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		ctx := WithCrossRegionScope(WithAccount(context.Background(), "jp"))
+		for _, id := range ids {
+			if _, err := mgr.M3U8(ctx, id); err != nil {
+				t.Errorf("concurrent M3U8(%s): %v", id, err)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+}

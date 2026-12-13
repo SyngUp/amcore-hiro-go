@@ -716,6 +716,9 @@ func (m *Manager) resolveTargetAndPeerRegions(targetRegion string) (target strin
 	}
 	seen := map[string]bool{target: true}
 	for _, a := range m.accounts {
+		if m.isSchedulingExcludedLocked(a) {
+			continue
+		}
 		reg := normRegion(a.region)
 		if reg == "" || seen[reg] {
 			continue
