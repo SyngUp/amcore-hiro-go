@@ -1832,6 +1832,9 @@ func (t *rangeTransfer) startChunkHedgeWatcher(
 
 	launch:
 		defer releaseHedge()
+		if env.suppress != nil && env.suppress.Load() {
+			return
+		}
 		hedgeCtx, cancelHedge := context.WithCancelCause(ctx)
 		defer cancelHedge(nil)
 

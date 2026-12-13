@@ -345,7 +345,14 @@ func TestSegmentedDownloaderTailHedgeWinsAnd429Suppresses(t *testing.T) {
 	}
 
 	// Verify 429 suppresses subsequent hedges.
+	// Use PerTrack=2 and gate chunk 0's body until RetryBackoff confirms chunk 1
+	// observed 429 and armed hedge suppression. While waiting, only chunks 0 and
+	// 1 are claimed (nextClaim=2 < 4, len(ready)=0, no completed baseline), so
+	// neither channel can trigger a hedge before 429 is recorded; chunks 2 and 3
+	// then run deterministically after suppression is active.
 	var chunk1Reqs atomic.Int32
+	backpressureApplied := make(chan struct{})
+	var backpressureOnce sync.Once
 	srv429 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Accept-Ranges", "bytes")
 		w.Header().Set("ETag", `"bp-v1"`)
@@ -353,6 +360,14 @@ func TestSegmentedDownloaderTailHedgeWinsAnd429Suppresses(t *testing.T) {
 		if rng == "" {
 			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
 			w.WriteHeader(http.StatusOK)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			select {
+			case <-backpressureApplied:
+			case <-r.Context().Done():
+				return
+			}
 			_, _ = w.Write(payload)
 			return
 		}
@@ -376,11 +391,14 @@ func TestSegmentedDownloaderTailHedgeWinsAnd429Suppresses(t *testing.T) {
 	defer srv429.Close()
 
 	dl429 := NewSegmentedDownloader(SegmentedOptions{
-		Client:       srv429.Client(),
-		PerTrack:     4,
-		MinBytes:     128 << 10,
-		ChunkBytes:   64 << 10,
-		RetryBackoff: func(int, time.Duration) time.Duration { return 5 * time.Millisecond },
+		Client:     srv429.Client(),
+		PerTrack:   2,
+		MinBytes:   128 << 10,
+		ChunkBytes: 64 << 10,
+		RetryBackoff: func(int, time.Duration) time.Duration {
+			backpressureOnce.Do(func() { close(backpressureApplied) })
+			return 5 * time.Millisecond
+		},
 		Hedge: HedgePolicy{
 			PollInterval:  15 * time.Millisecond,
 			SilentGap:     40 * time.Millisecond,
