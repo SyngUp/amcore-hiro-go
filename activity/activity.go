@@ -293,6 +293,7 @@ func (r *Reporter) mediaToken() string {
 	}
 	tok, err := r.media(context.Background())
 	if err != nil {
+		r.fail(err)
 		return ""
 	}
 	return strings.TrimSpace(tok)

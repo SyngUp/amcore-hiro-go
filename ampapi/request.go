@@ -120,6 +120,9 @@ type RequestOptions struct {
 	// when an authenticated call fails with HTTP 401 or 403 (after any
 	// OnUserTokenRejected attempt).
 	AllowAnonymousFallback bool
+	// ReadOnlyPost permits a single 429 retry for a lookup implemented as
+	// POST. Never enable it on a mutation. GET and HEAD retry by default.
+	ReadOnlyPost bool
 }
 
 func (c *Client) resolveRequestURL(pathOrURL string, query url.Values) (string, error) {
@@ -270,7 +273,8 @@ func (c *Client) DoRaw(ctx context.Context, opts RequestOptions) ([]byte, http.H
 				req.Header.Add(k, v)
 			}
 		}
-		return c.doAppleRequest(ctx, req, true)
+		retry := method == http.MethodGet || method == http.MethodHead || method == http.MethodPost && opts.ReadOnlyPost
+		return c.gate.doWithCooldown(ctx, c.http, req, true, c.retryDelay, retry)
 	}
 
 	for {
@@ -295,7 +299,10 @@ func (c *Client) DoRaw(ctx context.Context, opts RequestOptions) ([]byte, http.H
 				_ = resp.Body.Close()
 				refreshedUser = true
 				freshUser, uerr := opts.OnUserTokenRejected(ctx, userToken)
-				if uerr == nil && strings.TrimSpace(freshUser) != "" && freshUser != userToken {
+				if uerr != nil {
+					return nil, nil, uerr
+				}
+				if strings.TrimSpace(freshUser) != "" && freshUser != userToken {
 					userToken = freshUser
 					continue
 				}
@@ -303,9 +310,6 @@ func (c *Client) DoRaw(ctx context.Context, opts RequestOptions) ([]byte, http.H
 					fellBackAnon = true
 					userToken = ""
 					continue
-				}
-				if uerr != nil {
-					return nil, nil, uerr
 				}
 				return nil, resp.Header, newRequestError(resp, excerpt)
 			}

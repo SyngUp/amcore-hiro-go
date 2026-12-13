@@ -145,6 +145,7 @@ func (c *Client) PostWebPlayback(ctx context.Context, endpoint, mediaUserToken s
 	}
 	return c.DoJSON(ctx, RequestOptions{
 		Method:          http.MethodPost,
+		ReadOnlyPost:    true,
 		PathOrURL:       endpoint,
 		Body:            payload,
 		MediaUserToken:  mediaUserToken,

@@ -653,6 +653,10 @@ func (g *RequestGate) DoWith429Retry(
 	rateLimited bool,
 	retryDelay func(http.Header) time.Duration,
 ) (*http.Response, error) {
+	return g.doWithCooldown(ctx, client, req, rateLimited, retryDelay, true)
+}
+
+func (g *RequestGate) doWithCooldown(ctx context.Context, client *http.Client, req *http.Request, rateLimited bool, retryDelay func(http.Header) time.Duration, retry bool) (*http.Response, error) {
 	if retryDelay == nil {
 		retryDelay = DefaultRetryDelay
 	}
@@ -665,7 +669,7 @@ func (g *RequestGate) DoWith429Retry(
 			return resp, nil
 		}
 		g.PenalizeHost(requestHost(req), retryDelay(resp.Header))
-		if attempt == 1 {
+		if !retry || attempt == 1 {
 			return resp, nil
 		}
 		next, ok := rewindRequest(req)

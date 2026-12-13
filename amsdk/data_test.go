@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SyngUp/amcore-hiro-go/activity"
 	"github.com/SyngUp/amcore-hiro-go/amhelper"
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/ampapi/browse"
@@ -172,5 +173,93 @@ func TestRenewalDoesNotRestartPagedOperation(t *testing.T) {
 	items, err := d.RecentSongs(t.Context(), 30)
 	if err != nil || len(items) != 2 || first.Load() != 1 || second.Load() != 2 || third.Load() != 1 {
 		t.Fatalf("items=%v err=%v calls=%d/%d/%d", items, err, first.Load(), second.Load(), third.Load())
+	}
+}
+
+func TestLookupAndLyricsShareRenewal(t *testing.T) {
+	for _, sf := range []string{"", "jp"} {
+		t.Run("storefront="+sf, func(t *testing.T) {
+			var refreshed atomic.Int32
+			api := testAPI(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Media-User-Token") != "new" {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				switch r.URL.Path {
+				case "/v1/me/storefront":
+					io.WriteString(w, `{"data":[{"id":"jp"}]}`)
+				case "/v1/catalog/jp/songs/42/lyrics":
+					io.WriteString(w, `{"data":[{"attributes":{"ttml":"ok"}}]}`)
+				default:
+					http.NotFound(w, r)
+				}
+			})
+			d := NewData(DataConfig{API: api, Scope: playback.Scope{Storefront: sf}, MediaUserToken: func(_ context.Context, refresh bool) (string, error) {
+				if refresh {
+					refreshed.Add(1)
+					return "new", nil
+				}
+				return "old", nil
+			}})
+			doc, err := d.Lyrics(t.Context(), Song{CatalogID: "42"}, ampapi.LyricsOptions{PlainOnly: true})
+			if err != nil || doc != "ok" || refreshed.Load() != 1 {
+				t.Fatalf("doc=%q refreshes=%d err=%v", doc, refreshed.Load(), err)
+			}
+		})
+	}
+}
+
+func TestRateLimitedPlaylistWriteIsNotReplayed(t *testing.T) {
+	var writes atomic.Int32
+	api := testAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		writes.Add(1)
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	d := NewData(DataConfig{API: api, MediaUserToken: FixedToken("user")})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	err := d.Playlists().Add(ctx, "p.x", Song{CatalogID: "42"})
+	var re *ampapi.RequestError
+	if writes.Load() != 1 || !errors.As(err, &re) || re.StatusCode != 429 || re.RetryAfter != time.Minute {
+		t.Fatalf("writes=%d err=%v", writes.Load(), err)
+	}
+}
+
+func TestRefreshFailureIsNotAnonymousSuccess(t *testing.T) {
+	offline := errors.New("offline")
+	api := testAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Media-User-Token") == "" {
+			t.Error("anonymous retry hid renewal failure")
+		}
+		w.WriteHeader(http.StatusForbidden)
+	})
+	d := NewData(DataConfig{API: api, Scope: playback.Scope{Storefront: "jp"}, MediaUserToken: func(_ context.Context, refresh bool) (string, error) {
+		if refresh {
+			return "", offline
+		}
+		return "old", nil
+	}})
+	if _, err := d.Catalog().Charts(t.Context(), browse.ChartsOptions{}); !errors.Is(err, offline) {
+		t.Fatalf("lost refresh error: %v", err)
+	}
+}
+
+func TestReporterSurfacesCredentialError(t *testing.T) {
+	offline := errors.New("offline")
+	s, err := NewSession(SessionConfig{
+		Playback: playback.Config{MediaUserToken: func(context.Context, bool) (string, error) { return "", offline }},
+		Start:    func(amhelper.Config) (Host, error) { return testHost{http.DefaultTransport}, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var failed atomic.Bool
+	r := s.Reporter(func(err error) { failed.Store(errors.Is(err, offline)) })
+	r.Start(activity.Song{ID: "42"}, 0, false)
+	r.Flush(time.Second)
+	if !failed.Load() {
+		t.Fatal("lost activity credential error")
 	}
 }

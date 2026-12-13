@@ -212,18 +212,9 @@ func (c *Client) get(ctx context.Context, endpoint string, params url.Values, ou
 }
 
 func (c *Client) getWithUserToken(ctx context.Context, endpoint string, params url.Values, mediaUserToken string, out any) error {
-	if len(params) > 0 {
-		endpoint += "?" + params.Encode()
-	}
-	resp, err := c.doWithWebAuth(ctx, appleRequest{
-		method:         http.MethodGet,
-		url:            endpoint,
-		mediaUserToken: mediaUserToken,
-	})
-	if err != nil {
-		return err
-	}
-	return decodeAPIResponse(resp, out)
+	return c.DoJSON(ctx, RequestOptions{
+		PathOrURL: endpoint, Query: params, MediaUserToken: mediaUserToken,
+	}, out)
 }
 
 func firstNonEmpty(values ...string) string {

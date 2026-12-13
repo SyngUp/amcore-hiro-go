@@ -334,23 +334,3 @@ func newRequestError(resp *http.Response, body []byte) *RequestError {
 	}
 	return re
 }
-
-func decodeAPIResponse(resp *http.Response, out any) error {
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyExcerptBytes))
-		return newRequestError(resp, body)
-	}
-	if out == nil {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxCatalogResponseBytes))
-		return nil
-	}
-	raw, err := ReadLimited(resp.Body, maxCatalogResponseBytes)
-	if err != nil {
-		return err
-	}
-	if len(strings.TrimSpace(string(raw))) == 0 {
-		return nil
-	}
-	return json.Unmarshal(raw, out)
-}
