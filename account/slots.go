@@ -295,10 +295,26 @@ func (c *StoreClient) requestAppleRedirects(ctx context.Context, session *StoreS
 	return 0, nil, cur, errors.New("account: too many redirects")
 }
 
+// Slot requests can fall back to the built-in buy endpoints and an existing
+// signature session. Opening a new SAP session needs the same bag, so do not
+// repeat a failed fetch as part of this operation.
+func (c *StoreClient) slotBag(ctx context.Context) (map[string]any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	bag, err := c.LoadBag(ctx)
+	if err == nil && ctx.Err() == nil {
+		_, _ = c.EnsureSAP(ctx)
+	}
+	return bag, ctx.Err()
+}
+
 // ListDeviceSlots queries all remote device slots bound to session's Apple ID.
 func (c *StoreClient) ListDeviceSlots(ctx context.Context, session *StoreSession) (*DeviceSlotList, error) {
-	bag, _ := c.LoadBag(ctx)
-	_, _ = c.EnsureSAP(ctx)
+	bag, err := c.slotBag(ctx)
+	if err != nil {
+		return nil, err
+	}
 	pod := ResolveStorePod(session)
 	listURL, _, err := resolveDeviceSlotURLs(pod, bag)
 	if err != nil {
@@ -344,8 +360,10 @@ func (c *StoreClient) ListDeviceSlots(ctx context.Context, session *StoreSession
 
 // RemoveDeviceSlot unbinds a single remote device slot by GUID from session's Apple ID.
 func (c *StoreClient) RemoveDeviceSlot(ctx context.Context, session *StoreSession, guid string) error {
-	bag, _ := c.LoadBag(ctx)
-	_, _ = c.EnsureSAP(ctx)
+	bag, err := c.slotBag(ctx)
+	if err != nil {
+		return err
+	}
 	pod := ResolveStorePod(session)
 	_, removeTpl, err := resolveDeviceSlotURLs(pod, bag)
 	if err != nil {

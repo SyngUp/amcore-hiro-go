@@ -2,6 +2,10 @@ package account
 
 import (
 	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -138,5 +142,25 @@ func TestResolveDeviceSlotURLsAndParse(t *testing.T) {
 
 	if _, err := parseDeviceSlotsResponse(200, []byte(`{"failureType":"5008"}`), nil); !errors.Is(err, ErrReauthRequired) {
 		t.Fatalf("expected ErrReauthRequired for 5008, got %v", err)
+	}
+}
+
+func TestSlotListingDoesNotRetryFailedBag(t *testing.T) {
+	t.Parallel()
+	var bags, lists atomic.Int32
+	c, done := newMockStoreClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(strings.ToLower(r.URL.Path), "bag") {
+			bags.Add(1)
+			w.WriteHeader(503)
+			return
+		}
+		lists.Add(1)
+		io.WriteString(w, `{"devicesSlotInfo":[]}`)
+	})
+	defer done()
+	c.SetSAP(nil)
+	_, err := c.ListDeviceSlots(t.Context(), &StoreSession{Storefront: "143441-1,29"})
+	if err != nil || bags.Load() != 1 || lists.Load() != 1 {
+		t.Fatalf("bag %d, list %d, err %v", bags.Load(), lists.Load(), err)
 	}
 }
