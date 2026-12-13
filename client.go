@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -261,8 +262,8 @@ func OpenStateDir(stateDir string, opts ClientOptions) (*Client, error) {
 // Profile returns the underlying DeviceProfile.
 func (c *Client) Profile() *account.DeviceProfile { return c.store.Profile() }
 
-// Session returns a snapshot of the session fields. The cookie jar and
-// account metadata remain shared. Token rotation never mutates the snapshot.
+// Session returns a snapshot of the session fields and top-level account map.
+// The cookie jar and nested read-only account metadata remain shared.
 func (c *Client) Session() *account.StoreSession {
 	c.tokMu.Lock()
 	defer c.tokMu.Unlock()
@@ -270,6 +271,7 @@ func (c *Client) Session() *account.StoreSession {
 		return nil
 	}
 	s := *c.session
+	s.Account = maps.Clone(s.Account)
 	return &s
 }
 
@@ -910,7 +912,18 @@ func (c *Client) SongLyrics(ctx context.Context, adamID string, opts LyricsOptio
 
 // SubscriptionStatus checks the account's Apple Music subscription status.
 func (c *Client) SubscriptionStatus(ctx context.Context) (SubscriptionStatus, error) {
-	return c.store.SubscriptionStatus(ctx, c.session)
+	// The Store annotates its session with account flags. Do the HTTP work on
+	// a private snapshot and publish the annotations under the snapshot lock.
+	session := c.Session()
+	status, err := c.store.SubscriptionStatus(ctx, session)
+	if err == nil && session != nil && session.Account != nil {
+		c.tokMu.Lock()
+		if !c.tokRetired {
+			c.session.Account = session.Account
+		}
+		c.tokMu.Unlock()
+	}
+	return status, err
 }
 
 // ListDeviceSlots lists all remote device slots bound to this Apple ID (max 10).

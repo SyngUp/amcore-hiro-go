@@ -3,10 +3,12 @@ package amcore
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/SyngUp/amcore-hiro-go/account"
 	"testing"
@@ -193,4 +195,33 @@ func TestRejectedTokenJoinsRefreshAndDoesNotEscapeDuringCooldown(t *testing.T) {
 			t.Fatalf("stale value after rejection or duplicate exchange, calls %d", calls)
 		}
 	})
+}
+
+func TestSessionSnapshotConcurrentSubscriptionStatus(t *testing.T) {
+	t.Parallel()
+	c := newDispatchTestClient(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body := `{"urlBag":{"account-flags":"https://buy.itunes.apple.com/flags"}}`
+		if r.URL.Path == "/flags" {
+			body = `{"accountFlags":{"test":true}}`
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+	}))
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 200 {
+			_ = c.Session().DSID
+		}
+	})
+	if _, err := c.SubscriptionStatus(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+	before := c.Session()
+	if before.Account["accountFlags"] == nil {
+		t.Fatal("subscription metadata not published")
+	}
+	delete(before.Account, "accountFlags")
+	if c.Session().Account["accountFlags"] == nil {
+		t.Fatal("snapshot shares mutable metadata")
+	}
 }
