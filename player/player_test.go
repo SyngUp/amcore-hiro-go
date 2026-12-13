@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/SyngUp/amcore-hiro-go/activity"
 	"github.com/SyngUp/amcore-hiro-go/amsdk"
 	"github.com/SyngUp/amcore-hiro-go/playback"
 )
@@ -95,6 +97,48 @@ func TestPlayerTransitionCommitsOccurrenceOnce(t *testing.T) {
 	p.failed(ErrorEvent{Token: first.Token, Err: errors.New("old")})
 	if st := p.State(); st.Index != 1 || st.Err != nil || st.Token != second.Token {
 		t.Fatal(st)
+	}
+}
+
+type activityLog []string
+
+func (l *activityLog) Start(s activity.Song, _ time.Duration, resumed bool) {
+	if resumed {
+		*l = append(*l, "resume "+s.ID)
+	} else {
+		*l = append(*l, "start "+s.ID)
+	}
+}
+
+func (l *activityLog) End(id string, _ time.Duration, _ int, _ time.Duration) {
+	*l = append(*l, "end "+id)
+}
+
+func (l *activityLog) Seek(id string, _, _, _ time.Duration) {
+	*l = append(*l, "seek "+id)
+}
+
+func TestActivityFollowsPlayedOccurrencesNotPrefetch(t *testing.T) {
+	var log activityLog
+	p := newTestPlayer(t, newSongSession(t), WithActivity(&log))
+	if err := p.Play(t.Context(), amsdk.Song{CatalogID: "42"}, amsdk.Song{CatalogID: "42"}, amsdk.Song{CatalogID: "99"}); err != nil {
+		t.Fatal(err)
+	}
+	waitScheduled(t, p)
+	if err := p.Pause(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Resume(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Seek(p.State().Duration - 150*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "duplicate handoff", 4*time.Second, func() bool { return p.State().Index == 1 })
+	waitScheduled(t, p)
+	p.Close()
+	if !slices.Equal(log, []string{"start 42", "end 42", "resume 42", "seek 42", "end 42", "start 42", "end 42"}) {
+		t.Fatalf("activity events: %v", log)
 	}
 }
 

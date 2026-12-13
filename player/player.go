@@ -7,11 +7,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SyngUp/amcore-hiro-go/activity"
 	"github.com/SyngUp/amcore-hiro-go/amsdk"
 	"github.com/SyngUp/amcore-hiro-go/playback"
 )
 
 type options struct {
+	activity   Activity
 	quality    string
 	policy     playback.QualityPolicy
 	overlap    time.Duration
@@ -78,8 +80,8 @@ type PlayerState struct {
 	Err, AheadErr   error
 }
 
-// Player owns a queue and an Engine. It never changes the account, library
-// or listening history. Close it before switching sessions.
+// Player owns a queue and an Engine. It never changes the account or library.
+// History is opt-in. Close it before switching sessions.
 type Player struct {
 	session Session
 	engine  *Engine
@@ -99,6 +101,9 @@ type Player struct {
 	next          *successor
 	err, aheadErr error
 	closed        bool
+	reporting     activity.Song
+	events        []func(Activity)
+	draining      chan struct{}
 }
 
 type successor struct {
@@ -221,7 +226,7 @@ func (p *Player) Play(ctx context.Context, songs ...amsdk.Song) error {
 	}
 	p.queue.reset(songs)
 	p.next = nil // positions in the old queue cannot be reused
-	return p.startLocked(ctx, 0)
+	return p.startLocked(ctx, 0, activity.EndChangedItem)
 }
 
 // Next starts the following song. At a boundary playback is unchanged.
@@ -244,7 +249,11 @@ func (p *Player) skip(ctx context.Context, delta int) error {
 	if pos < 0 {
 		return ErrQueueBoundary
 	}
-	return p.startLocked(ctx, pos)
+	reason := activity.EndSkippedForward
+	if delta < 0 {
+		reason = activity.EndSkippedBackward
+	}
+	return p.startLocked(ctx, pos, reason)
 }
 
 func (p *Player) prepare(ctx context.Context, key string, song amsdk.Song, ahead bool) (*TrackHandle, error) {
@@ -261,11 +270,12 @@ func (p *Player) prepare(ctx context.Context, key string, song amsdk.Song, ahead
 }
 
 // startLocked temporarily releases mu while opening the selected occurrence.
-func (p *Player) startLocked(parent context.Context, pos int) error {
+func (p *Player) startLocked(parent context.Context, pos, reason int) error {
 	if p.loading != nil {
 		p.loading()
 	}
-	p.engine.Stop() // unschedule the transition but keep a claimable decoder
+	stopped := p.engine.Stop() // unschedule the transition but keep a claimable decoder
+	p.endActivityLocked(stopped.Position, reason)
 	plan := p.next
 	if plan == nil || plan.pos != pos {
 		p.engine.ClearAhead()
@@ -309,6 +319,9 @@ func (p *Player) startLocked(parent context.Context, pos int) error {
 		act, err = p.engine.Activate(h, ActivationRequest{Paused: p.paused})
 		if err == nil {
 			p.token = act.Token
+			if !p.paused {
+				p.startActivityLocked(act.Position, act.Duration, false)
+			}
 			p.prefetchLocked()
 		} else {
 			p.engine.Stop()
@@ -387,6 +400,8 @@ func (p *Player) adoptLocked() bool {
 		return false
 	}
 	p.queue.pos, p.token, p.next, p.aheadErr = p.next.pos, s.Token, nil, nil
+	p.endActivityLocked(p.reporting.Duration, activity.EndNaturalEnd)
+	p.startActivityLocked(s.Position, s.Duration, false)
 	return true
 }
 
@@ -404,8 +419,9 @@ func (p *Player) ended(ev EndedEvent) {
 	if p.checkLocked() != nil || p.token != ev.Token || !p.engine.State().Ended {
 		return
 	}
+	p.endActivityLocked(ev.Position, activity.EndNaturalEnd)
 	if pos := p.nextLocked(); pos >= 0 {
-		p.startLocked(p.life, pos) // asynchronous errors surface in State
+		p.startLocked(p.life, pos, activity.EndNaturalEnd) // asynchronous errors surface in State
 	} else {
 		p.finished = true
 		p.notifyLocked()
@@ -419,6 +435,7 @@ func (p *Player) failed(ev ErrorEvent) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.checkLocked() == nil && p.token == ev.Token {
+		p.endActivityLocked(ev.Position, activity.EndOther)
 		p.engine.ClearAhead()
 		p.err, p.next, p.aheadErr = ev.Err, nil, nil
 		p.notifyLocked()
@@ -490,7 +507,9 @@ func (p *Player) Pause() error {
 		return err
 	}
 	p.paused = true
-	p.engine.Pause()
+	st := p.engine.Pause()
+	p.syncLocked()
+	p.endActivityLocked(st.Position, activity.EndPaused)
 	p.notifyLocked()
 	return nil
 }
@@ -503,9 +522,12 @@ func (p *Player) Resume() error {
 		return err
 	}
 	if p.loading == nil {
-		if _, err := p.engine.Resume(); err != nil {
+		st, err := p.engine.Resume()
+		if err != nil {
 			return err
 		}
+		p.syncLocked()
+		p.startActivityLocked(st.Position, st.Duration, !p.finished)
 		if p.next == nil {
 			p.prefetchLocked()
 		}
@@ -522,8 +544,13 @@ func (p *Player) Seek(position time.Duration) error {
 	if err := p.checkLocked(); err != nil {
 		return err
 	}
-	if _, err := p.engine.Seek(position); err != nil {
+	st, err := p.engine.Seek(position)
+	if err != nil {
 		return err
+	}
+	p.syncLocked()
+	if id := p.reporting.ID; id != "" {
+		p.reportLocked(func(a Activity) { a.Seek(id, st.From, st.Position, st.Duration) })
 	}
 	p.finished = false
 	p.notifyLocked()
@@ -549,7 +576,8 @@ func (p *Player) Stop() {
 		return
 	}
 	p.resetLocked()
-	p.engine.Stop()
+	st := p.engine.Stop()
+	p.endActivityLocked(st.Position, activity.EndExited)
 	p.engine.ClearAhead()
 	p.notifyLocked()
 }
@@ -557,13 +585,20 @@ func (p *Player) Stop() {
 // Close releases the engine and closes Changes. The caller owns the session.
 func (p *Player) Close() {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.closeLocked(nil)
+	done := p.draining
+	p.mu.Unlock()
+	if done != nil {
+		<-done
+	}
 }
 
 func (p *Player) closeLocked(err error) {
 	if p.closed {
 		return
+	}
+	if p.reporting.ID != "" && err == nil {
+		p.endActivityLocked(p.engine.State().Position, activity.EndExited)
 	}
 	p.resetLocked()
 	p.closed, p.err = true, err
