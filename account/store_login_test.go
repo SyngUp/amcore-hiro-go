@@ -805,6 +805,81 @@ func TestStoreLoginPost2FASetUserAndResetClearsCode(t *testing.T) {
 	}
 }
 
+func TestProvisionStoreSyncsAuthoritativeClockAndProfileJSONInterop(t *testing.T) {
+	// 1. ProvisionStoreWithOptions updates X-Apple-I-Client-Time from authoritative bag.xml Date header.
+	var gsaClientTime string
+	hc := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.Contains(req.URL.Path, "bag.xml") {
+				raw, _ := plist.MarshalXML(map[string]any{
+					"urlBag": map[string]any{
+						"amd-finish-provisioning": "https://auth.itunes.apple.com/auth/v1/otp/1.5/finish",
+					},
+				})
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header: http.Header{
+						"Date": {"Fri, 01 Jan 2027 00:00:00 GMT"},
+					},
+					Body: ioNopCloserBytes(raw),
+				}, nil
+			}
+			gsaClientTime = req.Header.Get("X-Apple-I-Client-Time")
+			return &http.Response{
+				StatusCode: http.StatusInternalServerError,
+				Header:     make(http.Header),
+				Body:       ioNopCloserBytes(nil),
+			}, nil
+		}),
+	}
+	id, err := fairplay.BuildIdentity("4b83c5e60a33f2d6", "", "test")
+	if err != nil {
+		t.Fatalf("BuildIdentity: %v", err)
+	}
+	_, err = ProvisionStoreWithOptions(context.Background(), hc, id, ProvisionStoreOptions{Storefront: "143462-1,29"})
+	if err == nil || !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("expected HTTP 500 error, got %v", err)
+	}
+	if !strings.HasPrefix(gsaClientTime, "2027-01-01T00:00:0") {
+		t.Fatalf("X-Apple-I-Client-Time = %q, expected synced 2027-01-01T00:00:0xZ", gsaClientTime)
+	}
+
+	// 2. stateBodyJSON accepts uint64 integer, hex string ("0xffffffffffffffff"), and decimal string,
+	// while still marshaling as JSON integer 18446744073709551615.
+	for _, rawProfile := range []string{`18446744073709551615`, `"0xffffffffffffffff"`, `"18446744073709551615"`} {
+		payload := `{"profile":` + rawProfile + `,"profile_data":"` + strings.Repeat("aa", 60) +
+			`","secondary":"` + strings.Repeat("bb", 272) +
+			`","encrypted_seed":"` + strings.Repeat("cc", 32) +
+			`","extra_data":"0000000000000000"}`
+		var j stateBodyJSON
+		if err := json.Unmarshal([]byte(payload), &j); err != nil {
+			t.Fatalf("Unmarshal(%s): %v", rawProfile, err)
+		}
+		sb, err := stateBodyFromJSON(j)
+		if err != nil {
+			t.Fatalf("stateBodyFromJSON(%s): %v", rawProfile, err)
+		}
+		if sb.Profile != ProfileStore {
+			t.Fatalf("Profile = 0x%x, want 0x%x", sb.Profile, ProfileStore)
+		}
+		encoded, err := json.Marshal(sb.ToJSON())
+		if err != nil {
+			t.Fatalf("Marshal: %v", err)
+		}
+		if !strings.Contains(string(encoded), `"profile":18446744073709551615`) {
+			t.Fatalf("marshaled stateBodyJSON missing integer uint64 max: %s", string(encoded))
+		}
+	}
+
+	// 3. ServiceErrorHint diagnoses AMD-Action::SM and AMD-Action::RP.
+	if hint := ServiceErrorHint("AMD-Action::SM"); !strings.Contains(hint, "system clock") {
+		t.Fatalf("ServiceErrorHint(AMD-Action::SM) = %q", hint)
+	}
+	if hint := ServiceErrorHint("AMD-Action::RP"); !strings.Contains(hint, "re-provision") {
+		t.Fatalf("ServiceErrorHint(AMD-Action::RP) = %q", hint)
+	}
+}
+
 type bytesReadCloser struct{ *strings.Reader }
 
 func (bytesReadCloser) Close() error { return nil }

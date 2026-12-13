@@ -1,11 +1,15 @@
 package account
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 )
 
 const (
@@ -27,14 +31,54 @@ type StateBody struct {
 	Option        *int
 }
 
+// adiProfileID marshals as a JSON uint64 (matching Hiro's device.json) while
+// accepting both JSON integers and hex/decimal strings (e.g. "0xffffffffffffffff"
+// from JS runtimes where uint64 max exceeds Number.MAX_SAFE_INTEGER).
+type adiProfileID uint64
+
+func (p adiProfileID) MarshalJSON() ([]byte, error) {
+	return strconv.AppendUint(nil, uint64(p), 10), nil
+}
+
+func (p *adiProfileID) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*p = 0
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var raw string
+		if err := json.Unmarshal(trimmed, &raw); err != nil {
+			return err
+		}
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			*p = 0
+			return nil
+		}
+		v, err := strconv.ParseUint(raw, 0, 64)
+		if err != nil {
+			return fmt.Errorf("auth: invalid ADI profile %q: %w", raw, err)
+		}
+		*p = adiProfileID(v)
+		return nil
+	}
+	v, err := strconv.ParseUint(string(trimmed), 10, 64)
+	if err != nil {
+		return fmt.Errorf("auth: invalid ADI profile %s: %w", string(trimmed), err)
+	}
+	*p = adiProfileID(v)
+	return nil
+}
+
 // stateBodyJSON is the JSON representation compatible with Hiro's device.json.
 type stateBodyJSON struct {
-	Profile       uint64 `json:"profile"`
-	ProfileData   string `json:"profile_data"`
-	Secondary     string `json:"secondary"`
-	EncryptedSeed string `json:"encrypted_seed"`
-	ExtraData     string `json:"extra_data"`
-	Option        *int   `json:"option"`
+	Profile       adiProfileID `json:"profile"`
+	ProfileData   string       `json:"profile_data"`
+	Secondary     string       `json:"secondary"`
+	EncryptedSeed string       `json:"encrypted_seed"`
+	ExtraData     string       `json:"extra_data"`
+	Option        *int         `json:"option"`
 }
 
 // Validate verifies StateBody invariants.
@@ -62,7 +106,7 @@ func (s StateBody) Validate() error {
 // ToJSON converts StateBody to its Hiro-compatible JSON struct.
 func (s StateBody) ToJSON() stateBodyJSON {
 	return stateBodyJSON{
-		Profile:       s.Profile,
+		Profile:       adiProfileID(s.Profile),
 		ProfileData:   hex.EncodeToString(s.ProfileData),
 		Secondary:     hex.EncodeToString(s.Secondary),
 		EncryptedSeed: hex.EncodeToString(s.EncryptedSeed),
@@ -90,7 +134,7 @@ func stateBodyFromJSON(j stateBodyJSON) (StateBody, error) {
 		return StateBody{}, fmt.Errorf("auth: decode extra_data: %w", err)
 	}
 	sb := StateBody{
-		Profile:       j.Profile,
+		Profile:       uint64(j.Profile),
 		ProfileData:   pd,
 		Secondary:     sec,
 		EncryptedSeed: seed,

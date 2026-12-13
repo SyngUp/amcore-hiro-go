@@ -708,6 +708,14 @@ func (c *StoreClient) UserAgent() string {
 	return ua
 }
 
+// Storefront returns the active storefront tracked by StoreClient.
+func (c *StoreClient) Storefront() string {
+	c.mu.Lock()
+	sf := c.storefront
+	c.mu.Unlock()
+	return sf
+}
+
 // SetProvisioner installs a callback invoked when Login receives an AMD-Action::SP challenge.
 func (c *StoreClient) SetProvisioner(fn LoginProvisioner) {
 	c.mu.Lock()

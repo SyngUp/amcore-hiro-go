@@ -18,6 +18,8 @@ func TestIsClockAuthoritativeResponse(t *testing.T) {
 		{"buy host age 0", "https://buy.itunes.apple.com/WebObjects/MZBuy.woa/wa/authenticate", http.Header{"Age": {"0"}, "X-Cache": {"MISS"}}, true},
 		{"pod play host", "https://p42-play.itunes.apple.com/WebObjects/MZPlay.woa/wa/subPlaybackDispatch", nil, true},
 		{"pod buy host uppercase", "https://P7-BUY.ITUNES.APPLE.COM/test", nil, true},
+		{"gsas host", "https://gsas.apple.com/grandslam/lookup", nil, true},
+		{"gsd host", "https://gsd.apple.com/grandslam/MidService/startMachineProvisioning", nil, true},
 		{"cdn media host rejected", "https://audio-ssl.itunes.apple.com/itunes-assets/test.m3u8", nil, false},
 		{"mzstatic host rejected", "https://s.mzstatic.com/skdtool_2021_certbundle.bin", nil, false},
 		{"music web host rejected", "https://music.apple.com/us/browse", nil, false},
