@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -237,5 +239,274 @@ func TestAPITokenHonorsEarlierEmbeddedExpiry(t *testing.T) {
 		if IsAPITokenFresh(token, float64(now.Add(time.Hour).Unix()), now, 0) {
 			t.Errorf("accepted expired JWT with exp %d", exp)
 		}
+	}
+}
+
+type eofThenOKTransport struct {
+	getAttempts  atomic.Int32
+	postAttempts atomic.Int32
+	failGETTimes int32
+	sigs         []string
+	reply        func(*http.Request) (*http.Response, error)
+}
+
+func (rt *eofThenOKTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == http.MethodGet {
+		n := rt.getAttempts.Add(1)
+		rt.sigs = append(rt.sigs, r.Header.Get("X-Apple-ActionSignature"))
+		if n <= rt.failGETTimes {
+			return nil, io.EOF
+		}
+		return rt.reply(r)
+	}
+	rt.postAttempts.Add(1)
+	if r.Body != nil {
+		_, _ = io.Copy(io.Discard, r.Body)
+		_ = r.Body.Close()
+	}
+	return nil, io.EOF
+}
+
+func TestStoreClientRetriesTransientEOFOnIdempotentGETOnly(t *testing.T) {
+	t.Parallel()
+	apiJWT := makeTestJWT(t, map[string]any{"exp": 1900000000})
+	rt := &eofThenOKTransport{
+		failGETTimes: 1,
+		reply: func(r *http.Request) (*http.Response, error) {
+			if strings.Contains(r.URL.Path, "bag.xml") {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/xml"}},
+					Body: io.NopCloser(strings.NewReader(
+						`<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>sf-api-token-service-url</key><string>https://buy.itunes.test/apiToken</string><key>createMusicToken</key><string>https://buy.itunes.test/createMusicToken</string></dict></plist>`,
+					)),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"token":"` + apiJWT + `"}`)),
+			}, nil
+		},
+	}
+
+	prof := &DeviceProfile{
+		GUID: "GUID-EOF-TEST",
+		State: StateBody{
+			Profile:       ProfileStore,
+			ProfileData:   make([]byte, 60),
+			Secondary:     make([]byte, 272),
+			EncryptedSeed: make([]byte, 32),
+			ExtraData:     make([]byte, 8),
+		},
+		Storefront: "143462-1,31",
+	}
+	client, err := NewStoreClient(&http.Client{Transport: rt}, prof)
+	if err != nil {
+		t.Fatalf("NewStoreClient: %v", err)
+	}
+	client.mu.Lock()
+	client.sap = testReadySAP()
+	client.mu.Unlock()
+
+	// 1. Unsigned GET (LoadBag via doHTTP) recovers from single io.EOF in 2 attempts.
+	if _, err := client.LoadBag(context.Background()); err != nil {
+		t.Fatalf("LoadBag after single EOF: %v", err)
+	}
+	if got := rt.getAttempts.Load(); got != 2 {
+		t.Fatalf("LoadBag GET attempts = %d, want 2", got)
+	}
+
+	// 2. Signed GET (ExchangeAPIToken via doSessionHTTP) recovers from single io.EOF
+	// in 2 attempts and regenerates a fresh SAP signature nonce on retry.
+	rt.getAttempts.Store(0)
+	rt.sigs = nil
+	sess := &StoreSession{
+		GUID:          "GUID-EOF-TEST",
+		Storefront:    "143462-1,31",
+		DSID:          "10002000300",
+		PasswordToken: "PT_SECRET",
+		Cookies:       &CookieJar{},
+	}
+	tok, err := client.ExchangeAPIToken(context.Background(), sess, DefaultClientID, 1)
+	if err != nil || tok != apiJWT {
+		t.Fatalf("ExchangeAPIToken after single EOF = (%q, %v)", tok, err)
+	}
+	if got := rt.getAttempts.Load(); got != 2 {
+		t.Fatalf("ExchangeAPIToken GET attempts = %d, want 2", got)
+	}
+	if len(rt.sigs) != 2 || rt.sigs[0] == "" || rt.sigs[1] == "" || rt.sigs[0] == rt.sigs[1] {
+		t.Fatalf("expected distinct non-empty SAP signatures across retry, got %q vs %q", rt.sigs[0], rt.sigs[1])
+	}
+
+	// 3. Persistent EOF on GET stops at 2 attempts (never loops further).
+	rt.getAttempts.Store(0)
+	rt.failGETTimes = 5
+	if _, err := client.ExchangeAPIToken(context.Background(), sess, DefaultClientID, 1); !errors.Is(err, io.EOF) {
+		t.Fatalf("persistent EOF err = %v, want io.EOF", err)
+	}
+	if got := rt.getAttempts.Load(); got != 2 {
+		t.Fatalf("persistent EOF GET attempts = %d, want 2", got)
+	}
+
+	// 4. POST (ExchangeMediaUserToken) must NEVER retry on io.EOF (1 attempt only).
+	if _, err := client.ExchangeMediaUserToken(context.Background(), sess, apiJWT, time.Unix(1700000000, 0), DefaultBundleID, DefaultAgent); !errors.Is(err, io.EOF) {
+		t.Fatalf("POST EOF err = %v, want io.EOF", err)
+	}
+	if got := rt.postAttempts.Load(); got != 1 {
+		t.Fatalf("POST attempts = %d, want 1", got)
+	}
+}
+
+type cancelOnCloseIdleTransport struct {
+	calls  atomic.Int32
+	cancel context.CancelFunc
+}
+
+func (rt *cancelOnCloseIdleTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	rt.calls.Add(1)
+	return nil, io.ErrUnexpectedEOF
+}
+
+func (rt *cancelOnCloseIdleTransport) CloseIdleConnections() {
+	if rt.cancel != nil {
+		rt.cancel()
+	}
+}
+
+func TestSignedGETReusedKeepAliveEOFSendsAtMostTwiceWithDistinctNonces(t *testing.T) {
+	t.Parallel()
+	apiJWT := makeTestJWT(t, map[string]any{"exp": 1900000000})
+	var (
+		mu       sync.Mutex
+		apiSigs  []string
+		failNext int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/warm" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+			return
+		}
+		if r.Header.Get("Content-Length") != "" || len(r.TransferEncoding) != 0 {
+			t.Errorf("unexpected GET body framing: CL=%q TE=%v", r.Header.Get("Content-Length"), r.TransferEncoding)
+		}
+		mu.Lock()
+		apiSigs = append(apiSigs, r.Header.Get("X-Apple-ActionSignature"))
+		shouldDrop := failNext > 0
+		if shouldDrop {
+			failNext--
+		}
+		mu.Unlock()
+		if shouldDrop {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Error("ResponseWriter does not support Hijacker")
+				return
+			}
+			conn, _, err := hj.Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"token":"` + apiJWT + `"}`))
+	}))
+	defer srv.Close()
+
+	hc := srv.Client()
+	warmSingleConn := func() {
+		t.Helper()
+		resp, err := hc.Get(srv.URL + "/warm")
+		if err != nil {
+			t.Fatalf("warm GET: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+
+	prof := &DeviceProfile{
+		GUID: "GUID-KEEPALIVE-EOF",
+		State: StateBody{
+			Profile:       ProfileStore,
+			ProfileData:   make([]byte, 60),
+			Secondary:     make([]byte, 272),
+			EncryptedSeed: make([]byte, 32),
+			ExtraData:     make([]byte, 8),
+		},
+		Storefront: "143462-1,31",
+	}
+	client, err := NewStoreClient(hc, prof)
+	if err != nil {
+		t.Fatalf("NewStoreClient: %v", err)
+	}
+	client.mu.Lock()
+	client.sap = testReadySAP()
+	client.bag = map[string]any{"sf-api-token-service-url": srv.URL + "/apiToken"}
+	client.mu.Unlock()
+	sess := &StoreSession{
+		GUID:          "GUID-KEEPALIVE-EOF",
+		Storefront:    "143462-1,31",
+		DSID:          "10002000300",
+		PasswordToken: "PT_SECRET",
+		Cookies:       &CookieJar{},
+	}
+
+	// Persistent EOF on a warmed HTTP/1.1 keep-alive connection must send
+	// exactly 2 wire requests (never 3 via Transport auto-replay) with 2 distinct nonces.
+	warmSingleConn()
+	mu.Lock()
+	apiSigs = nil
+	failNext = 5
+	mu.Unlock()
+	if _, err := client.ExchangeAPIToken(context.Background(), sess, DefaultClientID, 1); !errors.Is(err, io.EOF) {
+		t.Fatalf("persistent keep-alive EOF err = %v, want io.EOF", err)
+	}
+	mu.Lock()
+	gotSigs := append([]string(nil), apiSigs...)
+	mu.Unlock()
+	if len(gotSigs) != 2 || gotSigs[0] == "" || gotSigs[1] == "" || gotSigs[0] == gotSigs[1] {
+		t.Fatalf("persistent keep-alive EOF sent %d requests sigs=%v, want 2 distinct non-empty signatures", len(gotSigs), gotSigs)
+	}
+
+	// Single EOF on a warmed connection recovers on the 2nd attempt with a fresh nonce.
+	warmSingleConn()
+	mu.Lock()
+	apiSigs = nil
+	failNext = 1
+	mu.Unlock()
+	tok, err := client.ExchangeAPIToken(context.Background(), sess, DefaultClientID, 1)
+	if err != nil || tok != apiJWT {
+		t.Fatalf("single keep-alive EOF ExchangeAPIToken = (%q, %v)", tok, err)
+	}
+	mu.Lock()
+	gotSigs = append([]string(nil), apiSigs...)
+	mu.Unlock()
+	if len(gotSigs) != 2 || gotSigs[0] == gotSigs[1] {
+		t.Fatalf("single keep-alive EOF sent %d requests sigs=%v, want 2 distinct signatures", len(gotSigs), gotSigs)
+	}
+
+	// Context cancellation during CloseIdleConnections must not fire a 2nd attempt.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	rt1 := &cancelOnCloseIdleTransport{cancel: cancel1}
+	_, _, _, err = doHTTP(ctx1, &http.Client{Transport: rt1}, http.MethodGet, "https://init.itunes.test/bag.xml", nil, nil)
+	if !errors.Is(err, io.ErrUnexpectedEOF) || rt1.calls.Load() != 1 {
+		t.Fatalf("doHTTP cancel-during-close: calls=%d err=%v, want 1 and ErrUnexpectedEOF", rt1.calls.Load(), err)
+	}
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	rt2 := &cancelOnCloseIdleTransport{cancel: cancel2}
+	cl2, err := NewStoreClient(&http.Client{Transport: rt2}, prof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl2.mu.Lock()
+	cl2.sap = testReadySAP()
+	cl2.bag = map[string]any{"sf-api-token-service-url": "https://buy.itunes.test/apiToken"}
+	cl2.mu.Unlock()
+	_, err = cl2.ExchangeAPIToken(ctx2, sess, DefaultClientID, 1)
+	if !errors.Is(err, io.ErrUnexpectedEOF) || rt2.calls.Load() != 1 {
+		t.Fatalf("ExchangeAPIToken cancel-during-close: calls=%d err=%v, want 1 and ErrUnexpectedEOF", rt2.calls.Load(), err)
 	}
 }

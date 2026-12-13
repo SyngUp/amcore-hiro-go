@@ -64,27 +64,71 @@ type CrossRegionRefusalEvent struct {
 
 type accountContextKey struct{}
 
-// WithAccount attaches an account selector (account ID, Apple ID, or region) to
-// ctx so [Manager] operations route to that account.
+type contextSelector struct {
+	value      string
+	regionOnly bool
+}
+
+// WithAccount attaches an account selector (account ID, Apple ID, DSID, or
+// fallback region) to ctx so [Manager] operations route to that account,
+// overriding any outer [WithAccount] or [WithRegion].
 func WithAccount(ctx context.Context, selector string) context.Context {
 	selector = strings.TrimSpace(selector)
 	if selector == "" {
 		return ctx
 	}
-	return context.WithValue(ctx, accountContextKey{}, selector)
+	return context.WithValue(ctx, accountContextKey{}, contextSelector{value: selector})
 }
 
-// AccountFromContext returns the account selector attached to ctx via [WithAccount].
+// AccountFromContext returns the explicit account selector attached to ctx via
+// [WithAccount], or "" if none (or if [WithRegion] is active).
 func AccountFromContext(ctx context.Context) string {
 	return accountFromContext(ctx)
 }
 
-func accountFromContext(ctx context.Context) string {
-	if ctx == nil {
+// WithRegion attaches a storefront region selector to ctx so [Manager]
+// operations route across non-excluded accounts in region (and verified
+// cross-region peers when enabled), even when an account directory or ID
+// literally matches a two-letter storefront code (e.g. "jp" or "cn"). A nested
+// [WithAccount] overrides an outer WithRegion.
+func WithRegion(ctx context.Context, region string) context.Context {
+	region = strings.TrimSpace(region)
+	if region == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, accountContextKey{}, contextSelector{value: region, regionOnly: true})
+}
+
+// RegionFromContext returns the storefront region attached to ctx via
+// [WithRegion], or "" if none (or if [WithAccount] is active).
+func RegionFromContext(ctx context.Context) string {
+	sel, regionOnly := selectorFromContext(ctx)
+	if !regionOnly {
 		return ""
 	}
-	v, _ := ctx.Value(accountContextKey{}).(string)
-	return strings.TrimSpace(v)
+	return sel
+}
+
+func accountFromContext(ctx context.Context) string {
+	sel, regionOnly := selectorFromContext(ctx)
+	if regionOnly {
+		return ""
+	}
+	return sel
+}
+
+func selectorFromContext(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	switch v := ctx.Value(accountContextKey{}).(type) {
+	case contextSelector:
+		return strings.TrimSpace(v.value), v.regionOnly
+	case string:
+		return strings.TrimSpace(v), false
+	default:
+		return "", false
+	}
 }
 
 // ManagerOptions configures [Open].
@@ -920,6 +964,16 @@ func (m *Manager) isSchedulingExcludedLocked(a *managedAccount) bool {
 	return false
 }
 
+func (m *Manager) isAccountSchedulingExcluded(a *managedAccount) bool {
+	if m == nil || a == nil {
+		return false
+	}
+	m.mu.RLock()
+	excluded := m.isSchedulingExcludedLocked(a)
+	m.mu.RUnlock()
+	return excluded
+}
+
 func (m *Manager) pick(selector string) (*managedAccount, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -960,6 +1014,68 @@ func (m *Manager) pickLocked(selector string) (*managedAccount, error) {
 		}
 	}
 	return m.accounts[0], nil
+}
+
+func (m *Manager) pickRegion(region string) (*managedAccount, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.pickRegionLocked(region)
+}
+
+func (m *Manager) pickRegionLocked(region string) (*managedAccount, error) {
+	if len(m.accounts) == 0 {
+		return nil, ErrNoAccount
+	}
+	reg := strings.TrimSpace(region)
+	if reg != "" {
+		var firstRegion *managedAccount
+		for _, a := range m.accounts {
+			if m.isSchedulingExcludedLocked(a) {
+				continue
+			}
+			if !strings.EqualFold(a.regionCode(), reg) {
+				continue
+			}
+			if m.defaultAccount != "" && a.id == m.defaultAccount {
+				return a, nil
+			}
+			if firstRegion == nil {
+				firstRegion = a
+			}
+		}
+		if firstRegion != nil {
+			return firstRegion, nil
+		}
+		return nil, fmt.Errorf("%w: %s", ErrAccountNotFound, region)
+	}
+	if m.defaultAccount != "" {
+		for _, a := range m.accounts {
+			if a.id == m.defaultAccount && !m.isSchedulingExcludedLocked(a) {
+				return a, nil
+			}
+		}
+	}
+	for _, a := range m.accounts {
+		if !m.isSchedulingExcludedLocked(a) {
+			return a, nil
+		}
+	}
+	return nil, ErrNoAccount
+}
+
+func (m *Manager) pickScheduled(ctx context.Context) (*managedAccount, error) {
+	sel, regionOnly := selectorFromContext(ctx)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(m.accounts) == 0 {
+		return nil, ErrNoAccount
+	}
+	if !regionOnly && sel != "" {
+		if i := m.accountIndexLocked(sel); i >= 0 {
+			return m.accounts[i], nil
+		}
+	}
+	return m.pickRegionLocked(sel)
 }
 
 // Cache and flight keys must change together. A dispatch that finishes
@@ -1042,6 +1158,15 @@ func (m *Manager) suspendPeerBlindTrial(scope *CrossRegionScope, now time.Time, 
 //     (or, under CrossRegionEAFP, target-attested non-denied and non-suspended)
 //     peer-region accounts for asset are attached in pool.peers.
 func (m *Manager) pickPlaybackPool(ctx context.Context, selector, adamID string, allowCrossRegion bool, asset playbackAsset) (playbackPool, error) {
+	return m.pickPlaybackPoolWithMode(ctx, selector, false, adamID, allowCrossRegion, asset)
+}
+
+func (m *Manager) pickPlaybackPoolFromContext(ctx context.Context, adamID string, allowCrossRegion bool, asset playbackAsset) (playbackPool, error) {
+	sel, regionOnly := selectorFromContext(ctx)
+	return m.pickPlaybackPoolWithMode(ctx, sel, regionOnly, adamID, allowCrossRegion, asset)
+}
+
+func (m *Manager) pickPlaybackPoolWithMode(ctx context.Context, selector string, regionOnly bool, adamID string, allowCrossRegion bool, asset playbackAsset) (playbackPool, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if len(m.accounts) == 0 {
@@ -1052,10 +1177,12 @@ func (m *Manager) pickPlaybackPool(ctx context.Context, selector, adamID string,
 	var targetRegion string
 	var primary []*managedAccount
 	if sel != "" {
-		if i := m.accountIndexLocked(sel); i >= 0 {
-			p := m.accounts[i].playbackPool()
-			p.asset = asset
-			return p, nil
+		if !regionOnly {
+			if i := m.accountIndexLocked(sel); i >= 0 {
+				p := m.accounts[i].playbackPool()
+				p.asset = asset
+				return p, nil
+			}
 		}
 		for _, a := range m.accounts {
 			if m.isSchedulingExcludedLocked(a) {
@@ -1219,6 +1346,34 @@ func (m *Manager) selectPoolCandidateWithSkipLocked(cands []*managedAccount, tri
 }
 
 func (m *Manager) claimPoolCandidate(pool playbackPool, allCands []*managedAccount, tried map[string]bool, preferPrimary bool, skipPeer func(*managedAccount) bool) *managedAccount {
+	var excluded map[string]bool
+	if !pool.explicit && m != nil {
+		m.mu.RLock()
+		if len(m.schedulingExcluded) > 0 {
+			for _, a := range allCands {
+				if m.isSchedulingExcludedLocked(a) {
+					if excluded == nil {
+						excluded = make(map[string]bool, len(allCands))
+					}
+					excluded[a.id] = true
+				}
+			}
+		}
+		m.mu.RUnlock()
+	}
+	var skipPrimary func(*managedAccount) bool
+	if len(excluded) > 0 {
+		skipPrimary = func(a *managedAccount) bool {
+			return excluded[a.id]
+		}
+	}
+	skipAll := skipPeer
+	if len(excluded) > 0 {
+		skipAll = func(a *managedAccount) bool {
+			return excluded[a.id] || (skipPeer != nil && skipPeer(a))
+		}
+	}
+
 	m.lbMu.Lock()
 	defer m.lbMu.Unlock()
 	now := m.now()
@@ -1229,24 +1384,24 @@ func (m *Manager) claimPoolCandidate(pool playbackPool, allCands []*managedAccou
 		// straight to untried primary-region accounts first so an exclusive
 		// track incurs at most one wasted peer attempt even when several peer
 		// regions are loaded.
-		chosen = m.selectPoolCandidateWithSkipLocked(pool.primary, tried, now, false, nil)
+		chosen = m.selectPoolCandidateWithSkipLocked(pool.primary, tried, now, false, skipPrimary)
 		if chosen == nil {
-			chosen = m.selectPoolCandidateWithSkipLocked(allCands, tried, now, false, skipPeer)
+			chosen = m.selectPoolCandidateWithSkipLocked(allCands, tried, now, false, skipAll)
 		}
 	case len(pool.peers) > 0 && m.crossRegionMode == CrossRegionSpillover:
 		// Spillover: keep traffic on unsaturated primary accounts first; spill
 		// over to unsaturated verified peers only when all primaries are busy,
 		// cooling down, degraded, or already tried. When every candidate is
 		// saturated, balance across the full eligible pool by least load.
-		chosen = m.selectPoolCandidateWithSkipLocked(pool.primary, tried, now, true, nil)
+		chosen = m.selectPoolCandidateWithSkipLocked(pool.primary, tried, now, true, skipPrimary)
 		if chosen == nil {
-			chosen = m.selectPoolCandidateWithSkipLocked(pool.peers, tried, now, true, skipPeer)
+			chosen = m.selectPoolCandidateWithSkipLocked(pool.peers, tried, now, true, skipAll)
 		}
 		if chosen == nil {
-			chosen = m.selectPoolCandidateWithSkipLocked(allCands, tried, now, false, skipPeer)
+			chosen = m.selectPoolCandidateWithSkipLocked(allCands, tried, now, false, skipAll)
 		}
 	default:
-		chosen = m.selectPoolCandidateWithSkipLocked(allCands, tried, now, false, skipPeer)
+		chosen = m.selectPoolCandidateWithSkipLocked(allCands, tried, now, false, skipAll)
 	}
 	if chosen != nil {
 		chosen.poolInFlight.Add(1)
@@ -1343,6 +1498,12 @@ func runWithPlaybackPool[T any](
 	crAsset := m.crossRegionAsset(pool.asset)
 	if total == 1 {
 		a := pool.primary[0]
+		if !pool.explicit && m.isAccountSchedulingExcluded(a) {
+			if pool.region != "" {
+				return zero, fmt.Errorf("%w: %s", ErrAccountNotFound, pool.region)
+			}
+			return zero, ErrNoAccount
+		}
 		a.poolInFlight.Add(1)
 		res, err := fn(ctx, a)
 		a.poolInFlight.Add(-1)
@@ -1491,13 +1652,34 @@ func runWithPlaybackPool[T any](
 	if lastPrimaryErr != nil {
 		return zero, lastPrimaryErr
 	}
-	return zero, lastErr
+	if lastErr != nil {
+		return zero, lastErr
+	}
+	if pool.region != "" {
+		return zero, fmt.Errorf("%w: %s", ErrAccountNotFound, pool.region)
+	}
+	return zero, ErrNoAccount
 }
 
 // Account returns the underlying single-account [Client] and metadata matching
 // selector (account ID, Apple ID, DSID, or region; empty uses the default account).
 func (m *Manager) Account(selector string) (*Client, AccountInfo, error) {
 	a, err := m.pick(selector)
+	if err != nil {
+		return nil, AccountInfo{}, err
+	}
+	m.mu.RLock()
+	def := m.defaultAccount
+	m.mu.RUnlock()
+	return a.client, m.infoOf(a, def), nil
+}
+
+// AccountForRegion returns a non-excluded [Client] and metadata matching
+// storefront region (empty uses the default non-excluded account), never
+// matching an account ID, Apple ID, or DSID that happens to share a two-letter
+// storefront code.
+func (m *Manager) AccountForRegion(region string) (*Client, AccountInfo, error) {
+	a, err := m.pickRegion(region)
 	if err != nil {
 		return nil, AccountInfo{}, err
 	}
@@ -2054,7 +2236,7 @@ func detachedFlightContext(parent context.Context, timeout time.Duration) (conte
 // enabled) accounts when routed by region or default selector.
 func (m *Manager) Dispatch(ctx context.Context, adamID string) (*DispatchResult, error) {
 	adamID = strings.TrimSpace(adamID)
-	pool, err := m.pickPlaybackPool(ctx, accountFromContext(ctx), adamID, true, assetHLS)
+	pool, err := m.pickPlaybackPoolFromContext(ctx, adamID, true, assetHLS)
 	if err != nil {
 		return nil, err
 	}
@@ -2076,7 +2258,7 @@ func (m *Manager) M3U8(ctx context.Context, adamID string) (string, error) {
 	if adamID == "" {
 		return "", errors.New("amcore: empty adamID")
 	}
-	pool, err := m.pickPlaybackPool(ctx, accountFromContext(ctx), adamID, true, assetHLS)
+	pool, err := m.pickPlaybackPoolFromContext(ctx, adamID, true, assetHLS)
 	if err != nil {
 		return "", err
 	}
@@ -2125,31 +2307,49 @@ func (m *Manager) invalidateFlightsForScopes(scopes []string, adamID string) {
 }
 
 // InvalidateM3U8 evicts cached master playlist URLs for adamID. When ctx carries
-// an account or region selector via [WithAccount] that matches a loaded account
-// or region, only that scope's entries are removed; otherwise entries across all
-// scopes are removed.
+// an account or region selector via [WithAccount] or [WithRegion] that matches a
+// loaded account or region, only that scope's entries are removed; otherwise
+// entries across all scopes are removed.
 func (m *Manager) InvalidateM3U8(ctx context.Context, adamID string) {
 	adamID = strings.TrimSpace(adamID)
 	if adamID == "" {
 		return
 	}
-	if sel := accountFromContext(ctx); sel != "" {
-		if pool, err := m.pickPlaybackPool(ctx, sel, "", false, assetHLS); err == nil {
-			scopes := make([]string, 0, 1+2*len(pool.primary))
-			scopes = append(scopes, pool.scope)
-			m.mu.RLock()
-			for _, a := range pool.primary {
-				scopes = append(scopes, a.playbackScope())
-				if a.regionCode() != "" {
-					scopes = append(scopes, m.regionScopeLocked(a.regionCode()))
-				}
-			}
-			m.mu.RUnlock()
+	if sel, regionOnly := selectorFromContext(ctx); sel != "" {
+		if scopes := m.invalidationScopes(sel, regionOnly); len(scopes) > 0 {
 			m.invalidateManifests(scopes, adamID)
 			return
 		}
 	}
 	m.invalidateManifests(nil, adamID)
+}
+
+func (m *Manager) invalidationScopes(sel string, regionOnly bool) []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if !regionOnly {
+		if i := m.accountIndexLocked(sel); i >= 0 {
+			a := m.accounts[i]
+			scopes := []string{a.playbackScope()}
+			if a.regionCode() != "" {
+				scopes = append(scopes, m.regionScopeLocked(a.regionCode()))
+			}
+			return scopes
+		}
+	}
+	var scopes []string
+	for _, a := range m.accounts {
+		if strings.EqualFold(a.regionCode(), sel) {
+			if len(scopes) == 0 {
+				scopes = append(scopes, m.regionScopeLocked(sel))
+			}
+			scopes = append(scopes, a.playbackScope())
+		}
+	}
+	if len(scopes) == 0 && regionOnly {
+		return []string{m.regionScopeLocked(sel)}
+	}
+	return scopes
 }
 
 func (m *Manager) evictTargetManifestCache(targetRegion, adamID string, asset playbackAsset) {
@@ -2225,7 +2425,7 @@ func (m *Manager) key(ctx context.Context, adamID, keyURI string, keys *KeyStore
 		pool.asset = asset
 	} else {
 		var err error
-		pool, err = m.pickPlaybackPool(ctx, accountFromContext(ctx), reqAdam, true, asset)
+		pool, err = m.pickPlaybackPoolFromContext(ctx, reqAdam, true, asset)
 		if err != nil {
 			return nil, err
 		}
@@ -2416,10 +2616,19 @@ func (m *Manager) PrefetchKeys(ctx context.Context, selector string, adamID stri
 // MediaUserToken returns a cached or freshly minted media-user-token for the
 // account selected by selector (or the default account if selector is empty).
 func (m *Manager) MediaUserToken(ctx context.Context, selector string, forceRefresh bool) (Token, error) {
-	if selector == "" {
-		selector = accountFromContext(ctx)
+	regionOnly := false
+	if strings.TrimSpace(selector) == "" {
+		selector, regionOnly = selectorFromContext(ctx)
 	}
-	a, err := m.pick(selector)
+	var (
+		a   *managedAccount
+		err error
+	)
+	if regionOnly {
+		a, err = m.pickRegion(selector)
+	} else {
+		a, err = m.pick(selector)
+	}
 	if err != nil {
 		return Token{}, err
 	}
@@ -2443,7 +2652,7 @@ func (a *managedAccount) mediaUserToken(ctx context.Context, forceRefresh bool) 
 
 // Lyrics fetches TTML lyrics for adamID via AMP API.
 func (m *Manager) Lyrics(ctx context.Context, adamID string, opts LyricsOptions) (string, error) {
-	a, err := m.pick(accountFromContext(ctx))
+	a, err := m.pickScheduled(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -2499,8 +2708,9 @@ func (m *Manager) RemoveDeviceSlot(ctx context.Context, selector, guid string) e
 // within DefaultLeaseRenewBuffer of expiration. Concurrent calls for the same
 // account coalesce into a single subPlaybackDispatch request.
 func (m *Manager) EnsurePlaybackLease(ctx context.Context, selector, adamID string) (*LeaseState, error) {
-	if selector == "" {
-		selector = accountFromContext(ctx)
+	regionOnly := false
+	if strings.TrimSpace(selector) == "" {
+		selector, regionOnly = selectorFromContext(ctx)
 	}
 	// Hold the login stable until we own leaseMu. A replacement must not
 	// slip between picking the client and registering its flight.
@@ -2510,7 +2720,15 @@ func (m *Manager) EnsurePlaybackLease(ctx context.Context, selector, adamID stri
 		m.mu.RUnlock()
 		return nil, os.ErrClosed
 	}
-	a, err := m.pickLocked(selector)
+	var (
+		a   *managedAccount
+		err error
+	)
+	if regionOnly {
+		a, err = m.pickRegionLocked(selector)
+	} else {
+		a, err = m.pickLocked(selector)
+	}
 	if err != nil {
 		m.mu.RUnlock()
 		return nil, err

@@ -462,7 +462,7 @@ func probeFaststartFile(f *os.File, fileSize int64, repack bool) (FaststartStatu
 
 	head := allMdatAfterMoov(boxes, layout.moov)
 	compliant := FaststartStatus{State: FaststartCompliant, FileSize: fileSize, MdatSize: mdatPayload}
-	if head && (!repack || !layout.isHeadSlot || layout.headSlotEnd == layout.moov.start+layout.moov.size ||
+	if head && (!repack || !layout.isHeadSlot || layout.headSlotEnd-(layout.moov.start+layout.moov.size) <= minMP4FreeBoxBytes ||
 		layout.headSlotEnd-layout.moov.start > maxHeadReserveBytes+8) {
 		return compliant, boxes, layout, nil
 	}
