@@ -135,3 +135,123 @@ func TestCheckAppleRedirectSeparatesPublicAndAuthenticatedTraffic(t *testing.T) 
 		t.Fatalf("redirect limit did not strip credentials: %v", err)
 	}
 }
+
+func TestDeveloperTokenSoftRefreshAndHardExpiry(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		release := make(chan struct{})
+		exp := time.Now().Add(time.Hour)
+		c := NewClient(Config{DeveloperTokenProvider: func(ctx context.Context, force bool) (string, time.Time, error) {
+			calls++
+			if calls == 1 {
+				return "old", exp, nil
+			}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return "", time.Time{}, ctx.Err()
+			}
+			return "fresh", time.Now().Add(time.Hour), nil
+		}})
+		if _, err := c.DeveloperToken(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(30 * time.Minute)
+		results := make(chan string, 8)
+		for range cap(results) {
+			go func() { v, _ := c.DeveloperToken(t.Context()); results <- v }()
+		}
+		synctest.Wait()
+		if len(results) != cap(results) || calls != 2 {
+			close(release)
+			t.Fatalf("readers %d, provider calls %d", len(results), calls)
+		}
+		for range cap(results) {
+			if <-results != "old" {
+				t.Fatal("lost valid token")
+			}
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		errs := make(chan error, 1)
+		go func() { _, err := c.RefreshDeveloperToken(ctx, "old"); errs <- err }()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		if len(errs) == 0 || !errors.Is(<-errs, context.Canceled) {
+			t.Error("waiter ignored cancellation")
+		}
+		if _, ok := c.CachedDeveloperToken(); ok {
+			t.Error("rejected JWT still visible")
+		}
+		close(release)
+		synctest.Wait()
+		if tok, err := c.RefreshDeveloperToken(t.Context(), "old"); err != nil || tok != "fresh" || calls != 2 {
+			t.Fatalf("late rejection: %v, calls %d", err, calls)
+		}
+	})
+}
+
+func TestDeveloperTokenHonorsEarlierExpiry(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			provider, claim time.Duration
+		}{
+			{"expired provider", -time.Minute, time.Hour},
+			{"expired JWT", time.Hour, -time.Minute},
+			{"short provider", time.Minute, 15 * time.Minute},
+			{"short JWT", time.Hour, time.Minute},
+		} {
+			token := makeTestJWT("WebPlayKid", time.Now().Add(tc.claim))
+			exp := time.Now().Add(tc.provider)
+			c := NewClient(Config{DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) { return token, exp, nil }})
+			got, err := c.DeveloperToken(t.Context())
+			if tc.claim < 0 || tc.provider < 0 {
+				if err == nil || got != "" {
+					t.Errorf("%s: accepted expired token", tc.name)
+				}
+				continue
+			}
+			if err != nil || got != token {
+				t.Errorf("%s: %v", tc.name, err)
+			}
+			time.Sleep(time.Minute)
+			if _, ok := c.CachedDeveloperToken(); ok {
+				t.Errorf("%s: expired token still readable", tc.name)
+			}
+		}
+	})
+}
+
+func TestDeveloperTokenBackgroundFailureDoesNotExtendExpiry(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		c := NewClient(Config{TokenTTL: time.Minute, DeveloperTokenProvider: func(ctx context.Context, force bool) (string, time.Time, error) {
+			calls++
+			if calls == 1 {
+				return "v1", time.Time{}, nil
+			}
+			return "expired", time.Now().Add(-time.Second), nil
+		}})
+		if _, err := c.DeveloperToken(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(30 * time.Second)
+		for range 3 {
+			if v, err := c.DeveloperToken(t.Context()); v != "v1" || err != nil {
+				t.Fatalf("lost token: %v", err)
+			}
+			synctest.Wait()
+		}
+		if calls != 2 {
+			t.Fatalf("repeated soft refresh: %d calls", calls)
+		}
+		time.Sleep(30 * time.Second)
+		if v, err := c.DeveloperToken(t.Context()); v != "" || err == nil || calls != 3 {
+			t.Fatal("extended token beyond expiry")
+		}
+	})
+}
