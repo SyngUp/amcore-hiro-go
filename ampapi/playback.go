@@ -464,6 +464,32 @@ func (c *Client) cachedStorefrontLanguage(storefront string) string {
 // account associated with mediaUserToken, coalescing concurrent misses with a
 // waiter-isolated FlightGroup and caching results per SHA-256(mediaUserToken).
 func (c *Client) AccountStorefrontInfo(ctx context.Context, mediaUserToken string) (AccountStorefrontInfo, error) {
+	// Share only the read. A refresh hook belongs to its own waiter and
+	// login. The first waiter can leave without cancelling the others, and
+	// a replacement credential must publish under its own cache key.
+	var renew refreshFunc
+	if hook, ok := ctx.Value(userRefreshKey{}).(userRefresh); ok {
+		mediaUserToken, renew = hook(mediaUserToken)
+		ctx = context.WithValue(ctx, userRefreshKey{}, struct{}{})
+	}
+	info, err := c.readAccountStorefront(ctx, mediaUserToken)
+	if renew == nil || !IsUserTokenRejected(err) {
+		return info, err
+	}
+	if ctx.Err() != nil {
+		return AccountStorefrontInfo{}, ctx.Err()
+	}
+	next, renewErr := renew(ctx, mediaUserToken)
+	if renewErr != nil {
+		return AccountStorefrontInfo{}, renewErr
+	}
+	if next == "" || next == mediaUserToken {
+		return info, err
+	}
+	return c.readAccountStorefront(ctx, next)
+}
+
+func (c *Client) readAccountStorefront(ctx context.Context, mediaUserToken string) (AccountStorefrontInfo, error) {
 	key := sha256.Sum256([]byte(mediaUserToken))
 	c.accountMu.RLock()
 	entry, ok := c.accountStorefronts[key]
