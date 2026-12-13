@@ -668,6 +668,9 @@ func (c *Client) SongsBatch(ctx context.Context, storefront string, ids []string
 			return nil, err
 		}
 		for _, raw := range resp.Data {
+			if raw.Type != "" && raw.Type != "songs" {
+				continue
+			}
 			s := mapSong(raw)
 			s.ExtendedAssetURLsResolved = true
 			byID[raw.ID] = s

@@ -309,7 +309,7 @@ func (m *Manager) WebPlaybackVariants(ctx context.Context, adamID string) ([]hls
 	if adamID == "" {
 		return nil, errors.New("amcore: empty adamID")
 	}
-	pool, err := m.pickPlaybackPool(ctx, accountFromContext(ctx), adamID, true)
+	pool, err := m.pickPlaybackPool(ctx, accountFromContext(ctx), adamID, true, assetWebPlayback)
 	if err != nil {
 		return nil, err
 	}
@@ -326,7 +326,9 @@ func (b *PlaybackAccount) WebPlaybackVariants(ctx context.Context, adamID string
 	if adamID == "" {
 		return nil, errors.New("amcore: empty adamID")
 	}
-	return b.manager.webVariants(WithAccount(ctx, b.account.id), adamID, b.account.playbackPool())
+	pool := b.account.playbackPool()
+	pool.asset = assetWebPlayback
+	return b.manager.webVariants(WithAccount(ctx, b.account.id), adamID, pool)
 }
 
 func (m *Manager) webVariants(ctx context.Context, adamID string, pool playbackPool) ([]hls.AudioVariant, error) {

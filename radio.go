@@ -617,7 +617,7 @@ func (m *Manager) radioKey(ctx context.Context, selector, keyURI, certURL, keySe
 		pool = bound.playbackPool()
 	} else {
 		var err error
-		pool, err = m.pickPlaybackPool(ctx, selector, "", false)
+		pool, err = m.pickPlaybackPool(ctx, selector, "", false, assetHLS)
 		if err != nil {
 			return nil, err
 		}

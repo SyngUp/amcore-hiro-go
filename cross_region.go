@@ -31,17 +31,27 @@ const (
 	// CrossRegionEAFP balances playback traffic equally across healthy accounts
 	// in the target region and non-denied peer regions without upfront peer
 	// catalog verification (Easier to Ask for Forgiveness than Permission),
-	// while preserving the target storefront's availability boundary: peer
-	// dispatch is enabled once the track is attested playable in the target
-	// storefront (via [Manager.NoteTargetCatalog], [Manager.MarkTargetPlayable],
-	// or a prior primary-storefront success). When a peer returns
-	// [ErrRegionalUnavailable], the (target, peer, adamID) entry is
-	// negative-cached, blind trials to that peer are immediately suspended for
-	// the active [CrossRegionScope] (or a manager-level cooldown window when
-	// unscoped) — cancelling queued unverified peer attempts before they hit
-	// the network — and [ManagerOptions.OnCrossRegionRefusal] is invoked so
-	// batch callers can verify remaining tracks on demand.
+	// while preserving the target storefront's availability boundary per asset
+	// class (HLS vs WebPlayback): peer dispatch is enabled once the track is
+	// attested playable in the target storefront for that asset class (via
+	// [Manager.NoteTargetCatalog], [Manager.MarkTargetPlayable], or a prior
+	// primary-storefront success). When a peer returns
+	// [ErrRegionalUnavailable], the (target, peer, adamID, asset) entry is
+	// negative-cached with Store-level precedence, blind trials to that peer
+	// for that asset class are immediately suspended for the active
+	// [CrossRegionScope] (or a manager-level cooldown window when unscoped) —
+	// cancelling queued unverified peer attempts before they hit the network —
+	// and [ManagerOptions.OnCrossRegionRefusal] is invoked so batch callers
+	// can verify remaining songs on demand by exact song adamID and peer asset
+	// availability (without cross-region 5-field fingerprint equality).
 	CrossRegionEAFP
+)
+
+type playbackAsset uint8
+
+const (
+	assetHLS playbackAsset = iota
+	assetWebPlayback
 )
 
 const (
@@ -70,9 +80,20 @@ func normalizeEnhancedHLSPath(raw string) string {
 		return ""
 	}
 	if u, err := url.Parse(s); err == nil && u.Path != "" {
-		return u.Path
+		s = u.Path
+	}
+	if strings.HasSuffix(strings.ToLower(s), ".m4p") {
+		return ""
 	}
 	return s
+}
+
+func hasPlayableHLSCatalog(s ampapi.Song) bool {
+	return s.DurationInMillis > 0 && normalizeEnhancedHLSPath(s.EnhancedHLS) != ""
+}
+
+func isConfirmedPlaceholderCatalog(s ampapi.Song) bool {
+	return s.DurationInMillis <= 0 && normalizeEnhancedHLSPath(s.EnhancedHLS) == ""
 }
 
 func fingerprintFromSong(s ampapi.Song) (songFingerprint, bool) {
@@ -104,6 +125,7 @@ func (a songFingerprint) matches(b songFingerprint) bool {
 
 type eligEntry struct {
 	allowed   bool
+	evidence  targetEvidence
 	expiresAt time.Time
 }
 
@@ -111,11 +133,13 @@ type eligKey struct {
 	targetRegion string
 	peerRegion   string
 	adamID       string
+	asset        playbackAsset
 }
 
 type targetKey struct {
 	targetRegion string
 	adamID       string
+	asset        playbackAsset
 }
 
 type targetEvidence uint8
@@ -154,7 +178,7 @@ func normRegion(r string) string {
 	return strings.ToLower(strings.TrimSpace(r))
 }
 
-func (c *crossRegionCache) lookup(now time.Time, targetRegion, peerRegion, adamID string) (allowed bool, known bool) {
+func (c *crossRegionCache) lookup(now time.Time, targetRegion, peerRegion, adamID string, asset playbackAsset) (allowed bool, known bool) {
 	if c == nil {
 		return false, false
 	}
@@ -162,6 +186,7 @@ func (c *crossRegionCache) lookup(now time.Time, targetRegion, peerRegion, adamI
 		targetRegion: normRegion(targetRegion),
 		peerRegion:   normRegion(peerRegion),
 		adamID:       strings.TrimSpace(adamID),
+		asset:        asset,
 	}
 	if k.targetRegion == "" || k.peerRegion == "" || k.adamID == "" || k.targetRegion == k.peerRegion {
 		return false, false
@@ -175,17 +200,17 @@ func (c *crossRegionCache) lookup(now time.Time, targetRegion, peerRegion, adamI
 	return e.allowed, true
 }
 
-func (c *crossRegionCache) isEligible(now time.Time, targetRegion, peerRegion, adamID string) bool {
-	allowed, known := c.lookup(now, targetRegion, peerRegion, adamID)
+func (c *crossRegionCache) isEligible(now time.Time, targetRegion, peerRegion, adamID string, asset playbackAsset) bool {
+	allowed, known := c.lookup(now, targetRegion, peerRegion, adamID, asset)
 	return known && allowed
 }
 
-func (c *crossRegionCache) isDenied(now time.Time, targetRegion, peerRegion, adamID string) bool {
-	allowed, known := c.lookup(now, targetRegion, peerRegion, adamID)
+func (c *crossRegionCache) isDenied(now time.Time, targetRegion, peerRegion, adamID string, asset playbackAsset) bool {
+	allowed, known := c.lookup(now, targetRegion, peerRegion, adamID, asset)
 	return known && !allowed
 }
 
-func (c *crossRegionCache) set(now time.Time, targetRegion, peerRegion, adamID string, allowed bool) {
+func (c *crossRegionCache) set(now time.Time, targetRegion, peerRegion, adamID string, asset playbackAsset, allowed bool, evidence targetEvidence) {
 	if c == nil {
 		return
 	}
@@ -193,6 +218,7 @@ func (c *crossRegionCache) set(now time.Time, targetRegion, peerRegion, adamID s
 		targetRegion: normRegion(targetRegion),
 		peerRegion:   normRegion(peerRegion),
 		adamID:       strings.TrimSpace(adamID),
+		asset:        asset,
 	}
 	if k.targetRegion == "" || k.peerRegion == "" || k.adamID == "" || k.targetRegion == k.peerRegion {
 		return
@@ -202,24 +228,33 @@ func (c *crossRegionCache) set(now time.Time, targetRegion, peerRegion, adamID s
 		ttl = c.posTTL
 	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cur, ok := c.entries[k]; ok && now.Before(cur.expiresAt) {
+		// Live Store peer refusal (3076/3077/3046/-1002) strictly outranks
+		// catalog metadata so on-demand catalog checks never override a real
+		// refusal while its negative TTL is active.
+		if !cur.allowed && cur.evidence == targetEvidenceStore && evidence < targetEvidenceStore {
+			return
+		}
+	}
 	if len(c.entries) >= c.maxSize {
 		c.evictLocked(now)
 	}
-	c.entries[k] = eligEntry{allowed: allowed, expiresAt: now.Add(ttl)}
-	c.mu.Unlock()
+	c.entries[k] = eligEntry{allowed: allowed, evidence: evidence, expiresAt: now.Add(ttl)}
 }
 
-func (c *crossRegionCache) markDenied(now time.Time, targetRegion, peerRegion, adamID string) {
-	c.set(now, targetRegion, peerRegion, adamID, false)
+func (c *crossRegionCache) markDeniedStore(now time.Time, targetRegion, peerRegion, adamID string, asset playbackAsset) {
+	c.set(now, targetRegion, peerRegion, adamID, asset, false, targetEvidenceStore)
 }
 
-func (c *crossRegionCache) isTargetPlayable(now time.Time, targetRegion, adamID string) bool {
+func (c *crossRegionCache) isTargetPlayable(now time.Time, targetRegion, adamID string, asset playbackAsset) bool {
 	if c == nil {
 		return false
 	}
 	k := targetKey{
 		targetRegion: normRegion(targetRegion),
 		adamID:       strings.TrimSpace(adamID),
+		asset:        asset,
 	}
 	if k.targetRegion == "" || k.adamID == "" {
 		return false
@@ -230,13 +265,14 @@ func (c *crossRegionCache) isTargetPlayable(now time.Time, targetRegion, adamID 
 	return ok && now.Before(e.expiresAt) && e.allowed
 }
 
-func (c *crossRegionCache) setTarget(now time.Time, targetRegion, adamID string, allowed bool, evidence targetEvidence) {
+func (c *crossRegionCache) setTarget(now time.Time, targetRegion, adamID string, asset playbackAsset, allowed bool, evidence targetEvidence) {
 	if c == nil {
 		return
 	}
 	k := targetKey{
 		targetRegion: normRegion(targetRegion),
 		adamID:       strings.TrimSpace(adamID),
+		asset:        asset,
 	}
 	if k.targetRegion == "" || k.adamID == "" {
 		return
@@ -261,20 +297,20 @@ func (c *crossRegionCache) setTarget(now time.Time, targetRegion, adamID string,
 	c.targets[k] = targetEntry{allowed: allowed, evidence: evidence, expiresAt: now.Add(ttl)}
 }
 
-func (c *crossRegionCache) markTargetPlayableCatalog(now time.Time, targetRegion, adamID string) {
-	c.setTarget(now, targetRegion, adamID, true, targetEvidenceCatalog)
+func (c *crossRegionCache) markTargetPlayableCatalog(now time.Time, targetRegion, adamID string, asset playbackAsset) {
+	c.setTarget(now, targetRegion, adamID, asset, true, targetEvidenceCatalog)
 }
 
-func (c *crossRegionCache) markTargetPlayableStore(now time.Time, targetRegion, adamID string) {
-	c.setTarget(now, targetRegion, adamID, true, targetEvidenceStore)
+func (c *crossRegionCache) markTargetPlayableStore(now time.Time, targetRegion, adamID string, asset playbackAsset) {
+	c.setTarget(now, targetRegion, adamID, asset, true, targetEvidenceStore)
 }
 
-func (c *crossRegionCache) markTargetUnavailableCatalog(now time.Time, targetRegion, adamID string) {
-	c.setTarget(now, targetRegion, adamID, false, targetEvidenceCatalog)
+func (c *crossRegionCache) markTargetUnavailableCatalog(now time.Time, targetRegion, adamID string, asset playbackAsset) {
+	c.setTarget(now, targetRegion, adamID, asset, false, targetEvidenceCatalog)
 }
 
-func (c *crossRegionCache) markTargetUnavailableStore(now time.Time, targetRegion, adamID string) {
-	c.setTarget(now, targetRegion, adamID, false, targetEvidenceStore)
+func (c *crossRegionCache) markTargetUnavailableStore(now time.Time, targetRegion, adamID string, asset playbackAsset) {
+	c.setTarget(now, targetRegion, adamID, asset, false, targetEvidenceStore)
 }
 
 func (c *crossRegionCache) deleteRegion(region string) {
@@ -324,6 +360,7 @@ func (c *crossRegionCache) evictTargetsLocked(now time.Time) {
 type peerHoldKey struct {
 	targetRegion string
 	peerRegion   string
+	asset        playbackAsset
 }
 
 type peerHoldEntry struct {
@@ -355,11 +392,11 @@ func (e *peerHoldEntry) expireLocked(now time.Time) {
 	}
 }
 
-func (t *peerHoldTracker) isSuspended(now time.Time, targetRegion, peerRegion string) bool {
+func (t *peerHoldTracker) isSuspended(now time.Time, targetRegion, peerRegion string, asset playbackAsset) bool {
 	if t == nil {
 		return false
 	}
-	k := peerHoldKey{targetRegion: normRegion(targetRegion), peerRegion: normRegion(peerRegion)}
+	k := peerHoldKey{targetRegion: normRegion(targetRegion), peerRegion: normRegion(peerRegion), asset: asset}
 	if k.targetRegion == "" || k.peerRegion == "" {
 		return false
 	}
@@ -376,11 +413,11 @@ func (t *peerHoldTracker) isSuspended(now time.Time, targetRegion, peerRegion st
 // isBlindBlocked reports whether an unverified EAFP candidate should be skipped
 // right now (either suspended after a refusal, or awaiting the single initial
 // probe already in flight for an unproven peer).
-func (t *peerHoldTracker) isBlindBlocked(now time.Time, targetRegion, peerRegion string) bool {
+func (t *peerHoldTracker) isBlindBlocked(now time.Time, targetRegion, peerRegion string, asset playbackAsset) bool {
 	if t == nil {
 		return false
 	}
-	k := peerHoldKey{targetRegion: normRegion(targetRegion), peerRegion: normRegion(peerRegion)}
+	k := peerHoldKey{targetRegion: normRegion(targetRegion), peerRegion: normRegion(peerRegion), asset: asset}
 	if k.targetRegion == "" || k.peerRegion == "" {
 		return false
 	}
@@ -399,11 +436,11 @@ func (t *peerHoldTracker) isBlindBlocked(now time.Time, targetRegion, peerRegion
 // concurrent burst against a regional-exclusive album incurs at most 1 peer
 // refusal even when StoreMaxParallel > 1. Once proven, concurrent attempts run
 // freely and share watchCh so a later refusal still cancels queued waiters.
-func (t *peerHoldTracker) tryEnterBlindTrial(now time.Time, targetRegion, peerRegion string) (watchCh <-chan struct{}, ownsProbe bool, allowed bool) {
+func (t *peerHoldTracker) tryEnterBlindTrial(now time.Time, targetRegion, peerRegion string, asset playbackAsset) (watchCh <-chan struct{}, ownsProbe bool, allowed bool) {
 	if t == nil {
 		return nil, false, true
 	}
-	k := peerHoldKey{targetRegion: normRegion(targetRegion), peerRegion: normRegion(peerRegion)}
+	k := peerHoldKey{targetRegion: normRegion(targetRegion), peerRegion: normRegion(peerRegion), asset: asset}
 	if k.targetRegion == "" || k.peerRegion == "" {
 		return nil, false, true
 	}
@@ -432,11 +469,11 @@ func (t *peerHoldTracker) tryEnterBlindTrial(now time.Time, targetRegion, peerRe
 	return e.waitCh, ownsProbe, true
 }
 
-func (t *peerHoldTracker) markProven(targetRegion, peerRegion string) {
+func (t *peerHoldTracker) markProven(targetRegion, peerRegion string, asset playbackAsset) {
 	if t == nil {
 		return
 	}
-	k := peerHoldKey{targetRegion: normRegion(targetRegion), peerRegion: normRegion(peerRegion)}
+	k := peerHoldKey{targetRegion: normRegion(targetRegion), peerRegion: normRegion(peerRegion), asset: asset}
 	if k.targetRegion == "" || k.peerRegion == "" {
 		return
 	}
@@ -450,11 +487,11 @@ func (t *peerHoldTracker) markProven(targetRegion, peerRegion string) {
 	t.mu.Unlock()
 }
 
-func (t *peerHoldTracker) releaseProbe(targetRegion, peerRegion string) {
+func (t *peerHoldTracker) releaseProbe(targetRegion, peerRegion string, asset playbackAsset) {
 	if t == nil {
 		return
 	}
-	k := peerHoldKey{targetRegion: normRegion(targetRegion), peerRegion: normRegion(peerRegion)}
+	k := peerHoldKey{targetRegion: normRegion(targetRegion), peerRegion: normRegion(peerRegion), asset: asset}
 	if k.targetRegion == "" || k.peerRegion == "" {
 		return
 	}
@@ -465,11 +502,11 @@ func (t *peerHoldTracker) releaseProbe(targetRegion, peerRegion string) {
 	t.mu.Unlock()
 }
 
-func (t *peerHoldTracker) suspend(now time.Time, targetRegion, peerRegion string, ttl time.Duration) {
+func (t *peerHoldTracker) suspend(now time.Time, targetRegion, peerRegion string, asset playbackAsset, ttl time.Duration) {
 	if t == nil {
 		return
 	}
-	k := peerHoldKey{targetRegion: normRegion(targetRegion), peerRegion: normRegion(peerRegion)}
+	k := peerHoldKey{targetRegion: normRegion(targetRegion), peerRegion: normRegion(peerRegion), asset: asset}
 	if k.targetRegion == "" || k.peerRegion == "" {
 		return
 	}
@@ -578,17 +615,24 @@ func (m *Manager) MarkTargetPlayable(targetRegion string, adamIDs []string) {
 		if id == "" || id == PrefetchAdamID {
 			continue
 		}
-		m.crossRegion.markTargetPlayableCatalog(now, target, id)
+		m.crossRegion.markTargetPlayableCatalog(now, target, id, assetHLS)
 	}
 }
 
 // NoteTargetCatalog attests target-storefront playability for songs already
-// fetched from targetRegion's AMP catalog (zero HTTP calls). Songs with valid
-// playable catalog attributes (non-empty EnhancedHLS and DurationInMillis > 0)
-// are attested unless live primary Store refusal evidence is active. Songs
-// carrying placeholder attributes (missing EnhancedHLS or DurationInMillis <= 0)
-// actively revoke prior positive attestation and evict cached target manifests
-// so target unavailability stays deterministic.
+// fetched from targetRegion's AMP catalog (zero HTTP calls).
+//   - Playable HLS songs (DurationInMillis > 0 with non-empty EnhancedHLS)
+//     attest assetHLS unless live primary Store refusal evidence is active.
+//   - Confirmed placeholders (DurationInMillis <= 0 with empty EnhancedHLS)
+//     revoke both assetHLS and assetWebPlayback and evict cached target
+//     manifests.
+//   - Resolved songs without EnhancedHLS (ExtendedAssetURLsResolved == true,
+//     DurationInMillis > 0) revoke assetHLS and evict cached M3U8 manifests
+//     only, leaving assetWebPlayback unknown (neither denying legacy
+//     WebPlayback-playable tracks nor blindly attesting WebPlayback before
+//     primary WebPlayback succeeds).
+//   - Unresolved stubs (ExtendedAssetURLsResolved == false, DurationInMillis > 0,
+//     empty EnhancedHLS) leave both asset classes untouched.
 func (m *Manager) NoteTargetCatalog(targetRegion string, targetSongs []ampapi.Song) {
 	if m == nil || len(targetSongs) == 0 {
 		return
@@ -606,11 +650,20 @@ func (m *Manager) NoteTargetCatalog(targetRegion string, targetSongs []ampapi.So
 		if id == "" || id == PrefetchAdamID {
 			continue
 		}
-		if _, ok := fingerprintFromSong(s); ok {
-			m.crossRegion.markTargetPlayableCatalog(now, target, id)
-		} else {
-			m.crossRegion.markTargetUnavailableCatalog(now, target, id)
-			m.evictTargetManifestCache(target, id)
+		switch {
+		case hasPlayableHLSCatalog(s):
+			m.crossRegion.markTargetPlayableCatalog(now, target, id, assetHLS)
+		case isConfirmedPlaceholderCatalog(s):
+			m.crossRegion.markTargetUnavailableCatalog(now, target, id, assetHLS)
+			m.crossRegion.markTargetUnavailableCatalog(now, target, id, assetWebPlayback)
+			m.evictTargetManifestCache(target, id, assetHLS)
+			m.evictTargetManifestCache(target, id, assetWebPlayback)
+		case s.ExtendedAssetURLsResolved:
+			// Extended asset URLs were resolved and no EnhancedHLS was present:
+			// revoke HLS attestation and evict M3U8 cache only, while leaving
+			// WebPlayback unknown until primary confirms.
+			m.crossRegion.markTargetUnavailableCatalog(now, target, id, assetHLS)
+			m.evictTargetManifestCache(target, id, assetHLS)
 		}
 	}
 }
@@ -673,12 +726,14 @@ func (m *Manager) resolveTargetAndPeerRegions(targetRegion string) (target strin
 	return target, peers
 }
 
-// WarmCrossRegionEligibility pre-checks which adamIDs share an identical
-// 5-field catalog asset fingerprint (ISRC, contentRating, durationInMillis,
-// audioTraits, and enhancedHls asset path) between targetRegion and every
-// loaded peer storefront. Subsequent M3U8, Dispatch, and Key calls can then
-// spill over or balance across verified peer regions with zero wasted 3076 or
-// -1002 Store requests and guaranteed bit-exact audio parity.
+// WarmCrossRegionEligibility pre-checks cross-region eligibility for adamIDs
+// between targetRegion and every loaded peer storefront.
+//   - Under [CrossRegionActive] and [CrossRegionSpillover], both target and
+//     peer storefronts must match on all five catalog fingerprint fields (ISRC,
+//     contentRating, durationInMillis, audioTraits, and enhancedHls asset path).
+//   - Under [CrossRegionEAFP], only the peer storefront(s) are queried for
+//     exact song adamID presence and playable asset availability (zero target
+//     AMP calls, no cross-region 5-field equality, no substitute IDs).
 //
 // This is a no-op when CrossRegionMode is CrossRegionOff or fewer than two
 // distinct storefronts are loaded.
@@ -697,19 +752,24 @@ func (m *Manager) WarmCrossRegionEligibilityWithTarget(ctx context.Context, targ
 // but restricts verification to a single peer storefront when peerRegion is
 // non-empty (ideal for on-demand EAFP verification after a peer refusal).
 func (m *Manager) WarmCrossRegionPeerWithTarget(ctx context.Context, targetRegion, peerRegion string, targetSongs []ampapi.Song) error {
-	if len(targetSongs) == 0 {
+	if m == nil || m.crossRegionMode == CrossRegionOff || len(targetSongs) == 0 {
 		return nil
 	}
 	ids := make([]string, 0, len(targetSongs))
-	knownTarget := make(map[string]songFingerprint, len(targetSongs))
+	var knownTarget map[string]songFingerprint
+	if m.crossRegionMode != CrossRegionEAFP {
+		knownTarget = make(map[string]songFingerprint, len(targetSongs))
+	}
 	for _, s := range targetSongs {
 		id := strings.TrimSpace(s.ID)
 		if id == "" {
 			continue
 		}
 		ids = append(ids, id)
-		if fp, ok := fingerprintFromSong(s); ok {
-			knownTarget[id] = fp
+		if knownTarget != nil {
+			if fp, ok := fingerprintFromSong(s); ok {
+				knownTarget[id] = fp
+			}
 		}
 	}
 	return m.warmCrossRegionEligibility(ctx, targetRegion, peerRegion, ids, knownTarget)
@@ -735,6 +795,9 @@ func (m *Manager) warmCrossRegionEligibility(
 		}
 		peerRegions = []string{wantPeer}
 	}
+	if m.crossRegionMode == CrossRegionEAFP {
+		return m.warmCrossRegionEAFP(ctx, target, peerRegions, adamIDs)
+	}
 
 	now := m.now()
 	seenID := make(map[string]struct{}, len(adamIDs))
@@ -753,7 +816,7 @@ func (m *Manager) warmCrossRegionEligibility(
 		seenID[id] = struct{}{}
 		anyMissing := false
 		for _, peer := range peerRegions {
-			if _, ok := m.crossRegion.lookup(now, target, peer, id); !ok {
+			if _, ok := m.crossRegion.lookup(now, target, peer, id, assetHLS); !ok {
 				peerNeed[peer] = append(peerNeed[peer], id)
 				anyMissing = true
 			}
@@ -861,12 +924,12 @@ func (m *Manager) warmCrossRegionEligibility(
 
 	recordNow := m.now()
 	for id := range targetFPs {
-		m.crossRegion.markTargetPlayableCatalog(recordNow, target, id)
+		m.crossRegion.markTargetPlayableCatalog(recordNow, target, id, assetHLS)
 	}
 	for _, id := range targetNeed {
 		if _, ok := targetFPs[id]; !ok {
-			m.crossRegion.markTargetUnavailableCatalog(recordNow, target, id)
-			m.evictTargetManifestCache(target, id)
+			m.crossRegion.markTargetUnavailableCatalog(recordNow, target, id, assetHLS)
+			m.evictTargetManifestCache(target, id, assetHLS)
 		}
 	}
 	for _, peer := range activePeers {
@@ -878,10 +941,117 @@ func (m *Manager) warmCrossRegionEligibility(
 			tFP, okT := targetFPs[id]
 			pFP, okP := pMap[id]
 			eligible := okT && okP && tFP.matches(pFP)
-			m.crossRegion.set(recordNow, target, peer, id, eligible)
+			m.crossRegion.set(recordNow, target, peer, id, assetHLS, eligible, targetEvidenceCatalog)
 			// Symmetry: an exact 5-field match is bidirectional between target and peer.
 			if eligible {
-				m.crossRegion.set(recordNow, peer, target, id, true)
+				m.crossRegion.set(recordNow, peer, target, id, assetHLS, true, targetEvidenceCatalog)
+			}
+		}
+	}
+	return firstErr
+}
+
+// warmCrossRegionEAFP verifies peer storefronts on demand for CrossRegionEAFP
+// by checking exact song adamID presence and playable asset availability in
+// each peer storefront (no target-storefront AMP fetch, no cross-region 5-field
+// equality requirements, and no equivalent/substitute ID matching).
+func (m *Manager) warmCrossRegionEAFP(ctx context.Context, target string, peerRegions []string, adamIDs []string) error {
+	now := m.now()
+	seenID := make(map[string]struct{}, len(adamIDs))
+	peerNeed := make(map[string][]string, len(peerRegions))
+
+	for _, raw := range adamIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || id == PrefetchAdamID {
+			continue
+		}
+		if _, dup := seenID[id]; dup {
+			continue
+		}
+		seenID[id] = struct{}{}
+		for _, peer := range peerRegions {
+			if _, ok := m.crossRegion.lookup(now, target, peer, id, assetHLS); !ok {
+				peerNeed[peer] = append(peerNeed[peer], id)
+			}
+		}
+	}
+
+	activePeers := make([]string, 0, len(peerRegions))
+	for _, peer := range peerRegions {
+		if len(peerNeed[peer]) > 0 {
+			activePeers = append(activePeers, peer)
+		}
+	}
+	if len(activePeers) == 0 {
+		return nil
+	}
+
+	const batchChunkSize = 300
+	var (
+		wg        sync.WaitGroup
+		mu        sync.Mutex
+		firstErr  error
+		peerSongs = make(map[string]map[string]ampapi.Song, len(activePeers))
+		peerOK    = make(map[string]bool, len(activePeers))
+	)
+	for _, peer := range activePeers {
+		peer := peer
+		ids := peerNeed[peer]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			songMap := make(map[string]ampapi.Song, len(ids))
+			for start := 0; start < len(ids); start += batchChunkSize {
+				end := min(start+batchChunkSize, len(ids))
+				songs, err := m.amp.SongsBatch(ctx, peer, ids[start:end])
+				if err != nil {
+					if ampapi.IsNotFound(err) {
+						continue
+					}
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+					return
+				}
+				for _, s := range songs {
+					if sid := strings.TrimSpace(s.ID); sid != "" {
+						songMap[sid] = s
+					}
+				}
+			}
+			mu.Lock()
+			peerOK[peer] = true
+			peerSongs[peer] = songMap
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+
+	recordNow := m.now()
+	for _, peer := range activePeers {
+		if !peerOK[peer] {
+			continue
+		}
+		sMap := peerSongs[peer]
+		for _, id := range peerNeed[peer] {
+			s, found := sMap[id]
+			switch {
+			case !found || isConfirmedPlaceholderCatalog(s):
+				// Missing (404 / substitute-only ID) or confirmed placeholder:
+				// deny both HLS and WebPlayback for this peer.
+				m.crossRegion.set(recordNow, target, peer, id, assetHLS, false, targetEvidenceCatalog)
+				m.crossRegion.set(recordNow, target, peer, id, assetWebPlayback, false, targetEvidenceCatalog)
+			case hasPlayableHLSCatalog(s):
+				// Exact song adamID carries a playable HLS asset in peer (respects
+				// any active Store-level real refusal via targetEvidenceCatalog).
+				m.crossRegion.set(recordNow, target, peer, id, assetHLS, true, targetEvidenceCatalog)
+			default:
+				// Exact song adamID exists with DurationInMillis > 0 but no
+				// EnhancedHLS: HLS is unavailable in peer, while WebPlayback
+				// remains unknown (neither falsely denied nor blindly attested).
+				m.crossRegion.set(recordNow, target, peer, id, assetHLS, false, targetEvidenceCatalog)
 			}
 		}
 	}
