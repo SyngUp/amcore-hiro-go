@@ -1,0 +1,209 @@
+// Command amplay plays songs and playlists using the managed SDK player.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+	"time"
+
+	amcore "github.com/SyngUp/amcore-hiro-go"
+	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/amsdk"
+	"github.com/SyngUp/amcore-hiro-go/playback"
+	"github.com/SyngUp/amcore-hiro-go/player"
+	"github.com/SyngUp/amcore-hiro-go/player/audio"
+)
+
+const usage = `amplay — Apple Music audio
+
+  amplay devices
+  amplay play <song-id> [options]
+  amplay play --playlist <id> [options]
+
+  --state <dir>       Account state (default ~/.amcore)
+  --account <id>      Account ID, email or region (default active login)
+  --device <id>       Audio output from devices (default system output)
+  --volume <0..1>     Volume (default 1; 0 mutes)
+  --duration <time>   Stop after playback time, e.g. 3s (default entire queue)
+
+Songs: catalog or i.*. Playlists: catalog pl.* or library p.*; videos are skipped.
+Use amcore slots for registered account devices.`
+
+var (
+	errUsage    = errors.New("invalid arguments")
+	errNoSongs  = errors.New("playlist contains no audio tracks")
+	errStalled  = errors.New("playback stopped advancing")
+	librarySong = regexp.MustCompile(`^i\.[A-Za-z0-9._-]+$`)
+	playlistID  = regexp.MustCompile(`^pl?\.[A-Za-z0-9._-]+$`)
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	err := run(ctx, os.Args[1:], os.Stdout)
+	stop()
+	switch {
+	case err == nil:
+	case errors.Is(err, flag.ErrHelp):
+		fmt.Println(usage)
+	case errors.Is(err, errUsage):
+		fmt.Fprintln(os.Stderr, usage)
+		os.Exit(2)
+	default:
+		fmt.Fprintln(os.Stderr, "error:", diagnostic(err))
+		os.Exit(1)
+	}
+}
+
+// Never print a raw playback error: it may contain a stream URL or headers.
+func diagnostic(err error) string {
+	switch {
+	case errors.Is(err, amcore.ErrNoAccount), errors.Is(err, amcore.ErrAccountNotFound):
+		return "no matching login; check --state and --account"
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return playback.Diagnose(err).Code
+	case errors.Is(err, audio.ErrDevice):
+		return "audio output unavailable"
+	case errors.Is(err, errNoSongs):
+		return errNoSongs.Error()
+	case errors.Is(err, errStalled):
+		return errStalled.Error()
+	case errors.Is(err, amsdk.ErrClosed), errors.Is(err, amsdk.ErrStaleAccount):
+		return "session closed"
+	}
+	d := playback.Diagnose(err)
+	if d.Status != 0 {
+		return fmt.Sprintf("%s (HTTP %d)", d.Code, d.Status)
+	}
+	return d.Code
+}
+
+func run(ctx context.Context, args []string, out io.Writer) error {
+	if len(args) == 0 {
+		return errUsage
+	}
+	switch args[0] {
+	case "-h", "--help", "help":
+		return flag.ErrHelp
+	case "devices":
+		if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
+			return flag.ErrHelp
+		}
+		if len(args) != 1 {
+			return errUsage
+		}
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		devices, err := player.OutputDevices(ctx)
+		if err != nil {
+			return errors.Join(audio.ErrDevice, err)
+		}
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(devices)
+	case "play":
+		opts, err := parsePlay(args[1:])
+		if err != nil {
+			return err
+		}
+		return opts.play(ctx, out)
+	}
+	return errUsage
+}
+
+type options struct {
+	config                 amsdk.Config
+	song, playlist, device string
+	volume                 float64
+	duration               time.Duration
+}
+
+func parsePlay(args []string) (options, error) {
+	var o options
+	dir := "state"
+	if home, err := os.UserHomeDir(); err == nil {
+		dir = filepath.Join(home, ".amcore")
+	}
+	fs := flag.NewFlagSet("play", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&o.config.StateDir, "state", dir, "state directory")
+	fs.StringVar(&o.config.Account, "account", "", "account selector")
+	fs.StringVar(&o.playlist, "playlist", "", "playlist ID")
+	fs.StringVar(&o.device, "device", "", "output ID")
+	fs.Float64Var(&o.volume, "volume", 1, "volume")
+	fs.DurationVar(&o.duration, "duration", 0, "playback time")
+	// Accept options before or after the song, never ignore trailing flags.
+	err := fs.Parse(args)
+	if err == nil && fs.NArg() > 0 {
+		o.song = strings.TrimSpace(fs.Arg(0))
+		err = fs.Parse(fs.Args()[1:])
+	}
+	if err == flag.ErrHelp {
+		return o, err
+	}
+	if err != nil || fs.NArg() != 0 || math.IsNaN(o.volume) || o.volume < 0 || o.volume > 1 {
+		return o, errUsage
+	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "duration" && o.duration <= 0 || f.Name == "playlist" && o.playlist == "" {
+			err = errUsage
+		}
+	})
+	if err != nil {
+		return o, err
+	}
+	if o.playlist != "" {
+		if o.song != "" || !playlistID.MatchString(o.playlist) {
+			return o, errUsage
+		}
+	} else if !ampapi.IsCatalogID(o.song) && !librarySong.MatchString(o.song) {
+		return o, errUsage
+	}
+	return o, nil
+}
+
+func (o options) play(ctx context.Context, out io.Writer) (err error) {
+	client, err := amsdk.Open(o.config)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, client.Close()) }()
+	start, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	s, err := client.Session(start)
+	if err != nil {
+		return err
+	}
+	songs, err := o.songs(start, s)
+	if err != nil {
+		return err
+	}
+	p, err := player.New(s)
+	if err != nil {
+		return err
+	}
+	defer p.Close()
+	p.Engine().SetVolume(o.volume)
+	if o.device != "" {
+		route, done := context.WithTimeout(start, 5*time.Second)
+		err := p.Engine().SetOutput(route, player.OutputOptions{DeviceID: o.device})
+		done()
+		if err != nil {
+			return errors.Join(audio.ErrDevice, err)
+		}
+	}
+	if err := p.Play(start, songs...); err != nil {
+		return err
+	}
+	return wait(ctx, p, audio.Err, o.duration, out)
+}
