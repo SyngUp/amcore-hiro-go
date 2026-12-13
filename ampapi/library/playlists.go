@@ -478,33 +478,62 @@ func (c *Client) ContinuousStation(ctx context.Context, mediaUserToken string, s
 	return res, nil
 }
 
+// Every caller mutates the collection after this scan. The cap is a safety
+// limit, not permission to replace a playlist or inspect an album prefix.
 func (c *Client) allResourcePages(ctx context.Context, mediaUserToken, path string, maxItems int) ([]*ampapi.Resource, error) {
 	var out []*ampapi.Resource
 	next := path
 	base := url.Values{"limit": {"100"}}
 	seen := make(map[string]struct{})
-	for next != "" && len(out) < maxItems {
-		if _, dup := seen[next]; dup {
-			break
+	total := 0
+	for next != "" {
+		target := ampapi.ContinueNextURL(next, base)
+		u, err := url.Parse(target)
+		if err != nil || u.EscapedPath() != path || len(out) >= maxItems {
+			return nil, ErrUnstablePage
 		}
-		seen[next] = struct{}{}
+		if offset := u.Query().Get("offset"); offset != "" && offset != strconv.Itoa(len(out)) {
+			return nil, ErrUnstablePage
+		}
+		if _, dup := seen[u.RawQuery]; dup {
+			return nil, ErrUnstablePage
+		}
+		seen[u.RawQuery] = struct{}{}
 		var doc ampapi.Document
-		err := c.api.DoJSON(ctx, ampapi.RequestOptions{
+		err = c.api.DoJSON(ctx, ampapi.RequestOptions{
 			Method:         http.MethodGet,
-			PathOrURL:      ampapi.ContinueNextURL(next, base),
+			PathOrURL:      target,
 			MediaUserToken: mediaUserToken,
 		}, &doc)
 		if err != nil {
+			// Only a missing first page can mean an unindexed album.
+			if len(out) > 0 && ampapi.IsNotFound(err) {
+				return nil, ErrUnstablePage
+			}
 			return nil, err
+		}
+		if doc.Meta != nil && doc.Meta.Total > 0 {
+			if total != 0 && doc.Meta.Total != total || doc.Meta.Total > maxItems {
+				return nil, ErrUnstablePage
+			}
+			total = doc.Meta.Total
+		}
+		next = strings.TrimSpace(doc.Next)
+		if doc.Data == nil || len(doc.Data) == 0 && next != "" || len(out)+len(doc.Data) > maxItems {
+			return nil, ErrUnstablePage
 		}
 		for _, ref := range doc.Data {
 			if r := doc.Resolve(ref); r != nil {
-				out = append(out, r)
-			} else if ref != nil {
-				out = append(out, ref)
+				ref = r
 			}
+			if ref == nil || ref.ID == "" || ref.Type == "" {
+				return nil, ErrUnstablePage
+			}
+			out = append(out, ref)
 		}
-		next = strings.TrimSpace(doc.Next)
+	}
+	if total != 0 && len(out) != total {
+		return nil, ErrUnstablePage
 	}
 	return out, nil
 }
