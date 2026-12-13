@@ -409,6 +409,34 @@ func TestDecryptToProgressiveM4A_AAC_Priming_SampleGroups_And_Overflow(t *testin
 	if stbl.Co64 == nil || stbl.Stco != nil {
 		t.Fatalf("expected co64 (ForceCo64=true), got stco=%v co64=%v", stbl.Stco, stbl.Co64)
 	}
+	// Empty download shell keeps the legacy head reserve. A real tag edit
+	// must absorb it without touching co64 or the first media byte.
+	boxes, err := readTopLevelMP4Boxes(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil || len(boxes) != 4 || boxes[2].typ != "free" || boxes[3].typ != "mdat" {
+		t.Fatalf("untagged layout: %+v (%v)", boxes, err)
+	}
+	path := filepath.Join(t.TempDir(), "co64.m4a")
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteTags(t.Context(), path, TrackTags{Title: "first"}, TagWriteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	tagged, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := readTopLevelMP4Boxes(bytes.NewReader(tagged), int64(len(tagged)))
+	if err != nil || len(after) != 3 || after[2] != boxes[3] || !bytes.Equal(raw[boxes[3].start:], tagged[after[2].start:]) {
+		t.Fatalf("tagged layout: %+v (%v)", after, err)
+	}
+	parsedTagged, err := mp4ff.DecodeFile(bytes.NewReader(tagged))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := parsedTagged.Moov.Trak.Mdia.Minf.Stbl.Co64; got == nil || !slices.Equal(got.ChunkOffset, stbl.Co64.ChunkOffset) {
+		t.Fatal("in-place tagging changed co64")
+	}
 	if stbl.Ctts == nil || stbl.Ctts.Version != 1 {
 		t.Fatalf("expected ctts v1, got %v", stbl.Ctts)
 	}
@@ -708,6 +736,15 @@ func TestProgressiveMuxPreservesLudtAndExposesLoudness(t *testing.T) {
 	}
 	udtaBox.AddChild(ludtBox)
 	trak.AddChild(udtaBox)
+	// An init can already carry tags. Keep a sibling after meta to exercise
+	// the sparse backfill with a nonempty suffix.
+	existing := BuildUdtaMetaBox(TrackTags{Title: "initial title"})
+	sibling := makeRawMP4Box("swre", []byte("opaque"))
+	movieUdta, err := mp4ff.DecodeBox(0, bytes.NewReader(makeRawMP4Box("udta", append(existing[8:], sibling...))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	init.Moov.AddChild(movieUdta)
 
 	var inBuf bytes.Buffer
 	if err := init.Encode(&inBuf); err != nil {
@@ -753,6 +790,10 @@ func TestProgressiveMuxPreservesLudtAndExposesLoudness(t *testing.T) {
 	if err := os.WriteFile(tmpPath, out.Bytes(), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	start, pad := checkTaggedHead(t, tmpPath, pkt)
+	if pad < 8 || !bytes.Equal(out.Bytes()[start-len(sibling):start], sibling) {
+		t.Fatal("initial tags missing padding or udta sibling")
+	}
 	if err := WriteTags(context.Background(), tmpPath, TrackTags{
 		Title: "Track",
 		Custom: map[string]string{
@@ -761,6 +802,9 @@ func TestProgressiveMuxPreservesLudtAndExposesLoudness(t *testing.T) {
 		},
 	}, TagWriteOptions{}); err != nil {
 		t.Fatalf("WriteTags: %v", err)
+	}
+	if got, left := checkTaggedHead(t, tmpPath, pkt); got != start || left < 8 || left >= pad {
+		t.Fatalf("ReplayGain edit: mdat=%d padding=%d", got, left)
 	}
 	f, err := os.Open(tmpPath)
 	if err != nil {

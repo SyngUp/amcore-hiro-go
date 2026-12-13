@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -212,6 +213,186 @@ func TestTagsEncodeParseRoundTripAndMerge(t *testing.T) {
 	}
 }
 
+// The test fixtures have a single chunk, starting at the first payload byte.
+func checkTaggedHead(t *testing.T, path string, payload []byte) (mdat, padding int) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boxes, err := readTopLevelMP4Boxes(bytes.NewReader(data), int64(len(data)))
+	if err != nil || len(boxes) != 3 || boxes[0].typ != "ftyp" || boxes[1].typ != "moov" || boxes[2].typ != "mdat" {
+		t.Fatalf("expected ftyp/moov/mdat, got %+v (%v)", boxes, err)
+	}
+	mdat = int(boxes[2].start)
+	if !bytes.Equal(data[mdat+8:], payload) {
+		t.Fatal("mdat changed")
+	}
+	moov := data[boxes[1].start:mdat]
+	child := func(parent []byte, start int, name string) []byte {
+		t.Helper()
+		a, b, _, ok, err := findMP4ChildBox(parent, start, len(parent), name)
+		if !ok || err != nil {
+			t.Fatalf("missing %s: %v", name, err)
+		}
+		return parent[a:b]
+	}
+	stbl := moov
+	for _, name := range []string{"trak", "mdia", "minf", "stbl", "stco"} {
+		stbl = child(stbl, 8, name)
+	}
+	if got := int(binary.BigEndian.Uint32(stbl[16:])); got != mdat+8 {
+		t.Fatalf("stco = %d, want %d", got, mdat+8)
+	}
+	meta := child(child(moov, 8, "udta"), 8, "meta")
+	ilstEnd := -1
+	for off := 12; off < len(meta); {
+		typ, end, _, err := nextMP4Box(meta, off, len(meta))
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch typ {
+		case "ilst":
+			ilstEnd = end
+		case "free", "skip":
+			if typ != "free" || off != ilstEnd || padding != 0 || !bytes.Equal(meta[off+8:end], make([]byte, end-off-8)) {
+				t.Fatal("expected one zero-filled free immediately after ilst")
+			}
+			padding = end - off
+		}
+		off = end
+	}
+	if ilstEnd < 0 {
+		t.Fatal("missing ilst")
+	}
+	return mdat, padding
+}
+
+func TestTagPaddingBoundaries(t *testing.T) {
+	payload := []byte("sample")
+	tags := TrackTags{Title: "x"}
+	growth := len(BuildIlstBox(tags)) - 8
+	for _, gap := range []int{-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, maxSingleWriteHeadSlotBytes + 1} {
+		path := filepath.Join(t.TempDir(), "old.m4a")
+		suffix := makeRawMP4Box("abcd", []byte("after udta"))
+		raw := buildTestProgressiveFile(t, payload, growth+gap, false, suffix)
+		freeStart := len(raw) - len(payload) - 8 - growth - gap
+		copy(raw[freeStart+4:], "skip")
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		mode, err := writeTagsWithMode(t.Context(), path, tags, TagWriteOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		start, pad := checkTaggedHead(t, path, payload)
+		edited, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(edited[start-len(suffix):start], suffix) {
+			t.Fatalf("gap %d: damaged moov suffix (%v)", gap, err)
+		}
+		if gap == 0 || gap >= 8 {
+			if mode != tagWriteModeInPlaceHead || pad != gap || start != len(raw)-len(payload)-8 {
+				t.Fatalf("gap %d: mode=%v padding=%d mdat=%d", gap, mode, pad, start)
+			}
+		} else if mode != tagWriteModeStreamFaststart || pad != faststartFreePaddingBytes {
+			t.Fatalf("gap %d: mode=%v padding=%d", gap, mode, pad)
+		}
+	}
+}
+
+func TestQuickTimeMetadataPadding(t *testing.T) {
+	meta := makeRawMP4Box("meta", bytes.Join([][]byte{
+		buildItunesHdlrBox(), BuildIlstBox(TrackTags{Lyrics: "old"}), makeRawMP4Box("free", make([]byte, 256)),
+	}, nil))
+	moov := makeRawMP4Box("moov", makeRawMP4Box("udta", meta))
+	updated, err := ReplaceMoovMeta(moov, TrackTags{Lyrics: "new lyrics"}, TagWriteOptions{})
+	if err != nil || len(updated) != len(moov) {
+		t.Fatalf("retag: size=%d err=%v", len(updated), err)
+	}
+	if got, err := ReadLyrics(bytes.NewReader(updated), int64(len(updated))); err != nil || got != "new lyrics" {
+		t.Fatalf("ReadLyrics = %q, %v", got, err)
+	}
+}
+
+func TestMigrationAndRetagKeepOpaqueMetadata(t *testing.T) {
+	payload := []byte("sample")
+	path := filepath.Join(t.TempDir(), "old.m4a")
+	tail := buildTestProgressiveFile(t, payload, 0, true)
+	boxes, err := readTopLevelMP4Boxes(bytes.NewReader(tail), int64(len(tail)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	moov := tail[boxes[2].start:]
+	start, end, _, found, err := findMP4ChildBox(moov, 8, len(moov), "udta")
+	if err != nil || !found || end != len(moov) {
+		t.Fatal("missing fixture udta")
+	}
+	opaque := makeRawMP4Box("test", []byte("opaque-ilst-value"))
+	sibling := makeRawMP4Box("abcd", []byte("opaque-meta-value"))
+	meta := buildMetaBox(buildItunesHdlrBox(), makeRawMP4Box("skip", nil),
+		makeRawMP4Box("ilst", opaque), sibling, makeRawMP4Box("free", make([]byte, 128)))
+	meta[11] = 2
+	moov = makeRawMP4Box("moov", bytes.Join([][]byte{
+		moov[8:start], makeRawMP4Box("udta", meta), makeRawMP4Box("more", []byte("suffix")),
+	}, nil))
+	if err := os.WriteFile(path, append(tail[:boxes[2].start], moov...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := MigrateFileToFaststart(t.Context(), path); err != nil || !ok {
+		t.Fatalf("migration = %t, %v", ok, err)
+	}
+	pos, pad := checkTaggedHead(t, path, payload)
+	if pad != faststartFreePaddingBytes {
+		t.Fatalf("migration stacked padding: %d", pad)
+	}
+	if err := WriteTags(t.Context(), path, TrackTags{Lyrics: "short"}, TagWriteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if got, left := checkTaggedHead(t, path, payload); got != pos || left >= pad || left < 8 {
+		t.Fatalf("retag mdat=%d padding=%d", got, left)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range [][]byte{opaque, sibling, meta[4:12], []byte("suffix")} {
+		if !bytes.Contains(raw, want) {
+			t.Fatalf("lost metadata %x", want)
+		}
+	}
+	original := raw[boxes[0].size:pos]
+	updated, err := ReplaceMoovMeta(original, TrackTags{Lyrics: "a little longer"}, TagWriteOptions{})
+	if err != nil || len(updated) != len(original) || !bytes.Contains(updated, sibling) {
+		t.Fatalf("ReplaceMoovMeta lost the slot or a sibling: %v", err)
+	}
+}
+
+func TestMigrationWithoutIlstKeepsTopLevelSlot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "no-tags.m4a")
+	tail := buildTestProgressiveFile(t, []byte("sample"), 0, true)
+	copy(tail[bytes.Index(tail, []byte("ilst")):], "abcd")
+	if err := os.WriteFile(path, tail, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := MigrateFileToFaststart(t.Context(), path); err != nil || !ok {
+		t.Fatalf("migration = %t, %v", ok, err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boxes, err := readTopLevelMP4Boxes(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil || len(boxes) != 4 || boxes[2].typ != "free" || boxes[2].size != faststartFreePaddingBytes {
+		t.Fatalf("untagged layout: %+v (%v)", boxes, err)
+	}
+	if err := WriteTags(t.Context(), path, TrackTags{Title: "first"}, TagWriteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if start, _ := checkTaggedHead(t, path, []byte("sample")); int64(start) != boxes[3].start {
+		t.Fatal("first tag shifted mdat")
+	}
+}
+
 func TestWriteTagsInPlaceFastPathAndStreamingFaststart(t *testing.T) {
 	t.Parallel()
 	payload := bytes.Repeat([]byte("audio-frame-data-"), 4096)
@@ -257,7 +438,23 @@ func TestWriteTagsInPlaceFastPathAndStreamingFaststart(t *testing.T) {
 		t.Fatalf("ReadTags mismatch: %+v", gotTags)
 	}
 
-	// 2. Tail-moov -> streaming faststart remux (ftyp -> moov -> free(16 KiB) -> mdat).
+	start, pad := checkTaggedHead(t, headPath, payload)
+	for _, edit := range []TrackTags{
+		{Lyrics: strings.Repeat("line", 200)},
+		{Custom: map[string]string{"REPLAYGAIN_TRACK_GAIN": "-4 dB"}},
+	} {
+		mode, err := writeTagsWithMode(t.Context(), headPath, edit, TagWriteOptions{})
+		if err != nil || mode != tagWriteModeInPlaceHead {
+			t.Fatalf("repeat edit: mode=%v err=%v", mode, err)
+		}
+		got, left := checkTaggedHead(t, headPath, payload)
+		if got != start || left < 8 || left >= pad {
+			t.Fatalf("mdat=%d want=%d padding=%d previous=%d", got, start, left, pad)
+		}
+		pad = left
+	}
+
+	// 2. Tail-moov -> streaming faststart remux with a fresh metadata cushion.
 	tailPath := filepath.Join(dir, "tail.m4a")
 	if err := os.WriteFile(tailPath, buildTestProgressiveFile(t, payload, 0, true), 0o644); err != nil {
 		t.Fatal(err)
@@ -268,6 +465,9 @@ func TestWriteTagsInPlaceFastPathAndStreamingFaststart(t *testing.T) {
 	}
 	if mode != tagWriteModeStreamFaststart {
 		t.Fatalf("tail mode = %d, want tagWriteModeStreamFaststart", mode)
+	}
+	if _, pad := checkTaggedHead(t, tailPath, payload); pad != faststartFreePaddingBytes {
+		t.Fatalf("remux padding = %d", pad)
 	}
 	fs, err := ProbeFaststart(tailPath)
 	if err != nil || !fs.Compliant() || fs.MdatSize != int64(len(payload)) {
@@ -421,6 +621,9 @@ func TestProbeFaststartAndMigrateFileToFaststart(t *testing.T) {
 	migrated, err := MigrateFileToFaststart(context.Background(), tailPath)
 	if err != nil || !migrated {
 		t.Fatalf("MigrateFileToFaststart = (%v, %v), want (true, nil)", migrated, err)
+	}
+	if _, pad := checkTaggedHead(t, tailPath, payload); pad != faststartFreePaddingBytes {
+		t.Fatalf("migration padding = %d", pad)
 	}
 	stAfter, err := ProbeFaststart(tailPath)
 	if err != nil || !stAfter.Compliant() || stAfter.MdatSize != int64(len(payload)) {
