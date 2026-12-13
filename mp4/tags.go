@@ -140,8 +140,18 @@ func BuildUdtaMetaBox(tags TrackTags) []byte {
 // ReplaceMoovMeta rewrites the iTunes metadata (udta.meta.ilst) inside a raw
 // moov box entirely in memory with zero external tools or temporary files.
 // Non-meta children of udta (such as ludt loudness boxes) and non-ilst children
-// of meta (such as hdlr) are preserved, and parent box sizes are updated.
+// of meta (such as hdlr) are preserved. Existing metadata padding is resized
+// to keep moov the same size when possible. This does not remap chunk offsets.
 func ReplaceMoovMeta(moovRaw []byte, tags TrackTags, opts TagWriteOptions) ([]byte, error) {
+	moov, err := replaceMoovMetaCompact(moovRaw, tags, opts)
+	if err != nil || len(moovRaw)-len(moov) < minMP4FreeBoxBytes {
+		return moov, err
+	}
+	return paddedMoov(moov, len(moovRaw)-len(moov))
+}
+
+// File writers need the compact size before deciding between slot reuse and remux.
+func replaceMoovMetaCompact(moovRaw []byte, tags TrackTags, opts TagWriteOptions) ([]byte, error) {
 	if len(moovRaw) < 8 || string(moovRaw[4:8]) != "moov" {
 		return nil, errInvalidTopLevelMP4
 	}
@@ -150,106 +160,56 @@ func ReplaceMoovMeta(moovRaw []byte, tags TrackTags, opts TagWriteOptions) ([]by
 		return nil, errInvalidTopLevelMP4
 	}
 
-	udtaStart, udtaEnd, udtaHdr, hasUdta, err := findMP4ChildBox(moovRaw, 8, len(moovRaw), "udta")
+	slot, err := findMetadataSlot(moovRaw)
+	if err != nil {
+		return nil, err
+	}
+	newIlst, err := mergeIlstBox(moovRaw[slot.ilst:slot.ilstEnd], tags, opts)
 	if err != nil {
 		return nil, err
 	}
 
-	var existingIlst []byte
-	var existingUdta []byte
-	var metaStart, metaEnd, metaHdr int
-	var hasMeta bool
-	if hasUdta {
-		if udtaHdr != 8 {
-			return nil, fmt.Errorf("%w: non-32-bit udta box", errUnsupportedMP4TagLayout)
-		}
-		existingUdta = moovRaw[udtaStart:udtaEnd]
-		metaStart, metaEnd, metaHdr, hasMeta, err = findMP4ChildBox(existingUdta, 8, len(existingUdta), "meta")
-		if err != nil {
-			return nil, err
-		}
-		if hasMeta {
-			if metaHdr != 8 || metaStart+12 > metaEnd {
-				return nil, fmt.Errorf("%w: invalid meta box", errUnsupportedMP4TagLayout)
-			}
-			ilstStart, ilstEnd, ilstHdr, hasIlst, err := findMP4ChildBox(existingUdta, metaStart+12, metaEnd, "ilst")
-			if err != nil {
-				return nil, err
-			}
-			if hasIlst {
-				if ilstHdr != 8 {
-					return nil, fmt.Errorf("%w: non-32-bit ilst box", errUnsupportedMP4TagLayout)
-				}
-				existingIlst = existingUdta[ilstStart:ilstEnd]
-			}
-		}
-	}
-
-	newIlst, err := mergeIlstBox(existingIlst, tags, opts)
-	if err != nil {
-		return nil, err
-	}
-
-	var newMeta []byte
-	if hasMeta {
-		newMeta, err = replaceMetaIlst(existingUdta[metaStart:metaEnd], newIlst)
+	// Splice the updated subtree directly into moov, without copying artwork
+	// through a separate udta payload and box.
+	start, end := slot.meta, slot.metaEnd
+	var replacement []byte
+	if slot.meta != 0 {
+		replacement, err = replaceMetaIlst(moovRaw[start:end], slot.children-start, newIlst)
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		newMeta = buildMetaBox(buildItunesHdlrBox(), newIlst)
-	}
-
-	var newUdta []byte
-	if hasUdta {
-		var payload []byte
-		if hasMeta {
-			payload = make([]byte, 0, len(existingUdta)-8-(metaEnd-metaStart)+len(newMeta))
-			payload = append(payload, existingUdta[8:metaStart]...)
-			payload = append(payload, newMeta...)
-			payload = append(payload, existingUdta[metaEnd:]...)
-		} else {
-			payload = make([]byte, 0, len(existingUdta)-8+len(newMeta))
-			payload = append(payload, existingUdta[8:]...)
-			payload = append(payload, newMeta...)
+		start, end = slot.udtaEnd, slot.udtaEnd
+		replacement = buildMetaBox(buildItunesHdlrBox(), newIlst)
+		if slot.udta == 0 {
+			start, end = len(moovRaw), len(moovRaw)
+			replacement = makeRawMP4Box("udta", replacement)
 		}
-		if int64(8)+int64(len(payload)) > math.MaxUint32 {
-			return nil, errors.New("mp4: udta box exceeds 4 GiB")
-		}
-		newUdta = makeRawMP4Box("udta", payload)
-	} else {
-		newUdta = makeRawMP4Box("udta", newMeta)
 	}
-
-	var out []byte
-	if hasUdta {
-		out = make([]byte, 0, len(moovRaw)-(udtaEnd-udtaStart)+len(newUdta))
-		out = append(out, moovRaw[:udtaStart]...)
-		out = append(out, newUdta...)
-		out = append(out, moovRaw[udtaEnd:]...)
-	} else {
-		out = make([]byte, 0, len(moovRaw)+len(newUdta))
-		out = append(out, moovRaw...)
-		out = append(out, newUdta...)
-	}
-	if int64(len(out)) > math.MaxUint32 {
+	delta := len(replacement) - (end - start)
+	if int64(len(moovRaw))+int64(delta) > min(int64(math.MaxUint32), int64(math.MaxInt)) {
 		return nil, errors.New("mp4: moov box exceeds 4 GiB after metadata rewrite")
+	}
+	out := make([]byte, 0, len(moovRaw)+delta)
+	out = append(out, moovRaw[:start]...)
+	out = append(out, replacement...)
+	out = append(out, moovRaw[end:]...)
+	if slot.udta != 0 {
+		binary.BigEndian.PutUint32(out[slot.udta:], uint32(slot.udtaEnd-slot.udta+delta))
 	}
 	binary.BigEndian.PutUint32(out[0:4], uint32(len(out)))
 	return out, nil
 }
 
-func replaceMetaIlst(origMeta, newIlst []byte) ([]byte, error) {
-	if len(origMeta) < 12 || string(origMeta[4:8]) != "meta" {
-		return nil, errInvalidTopLevelMP4
-	}
-	out := make([]byte, 12, len(origMeta)+len(newIlst))
-	copy(out[4:8], "meta")
-	copy(out[8:12], origMeta[8:12]) // preserve version/flags
+func replaceMetaIlst(origMeta []byte, children int, newIlst []byte) ([]byte, error) {
+	// The old meta may be mostly padding. Don't allocate that space again
+	// while computing the compact size for the new slot.
+	out := make([]byte, children, children+33+len(newIlst))
+	copy(out, origMeta[:children]) // preserve version/flags, if present
 
 	hasHdlr := false
 	replacedIlst := false
-	for off := 12; off < len(origMeta); {
+	for off := children; off < len(origMeta); {
 		typ, childEnd, _, err := nextMP4Box(origMeta, off, len(origMeta))
 		if err != nil {
 			return nil, err
@@ -264,19 +224,19 @@ func replaceMetaIlst(origMeta, newIlst []byte) ([]byte, error) {
 				replacedIlst = true
 			}
 		case "free", "skip":
-			// Drop stale internal padding inside meta so moov stays compact.
+			// Reclaim the entire slot; the writer puts the remainder after ilst.
 		default:
 			out = append(out, origMeta[off:childEnd]...)
 		}
 		off = childEnd
 	}
 	if !hasHdlr {
-		// Insert canonical mdir/appl hdlr right after meta's 12-byte header.
+		// Insert canonical mdir/appl hdlr right after the meta header.
 		hdlr := buildItunesHdlrBox()
 		withHdlr := make([]byte, 0, len(out)+len(hdlr))
-		withHdlr = append(withHdlr, out[:12]...)
+		withHdlr = append(withHdlr, out[:children]...)
 		withHdlr = append(withHdlr, hdlr...)
-		withHdlr = append(withHdlr, out[12:]...)
+		withHdlr = append(withHdlr, out[children:]...)
 		out = withHdlr
 	}
 	if !replacedIlst {

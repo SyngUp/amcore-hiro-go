@@ -41,8 +41,10 @@ var zeroPadBuf [32 << 10]byte
 func writeZeroBytes(w io.Writer, n int64) error {
 	for n > 0 {
 		step := min(n, int64(len(zeroPadBuf)))
-		if _, err := w.Write(zeroPadBuf[:step]); err != nil {
+		if written, err := w.Write(zeroPadBuf[:step]); err != nil {
 			return err
+		} else if int64(written) != step {
+			return io.ErrShortWrite
 		}
 		n -= step
 	}
@@ -57,7 +59,7 @@ const (
 	FaststartCompliant FaststartState = "compliant"
 	// FaststartNeedsMigration means the file is a valid progressive MP4 with
 	// tail-placed moov (mdat precedes moov) that can be losslessly rewritten to
-	// ftyp -> moov -> free(16 KiB) -> mdat.
+	// ftyp -> moov -> mdat with a 16 KiB editing cushion.
 	FaststartNeedsMigration FaststartState = "needs_migration"
 	// FaststartUnsupported means the file should not be rewritten (symlink,
 	// fragmented moof, encrypted sample entries, malformed boxes, or non-MP4).
@@ -179,10 +181,11 @@ func lockPathContext(ctx context.Context, path string) (func(), error) {
 //     and the updated moov fits in the leading head slot (0 or >= 8 bytes left),
 //     it overwrites the head slot in place via a single contiguous WriteAt with
 //     best-effort rollback on failure (zero mdat reads/copies, untouched stco/co64).
-//  2. Otherwise (head slot overflow, 1-7 byte gap, symlink, tail moov, co64 /
-//     >4 GiB extended mdat), it performs a single-pass streaming faststart remux
-//     (ftyp -> moov -> free(16 KiB) -> kept boxes) with iterative fixed-point
+//  2. Otherwise (head slot overflow, 1-7 byte gap, symlink, tail moov), it
+//     performs a single-pass streaming faststart remux with iterative fixed-point
 //     stco <-> co64 chunk offset remapping and atomic rename.
+//
+// Both paths place spare space immediately after ilst inside moov/udta/meta.
 func WriteTags(ctx context.Context, path string, tags TrackTags, opts TagWriteOptions) error {
 	_, err := writeTagsWithMode(ctx, path, tags, opts)
 	return err
@@ -253,7 +256,7 @@ func writeTagsWithMode(ctx context.Context, path string, tags TrackTags, opts Ta
 		return tagWriteModeUnsupported, err
 	}
 
-	newMoovBytes, err := ReplaceMoovMeta(origMoovBytes, tags, opts)
+	newMoovBytes, err := replaceMoovMetaCompact(origMoovBytes, tags, opts)
 	if err != nil {
 		return tagWriteModeUnsupported, err
 	}
@@ -266,7 +269,9 @@ func writeTagsWithMode(ctx context.Context, path string, tags TrackTags, opts Ta
 	if !isSymlink && layout.isHeadSlot {
 		slotSize := layout.headSlotEnd - layout.moov.start
 		rem := slotSize - int64(len(newMoovBytes))
-		if rem == 0 || (rem >= minMP4FreeBoxBytes && rem <= math.MaxUint32) {
+		// Don't turn an arbitrarily large legacy free box into a moov that
+		// subsequent editors would have to load entirely into memory.
+		if rem == 0 || (rem >= minMP4FreeBoxBytes && rem <= maxHeadReserveBytes && slotSize <= math.MaxUint32) {
 			if err = writeHeadSlotInPlace(source, layout, boxes, origMoovBytes, newMoovBytes, rem); err != nil {
 				return tagWriteModeInPlaceHead, err
 			}
@@ -281,13 +286,12 @@ func writeTagsWithMode(ctx context.Context, path string, tags TrackTags, opts Ta
 		}
 	}
 
-	// Fast path 2: pure-Go single-pass streaming faststart remux
-	// (ftyp -> moov(patched stco/co64) -> free(16 KiB) -> kept boxes).
+	// Fast path 2: pure-Go single-pass streaming faststart remux.
 	if err = ctx.Err(); err != nil {
 		return tagWriteModeUnsupported, err
 	}
 	keptBoxes := keptBoxesForFaststart(boxes)
-	patchedMoov, err := remapMoovChunkOffsetsForFaststart(newMoovBytes, layout.ftyp.size, faststartFreePaddingBytes, keptBoxes)
+	patchedMoov, err := faststartHead(newMoovBytes, layout.ftyp.size, keptBoxes)
 	if err != nil {
 		return tagWriteModeUnsupported, err
 	}
@@ -310,17 +314,6 @@ func writeTagsWithMode(ctx context.Context, path string, tags TrackTags, opts Ta
 		return tagWriteModeUnsupported, err
 	}
 	if _, err = bw.Write(patchedMoov); err != nil {
-		_ = tmp.Close()
-		return tagWriteModeUnsupported, err
-	}
-	var freeHdr [8]byte
-	binary.BigEndian.PutUint32(freeHdr[0:4], faststartFreePaddingBytes)
-	copy(freeHdr[4:8], "free")
-	if _, err = bw.Write(freeHdr[:]); err != nil {
-		_ = tmp.Close()
-		return tagWriteModeUnsupported, err
-	}
-	if err = writeZeroBytes(bw, faststartFreePaddingBytes-minMP4FreeBoxBytes); err != nil {
 		_ = tmp.Close()
 		return tagWriteModeUnsupported, err
 	}
@@ -485,7 +478,7 @@ func probeFaststartFile(f *os.File, fileSize int64) (FaststartStatus, []topLevel
 }
 
 // MigrateFileToFaststart losslessly rewrites a tail-moov M4A/MP4 file into
-// canonical faststart layout (ftyp -> moov -> free(16 KiB) -> mdat) via atomic
+// faststart layout (16 KiB free after ilst, or after moov without ilst) via atomic
 // replacement while preserving the file's modification time and verbatim mdat
 // payload. Files already faststart-compliant or unsupported are left untouched
 // and return (false, nil).
@@ -599,7 +592,15 @@ func MigrateFileToFaststartWithOptions(ctx context.Context, path string, opts Fa
 	}
 
 	keptBoxes := keptBoxesForFaststart(boxes)
-	patchedMoov, err := remapMoovChunkOffsetsForFaststart(origMoovBytes, layout.ftyp.size, faststartFreePaddingBytes, keptBoxes)
+	slot, err := findMetadataSlot(origMoovBytes)
+	if err != nil {
+		return FaststartMigrateResult{}, err
+	}
+	compact, err := slot.compact(origMoovBytes)
+	if err != nil {
+		return FaststartMigrateResult{}, err
+	}
+	patchedMoov, err := faststartHead(compact, layout.ftyp.size, keptBoxes)
 	if err != nil {
 		return FaststartMigrateResult{}, fmt.Errorf("mp4: remap chunk offsets: %w", err)
 	}
@@ -622,17 +623,6 @@ func MigrateFileToFaststartWithOptions(ctx context.Context, path string, opts Fa
 		return FaststartMigrateResult{}, err
 	}
 	if _, err := bw.Write(patchedMoov); err != nil {
-		_ = tmp.Close()
-		return FaststartMigrateResult{}, err
-	}
-	var freeHdr [8]byte
-	binary.BigEndian.PutUint32(freeHdr[0:4], faststartFreePaddingBytes)
-	copy(freeHdr[4:8], "free")
-	if _, err := bw.Write(freeHdr[:]); err != nil {
-		_ = tmp.Close()
-		return FaststartMigrateResult{}, err
-	}
-	if err := writeZeroBytes(bw, faststartFreePaddingBytes-minMP4FreeBoxBytes); err != nil {
 		_ = tmp.Close()
 		return FaststartMigrateResult{}, err
 	}
@@ -808,11 +798,9 @@ type writeAtSeeker interface {
 	io.WriteSeeker
 }
 
-// writeHeadSlotInPlace overwrites [moov][free...] at layout.moov.start in one
-// contiguous WriteAt (including trailing zeros up to maxSingleWriteHeadSlotBytes)
-// so newMoov and the new free header never land across separate syscalls. If
-// the write fails, it performs a best-effort rollback of origMoovBytes and the
-// original adjacent free box headers.
+// writeHeadSlotInPlace overwrites the slot with one WriteAt for ordinary heads.
+// Large heads stream the padding and any suffix separately. On failure restore
+// the original moov and adjacent free box headers as a best effort.
 func writeHeadSlotInPlace(dst writeAtSeeker, layout progressiveMP4Layout, boxes []topLevelMP4Box, origMoovBytes, newMoovBytes []byte, rem int64) error {
 	slotSize := layout.headSlotEnd - layout.moov.start
 	rollback := func() {
@@ -826,40 +814,51 @@ func writeHeadSlotInPlace(dst writeAtSeeker, layout progressiveMP4Layout, boxes 
 		}
 	}
 
-	if rem == 0 {
-		if _, err := dst.WriteAt(newMoovBytes, layout.moov.start); err != nil {
+	if rem == 0 || slotSize <= maxSingleWriteHeadSlotBytes {
+		slotBuf := newMoovBytes
+		if rem > 0 {
+			var err error
+			slotBuf, err = paddedMoov(newMoovBytes, int(rem))
+			if err != nil {
+				return err
+			}
+		}
+		if err := writeAtOrSeek(dst, slotBuf, layout.moov.start); err != nil {
 			rollback()
 			return err
 		}
 		return nil
 	}
 
-	if slotSize <= maxSingleWriteHeadSlotBytes {
-		slotBuf := make([]byte, slotSize)
-		copy(slotBuf, newMoovBytes)
-		freeOff := len(newMoovBytes)
-		binary.BigEndian.PutUint32(slotBuf[freeOff:freeOff+4], uint32(rem))
-		copy(slotBuf[freeOff+4:freeOff+8], "free")
-		if _, err := dst.WriteAt(slotBuf, layout.moov.start); err != nil {
-			rollback()
-			return err
-		}
-		return nil
+	// Stream large gaps without allocating a slot-sized zero buffer. Siblings
+	// after ilst (including boxes outside meta) belong after the padding.
+	at, err := openPadding(newMoovBytes, int(rem))
+	if err != nil {
+		return err
 	}
-
-	headBuf := make([]byte, len(newMoovBytes)+minMP4FreeBoxBytes)
-	copy(headBuf, newMoovBytes)
-	binary.BigEndian.PutUint32(headBuf[len(newMoovBytes):len(newMoovBytes)+4], uint32(rem))
-	copy(headBuf[len(newMoovBytes)+4:len(newMoovBytes)+8], "free")
-	if _, err := dst.WriteAt(headBuf, layout.moov.start); err != nil {
+	headBuf := make([]byte, at+minMP4FreeBoxBytes)
+	copy(headBuf, newMoovBytes[:at])
+	putFreeHeader(headBuf[at:], int(rem))
+	if err := writeAtOrSeek(dst, headBuf, layout.moov.start); err != nil {
 		rollback()
 		return err
 	}
 	zeroOff := layout.moov.start + int64(len(headBuf))
 	if _, err := dst.Seek(zeroOff, io.SeekStart); err != nil {
+		rollback()
 		return err
 	}
-	return writeZeroBytes(dst, rem-minMP4FreeBoxBytes)
+	if err := writeZeroBytes(dst, rem-minMP4FreeBoxBytes); err != nil {
+		rollback()
+		return err
+	}
+	if at < len(newMoovBytes) {
+		if err := writeAtOrSeek(dst, newMoovBytes[at:], layout.moov.start+int64(at)+rem); err != nil {
+			rollback()
+			return err
+		}
+	}
+	return nil
 }
 
 func copyWithContext(ctx context.Context, dst io.Writer, src io.Reader, buf []byte) (int64, error) {
@@ -985,9 +984,19 @@ type boxOffsetSpan struct {
 	newStart int64
 }
 
+// Account for the cushion exactly once, then insert it only after stco/co64
+// widths have converged, so offset remapping never copies padding.
+func faststartHead(moov []byte, ftypSize int64, kept []topLevelMP4Box) ([]byte, error) {
+	patched, err := remapMoovChunkOffsetsForFaststart(moov, ftypSize, faststartFreePaddingBytes, kept)
+	if err != nil {
+		return nil, err
+	}
+	return paddedMoov(patched, faststartFreePaddingBytes)
+}
+
 // remapMoovChunkOffsetsForFaststart shifts every track's stco/co64 chunk
 // offsets from the source file's box positions to their new positions in
-// [ftyp][moov][free(freePadding)][keptBoxes...]. It automatically upgrades
+// [ftyp][moov + padding][keptBoxes...]. It automatically upgrades
 // stco -> co64 when any offset crosses 0xFFFFFFFF and downgrades co64 -> stco
 // when all offsets fit in 32 bits, iterating to a fixed point when box sizes
 // change.
@@ -1301,7 +1310,7 @@ func nextMP4Box(buf []byte, off, end int) (typ string, boxEnd, headerSize int, e
 		}
 		return typ, off + int(ext), 16, nil
 	default:
-		if rawSize < 8 || int(rawSize) > end-off {
+		if rawSize < 8 || int64(rawSize) > int64(end-off) {
 			return "", 0, 0, errInvalidTopLevelMP4
 		}
 		return typ, off + int(rawSize), 8, nil

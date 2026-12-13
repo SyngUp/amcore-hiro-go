@@ -240,6 +240,17 @@ func locateIlstBoxAt(r io.ReaderAt, size int64) (ilstStart, ilstEnd, ilstHdr int
 		return 0, 0, 0, false, errInvalidTopLevelMP4
 	}
 	iStart, iEnd, iHdr, ok, err := findMP4ChildBoxAt(r, metaStart+metaHdr+4, metaEnd, "ilst")
+	// QuickTime omits FullBox flags and starts with hdlr. Don't add another
+	// ReadAt to the usual ISO path, or probe inside artwork.
+	if err != nil && metaStart+metaHdr+8 <= metaEnd {
+		var typ [4]byte
+		if _, readErr := r.ReadAt(typ[:], metaStart+metaHdr+4); readErr != nil {
+			return 0, 0, 0, false, readErr
+		}
+		if string(typ[:]) == "hdlr" {
+			return findMP4ChildBoxAt(r, metaStart+metaHdr, metaEnd, "ilst")
+		}
+	}
 	if err != nil || !ok {
 		return 0, 0, 0, false, err
 	}

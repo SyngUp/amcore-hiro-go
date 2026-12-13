@@ -23,9 +23,8 @@ const (
 	// (0x10001 = entry 1 in traf/sgpd).
 	sbgpFragmentIndexBase = 65536
 
-	// faststartFreePaddingBytes is the trailing free-box cushion kept right
-	// after moov (ftyp -> moov -> free -> mdat) so downstream taggers can update
-	// metadata in place without shifting mdat.
+	// faststartFreePaddingBytes is the editing cushion kept immediately after
+	// ilst once tagged. The empty download shell can still use a top-level slot.
 	faststartFreePaddingBytes = 16 << 10
 	minMP4FreeBoxBytes        = 8
 	defaultHeadReserveBytes   = 64 << 10
@@ -1088,6 +1087,17 @@ func (m *ProgressiveMuxer) finalizeWithContext(ctx context.Context) (*Progressiv
 		return nil, fmt.Errorf("progressive mux: encode moov: %w", err)
 	}
 	moovBytes := moovBuf.Bytes()
+	slot, err := findMetadataSlot(moovBytes)
+	if err != nil {
+		return nil, err
+	}
+	tagged := slot.ilstEnd-slot.ilst > 8
+	if tagged && m.outHeadReserve > 0 {
+		moovBytes, err = slot.compact(moovBytes)
+		if err != nil {
+			return nil, err
+		}
+	}
 	moovLen := uint64(len(moovBytes))
 
 	headSlotSize := uint64(0)
@@ -1098,18 +1108,24 @@ func (m *ProgressiveMuxer) finalizeWithContext(ctx context.Context) (*Progressiv
 		(headSlotSize-moovLen == 0 || (headSlotSize-moovLen >= minMP4FreeBoxBytes && headSlotSize-moovLen <= math.MaxUint32))
 
 	if fitsHead {
+		rem := headSlotSize - moovLen
+		at := len(moovBytes)
+		if tagged && rem > 0 {
+			at, err = openPadding(moovBytes, int(rem))
+			if err != nil {
+				return nil, err
+			}
+		}
 		if _, err := m.w.Seek(int64(m.outFtypSize), io.SeekStart); err != nil {
 			return nil, fmt.Errorf("progressive mux: seek head moov slot: %w", err)
 		}
 		m.outBuf.Reset(m.w)
-		if _, err := m.outBuf.Write(moovBytes); err != nil {
+		if _, err := m.outBuf.Write(moovBytes[:at]); err != nil {
 			return nil, fmt.Errorf("progressive mux: write head moov: %w", err)
 		}
-		rem := headSlotSize - moovLen
 		if rem >= minMP4FreeBoxBytes {
 			var freeHdr [8]byte
-			binary.BigEndian.PutUint32(freeHdr[0:4], uint32(rem))
-			copy(freeHdr[4:8], "free")
+			putFreeHeader(freeHdr[:], int(rem))
 			if _, err := m.outBuf.Write(freeHdr[:]); err != nil {
 				return nil, fmt.Errorf("progressive mux: write head free box: %w", err)
 			}
@@ -1117,9 +1133,14 @@ func (m *ProgressiveMuxer) finalizeWithContext(ctx context.Context) (*Progressiv
 		if err := m.outBuf.Flush(); err != nil {
 			return nil, fmt.Errorf("progressive mux: flush head moov: %w", err)
 		}
-		// Clear the stale 8-byte pre-mdat free header at [ftyp+headReserve .. mdatBoxStart)
-		// whenever it was absorbed inside the new free box's payload.
-		if !extendedMdat && rem >= minMP4FreeBoxBytes {
+		// The reservation is already zero-filled. If ilst has siblings, place
+		// them at the end of the slot instead of writing the gap again.
+		if at < len(moovBytes) {
+			if err := writeAtOrSeek(m.w, moovBytes[at:], int64(m.outFtypSize+uint64(at)+rem)); err != nil {
+				return nil, fmt.Errorf("progressive mux: write moov suffix: %w", err)
+			}
+		} else if !extendedMdat && rem >= minMP4FreeBoxBytes {
+			// Clear the stale 8-byte pre-mdat header absorbed into free.
 			zeroFrom := max(m.outFtypSize+moovLen+minMP4FreeBoxBytes, m.outFtypSize+m.outHeadReserve)
 			if zeroFrom < mdatBoxStart {
 				var zeros [8]byte
