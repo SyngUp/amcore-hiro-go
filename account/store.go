@@ -1,6 +1,7 @@
 package account
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -415,6 +416,19 @@ func SaveRunSession(path string, s *StoreSession) error {
 // session JSON file while preserving all other fields. Returns nil without
 // creating a file if path does not exist.
 func UpdateSessionAMPTokens(path string, tokens AMPTokens) error {
+	return editSessionTokens(path, tokens, "")
+}
+
+// ClearSessionMediaUserToken removes a rejected token, including legacy aliases.
+// A different login or a newer token must not be invalidated by a late reply.
+func ClearSessionMediaUserToken(path, rejected string) error {
+	if rejected == "" {
+		return nil
+	}
+	return editSessionTokens(path, AMPTokens{}, rejected)
+}
+
+func editSessionTokens(path string, tokens AMPTokens, rejected string) error {
 	if path == "" {
 		return nil
 	}
@@ -426,8 +440,22 @@ func UpdateSessionAMPTokens(path string, tokens AMPTokens) error {
 		return err
 	}
 	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber() // Preserve large account identifiers when rewriting legacy files.
+	if err := dec.Decode(&doc); err != nil {
 		return err
+	}
+	if doc == nil || !json.Valid(raw) {
+		return errors.New("auth: invalid session document")
+	}
+	if rejected != "" {
+		current := firstNonEmpty(stringField(doc, "mediaUserToken"), stringField(doc, "media_user_token"))
+		if strings.TrimSpace(current) != rejected {
+			return nil
+		}
+		for _, key := range []string{"mediaUserToken", "media_user_token", "mediaUserTokenAcquiredAt", "media_user_token_acquired_at"} {
+			delete(doc, key)
+		}
 	}
 	if mut := strings.TrimSpace(tokens.MediaUserToken); mut != "" {
 		doc["mediaUserToken"] = mut

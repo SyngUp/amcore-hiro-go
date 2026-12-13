@@ -106,6 +106,10 @@ type Client struct {
 
 	tokMu       sync.Mutex
 	tokFlight   *tokenFlight
+	tokRetired  bool
+	tokRejected string
+	tokRetryAt  time.Time
+	tokErr      error
 	mediaToken  string
 	apiToken    string
 	apiTokenExp float64
@@ -118,14 +122,6 @@ type bytesFlight struct {
 	done chan struct{}
 	data []byte
 	err  error
-}
-
-type tokenFlight struct {
-	done       chan struct{}
-	token      string
-	refreshed  time.Time
-	nextExpiry time.Time
-	err        error
 }
 
 // IsAppleGSAHost reports whether host is an Apple Grand Slam Authentication
@@ -265,8 +261,17 @@ func OpenStateDir(stateDir string, opts ClientOptions) (*Client, error) {
 // Profile returns the underlying DeviceProfile.
 func (c *Client) Profile() *account.DeviceProfile { return c.store.Profile() }
 
-// Session returns the underlying StoreSession.
-func (c *Client) Session() *account.StoreSession { return c.session }
+// Session returns a snapshot of the session fields. The cookie jar and
+// account metadata remain shared. Token rotation never mutates the snapshot.
+func (c *Client) Session() *account.StoreSession {
+	c.tokMu.Lock()
+	defer c.tokMu.Unlock()
+	if c.session == nil {
+		return nil
+	}
+	s := *c.session
+	return &s
+}
 
 // StoreClient returns the underlying account.StoreClient.
 func (c *Client) StoreClient() *account.StoreClient { return c.store }
@@ -869,83 +874,6 @@ func (c *Client) DeveloperToken(ctx context.Context) (string, error) {
 	return c.amp.DeveloperToken(ctx)
 }
 
-// MediaUserToken returns a cached or freshly minted Apple Music media-user-token
-// along with its fetched and next-refresh timestamps. Concurrent mint requests
-// are deduplicated via singleflight, and fresh tokens acquired via the Android
-// apiToken (signed-actions) -> createMusicToken chain are cached in memory and
-// persisted atomically to session.json when available.
-func (c *Client) MediaUserToken(ctx context.Context, forceRefresh bool) (token string, refreshedAt, nextRefreshAt time.Time, err error) {
-	c.tokMu.Lock()
-	if !forceRefresh && c.mediaToken != "" && time.Now().Before(c.tokExpires) {
-		tok, ref, exp := c.mediaToken, c.tokFetched, c.tokExpires
-		c.tokMu.Unlock()
-		return tok, ref, exp, nil
-	}
-	if f := c.tokFlight; f != nil {
-		c.tokMu.Unlock()
-		select {
-		case <-f.done:
-			return f.token, f.refreshed, f.nextExpiry, f.err
-		case <-ctx.Done():
-			return "", time.Time{}, time.Time{}, ctx.Err()
-		}
-	}
-	f := &tokenFlight{done: make(chan struct{})}
-	c.tokFlight = f
-	c.tokMu.Unlock()
-
-	go func() {
-		defer func() {
-			c.tokMu.Lock()
-			if c.tokFlight == f {
-				c.tokFlight = nil
-			}
-			c.tokMu.Unlock()
-			close(f.done)
-		}()
-
-		fetchCtx, cancel := detachedFlightContext(ctx, 30*time.Second)
-		defer cancel()
-
-		tokens, ferr := c.store.AcquireAMPTokens(fetchCtx, c.session)
-		if ferr != nil {
-			f.err = ferr
-			return
-		}
-
-		now := time.Now()
-		if tokens.AcquiredAt > 0 {
-			now = time.UnixMilli(int64(tokens.AcquiredAt * 1000))
-		}
-
-		c.tokMu.Lock()
-		c.cacheMediaToken(tokens.MediaUserToken, now)
-		c.apiToken = tokens.APIToken
-		c.apiTokenExp = tokens.APITokenExpiresAt
-		c.session.MediaUserToken = tokens.MediaUserToken
-		c.session.APIToken = tokens.APIToken
-		c.session.APITokenExpiresAt = tokens.APITokenExpiresAt
-		c.session.MediaUserTokenAcquiredAt = tokens.AcquiredAt
-		// Replacement and logout hold the same lock while changing the
-		// on-disk login. Never retain a writable path across that boundary.
-		if c.sessionPath != "" {
-			_ = account.UpdateSessionAMPTokens(c.sessionPath, tokens)
-		}
-		exp := c.tokExpires
-		c.tokMu.Unlock()
-		f.token = tokens.MediaUserToken
-		f.refreshed = now
-		f.nextExpiry = exp
-	}()
-
-	select {
-	case <-f.done:
-		return f.token, f.refreshed, f.nextExpiry, f.err
-	case <-ctx.Done():
-		return "", time.Time{}, time.Time{}, ctx.Err()
-	}
-}
-
 // SongLyrics fetches TTML lyrics for adamID via AMP API using this account's token,
 // retrying once with a freshly minted Media-User-Token if Apple rejects a cached token.
 func (c *Client) SongLyrics(ctx context.Context, adamID string, opts LyricsOptions) (string, error) {
@@ -960,9 +888,12 @@ func (c *Client) SongLyrics(ctx context.Context, adamID string, opts LyricsOptio
 	}
 	out, err := c.amp.SongLyrics(ctx, mut, region, adamID, ampOpts)
 	if err != nil && ampapi.IsUserTokenRejected(err) {
-		mut2, _, _, rerr := c.MediaUserToken(ctx, true)
+		mut2, _, _, rerr := c.mediaUserToken(ctx, false, mut)
 		if rerr == nil && mut2 != "" && mut2 != mut {
-			return c.amp.SongLyrics(ctx, mut2, region, adamID, ampOpts)
+			out, err = c.amp.SongLyrics(ctx, mut2, region, adamID, ampOpts)
+			if ampapi.IsUserTokenRejected(err) {
+				c.rejectMediaToken(mut2)
+			}
 		}
 	}
 	return out, err

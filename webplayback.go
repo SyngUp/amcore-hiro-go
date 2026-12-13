@@ -44,8 +44,9 @@ func (c *Client) fetchWebPlaybackKey(ctx context.Context, adamID, keyURI string)
 	}
 
 	var ckcBytes []byte
+	var rejected string
 	for attempt := 0; attempt < 2; attempt++ {
-		mut, _, _, err := c.MediaUserToken(ctx, attempt > 0)
+		mut, _, _, err := c.mediaUserToken(ctx, false, rejected)
 		if err != nil {
 			return nil, fmt.Errorf("amcore: webPlayback media-user-token: %w", err)
 		}
@@ -54,12 +55,14 @@ func (c *Client) fetchWebPlaybackKey(ctx context.Context, adamID, keyURI string)
 			break
 		}
 		if attempt == 0 && ampapi.IsUserTokenRejected(err) {
+			rejected = mut
 			continue
 		}
 		if ampapi.IsRegionUnavailable(err) {
 			return nil, &regionalUnavailableError{msg: err.Error()}
 		}
 		if ampapi.IsUserTokenRejected(err) {
+			c.rejectMediaToken(mut)
 			return nil, fmt.Errorf("%w: %v", ErrSessionExpired, err)
 		}
 		return nil, fmt.Errorf("amcore: %w", err)
@@ -93,8 +96,9 @@ func (c *Client) WebPlaybackVariants(ctx context.Context, adamID string) ([]hls.
 		return nil, errors.New("amcore: empty adamID")
 	}
 	var assets []ampapi.WebPlaybackAudioAsset
+	var rejected string
 	for attempt := 0; attempt < 2; attempt++ {
-		mut, _, _, err := c.MediaUserToken(ctx, attempt > 0)
+		mut, _, _, err := c.mediaUserToken(ctx, false, rejected)
 		if err != nil {
 			return nil, fmt.Errorf("amcore: webPlayback media-user-token: %w", err)
 		}
@@ -103,12 +107,14 @@ func (c *Client) WebPlaybackVariants(ctx context.Context, adamID string) ([]hls.
 			break
 		}
 		if attempt == 0 && ampapi.IsUserTokenRejected(err) {
+			rejected = mut
 			continue
 		}
 		if ampapi.IsRegionUnavailable(err) {
 			return nil, &regionalUnavailableError{msg: err.Error()}
 		}
 		if ampapi.IsUserTokenRejected(err) {
+			c.rejectMediaToken(mut)
 			return nil, fmt.Errorf("%w: %v", ErrSessionExpired, err)
 		}
 		return nil, fmt.Errorf("amcore: %w", err)

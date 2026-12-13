@@ -440,7 +440,7 @@ func (m *Manager) Close() error {
 		}
 		if a.client != nil {
 			a.client.tokMu.Lock()
-			a.client.sessionPath = ""
+			a.client.retireTokensLocked()
 			a.client.tokMu.Unlock()
 		}
 	}
@@ -1934,7 +1934,7 @@ func (m *Manager) retireAccountLocked(a *managedAccount) {
 		a.retire()
 	}
 	if a.client != nil {
-		a.client.sessionPath = ""
+		a.client.retireTokensLocked()
 	}
 	m.stopLeaseLocked(a.id)
 	m.clearManifestScope(a.playbackScope())
