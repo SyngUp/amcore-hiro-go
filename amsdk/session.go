@@ -74,12 +74,14 @@ func NewSession(cfg SessionConfig) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	s := &Session{ctx: ctx, cancel: cancel, host: host, scope: scope}
-	s.files = cacheFiles(scope.Dir(p.CacheDir), h.Cache, h.Covers, h.Uploads)
-	if b, ok := h.Engine.(*amcore.PlaybackAccount); ok {
-		s.native = b
+	parent := context.Background()
+	bound, _ := h.Engine.(*amcore.PlaybackAccount)
+	if bound != nil {
+		parent = bound.Lifetime()
 	}
+	ctx, cancel := context.WithCancel(parent)
+	s := &Session{ctx: ctx, cancel: cancel, host: host, scope: scope, native: bound}
+	s.files = cacheFiles(scope.Dir(p.CacheDir), h.Cache, h.Covers, h.Uploads)
 	hc := http.Client{}
 	if p.HTTPClient != nil {
 		hc = *p.HTTPClient
@@ -96,11 +98,11 @@ func NewSession(cfg SessionConfig) (*Session, error) {
 }
 
 func (s *Session) check() error {
+	if s.native != nil && s.native.Lifetime().Err() != nil {
+		return ErrStaleAccount
+	}
 	if s.ctx.Err() != nil {
 		return ErrClosed
-	}
-	if s.native != nil && !s.native.Ready() {
-		return ErrStaleAccount
 	}
 	return nil
 }
@@ -109,6 +111,10 @@ func (s *Session) check() error {
 // native login. A successful replacement login can have the same Scope.
 // This check is local and does not verify subscription or token expiry.
 func (s *Session) Ready() bool { return s.check() == nil }
+
+// Done closes on explicit close or revocation of the bound native login.
+// Consumers with buffered audio should stop even without another request.
+func (s *Session) Done() <-chan struct{} { return s.ctx.Done() }
 
 // Scope is the identity bound to the session.
 func (s *Session) Scope() playback.Scope { return s.scope }

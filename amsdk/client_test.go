@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/amhelper"
@@ -145,6 +146,32 @@ func TestClosedSessionAndClientLifetimes(t *testing.T) {
 	}
 	if _, err := c.Session(t.Context()); err != nil {
 		t.Fatalf("owner: %v", err)
+	}
+}
+
+func TestRemovalCancelsExistingWorkBeforeAnotherResolve(t *testing.T) {
+	c := testClient(t)
+	s, err := c.Session(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := s.operation(t.Context())
+	defer cancel()
+	if err := c.Manager().RemoveAccount(s.Scope().AccountID); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-s.Done():
+	default:
+		t.Fatal("buffered work can outlive a removed login")
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("active operation did not stop")
+	}
+	if _, err := s.Resolve(t.Context(), playback.Request{ID: "ra.1"}); !errors.Is(err, ErrStaleAccount) {
+		t.Fatalf("removed login: %v", err)
 	}
 }
 

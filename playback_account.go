@@ -23,7 +23,12 @@ type PlaybackAccount struct {
 // BindPlayback resolves a selector once. New logins, including a replacement
 // for the same account, need a new binding.
 func (m *Manager) BindPlayback(selector string) (*PlaybackAccount, error) {
-	a, err := m.pick(selector)
+	m.mu.Lock()
+	a, err := m.pickLocked(selector)
+	if err == nil && a.lifetime == nil {
+		a.lifetime, a.retire = context.WithCancel(context.Background())
+	}
+	m.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -39,12 +44,16 @@ func (m *Manager) BindPlayback(selector string) (*PlaybackAccount, error) {
 	return &PlaybackAccount{manager: m, account: a, keys: keys}, nil
 }
 
+// Lifetime is canceled when this particular login is removed, replaced,
+// or the manager closes. It is not a request context.
+func (b *PlaybackAccount) Lifetime() context.Context { return b.account.lifetime }
+
 // Info returns the bound identity. A removed account cannot use cached keys.
 func (b *PlaybackAccount) Info() (AccountInfo, error) {
 	b.manager.mu.RLock()
 	defer b.manager.mu.RUnlock()
 	for _, a := range b.manager.accounts {
-		if a == b.account {
+		if a == b.account && a.lifetime.Err() == nil {
 			return b.manager.infoOf(a, b.manager.defaultAccount), nil
 		}
 	}

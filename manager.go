@@ -122,6 +122,10 @@ type ManagerOptions struct {
 }
 
 type managedAccount struct {
+	// Created on the first playback binding under Manager.mu. Each login
+	// owns a different lifetime, even if the storefront and ID are unchanged.
+	lifetime      context.Context
+	retire        context.CancelFunc
 	loginRevision uint64
 	id            string
 	name          string
@@ -401,6 +405,11 @@ func (m *Manager) KeyStore() *KeyStore {
 func (m *Manager) Close() error {
 	now := m.now()
 	m.mu.Lock()
+	for _, a := range m.accounts {
+		if a.retire != nil {
+			a.retire()
+		}
+	}
 	for id, p := range m.logins {
 		delete(m.logins, id)
 		if p != nil {
@@ -730,6 +739,10 @@ func (m *Manager) applyAccountOrderLocked() {
 func (m *Manager) pick(selector string) (*managedAccount, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.pickLocked(selector)
+}
+
+func (m *Manager) pickLocked(selector string) (*managedAccount, error) {
 	if len(m.accounts) == 0 {
 		return nil, ErrNoAccount
 	}
@@ -1473,6 +1486,9 @@ func (m *Manager) finalizeAccount(ctx context.Context, id, username, dir string,
 	replaced := false
 	for i, a := range m.accounts {
 		if a.id == id {
+			if a.retire != nil {
+				a.retire()
+			}
 			m.m3u8.DeleteAccount(a.playbackScope())
 			m.webPlayback.DeleteAccount(a.playbackScope())
 			m.accounts[i] = ma
@@ -1501,6 +1517,9 @@ func (m *Manager) RemoveAccount(selector string) error {
 	for i, a := range m.accounts {
 		if a.matches(sel) {
 			m.clearPendingLoginLocked(a.id)
+			if a.retire != nil {
+				a.retire()
+			}
 			m.accounts = append(m.accounts[:i], m.accounts[i+1:]...)
 			if a.dir != m.stateDir {
 				_ = os.RemoveAll(a.dir)
