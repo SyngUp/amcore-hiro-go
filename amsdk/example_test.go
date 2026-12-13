@@ -12,6 +12,19 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/playback"
 )
 
+// Catalog browsing needs a storefront but no signed-in account or player.
+func ExampleNewData() {
+	data := amsdk.NewData(amsdk.DataConfig{Scope: playback.Scope{Storefront: "jp"}})
+	songs, err := data.SearchSongs(context.Background(), "MyGO!!!!!")
+	if err != nil {
+		log.Print(playback.Diagnose(err))
+		return
+	}
+	for _, song := range songs {
+		fmt.Println(song.Title, song.ArtistName)
+	}
+}
+
 // Use an existing sign-in and inspect the selected rendition without exposing
 // the stream URL or its authorization headers.
 func ExampleOpen() {

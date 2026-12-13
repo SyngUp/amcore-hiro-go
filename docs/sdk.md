@@ -1,6 +1,15 @@
 # Using the SDK and the optional player
 
-Start with [the native client examples](../amsdk/example_test.go). The root module supports catalog and library access, stream resolution, downloads and cache management. Add the nested [player module](../player/example_test.go) for local decoding and audio output. Queue order, repeat, shuffle, UI, media keys, filenames and job scheduling belong to the application.
+Choose the smallest entry point that owns the work you want to delegate. These are layers over the same services, not independent implementations.
+
+| Need | Start with | Application owns |
+| --- | --- | --- |
+| Catalog or a host-managed credential | [`amsdk.NewData`](../amsdk/example_test.go) | Identity and its lifetime |
+| Signed-in data, resolution or saving | `amsdk.Open` → `client.Session(ctx)` | Account selection, filenames and job scheduling |
+| Play songs with a managed queue | [`player.New(session)`](../player/example_test.go) | UI, media keys and any policy overrides |
+| Control every handoff | `player.NewEngine(events)` | Queue, activation tokens, events and handle ownership |
+
+The first two paths use only the root module. Add the nested `player` module only for decoding and output. Use the lower-level `ampapi`, `playback` and `download` packages directly when you need their full request and response types.
 
 ## Opening a client
 
@@ -27,11 +36,75 @@ if err != nil {
 ```
 
 - `Open` loads existing accounts. Provisioning and login remain explicit operations on `client.Manager()`. With `Config.Manager`, omit `StateDir`. The caller owns the supplied manager and closes it after the client.
-- `WithAccount` overrides `Config.Account` for one request. The manager default applies when both are empty. Each session pins a login and storefront. Remove or replace a login and `session.Ready()` becomes false, even on a fresh login with the same ID. Obtain a new session before resolving again.
+- `WithAccount` overrides `Config.Account` for one request. The manager default applies when both are empty. Each session pins a login and storefront. Removing or replacing the login (even with the same ID), closing the manager or closing the session closes `session.Done()` and makes `session.Ready()` false. A managed player stops on revocation; hosts with buffered audio must also observe `Done()`. For a deliberate switch close the player first, then obtain another session and create a new player. Changing the manager default does not retarget a session.
 - `client.Resolve` and `client.Warm` select the session automatically. `session.Warm` prepares a plan. `session.Invalidate` drops a specific plan before renewal. Requests sharing a plan can cancel independently.
 - Open a returned URL with `session.HTTPClient()` or `client.HTTPClient()`. The latter routes multiple active sessions by their private URL prefixes. These addresses are process-local. Keep the client and session open until the response body or track closes. Never persist or log URLs, tokens, headers or raw account objects.
 - Apps with an existing identity provider can use `amsdk.NewSession`. Set `Playback.Scope` to a stable opaque account ID and storefront. The zero scope preserves the previous single-user layout. Bind callbacks to one immutable login and replace the whole session on account changes. The session owns its helper host and borrows the supplied engine.
 - If the host wraps `http.DefaultTransport`, the SDK preserves that transport for external requests. The wrapper owns the TLS policy, dialer, timeouts and connection pool. To configure CDN proxy routing, pinned addresses or custom dials, supply a concrete `BaseTransport` to `cdnhttp`. A wrapped transport cannot apply those options and returns an error before sending a request.
+
+## From discovery to playback
+
+With a session open, play the first page of search results. Keep the player alive after `Play` returns; `ctx` bounds startup, not the playback lifetime.
+
+```go
+songs, err := session.SearchSongs(ctx, "MyGO!!!!!")
+if err != nil || len(songs) == 0 {
+    return err
+}
+p, err := player.New(session)
+if err != nil {
+    return err
+}
+defer p.Close()
+if err := p.Play(ctx, songs...); err != nil {
+    return err
+}
+for range p.Changes() {
+    state := p.State()
+    if state.Err != nil || state.Ended {
+        return state.Err
+    }
+}
+return p.State().Err
+```
+
+`Changes` wakes one observer and coalesces notifications. Read `State()` for the latest selection, startup status, error or queue end; poll for continuous position. `AheadErr` describes speculative preparation, not failure of the playing track. `Index` addresses an occurrence in `Queue()` even when adjacent songs have the same ID.
+
+`session.Library().Songs(ctx, library.ItemsOptions{Limit: 25})` returns the same `[]amsdk.Song` as a search. `BrowseSong`, `SongFromItem`, `LibrarySong` and `CatalogSong` convert individual results. A paired song plays and downloads by catalog ID; an unpaired upload uses its library ID and upload path. Library IDs belong to the originating account. Do not carry them to another account. `session.DownloadSong(ctx, song, dst)` uses the default quality; `song.Request(quality, policy)` builds a custom request for `Resolve` or `Download`.
+
+### Data without a player
+
+```go
+data := amsdk.NewData(amsdk.DataConfig{
+    Scope: playback.Scope{Storefront: "jp"},
+})
+songs, err := data.SearchSongs(ctx, "MyGO!!!!!")
+```
+
+For a signed-in host supply `DataConfig.API` to reuse its `*ampapi.Client`, a stable `Scope.AccountID` for synchronization, and `MediaUserToken`. `amsdk.FixedToken(token)` leaves renewal to the host. A renewable provider takes `(ctx, refresh)` and must always represent the same login. The SDK can retry the **refused HTTP request** with a replacement token, not the surrounding multi-page read or playlist edit. A returned error does not roll back earlier successful writes. Reconcile before retrying a partially applied operation.
+
+Both `data` and `session` expose:
+
+- `Catalog().Search`, `Charts`, `Song`, `Artist`, `Album` and `Playlist` for grouped discovery and metadata; `Home`, `Lyrics` and `RecentSongs` for personalized data.
+- `Library().Items`, `Search`, `Newest`, `Sync`, `Add`, `SetFavorite` and `RemoveAlbum`. Album removal checks for uploads first and returns `library.ErrContainsUploadedTracks` instead of deleting them.
+- `Playlists().Tracks`, `Create`, `Add`, `Move`, `Remove`, `Rename` and `Delete`. Removing tracks requires library IDs and removes all matching occurrences.
+- `Radio` and `NextSongs` for a recommendation feed. These return finite songs, unlike a live stream.
+- `Replay` for the latest eligible annual summary and its top views. A successful response without an eligible year returns `library.ErrReplayUnavailable`; an HTTP refusal is a request error. The SDK does not substitute a playlist or estimate play counts.
+
+### Override only what differs
+
+`player.New` starts with high quality, ordinary fallback, a sequential queue and gapless prefetch. No disk audio cache or listening history is enabled by default.
+
+| Policy | Hook |
+| --- | --- |
+| Queue | `SetRepeat`, `SetShuffle`, `SetUpcoming` (replace the tail without restarting), or `WithNext` for automatic choices only. Return a queue index or `-1` to stop. Do not call the player from this synchronous callback. Use `SetUpcoming` for asynchronous feeds. |
+| Rendition | `WithQuality` or `WithQualityFor` (may run concurrently for a prefetch). |
+| Transfers | `WithRetry` controls bounded transfer recovery. `WithoutPrefetch` defers preparation to natural end and disables joins. `WithCrossfade` requests an overlap. |
+| Storage | `WithEngineOptions(player.WithCache(cache))` or `WithEngineOptions(player.WithAudioStore(store))` for a host store. Respect the supplied scoped keys. |
+| Output | `p.Engine()` for volume, Sound Check, device, spectrum, DSP and signal path. Do not also activate tracks, manage the ahead slot or close this engine. |
+| History | `player.WithActivity(sink)` accepts a local implementation or `session.Reporter(onError)`. Events follow committed catalog playback, not prefetch. Close the player, call `reporter.Flush(timeout)` and then close the session. Do not double-report from the host. |
+
+For full scheduling control start with a standalone engine instead. Neither path imports audio into the root module.
 
 ## Quality and diagnostics
 
@@ -74,12 +147,12 @@ Start `client.SyncLibrary` with an empty `library.Snapshot`. Persist `Changes.Ne
 
 An unconstrained cache lookup may serve a better tier than the one requested. Policy-constrained probes also include the policy and requested tier. `player.TrackRequestFromStream` fills in the scoped audio key. For an offline probe before resolution, use `playback.ScopedID(session.Scope().AudioKey(req.Policy, req.Quality), req.ID)` as `CacheID` and leave the URL empty. A miss returns `player.ErrCacheMiss`. Store only the stream attributes needed for replay.
 
-## Playing and scheduling tracks
+## Scheduling tracks in the host
 
 [The two-song example](../player/example_test.go) demonstrates the event contract. Keep the engine alive for the playback lifetime and close it before closing the SDK.
 
-1. Set the HTTP client on `player.NewEngine`. Convert a resolved stream with `player.TrackRequestFromStream`. Give each prepared rendition a key unique to the account, track and quality decision.
-2. For finite songs, set `track.Recovery.Refresh = player.RefreshStream(session, req, stream)`. A bounded retry continues the existing decoder when a strong validator or a byte-for-byte prefix confirms continuity. A changed representation is rejected. A short startup deadline can be passed to `PrepareTrack` with a separate playback lifetime. `OpenTrack` uses a single context throughout.
+1. Call `engine.SetHTTPClient(session.HTTPClient())`. Use `engine.PrepareSong(ctx, lifetime, session, key, req)` for the managed player's offline probe, resolution and renewal. Give each prepared occurrence a unique key. Set `req.Ahead` for speculative work.
+2. For a custom source, convert a resolved stream with `player.TrackRequestFromStream` and set `track.Recovery.Refresh = player.RefreshStream(session, req, stream)` for finite songs. A bounded retry continues the existing decoder when a strong validator or a byte-for-byte prefix confirms continuity. A changed representation is rejected. A short startup deadline can be passed to `PrepareTrack` with a separate playback lifetime. `OpenTrack` uses a single context throughout.
 3. `Activate` consumes an opened handle. Use its token to call `QueueNext` with another handle and a nonnegative overlap. On failure the caller still owns that second handle. Alternatively, finish `Prefetch` and schedule it with `QueueAhead`. Speculative prefetch alone never advances the queue. Use `ClearAhead` when the choice changes.
 4. Zero overlap joins on the next output frame. Positive overlap uses complementary cosine gains on the mixer clock. The outgoing decoder can buffer the overlap plus its normal read-ahead, up to 16 MiB of PCM, so the fade follows the decoded end even when the fragment index rounds the duration. Larger fades use the estimated length until EOF is known. Late buffering can shorten the fade or delay a join. Shared output resamples a different source rate to the current clock. The decoder honors AAC edit lists. An additional iTunSMPB trim requires an exact length match. Unmarked or inconsistent encodings can retain silence.
 5. Dispatch callbacks onto the application's own event loop. Check activation tokens even for repeated IDs. `Transitioned` replaces the preceding track's `Ended` and supplies a new token. `Error` with a nonzero token stops that activation with `Snapshot.Failed`. Keep the same queue entry and reopen at the reported position on retry. Token zero denotes speculative failure. `Ended` alone means a natural end.

@@ -24,6 +24,14 @@ func ExampleNew() {
 		log.Print(playback.Diagnose(err))
 		return
 	}
+	songs, err := session.SearchSongs(ctx, "MyGO!!!!!")
+	if err != nil {
+		log.Print(playback.Diagnose(err))
+		return
+	}
+	if len(songs) == 0 {
+		return
+	}
 	p, err := player.New(session, player.WithCrossfade(3*time.Second))
 	if err != nil {
 		log.Print(playback.Diagnose(err))
@@ -31,7 +39,7 @@ func ExampleNew() {
 	}
 	defer p.Close()
 	p.Engine().SetSoundCheck(true)
-	if err := p.Play(ctx, amsdk.Song{CatalogID: "123456789"}, amsdk.Song{CatalogID: "123456790"}); err != nil {
+	if err := p.Play(ctx, songs...); err != nil {
 		log.Print(playback.Diagnose(err))
 		return
 	}
@@ -45,6 +53,9 @@ func ExampleNew() {
 			return
 		}
 		fmt.Println(state.Index, state.Song.CatalogID)
+	}
+	if err := p.State().Err; err != nil { // session revoked
+		log.Print(playback.Diagnose(err))
 	}
 }
 

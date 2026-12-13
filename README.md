@@ -10,7 +10,7 @@ Its original implementation comes from [Hiro](https://github.com/SyngUp/Hiro), f
 
 ## Getting started
 
-Open an existing native account with [`amsdk.Open`](amsdk/example_test.go). Use the [SDK integration guide](docs/sdk.md) for scoped caches, quality policy, atomic downloads, library synchronization and error handling. Applications that play audio can add the [optional player module](player/example_test.go) for gapless joins, crossfades, recovery, EQ and device selection. The application's queue decides what plays next.
+Browse with [`amsdk.NewData`](amsdk/example_test.go), or open an existing native account with `amsdk.Open`. A session can turn a search or library page into songs ready to download or play. The [optional player module](player/example_test.go) can manage the queue for you, accept your policies or leave all scheduling to your application. See the [SDK integration guide](docs/sdk.md) for examples and ownership rules.
 
 ## Design Principles
 
@@ -29,7 +29,7 @@ Open an existing native account with [`amsdk.Open`](amsdk/example_test.go). Use 
 
 | Package | Third-Party Deps | Purpose |
 | :--- | :--- | :--- |
-| **`amsdk`** | Sibling root pkgs | High-level client, pinned sessions, in-process transport, scoped downloads and library sync. |
+| **`amsdk`** | Sibling root pkgs | Data-only services, pinned sessions, song references, in-process transport, scoped downloads and library sync. |
 | **`cache`** | None | Shared cache statistics and selective clearing by class. |
 | **`download`** | Sibling root pkgs | Atomic saving of finite streams, native HLS downloads and progressive M4A output. |
 | **`ampapi/library`** | Sibling root pkgs | Library operations, scoped snapshot reconciliation and bounded additions-only scans. |
@@ -50,7 +50,7 @@ Open an existing native account with [`amsdk.Open`](amsdk/example_test.go). Use 
 
 | Package | Purpose |
 | :--- | :--- |
-| **`player`** | Progressive and local M4A playback, live radio, transfer recovery, tokenized transitions, signal path and DSP control. |
+| **`player`** | Optional song queue, shuffle, repeat, gapless playback and crossfades over the same engine as host-managed scheduling, live radio, recovery and DSP. |
 | **`player/audio`** | Device enumeration and switching, frame-clock mixing, parametric EQ and optional direct integer PCM on supported endpoints. |
 | **`player/heaac`** | Embedded WASM HE-AAC decoder (`wazero`), optional via `-tags noheaac`. |
 
