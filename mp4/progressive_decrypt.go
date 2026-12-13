@@ -335,17 +335,15 @@ func (m *ProgressiveMuxer) WriteFragment(ctx context.Context, frag *FragmentInpu
 		for _, localIdx := range m.damagedLocalIndices {
 			sampleNum := int(priorSamples) + localIdx + 1
 			if localIdx == n-1 {
-				st := InspectALACPacket(samples[localIdx], m.alacParams)
 				m.pendingEscape = &pendingEscapeSample{
 					pkt:       append([]byte(nil), samples[localIdx]...),
 					meta:      metas[localIdx],
 					sampleNum: sampleNum,
-					bodyEnd:   st.BodyEndBit,
 				}
 				deferLast = true
 				continue
 			}
-			m.concealOrPatchALACPacket(samples[localIdx], samples[localIdx+1], sampleNum, -1)
+			m.concealOrPatchALACPacket(samples[localIdx], samples[localIdx+1], sampleNum)
 		}
 	}
 
@@ -431,20 +429,17 @@ func (m *ProgressiveMuxer) recordSampleTiming(meta SampleMeta) {
 	}
 }
 
-func (m *ProgressiveMuxer) concealOrPatchALACPacket(pkt, nextPkt []byte, sampleNum, bodyEndHint int) {
-	if ConcealALACEscapePacket(pkt, nextPkt, m.alacParams) {
-		m.concealedEscapeFrames++
-		m.repairedPackets++
-	} else {
-		bodyEnd := bodyEndHint
-		if bodyEnd < 0 {
-			bodyEnd = InspectALACPacket(pkt, m.alacParams).BodyEndBit
-		}
-		if bodyEnd >= 0 && PatchALACPacketTerminator(pkt, bodyEnd) {
+func (m *ProgressiveMuxer) concealOrPatchALACPacket(pkt, nextPkt []byte, sampleNum int) {
+	st := InspectALACPacket(pkt, m.alacParams)
+	if st.NeedsRepair() {
+		if ConcealALACEscapePacket(pkt, nextPkt, m.alacParams) {
+			m.concealedEscapeFrames++
+			m.repairedPackets++
+		} else if PatchALACPacketTerminator(pkt, st.BodyEndBit) {
 			m.repairedPackets++
 		}
+		st = InspectALACPacket(pkt, m.alacParams)
 	}
-	st := InspectALACPacket(pkt, m.alacParams)
 	if !st.CleanTerminator() {
 		if m.firstUnterminated == 0 || sampleNum < m.firstUnterminated {
 			m.firstUnterminated = sampleNum
@@ -459,7 +454,7 @@ func (m *ProgressiveMuxer) flushPendingEscape(ctx context.Context, nextPkt []byt
 	if pe == nil {
 		return nil
 	}
-	m.concealOrPatchALACPacket(pe.pkt, nextPkt, pe.sampleNum, pe.bodyEnd)
+	m.concealOrPatchALACPacket(pe.pkt, nextPkt, pe.sampleNum)
 
 	if m.sampleHandler != nil {
 		if len(pe.pkt) > 0 {
@@ -682,7 +677,7 @@ func (m *ProgressiveMuxer) processSampleRange(
 				if st.InvisibleDamagedEscape() {
 					res.invisibleDamagedFrames++
 				}
-				if repairMode == ALACRepairConceal {
+				if repairMode == ALACRepairConceal && st.NeedsRepair() {
 					if len(res.damagedFrameIndices) < maxInlineALACDamageIndices {
 						res.damagedFrameIndices = append(res.damagedFrameIndices, sampleNum)
 					}

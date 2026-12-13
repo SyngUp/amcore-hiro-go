@@ -642,3 +642,75 @@ func TestExtractALACParamsQuickTimeV1V2(t *testing.T) {
 		}
 	}
 }
+
+// Independent scalar predictor for checking prefix synthesis.
+func alacLPCPredict(errBuf []int32, coefs []int16, lpcQuant, bps int) []int32 {
+	n := len(errBuf)
+	out := make([]int32, n)
+	if n == 0 {
+		return out
+	}
+	order := len(coefs)
+	out[0] = alacSignExtend(errBuf[0], bps)
+	if order == 0 {
+		for i := 1; i < n; i++ {
+			out[i] = alacSignExtend(errBuf[i], bps)
+		}
+		return out
+	}
+	if order == 31 {
+		for i := 1; i < n; i++ {
+			out[i] = alacSignExtend(out[i-1]+errBuf[i], bps)
+		}
+		return out
+	}
+	c := append([]int16(nil), coefs...)
+	lim := order + 1
+	if lim > n {
+		lim = n
+	}
+	for i := 1; i < lim; i++ {
+		out[i] = alacSignExtend(out[i-1]+errBuf[i], bps)
+	}
+	for i := order + 1; i < n; i++ {
+		d := out[i-order-1]
+		var sum int32 = 1 << uint(lpcQuant-1)
+		for j := 0; j < order; j++ {
+			sum += (out[i-1-j] - d) * int32(c[j])
+		}
+		val := d + (sum >> uint(lpcQuant)) + errBuf[i]
+		out[i] = alacSignExtend(val, bps)
+
+		e := errBuf[i]
+		if e > 0 {
+			for j := 0; j < order && e > 0; j++ {
+				dd := d - out[i-order+j]
+				var sgn int32
+				if dd > 0 {
+					sgn = 1
+				} else if dd < 0 {
+					sgn = -1
+				}
+				c[order-1-j] -= int16(sgn)
+				if sgn != 0 {
+					e -= ((dd * sgn) >> uint(lpcQuant)) * int32(j+1)
+				}
+			}
+		} else if e < 0 {
+			for j := 0; j < order && e < 0; j++ {
+				dd := d - out[i-order+j]
+				var sgn int32
+				if dd > 0 {
+					sgn = -1
+				} else if dd < 0 {
+					sgn = 1
+				}
+				c[order-1-j] -= int16(sgn)
+				if sgn != 0 {
+					e -= ((dd * sgn) >> uint(lpcQuant)) * int32(j+1)
+				}
+			}
+		}
+	}
+	return out
+}

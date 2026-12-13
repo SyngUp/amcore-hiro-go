@@ -54,19 +54,9 @@ type ALACDecoder struct {
 // NewALACDecoder constructs a reusable pure-Go ALAC packet decoder configured
 // from an MP4 ALAC magic cookie ([ALACParams]).
 func NewALACDecoder(params ALACParams) (*ALACDecoder, error) {
-	if params.MaxSamplesPerFrame == 0 || params.MaxSamplesPerFrame > maxALACDecodeFrameSamples {
-		return nil, fmt.Errorf("mp4: invalid ALAC maxSamplesPerFrame %d", params.MaxSamplesPerFrame)
+	if err := params.validate(); err != nil {
+		return nil, err
 	}
-	if params.SampleSize < 8 || params.SampleSize > 32 {
-		return nil, fmt.Errorf("mp4: unsupported ALAC sample size %d", params.SampleSize)
-	}
-	if params.Channels == 0 || params.Channels > 8 {
-		return nil, fmt.Errorf("mp4: unsupported ALAC channel count %d", params.Channels)
-	}
-	if params.RiceLimit == 0 || params.RiceLimit > 32 {
-		return nil, fmt.Errorf("mp4: invalid ALAC rice limit %d", params.RiceLimit)
-	}
-
 	maxN := int(params.MaxSamplesPerFrame)
 	d := &ALACDecoder{
 		params: params,
@@ -85,6 +75,23 @@ func NewALACDecoder(params ALACParams) (*ALACDecoder, error) {
 	return d, nil
 }
 
+func (params *ALACParams) validate() error {
+	if params.MaxSamplesPerFrame == 0 || params.MaxSamplesPerFrame > maxALACDecodeFrameSamples {
+		return fmt.Errorf("mp4: invalid ALAC maxSamplesPerFrame %d", params.MaxSamplesPerFrame)
+	}
+	if params.SampleSize < 8 || params.SampleSize > 32 {
+		return fmt.Errorf("mp4: unsupported ALAC sample size %d", params.SampleSize)
+	}
+	if params.Channels == 0 || params.Channels > 8 {
+		return fmt.Errorf("mp4: unsupported ALAC channel count %d", params.Channels)
+	}
+	if params.RiceLimit > 32 {
+		return fmt.Errorf("mp4: invalid ALAC rice limit %d", params.RiceLimit)
+	}
+
+	return nil
+}
+
 // Params returns the [ALACParams] this decoder was configured with.
 func (d *ALACDecoder) Params() ALACParams {
 	return d.params
@@ -92,6 +99,9 @@ func (d *ALACDecoder) Params() ALACParams {
 
 // DecodePacket decodes one complete ALAC access unit into sign-extended int32
 // PCM channel slices (one slice per channel, each of length sampleCount).
+//
+// Once all audio is complete, playback tolerates a missing or overwritten
+// END slot. Use [InspectALACPacket] to check the terminator separately.
 //
 // The returned channel slices alias internal decoder buffers and are
 // overwritten on the next call to DecodePacket.
@@ -101,68 +111,14 @@ func (d *ALACDecoder) DecodePacket(packet []byte) (channels [][]int32, sampleCou
 	}
 
 	br := fastALACBitReader{buf: packet, totalBits: len(packet) * 8}
-	chOut := 0
-	expectedCh := int(d.params.Channels)
-	sampleCount = -1
-
-	for {
-		if chOut == expectedCh && br.left() < 3 {
-			// Some encoders omit the trailing ID_END element once all channels are written.
-			if sampleCount <= 0 {
-				return nil, 0, fmt.Errorf("mp4: incomplete ALAC packet: decoded %d/%d channels, %d samples", chOut, expectedCh, sampleCount)
-			}
-			for ch := 0; ch < expectedCh; ch++ {
-				d.views[ch] = d.out[ch][:sampleCount]
-			}
-			return d.views, sampleCount, nil
-		}
-		elem, err := br.read(3)
-		if err != nil {
-			return nil, 0, fmt.Errorf("mp4: read ALAC element tag: %w", err)
-		}
-		switch elem {
-		case 0, 1, 3: // ID_SCE (mono), ID_CPE (stereo), ID_LFE (mono)
-			elemCh := 1
-			if elem == 1 {
-				elemCh = 2
-			}
-			if chOut+elemCh > expectedCh {
-				return nil, 0, fmt.Errorf("mp4: ALAC packet channels (%d) exceed config (%d)", chOut+elemCh, expectedCh)
-			}
-			n, err := d.decodeElement(&br, elemCh, d.out[chOut:chOut+elemCh])
-			if err != nil {
-				return nil, 0, err
-			}
-			if sampleCount < 0 {
-				sampleCount = n
-			} else if n != sampleCount {
-				return nil, 0, fmt.Errorf("mp4: ALAC element sample count mismatch (%d vs %d)", n, sampleCount)
-			}
-			chOut += elemCh
-
-		case 4: // ID_DSE
-			if err := skipALACDSE(&br); err != nil {
-				return nil, 0, err
-			}
-
-		case 6: // ID_FIL
-			if err := skipALACFIL(&br); err != nil {
-				return nil, 0, err
-			}
-
-		case 7: // ID_END
-			if chOut != expectedCh || sampleCount <= 0 {
-				return nil, 0, fmt.Errorf("mp4: incomplete ALAC packet: decoded %d/%d channels, %d samples", chOut, expectedCh, sampleCount)
-			}
-			for ch := 0; ch < expectedCh; ch++ {
-				d.views[ch] = d.out[ch][:sampleCount]
-			}
-			return d.views, sampleCount, nil
-
-		default:
-			return nil, 0, fmt.Errorf("mp4: unsupported ALAC element tag %d", elem)
-		}
+	n, _, err := br.readPacket(&d.params, d, false)
+	if err != nil {
+		return nil, 0, err
 	}
+	for ch := range d.views {
+		d.views[ch] = d.out[ch][:n]
+	}
+	return d.views, n, nil
 }
 
 // DecodeALACPacket decodes a single ALAC packet into freshly allocated
@@ -220,125 +176,76 @@ func skipALACFIL(br *fastALACBitReader) error {
 	return br.skip(int(count) * 8)
 }
 
-func (d *ALACDecoder) decodeElement(br *fastALACBitReader, elemCh int, dst [][]int32) (int, error) {
-	// 4-bit element_instance_tag + 12-bit unused header bits.
-	if err := br.skip(16); err != nil {
-		return 0, err
-	}
-	flags, err := br.read(4)
-	if err != nil {
-		return 0, err
-	}
-	hasSize := (flags >> 3) & 1
-	extraBits := int((flags>>1)&3) << 3
-	notCompressed := flags & 1
-
-	totalSamples := int(d.params.MaxSamplesPerFrame)
-	if hasSize != 0 {
-		v, err := br.read(32)
-		if err != nil {
-			return 0, err
-		}
-		totalSamples = int(v)
-	}
-	if totalSamples <= 0 || totalSamples > int(d.params.MaxSamplesPerFrame) {
-		return 0, fmt.Errorf("mp4: bad ALAC output samples %d", totalSamples)
-	}
-
-	sampleBits := int(d.params.SampleSize)
+func readALACVerbatim(br *fastALACBitReader, dst [][]int32, sampleBits, totalSamples int) error {
 	extSampleShift := uint(32 - sampleBits)
-	if notCompressed != 0 {
-		out0 := dst[0][:totalSamples]
-		if elemCh == 1 {
-			for i := 0; i < totalSamples; i++ {
-				v, err := br.read(sampleBits)
-				if err != nil {
-					return 0, err
-				}
-				out0[i] = (int32(v) << extSampleShift) >> extSampleShift
-			}
-			return totalSamples, nil
-		}
-		out1 := dst[1][:totalSamples]
+	out0 := dst[0][:totalSamples]
+	if len(dst) == 1 {
 		for i := 0; i < totalSamples; i++ {
-			lv, err := br.read(sampleBits)
+			v, err := br.read(sampleBits)
 			if err != nil {
-				return 0, err
+				return err
 			}
-			rv, err := br.read(sampleBits)
-			if err != nil {
-				return 0, err
-			}
-			out0[i] = (int32(lv) << extSampleShift) >> extSampleShift
-			out1[i] = (int32(rv) << extSampleShift) >> extSampleShift
+			out0[i] = (int32(v) << extSampleShift) >> extSampleShift
 		}
-		return totalSamples, nil
+		return nil
 	}
-
-	bps := sampleBits - extraBits + elemCh - 1
-	if bps < 1 || bps > 32 {
-		return 0, fmt.Errorf("mp4: bad ALAC bits-per-sample %d", bps)
-	}
-	mixBitsU, err := br.read(8)
-	if err != nil {
-		return 0, err
-	}
-	mixResU, err := br.read(8)
-	if err != nil {
-		return 0, err
-	}
-	mixBits := int(mixBitsU)
-	mixRes := int32(mixResU)
-
-	var predType [2]uint32
-	var lpcQuant [2]int
-	var riceMult [2]uint32
-	var order [2]int
-	for ch := 0; ch < elemCh; ch++ {
-		hdr, err := br.read(16)
+	out1 := dst[1][:totalSamples]
+	for i := 0; i < totalSamples; i++ {
+		lv, err := br.read(sampleBits)
 		if err != nil {
-			return 0, err
+			return err
 		}
-		pt := (hdr >> 12) & 0x0f
-		if pt != 0 && pt != 15 {
-			return 0, fmt.Errorf("mp4: unsupported ALAC predictor type %d", pt)
+		rv, err := br.read(sampleBits)
+		if err != nil {
+			return err
 		}
-		predType[ch] = pt
-		lpcQuant[ch] = int((hdr >> 8) & 0x0f)
-		riceMult[ch] = (uint32((hdr>>5)&0x07) * uint32(d.params.RiceHistoryMult)) / 4
-		ord := int(hdr & 0x1f)
-		if ord >= int(d.params.MaxSamplesPerFrame) {
-			return 0, errors.New("mp4: bad ALAC LPC order")
-		}
-		if ord > 0 && ord != 31 && lpcQuant[ch] == 0 {
-			return 0, errors.New("mp4: bad ALAC LPC quantization")
-		}
-		order[ch] = ord
-		for j := 0; j < ord; j++ {
-			cv, err := br.read(16)
-			if err != nil {
-				return 0, err
-			}
-			d.coefs[ch][j] = int16(cv)
-		}
+		out0[i] = (int32(lv) << extSampleShift) >> extSampleShift
+		out1[i] = (int32(rv) << extSampleShift) >> extSampleShift
 	}
+	return nil
+}
 
+// A short destination requests only the prefix used for concealment.
+func (d *ALACDecoder) decodeElement(br *fastALACBitReader, h *alacElement, dst [][]int32) error {
+	elemCh, sampleBits := h.channels, int(d.params.SampleSize)
+	totalSamples := min(h.samples, len(dst[0]))
+	if h.escape {
+		return readALACVerbatim(br, dst, sampleBits, totalSamples)
+	}
+	extSampleShift := uint(32 - sampleBits)
+	extraBits, mixBits, mixRes := h.extraBits, h.mixBits, h.mixRes
 	if extraBits > 0 {
 		if err := readALACExtraBits(br, elemCh, extraBits, totalSamples, d.extra[0][:totalSamples], d.extra[1][:totalSamples]); err != nil {
-			return 0, err
+			return err
+		}
+		if err := br.skip((h.samples - totalSamples) * elemCh * extraBits); err != nil {
+			return err
 		}
 	}
 
 	for ch := 0; ch < elemCh; ch++ {
+		p := &h.pred[ch]
+		// When recovering a stereo prefix, locate the second channel with
+		// the scanner instead of allocating the entire first residual stream.
+		var nextChannel int
+		if ch+1 < elemCh && totalSamples < h.samples {
+			end, err := skipALACRiceFast(br, h.samples, h.bps, p.riceMult, &d.params)
+			if err != nil {
+				return err
+			}
+			nextChannel = end
+		}
 		resBuf := d.res[ch][:totalSamples]
-		if err := decodeALACRiceInto(br, resBuf, bps, riceMult[ch], &d.params); err != nil {
-			return 0, err
+		if err := decodeALACRiceInto(br, resBuf, h.samples, h.bps, p.riceMult, &d.params); err != nil {
+			return err
 		}
-		if predType[ch] == 15 {
-			// Mode 15 applies a first-order delta predictor before the main LPC stage.
-			alacLPCPredictDelta(resBuf, resBuf, bps)
+		if nextChannel != 0 {
+			br.pos = nextChannel
 		}
-		alacLPCPredictInto(d.pred[ch][:totalSamples], resBuf, d.coefs[ch][:order[ch]], lpcQuant[ch], bps)
+		if p.delta {
+			alacLPCPredictDelta(resBuf, resBuf, h.bps)
+		}
+		alacLPCPredictInto(d.pred[ch][:totalSamples], resBuf, d.coefs[ch][:p.order], p.quant, h.bps)
 	}
 
 	if elemCh == 1 {
@@ -358,7 +265,7 @@ func (d *ALACDecoder) decodeElement(br *fastALACBitReader, elemCh int, dst [][]i
 				out0[i] = (c0[i] << extSampleShift) >> extSampleShift
 			}
 		}
-		return totalSamples, nil
+		return nil
 	}
 
 	c0 := d.pred[0][:totalSamples]
@@ -376,9 +283,8 @@ func (d *ALACDecoder) decodeElement(br *fastALACBitReader, elemCh int, dst [][]i
 		_ = ex1[totalSamples-1]
 		shift := uint(extraBits)
 		if mixRes != 0 {
-			mShift := uint(mixBits)
 			for i := 0; i < totalSamples; i++ {
-				rv := c0[i] - ((c1[i] * mixRes) >> mShift)
+				rv := c0[i] - ((c1[i] * mixRes) >> mixBits)
 				lv := rv + c1[i]
 				out0[i] = (((lv << shift) | int32(ex0[i])) << extSampleShift) >> extSampleShift
 				out1[i] = (((rv << shift) | int32(ex1[i])) << extSampleShift) >> extSampleShift
@@ -390,9 +296,8 @@ func (d *ALACDecoder) decodeElement(br *fastALACBitReader, elemCh int, dst [][]i
 			}
 		}
 	} else if mixRes != 0 {
-		mShift := uint(mixBits)
 		for i := 0; i < totalSamples; i++ {
-			rv := c0[i] - ((c1[i] * mixRes) >> mShift)
+			rv := c0[i] - ((c1[i] * mixRes) >> mixBits)
 			lv := rv + c1[i]
 			out0[i] = (lv << extSampleShift) >> extSampleShift
 			out1[i] = (rv << extSampleShift) >> extSampleShift
@@ -403,7 +308,7 @@ func (d *ALACDecoder) decodeElement(br *fastALACBitReader, elemCh int, dst [][]i
 			out1[i] = (c1[i] << extSampleShift) >> extSampleShift
 		}
 	}
-	return totalSamples, nil
+	return nil
 }
 
 // readALACExtraBits reads the unencoded low-order bits (8 or 16 bits/sample)
@@ -491,7 +396,9 @@ func readALACExtraBits(br *fastALACBitReader, elemCh, extraBits, totalSamples in
 	return nil
 }
 
-func decodeALACRiceInto(br *fastALACBitReader, out []int32, bps int, riceMult uint32, params *ALACParams) error {
+// A requested prefix can end within a run. Validate against the full
+// channel length while only materializing the samples requested by out.
+func decodeALACRiceInto(br *fastALACBitReader, out []int32, frameSamples, bps int, riceMult uint32, params *ALACParams) error {
 	totalSamples := len(out)
 	if totalSamples == 0 {
 		return nil
@@ -551,30 +458,14 @@ func decodeALACRiceInto(br *fastALACBitReader, out []int32, bps int, riceMult ui
 		out[i] = int32(x>>1) ^ -int32(x&1)
 
 		if history < 128 && i+1 < totalSamples {
-			var hLog int
-			if history != 0 {
-				hLog = bits.Len32(history) - 1
-			}
-			k2 := 7 - hLog + int((history+16)>>6)
-			if k2 > limit {
-				k2 = limit
-			}
-			blockSize, nextPos, err := decodeALACScalarExact(buf, pos, totalBits, k2, 16)
+			run, next, modifier, err := decodeALACRun(buf, pos, totalBits, history, limit, frameSamples-i-1)
 			if err != nil {
 				br.pos = pos
 				return err
 			}
-			pos = nextPos
-			if blockSize > 0 {
-				if int(blockSize) >= totalSamples-i {
-					blockSize = uint32(totalSamples - i - 1)
-				}
-				clear(out[i+1 : i+1+int(blockSize)])
-				i += int(blockSize)
-			}
-			if blockSize <= 0xffff {
-				signModifier = 1
-			}
+			pos, signModifier = next, modifier
+			clear(out[i+1 : min(i+1+run, totalSamples)])
+			i += run
 			history = 0
 		}
 		i++
@@ -586,7 +477,7 @@ func decodeALACRiceInto(br *fastALACBitReader, out []int32, bps int, riceMult ui
 		if k > limit {
 			k = limit
 		}
-		x, nextPos, err := decodeALACScalarExact(buf, pos, totalBits, k, bps)
+		x, nextPos, err := decodeALACScalarExact(buf, pos, totalBits, k, bps, limit)
 		if err != nil {
 			br.pos = pos
 			return err
@@ -599,30 +490,14 @@ func decodeALACRiceInto(br *fastALACBitReader, out []int32, bps int, riceMult ui
 		out[i] = int32(x>>1) ^ -int32(x&1)
 
 		if history < 128 && i+1 < totalSamples {
-			var hLog int
-			if history != 0 {
-				hLog = bits.Len32(history) - 1
-			}
-			k2 := 7 - hLog + int((history+16)>>6)
-			if k2 > limit {
-				k2 = limit
-			}
-			blockSize, nextPos, err := decodeALACScalarExact(buf, pos, totalBits, k2, 16)
+			run, next, modifier, err := decodeALACRun(buf, pos, totalBits, history, limit, frameSamples-i-1)
 			if err != nil {
 				br.pos = pos
 				return err
 			}
-			pos = nextPos
-			if blockSize > 0 {
-				if int(blockSize) >= totalSamples-i {
-					blockSize = uint32(totalSamples - i - 1)
-				}
-				clear(out[i+1 : i+1+int(blockSize)])
-				i += int(blockSize)
-			}
-			if blockSize <= 0xffff {
-				signModifier = 1
-			}
+			pos, signModifier = next, modifier
+			clear(out[i+1 : min(i+1+run, totalSamples)])
+			i += run
 			history = 0
 		}
 		i++

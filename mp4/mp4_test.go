@@ -1092,6 +1092,10 @@ func TestALACEscapeFrameStrictTailDetectionAndRepair(t *testing.T) {
 
 	// 2. Visible damaged escape frame: glibc 0x6010 chunk size overwrite (`10 60 00 00`).
 	visible := makeEscape24([4]byte{0x10, 0x60, 0x00, 0x00})
+	// A missing END is reportable even when playback can return all PCM.
+	if _, n, err := DecodeALACPacket(visible, params24); err != nil || n != 4096 {
+		t.Fatalf("playback of complete audio with overwritten END: n=%d, err=%v", n, err)
+	}
 	st = InspectALACPacket(visible, params24)
 	if !st.Valid() || !st.IsEscape || st.HasEndTag || !st.DamagedEscape() || st.InvisibleDamagedEscape() || !st.NeedsRepair() || st.CleanTerminator() {
 		t.Fatalf("visible damaged escape inspection = %+v", st)

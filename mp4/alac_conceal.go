@@ -2,9 +2,7 @@ package mp4
 
 import (
 	"errors"
-	"fmt"
 	"math"
-	"math/bits"
 )
 
 const (
@@ -40,7 +38,7 @@ const (
 // non-escape packets (or unsupported bit depths / layouts).
 func ConcealALACEscapePacket(packet, nextPacket []byte, params ALACParams) bool {
 	st := inspectALACPacket(packet, &params)
-	if !st.DamagedEscape() || st.TrailingPadBits < 0 || st.TrailingPadBits > 8 {
+	if !st.DamagedEscape() || !st.NeedsRepair() {
 		return false
 	}
 	sampleBits := int(params.SampleSize)
@@ -92,13 +90,12 @@ func ConcealALACEscapePacket(packet, nextPacket []byte, params ALACParams) bool 
 		// so corrupted trailing samples never bias the predictor.
 		if nst := inspectALACPacket(nextPacket, &params); nst.DamagedEscape() {
 			nextClearStartBit := (len(nextPacket) / 16) * 16 * 8
-			nextHeaderBits := 23
-			if len(nextPacket) >= 3 && (nextPacket[2]>>4)&1 != 0 {
-				nextHeaderBits = 55
-			}
-			intactNext := (nextClearStartBit - nextHeaderBits) / (channels * sampleBits)
-			if intactNext < nextKeep {
-				nextKeep = intactNext
+			br := fastALACBitReader{buf: nextPacket, totalBits: len(nextPacket) * 8}
+			h, err := br.readElement(&params, nil)
+			if err != nil || !h.escape || h.channels != channels {
+				nextKeep = 0
+			} else {
+				nextKeep = min(nextKeep, (nextClearStartBit-br.pos)/(channels*sampleBits))
 			}
 		}
 		if nextKeep > 0 {
@@ -813,390 +810,65 @@ func writeALACBits(buf []byte, bitPos int, val uint32, n int) {
 }
 
 func readALACEscapePCM(pkt []byte, params *ALACParams) (left, right []int32, channels, bodyStartBit int, err error) {
+	if err := params.validate(); err != nil {
+		return nil, nil, 0, 0, err
+	}
 	br := fastALACBitReader{buf: pkt, totalBits: len(pkt) * 8}
-	elem, err := br.read(3)
+	h, err := br.readElement(params, nil)
 	if err != nil {
 		return nil, nil, 0, 0, err
 	}
-	if elem != 0 && elem != 1 {
-		return nil, nil, 0, 0, fmt.Errorf("mp4: unsupported ALAC escape element %d", elem)
+	if !h.escape || h.channels != int(params.Channels) {
+		return nil, nil, 0, 0, errors.New("mp4: expected single ALAC escape element")
 	}
-	channels = 1
-	if elem == 1 {
-		channels = 2
-	}
-	if int(params.Channels) != channels {
-		return nil, nil, 0, 0, fmt.Errorf("mp4: escape element channels %d != track channels %d", channels, params.Channels)
-	}
-	if err := br.skip(16); err != nil {
-		return nil, nil, 0, 0, err
-	}
-	flags, err := br.read(4)
-	if err != nil {
-		return nil, nil, 0, 0, err
-	}
-	hasSize := (flags >> 3) & 1
-	notCompressed := flags & 1
-	if notCompressed == 0 {
-		return nil, nil, 0, 0, errors.New("mp4: ALAC packet is not an escape frame")
-	}
-	outputSamples := params.MaxSamplesPerFrame
-	if hasSize != 0 {
-		outputSamples, err = br.read(32)
-		if err != nil {
-			return nil, nil, 0, 0, err
-		}
-	}
-	if outputSamples == 0 || outputSamples > params.MaxSamplesPerFrame {
-		return nil, nil, 0, 0, fmt.Errorf("mp4: bad ALAC escape sample count %d", outputSamples)
-	}
-	sampleBits := int(params.SampleSize)
-	bodyStartBit = br.pos
-	if int64(outputSamples)*int64(channels)*int64(sampleBits) > int64(br.left()) {
+	if h.samples*h.channels*int(params.SampleSize) > br.left() {
 		return nil, nil, 0, 0, errALACBitEOF
 	}
-	n := int(outputSamples)
-	left = make([]int32, n)
-	if channels == 2 {
-		right = make([]int32, n)
+	bodyStartBit = br.pos
+	var pcm [2][]int32
+	for ch := 0; ch < h.channels; ch++ {
+		pcm[ch] = make([]int32, h.samples)
 	}
-	for i := 0; i < n; i++ {
-		lv, err := br.read(sampleBits)
-		if err != nil {
-			return nil, nil, 0, 0, err
-		}
-		left[i] = alacSignExtend(int32(lv), sampleBits)
-		if channels == 2 {
-			rv, err := br.read(sampleBits)
-			if err != nil {
-				return nil, nil, 0, 0, err
-			}
-			right[i] = alacSignExtend(int32(rv), sampleBits)
-		}
+	if err := readALACVerbatim(&br, pcm[:h.channels], int(params.SampleSize), h.samples); err != nil {
+		return nil, nil, 0, 0, err
 	}
-	return left, right, channels, bodyStartBit, nil
+	return pcm[0], pcm[1], h.channels, bodyStartBit, nil
 }
 
-// decodeALACPacketPrefix decodes the first `keep` PCM samples from a mono (SCE)
-// or stereo (CPE) ALAC packet (compressed or uncompressed escape). It matches
-// Apple CoreAudio / FFmpeg ALAC decoding bit-for-bit without external tools.
+// decodeALACPacketPrefix uses the same decoder as playback but stops as
+// soon as the requested mono or stereo context has been reconstructed.
 func decodeALACPacketPrefix(pkt []byte, params *ALACParams, keep int) (left, right []int32, channels int, err error) {
 	if keep <= 0 {
 		return nil, nil, 0, errors.New("mp4: invalid prefix sample count")
 	}
+	if err := params.validate(); err != nil {
+		return nil, nil, 0, err
+	}
 	br := fastALACBitReader{buf: pkt, totalBits: len(pkt) * 8}
-	elem, err := br.read(3)
+	d := ALACDecoder{params: *params}
+	h, err := br.readElement(params, &d.coefs)
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	if elem != 0 && elem != 1 {
-		return nil, nil, 0, fmt.Errorf("mp4: unsupported ALAC element tag %d for prefix decode", elem)
+	if h.channels != int(params.Channels) {
+		return nil, nil, 0, errors.New("mp4: expected a single ALAC element for prefix decode")
 	}
-	channels = 1
-	if elem == 1 {
-		channels = 2
+
+	keep = min(keep, h.samples)
+	var pcm [2][]int32
+	for ch := 0; ch < h.channels; ch++ {
+		pcm[ch] = make([]int32, keep)
+		if !h.escape {
+			d.res[ch] = make([]int32, keep)
+			d.pred[ch] = make([]int32, keep)
+		}
 	}
-	if err := br.skip(16); err != nil {
+	if h.extraBits > 0 && !h.escape {
+		d.extra[0] = make([]uint32, keep)
+		d.extra[1] = make([]uint32, keep)
+	}
+	if err := d.decodeElement(&br, &h, pcm[:h.channels]); err != nil {
 		return nil, nil, 0, err
 	}
-	flags, err := br.read(4)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	hasSize := (flags >> 3) & 1
-	extraBits := int((flags>>1)&3) << 3
-	notCompressed := flags & 1
-
-	totalSamples := int(params.MaxSamplesPerFrame)
-	if hasSize != 0 {
-		v, err := br.read(32)
-		if err != nil {
-			return nil, nil, 0, err
-		}
-		totalSamples = int(v)
-	}
-	if totalSamples <= 0 || totalSamples > int(params.MaxSamplesPerFrame) {
-		return nil, nil, 0, fmt.Errorf("mp4: bad ALAC output samples %d", totalSamples)
-	}
-	if keep > totalSamples {
-		keep = totalSamples
-	}
-	sampleBits := int(params.SampleSize)
-	if sampleBits < 1 || sampleBits > 32 {
-		return nil, nil, 0, fmt.Errorf("mp4: unsupported ALAC sample size %d", sampleBits)
-	}
-
-	if notCompressed != 0 {
-		left = make([]int32, keep)
-		if channels == 2 {
-			right = make([]int32, keep)
-		}
-		for i := 0; i < keep; i++ {
-			lv, err := br.read(sampleBits)
-			if err != nil {
-				return nil, nil, 0, err
-			}
-			left[i] = alacSignExtend(int32(lv), sampleBits)
-			if channels == 2 {
-				rv, err := br.read(sampleBits)
-				if err != nil {
-					return nil, nil, 0, err
-				}
-				right[i] = alacSignExtend(int32(rv), sampleBits)
-			}
-		}
-		return left, right, channels, nil
-	}
-
-	bps := sampleBits - extraBits + channels - 1
-	if bps < 1 || bps > 32 {
-		return nil, nil, 0, fmt.Errorf("mp4: bad ALAC bits-per-sample %d", bps)
-	}
-	mixBitsU, err := br.read(8)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	mixResU, err := br.read(8)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	mixBits := int(mixBitsU)
-	mixRes := int32(mixResU)
-
-	var lpcQuant [2]int
-	var riceMult [2]uint32
-	var coefs [2][]int16
-	for ch := 0; ch < channels; ch++ {
-		hdr, err := br.read(16)
-		if err != nil {
-			return nil, nil, 0, err
-		}
-		predType := (hdr >> 12) & 0x0f
-		if predType != 0 {
-			return nil, nil, 0, fmt.Errorf("mp4: unsupported ALAC predictor type %d", predType)
-		}
-		lpcQuant[ch] = int((hdr >> 8) & 0x0f)
-		riceMult[ch] = (uint32((hdr>>5)&0x07) * uint32(params.RiceHistoryMult)) / 4
-		order := int(hdr & 0x1f)
-		if lpcQuant[ch] == 0 || order >= int(params.MaxSamplesPerFrame) {
-			return nil, nil, 0, errors.New("mp4: bad ALAC LPC header")
-		}
-		coefs[ch] = make([]int16, order)
-		for j := 0; j < order; j++ {
-			cv, err := br.read(16)
-			if err != nil {
-				return nil, nil, 0, err
-			}
-			coefs[ch][j] = int16(cv)
-		}
-	}
-
-	var extraL, extraR []uint32
-	if extraBits > 0 {
-		extraL = make([]uint32, keep)
-		if channels == 2 {
-			extraR = make([]uint32, keep)
-		}
-		for i := 0; i < keep; i++ {
-			lv, err := br.read(extraBits)
-			if err != nil {
-				return nil, nil, 0, err
-			}
-			extraL[i] = lv
-			if channels == 2 {
-				rv, err := br.read(extraBits)
-				if err != nil {
-					return nil, nil, 0, err
-				}
-				extraR[i] = rv
-			}
-		}
-		if err := br.skip((totalSamples - keep) * channels * extraBits); err != nil {
-			return nil, nil, 0, err
-		}
-	}
-
-	if channels == 1 {
-		res0, err := decodeALACRicePrefix(&br, keep, keep, bps, riceMult[0], params)
-		if err != nil {
-			return nil, nil, 0, err
-		}
-		c0 := alacLPCPredict(res0, coefs[0], lpcQuant[0], bps)
-		left = make([]int32, keep)
-		for i := 0; i < keep; i++ {
-			v := c0[i]
-			if extraBits > 0 {
-				v = (v << uint(extraBits)) | int32(extraL[i])
-			}
-			left[i] = alacSignExtend(v, sampleBits)
-		}
-		return left, nil, 1, nil
-	}
-
-	// Stereo: channel 0 must advance across all totalSamples to locate channel 1's
-	// bitstream start; channel 1 only decodes `keep` samples.
-	res0, err := decodeALACRicePrefix(&br, totalSamples, keep, bps, riceMult[0], params)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	res1, err := decodeALACRicePrefix(&br, keep, keep, bps, riceMult[1], params)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-
-	c0 := alacLPCPredict(res0, coefs[0], lpcQuant[0], bps)
-	c1 := alacLPCPredict(res1, coefs[1], lpcQuant[1], bps)
-
-	left = make([]int32, keep)
-	right = make([]int32, keep)
-	for i := 0; i < keep; i++ {
-		var lv, rv int32
-		if mixRes != 0 {
-			rv = c0[i] - ((c1[i] * mixRes) >> uint(mixBits))
-			lv = rv + c1[i]
-		} else {
-			lv = c0[i]
-			rv = c1[i]
-		}
-		if extraBits > 0 {
-			lv = (lv << uint(extraBits)) | int32(extraL[i])
-			rv = (rv << uint(extraBits)) | int32(extraR[i])
-		}
-		left[i] = alacSignExtend(lv, sampleBits)
-		right[i] = alacSignExtend(rv, sampleBits)
-	}
-	return left, right, 2, nil
-}
-
-func decodeALACRicePrefix(br *fastALACBitReader, totalSamples, keepSamples, bps int, riceMult uint32, params *ALACParams) ([]int32, error) {
-	out := make([]int32, keepSamples)
-	history := uint32(params.RiceInitialHistory)
-	signModifier := uint32(0)
-	limit := int(params.RiceLimit)
-	if limit < 1 || limit > 32 {
-		return nil, fmt.Errorf("mp4: bad ALAC rice limit %d", limit)
-	}
-
-	for i := 0; i < totalSamples; {
-		k := bits.Len32((history>>9)+3) - 1
-		if k > limit {
-			k = limit
-		}
-		x, nextPos, err := decodeALACScalarExact(br.buf, br.pos, br.totalBits, k, bps)
-		if err != nil {
-			return nil, err
-		}
-		br.pos = nextPos
-		clamp := br.rice.clamp(x, signModifier, br.buf, params)
-		x += signModifier
-		history = alacRiceHistory(history, x, riceMult, clamp)
-		signModifier = 0
-
-		if i < keepSamples {
-			if (x & 1) != 0 {
-				out[i] = -int32((x + 1) >> 1)
-			} else {
-				out[i] = int32(x >> 1)
-			}
-		}
-
-		if history < 128 && i+1 < totalSamples {
-			var hLog int
-			if history != 0 {
-				hLog = bits.Len32(history) - 1
-			}
-			k2 := 7 - hLog + int((history+16)>>6)
-			if k2 > limit {
-				k2 = limit
-			}
-			blockSize, nextPos, err := decodeALACScalarExact(br.buf, br.pos, br.totalBits, k2, 16)
-			if err != nil {
-				return nil, err
-			}
-			br.pos = nextPos
-			if blockSize > 0 {
-				if int(blockSize) >= totalSamples-i {
-					blockSize = uint32(totalSamples - i - 1)
-				}
-				i += int(blockSize)
-			}
-			if blockSize <= 0xffff {
-				signModifier = 1
-			}
-			history = 0
-		}
-		i++
-	}
-	return out, nil
-}
-
-func alacLPCPredict(errBuf []int32, coefs []int16, lpcQuant, bps int) []int32 {
-	n := len(errBuf)
-	out := make([]int32, n)
-	if n == 0 {
-		return out
-	}
-	order := len(coefs)
-	out[0] = alacSignExtend(errBuf[0], bps)
-	if order == 0 {
-		for i := 1; i < n; i++ {
-			out[i] = alacSignExtend(errBuf[i], bps)
-		}
-		return out
-	}
-	if order == 31 {
-		for i := 1; i < n; i++ {
-			out[i] = alacSignExtend(out[i-1]+errBuf[i], bps)
-		}
-		return out
-	}
-	c := append([]int16(nil), coefs...)
-	lim := order + 1
-	if lim > n {
-		lim = n
-	}
-	for i := 1; i < lim; i++ {
-		out[i] = alacSignExtend(out[i-1]+errBuf[i], bps)
-	}
-	for i := order + 1; i < n; i++ {
-		d := out[i-order-1]
-		var sum int32 = 1 << uint(lpcQuant-1)
-		for j := 0; j < order; j++ {
-			sum += (out[i-1-j] - d) * int32(c[j])
-		}
-		val := d + (sum >> uint(lpcQuant)) + errBuf[i]
-		out[i] = alacSignExtend(val, bps)
-
-		e := errBuf[i]
-		if e > 0 {
-			for j := 0; j < order && e > 0; j++ {
-				dd := d - out[i-order+j]
-				var sgn int32
-				if dd > 0 {
-					sgn = 1
-				} else if dd < 0 {
-					sgn = -1
-				}
-				c[order-1-j] -= int16(sgn)
-				if sgn != 0 {
-					e -= ((dd * sgn) >> uint(lpcQuant)) * int32(j+1)
-				}
-			}
-		} else if e < 0 {
-			for j := 0; j < order && e < 0; j++ {
-				dd := d - out[i-order+j]
-				var sgn int32
-				if dd > 0 {
-					sgn = -1
-				} else if dd < 0 {
-					sgn = 1
-				}
-				c[order-1-j] -= int16(sgn)
-				if sgn != 0 {
-					e -= ((dd * sgn) >> uint(lpcQuant)) * int32(j+1)
-				}
-			}
-		}
-	}
-	return out
+	return pcm[0], pcm[1], h.channels, nil
 }

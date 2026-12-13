@@ -259,7 +259,14 @@ func TestInspectALACPacketFFmpegEscapeFramesAndParity(t *testing.T) {
 			if len(pkts) == 0 {
 				t.Fatal("expected ALAC escape packets")
 			}
+			decoder, err := NewALACDecoder(params)
+			if err != nil {
+				t.Fatal(err)
+			}
 			for i, pkt := range pkts {
+				if _, _, err := decoder.DecodePacket(pkt); err != nil {
+					t.Fatalf("decode escape packet %d: %v", i, err)
+				}
 				fastEnd, fastEsc := findALACBodyEnd(pkt, &params)
 				slowEnd, slowEsc := findALACBodyEndSlow(pkt, &params)
 				if fastEnd != slowEnd || fastEsc != slowEsc {
