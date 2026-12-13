@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -24,6 +25,10 @@ type PlaybackAccount struct {
 // for the same account, need a new binding.
 func (m *Manager) BindPlayback(selector string) (*PlaybackAccount, error) {
 	m.mu.Lock()
+	if m.bindingsClosed {
+		m.mu.Unlock()
+		return nil, os.ErrClosed
+	}
 	a, err := m.pickLocked(selector)
 	if err == nil && a.lifetime == nil {
 		a.lifetime, a.retire = context.WithCancel(context.Background())

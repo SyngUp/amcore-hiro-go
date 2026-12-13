@@ -261,6 +261,7 @@ type Manager struct {
 	onPlaybackRoute  func(ctx context.Context, ev PlaybackRouteEvent)
 
 	mu              sync.RWMutex
+	bindingsClosed  bool
 	accounts        []*managedAccount
 	poolRevision    uint64 // changes whenever a login is added, replaced or removed
 	accountOrder    []string
@@ -401,10 +402,12 @@ func (m *Manager) KeyStore() *KeyStore {
 }
 
 // Close releases resources held by m, clears pending login credentials, and
-// stops all local playback leases.
+// stops all local playback leases. It revokes existing playback bindings
+// and prevents creating new ones.
 func (m *Manager) Close() error {
 	now := m.now()
 	m.mu.Lock()
+	m.bindingsClosed = true
 	for _, a := range m.accounts {
 		if a.retire != nil {
 			a.retire()

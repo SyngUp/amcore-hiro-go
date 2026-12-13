@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,6 +15,32 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/cache"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 )
+
+func TestManagerCloseRetiresBindingsAndPreventsFirstBind(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	seedTestAccount(t, dir, "a@example.com", "143462-1,31", "20001")
+	seedTestAccount(t, dir, "b@example.com", "143462-1,31", "20002")
+	m, err := Open(dir, ManagerOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound, err := m.BindPlayback("a@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if bound.Ready() || !errors.Is(bound.Lifetime().Err(), context.Canceled) {
+		t.Fatal("active binding survived manager close")
+	}
+	for _, id := range []string{"b@example.com", "a@example.com"} {
+		if _, err := m.BindPlayback(id); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("binding %s after closing manager: %v", id, err)
+		}
+	}
+}
 
 func TestBoundManifestInvalidationIncludesFallbackAndFlights(t *testing.T) {
 	t.Parallel()
