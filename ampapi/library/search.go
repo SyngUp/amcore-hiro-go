@@ -77,7 +77,7 @@ func (c *Client) Search(ctx context.Context, mediaUserToken, term string, kind K
 		if r == nil || strings.TrimSpace(r.ID) == "" {
 			return Page{}, ErrUnstablePage
 		}
-		page.Items = append(page.Items, mapResourceToItem(&doc, r))
+		page.Items = append(page.Items, ItemFromResource(&doc, r))
 	}
 	return page, nil
 }

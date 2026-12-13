@@ -316,7 +316,9 @@ func clampLibraryLimit(limit int) int {
 	return limit
 }
 
-func mapResourceToItem(doc *ampapi.Document, raw *ampapi.Resource) Item {
+// ItemFromResource projects an inline resource or a reference in doc onto a
+// library item. Pass a nil doc for an already resolved inline resource.
+func ItemFromResource(doc *ampapi.Document, raw *ampapi.Resource) Item {
 	r := doc.Resolve(raw)
 	if r == nil {
 		r = raw

@@ -136,6 +136,40 @@ type Playlists struct{ l Library }
 
 func (d *services) Playlists() Playlists { return Playlists{d.Library()} }
 
+// Songs returns audio occurrences in playlist order, including duplicates.
+// It accepts a catalog (pl.) or library (p.) playlist. Use AllTracks instead
+// when editing a library playlist: its videos also occupy positions.
+func (p Playlists) Songs(ctx context.Context, id string) ([]Song, error) {
+	id = strings.TrimSpace(id)
+	if strings.ContainsAny(id, "/?#%") {
+		return nil, errors.New("amsdk: expected a playlist ID, not a URL")
+	}
+	var songs []Song
+	switch {
+	case strings.HasPrefix(id, "pl.") && len(id) > 3:
+		list, err := p.l.d.Catalog().Playlist(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		for _, track := range list.Tracks {
+			songs = append(songs, CatalogSong(track))
+		}
+	case strings.HasPrefix(id, "p.") && len(id) > 2:
+		tracks, err := p.AllTracks(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		for _, track := range tracks {
+			if song, ok := SongFromItem(library.ItemFromResource(nil, track)); ok {
+				songs = append(songs, song)
+			}
+		}
+	default:
+		return nil, errors.New("amsdk: expected a catalog or library playlist ID")
+	}
+	return songs, nil
+}
+
 func (p Playlists) Tracks(ctx context.Context, playlistID string, offset, limit int) (library.Page, error) {
 	return call(ctx, p.l.d, personal, func(ctx context.Context, token string) (library.Page, error) {
 		return p.l.api.PlaylistTracks(ctx, token, playlistID, offset, limit)

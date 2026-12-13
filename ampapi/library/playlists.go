@@ -135,7 +135,7 @@ func (c *Client) CreatePlaylist(ctx context.Context, mediaUserToken, name, descr
 	if len(doc.Data) == 0 || doc.Data[0] == nil {
 		return Item{}, ampapi.NonRetryableError("library: Apple Music returned no created playlist")
 	}
-	item := mapResourceToItem(&doc, doc.Data[0])
+	item := ItemFromResource(&doc, doc.Data[0])
 	item.CanEdit = true
 	return item, nil
 }
@@ -360,7 +360,7 @@ func (c *Client) ListPins(ctx context.Context, mediaUserToken string) ([]Pin, er
 		if r == nil {
 			continue
 		}
-		item := mapResourceToItem(&doc, ref)
+		item := ItemFromResource(&doc, ref)
 		pos := item.PositionUUID
 		if pos == "" && r.Meta != nil && r.Meta.LibraryPin != nil {
 			pos = r.Meta.LibraryPin.PositionUUID

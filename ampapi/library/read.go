@@ -354,7 +354,7 @@ func (c *Client) LibraryArtist(ctx context.Context, mediaUserToken, libraryArtis
 	albums := make([]Item, 0, len(albumsRel.Data))
 	for _, ref := range albumsRel.Data {
 		if r := doc.Resolve(ref); r != nil {
-			albums = append(albums, mapResourceToItem(&doc, r))
+			albums = append(albums, ItemFromResource(&doc, r))
 		}
 	}
 	detail := ArtistDetail{
@@ -508,7 +508,7 @@ func (c *Client) fetchPage(ctx context.Context, path string, params url.Values, 
 		if r == nil || strings.TrimSpace(r.ID) == "" {
 			return Page{}, ErrUnstablePage
 		}
-		items = append(items, mapResourceToItem(&doc, r))
+		items = append(items, ItemFromResource(&doc, r))
 	}
 	return Page{
 		Items:   items,
