@@ -225,7 +225,7 @@ func (c *Client) RemovePlaylistTracks(ctx context.Context, mediaUserToken, playl
 			want[id] = true
 		}
 	}
-	tracks, err := c.allResourcePages(ctx, mediaUserToken, fmt.Sprintf("/v1/me/library/playlists/%s/tracks", url.PathEscape(pid)), 5000)
+	tracks, err := c.AllPlaylistTracks(ctx, mediaUserToken, pid)
 	if err != nil {
 		if ampapi.IsNotFound(err) {
 			return ErrTrackNotFound
@@ -262,33 +262,34 @@ func (c *Client) RemovePlaylistTracks(ctx context.Context, mediaUserToken, playl
 	return nil
 }
 
-// ReorderPlaylistTracks moves an audio track from index from to index to among
-// the playlist's audio songs ("songs" / "library-songs"), keeping any
-// interspersed "music-videos" / "library-music-videos" at their exact original
-// positions, and persists the full order via PUT /v1/me/library/playlists/{id}/tracks.
-func (c *Client) ReorderPlaylistTracks(ctx context.Context, mediaUserToken, playlistID string, from, to int) error {
+// AllPlaylistTracks reads the complete ordered list including duplicate songs
+// and videos. It never returns a partial list suitable only for display.
+func (c *Client) AllPlaylistTracks(ctx context.Context, mediaUserToken, playlistID string) ([]*ampapi.Resource, error) {
 	if err := c.requireClientAndToken(mediaUserToken); err != nil {
-		return err
+		return nil, err
 	}
 	pid := strings.TrimSpace(playlistID)
 	if pid == "" {
-		return ampapi.NonRetryableError("library: playlistID is required")
+		return nil, ampapi.NonRetryableError("library: playlistID is required")
 	}
-	tracks, err := c.allResourcePages(ctx, mediaUserToken, fmt.Sprintf("/v1/me/library/playlists/%s/tracks", url.PathEscape(pid)), 5000)
-	if err != nil {
-		return err
-	}
+	return c.allResourcePages(ctx, mediaUserToken, fmt.Sprintf("/v1/me/library/playlists/%s/tracks", url.PathEscape(pid)), 5000)
+}
+
+// ReorderedTracks returns a shallow copy with a song moved among the audio
+// occurrences. Videos keep their exact positions. Hosts maintaining pending
+// edits can apply this to their current order instead of a stale server copy.
+func ReorderedTracks(tracks []*ampapi.Resource, from, to int) ([]*ampapi.Resource, error) {
 	var songPositions []int
 	for i, t := range tracks {
-		if t != nil && (t.Type == "songs" || t.Type == "library-songs") {
+		if t == nil || t.ID == "" || t.Type == "" {
+			return nil, ErrUnstablePage
+		}
+		if t.Type == "songs" || t.Type == "library-songs" {
 			songPositions = append(songPositions, i)
 		}
 	}
 	if from < 0 || to < 0 || from >= len(songPositions) || to >= len(songPositions) {
-		return ErrInvalidPosition
-	}
-	if from == to {
-		return nil
+		return nil, ErrInvalidPosition
 	}
 	songs := make([]*ampapi.Resource, len(songPositions))
 	for i, idx := range songPositions {
@@ -301,11 +302,22 @@ func (c *Client) ReorderPlaylistTracks(ctx context.Context, mediaUserToken, play
 	for i, idx := range songPositions {
 		reordered[idx] = songs[i]
 	}
+	return reordered, nil
+}
+
+// ReorderPlaylistTracks moves an audio occurrence and persists the full list.
+func (c *Client) ReorderPlaylistTracks(ctx context.Context, mediaUserToken, playlistID string, from, to int) error {
+	pid := strings.TrimSpace(playlistID)
+	tracks, err := c.AllPlaylistTracks(ctx, mediaUserToken, pid)
+	if err != nil {
+		return err
+	}
+	reordered, err := ReorderedTracks(tracks, from, to)
+	if err != nil || from == to {
+		return err
+	}
 	data := make([]map[string]string, 0, len(reordered))
 	for _, t := range reordered {
-		if t == nil {
-			continue
-		}
 		data = append(data, map[string]string{"id": t.ID, "type": t.Type})
 	}
 	return c.api.DoJSON(ctx, ampapi.RequestOptions{

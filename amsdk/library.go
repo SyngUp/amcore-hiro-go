@@ -142,6 +142,14 @@ func (p Playlists) Tracks(ctx context.Context, playlistID string, offset, limit 
 	})
 }
 
+// AllTracks returns the complete ordered resource list for host-managed edits.
+// Use Tracks for a display page and Move for ordinary song reordering.
+func (p Playlists) AllTracks(ctx context.Context, playlistID string) ([]*ampapi.Resource, error) {
+	return call(ctx, p.l.d, personal, func(ctx context.Context, token string) ([]*ampapi.Resource, error) {
+		return p.l.api.AllPlaylistTracks(ctx, token, playlistID)
+	})
+}
+
 func (p Playlists) Create(ctx context.Context, name, description string) (library.Item, error) {
 	return call(ctx, p.l.d, personal, func(ctx context.Context, token string) (library.Item, error) {
 		return p.l.api.CreatePlaylist(ctx, token, name, description)
