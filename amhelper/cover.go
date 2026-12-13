@@ -81,9 +81,30 @@ func coverFilePath(dir, name string) string {
 	return filepath.Join(dir, name)
 }
 
-func coverFileExists(path string) bool {
-	st, err := os.Stat(path)
-	return err == nil && st.Mode().IsRegular()
+// serveCover uses the same handle for validation and HTTP range reads.
+// Only a missing or empty file is repairable by a lazy download.
+func serveCover(w http.ResponseWriter, r *http.Request, path string) (bool, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|coverOpenFlags, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	if !st.Mode().IsRegular() {
+		return false, errors.New("cover: not a regular file")
+	}
+	if st.Size() == 0 {
+		return false, nil
+	}
+	w.Header().Set("Cache-Control", "private, max-age=86400")
+	http.ServeContent(w, r, st.Name(), st.ModTime(), f)
+	return true, nil
 }
 
 type coverFlight struct {
@@ -193,29 +214,37 @@ func (c *covers) handleGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dst := coverFilePath(c.dir, name)
-	if !coverFileExists(dst) {
-		rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
-		if rawURL == "" {
-			rawURL, _ = c.lookup(name)
-		}
-		if rawURL == "" {
-			http.NotFound(w, r)
-			return
-		}
-		if !blobstoreURL(rawURL) {
-			reply(w, http.StatusBadRequest, errorBody{"badRequest", "not one of Apple's blobstore links"})
-			return
-		}
-		if err := c.keepOnce(r.Context(), name, rawURL, false); err != nil {
-			if r.Context().Err() != nil {
-				return
-			}
-			fail(w, err)
-			return
-		}
+	if ok, err := serveCover(w, r, dst); err != nil {
+		fail(w, err)
+		return
+	} else if ok {
+		return
 	}
-	w.Header().Set("Cache-Control", "private, max-age=86400")
-	http.ServeFile(w, r, dst)
+
+	rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
+	if rawURL == "" {
+		rawURL, _ = c.lookup(name)
+	}
+	if rawURL == "" {
+		http.NotFound(w, r)
+		return
+	}
+	if !blobstoreURL(rawURL) {
+		reply(w, http.StatusBadRequest, errorBody{"badRequest", "not one of Apple's blobstore links"})
+		return
+	}
+	if err := c.keepOnce(r.Context(), name, rawURL, false); err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		fail(w, err)
+		return
+	}
+	if ok, err := serveCover(w, r, dst); err != nil {
+		fail(w, err)
+	} else if !ok {
+		http.NotFound(w, r)
+	}
 }
 
 func (c *covers) keepOnce(ctx context.Context, name, link string, overwrite bool) error {
@@ -226,14 +255,23 @@ func (c *covers) keepOnce(ctx context.Context, name, link string, overwrite bool
 		return errors.New("no folder for covers")
 	}
 	dst := coverFilePath(c.dir, name)
-	if !overwrite && coverFileExists(dst) {
-		return nil
-	}
-
 	c.mu.Lock()
-	if !overwrite && coverFileExists(dst) {
-		c.mu.Unlock()
-		return nil
+	if !overwrite {
+		st, err := os.Stat(dst)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			c.mu.Unlock()
+			return err
+		}
+		if err == nil {
+			if !st.Mode().IsRegular() {
+				c.mu.Unlock()
+				return errors.New("cover: not a regular file")
+			}
+			if st.Size() > 0 {
+				c.mu.Unlock()
+				return nil
+			}
+		}
 	}
 	fl, exists := c.inflight[name]
 	if !exists {
