@@ -89,7 +89,7 @@ Both `data` and `session` expose:
 
 - `Catalog().Search`, `Charts`, `Song`, `Artist`, `Album` and `Playlist` for grouped discovery and metadata; `Home`, `Lyrics` and `RecentSongs` for personalized data.
 - `Library().Items`, `Search`, `Newest`, `Sync`, `Add`, `SetFavorite` and `RemoveAlbum`. Album removal checks for uploads first and returns `library.ErrContainsUploadedTracks` instead of deleting them.
-- `Playlists().Tracks`, `Create`, `Add`, `Move`, `Remove`, `Rename` and `Delete`. Removing tracks requires library IDs and removes all matching occurrences.
+- `Playlists().Tracks`, `Create`, `Add`, `Move`, `Remove`, `Rename` and `Delete`. Construct references from existing IDs with `amsdk.SongFromID`. Removal matches catalog or library IDs within that playlist and removes all matching occurrences.
 - `Radio` and `NextSongs` for a recommendation feed. These return finite songs, unlike a live stream.
 - `Replay` for the latest eligible annual summary and its top views. A successful response without an eligible year returns `library.ErrReplayUnavailable`; an HTTP refusal is a request error. The SDK does not substitute a playlist or estimate play counts.
 

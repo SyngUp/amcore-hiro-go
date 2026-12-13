@@ -226,6 +226,39 @@ func TestRateLimitedPlaylistWriteIsNotReplayed(t *testing.T) {
 	}
 }
 
+func TestPlaylistRemovalResolvesCatalogIDsAndRenewsOnlyRejectedDelete(t *testing.T) {
+	var attempts atomic.Int32
+	api := testAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		if n == 1 && r.Method == http.MethodGet {
+			io.WriteString(w, `{"data":[{"type":"library-songs","id":"i.a","attributes":{"playParams":{"catalogId":42}}},{"type":"library-songs","id":"i.b"}]}`)
+			return
+		}
+		id := r.URL.Query().Get("ids[library-songs]")
+		if r.Method != http.MethodDelete || n == 2 && id != "i.a" || n >= 3 && id != "i.b" {
+			t.Errorf("attempt %d: %s %q", n, r.Method, id)
+		}
+		if n == 3 {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if n == 4 && r.Header.Get("Media-User-Token") != "new" {
+			t.Error("retry did not renew")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	d := NewData(DataConfig{API: api, MediaUserToken: func(_ context.Context, refresh bool) (string, error) {
+		if refresh {
+			return "new", nil
+		}
+		return "old", nil
+	}})
+	err := d.Playlists().Remove(t.Context(), "p.x", SongFromID(" 42 "), SongFromID("i.b"))
+	if err != nil || attempts.Load() != 4 {
+		t.Fatalf("attempts=%d err=%v", attempts.Load(), err)
+	}
+}
+
 func TestRefreshFailureIsNotAnonymousSuccess(t *testing.T) {
 	offline := errors.New("offline")
 	api := testAPI(t, func(w http.ResponseWriter, r *http.Request) {

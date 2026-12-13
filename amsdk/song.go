@@ -3,6 +3,7 @@ package amsdk
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
@@ -25,6 +26,16 @@ type Song struct {
 
 // ErrSongID means the supplied identity cannot be used for this operation.
 var ErrSongID = errors.New("amsdk: missing or invalid song identity")
+
+// SongFromID accepts a catalog or library song ID from an application.
+// As with a literal Song, operations reject an invalid ID with ErrSongID.
+func SongFromID(id string) Song {
+	id = strings.TrimSpace(id)
+	if ampapi.IsLibrarySongID(id) {
+		return Song{LibraryID: id}
+	}
+	return Song{CatalogID: id}
+}
 
 // CatalogSong keeps the catalog identity, even when an album provides the cover.
 func CatalogSong(s ampapi.Song) Song {

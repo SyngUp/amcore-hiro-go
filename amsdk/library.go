@@ -180,14 +180,16 @@ func (p Playlists) Move(ctx context.Context, playlistID string, from, to int) er
 	})
 }
 
-// Remove removes all matching occurrences. Apple requires library IDs here.
+// Remove removes all matching occurrences. Catalog references are matched
+// to library IDs within the selected playlist before issuing DELETE.
 func (p Playlists) Remove(ctx context.Context, playlistID string, songs ...Song) error {
 	ids := make([]string, len(songs))
 	for i, song := range songs {
-		if !song.valid() || song.LibraryID == "" {
-			return ErrSongID
+		id, err := song.libraryRef()
+		if err != nil {
+			return err
 		}
-		ids[i] = song.LibraryID
+		ids[i] = id
 	}
 	return change(ctx, p.l.d, func(ctx context.Context, token string) error {
 		return p.l.api.RemovePlaylistTracks(ctx, token, playlistID, ids)
