@@ -1,0 +1,65 @@
+package amcore
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"testing"
+	"time"
+)
+
+func TestHostHealthRespectsSelectorsAndCooldown(t *testing.T) {
+	var health AccountHealth
+	now := time.Unix(2000, 0)
+	ordered := []AccountInfo{
+		{ID: "a", Name: "A@example.org", DSID: "1", Region: "jp", Ready: true},
+		{ID: "b", Region: "us", Ready: true},
+		{ID: "c", Region: "jp", Ready: true},
+	}
+	check := func(sel string, pinned bool, ids ...string) {
+		t.Helper()
+		got, explicit := health.Candidates(ordered, sel, now)
+		if !slices.Equal(got, ids) || explicit != pinned {
+			t.Fatalf("%q: %v (explicit=%v), want %v (%v)", sel, got, explicit, ids, pinned)
+		}
+	}
+	check("", false, "a", "c")
+	health.Observe("a", fmt.Errorf("fetch: %w", ErrDeviceLimitReached), now, time.Minute)
+	health.Observe("a", context.Canceled, now, 0)
+	check("JP", false, "c")
+	for _, sel := range []string{"a", "a@example.org", "1"} {
+		check(sel, true, "a")
+	}
+	health.Observe("c", ErrSessionExpired, now, time.Minute)
+	check("", false, "a", "c")
+	now = now.Add(time.Minute)
+	check("", false, "a")
+	health.Observe("c", nil, now, 0)
+	check("", false, "a", "c")
+	check("unknown", false)
+}
+
+func TestPoolHonorsHostHealthAndIgnoresRetiredOutcomes(t *testing.T) {
+	var health AccountHealth
+	now := time.Now()
+	m := &Manager{health: &health}
+	m.onAccountOutcome = func(id string, err error) { health.Observe(id, err, now, time.Minute) }
+	one := &managedAccount{id: "a", client: &Client{}}
+	two := &managedAccount{id: "b", client: &Client{}}
+	one.lifetime, one.retire = context.WithCancel(t.Context())
+	health.Observe("a", ErrSessionExpired, now, time.Minute)
+	for range 4 {
+		if got := m.selectPoolCandidateLocked([]*managedAccount{one, two}, nil, now, false); got != two {
+			t.Fatal("pool ignored the host's account preference")
+		}
+	}
+	m.recordOutcome(one, nil)
+	if health.State("a").Degraded(now) {
+		t.Fatal("recovered login still degraded")
+	}
+	one.retire()
+	m.recordOutcome(one, ErrSessionExpired)
+	if health.State("a").Degraded(now) {
+		t.Fatal("late outcome poisoned the new login")
+	}
+}

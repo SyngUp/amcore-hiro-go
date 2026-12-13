@@ -111,6 +111,10 @@ type ManagerOptions struct {
 	// storefronts. Default CrossRegionOff strictly isolates requests to the
 	// target storefront.
 	CrossRegionMode CrossRegionMode
+	// Health optionally supplies additional host observations when ranking
+	// pooled candidates. Feed it from OnAccountOutcome and other host calls.
+	// Explicit account selection is never overridden.
+	Health *AccountHealth
 	// OnAccountOutcome is an optional callback invoked after a pooled playback
 	// call succeeds (err == nil) or hits an account-level error
 	// (ErrSessionExpired, ErrDeviceLimitReached, ErrSubscriptionInactive).
@@ -258,6 +262,7 @@ type Manager struct {
 	storeBurst       int
 	crossRegionMode  CrossRegionMode
 	crossRegion      *crossRegionCache
+	health           *AccountHealth
 	onAccountOutcome func(accountID string, err error)
 	onPlaybackRoute  func(ctx context.Context, ev PlaybackRouteEvent)
 
@@ -343,6 +348,7 @@ func Open(stateDir string, opts ManagerOptions) (*Manager, error) {
 		storeBurst:       opts.StoreRequestBurst,
 		crossRegionMode:  opts.CrossRegionMode,
 		crossRegion:      newCrossRegionCache(),
+		health:           opts.Health,
 		onAccountOutcome: opts.OnAccountOutcome,
 		onPlaybackRoute:  opts.OnPlaybackRoute,
 		logins:           map[string]*pendingLogin{},
@@ -1005,13 +1011,14 @@ func (m *Manager) selectPoolCandidateLocked(cands []*managedAccount, tried map[s
 		if a == nil || (tried != nil && tried[a.id]) {
 			continue
 		}
-		if requireUnsaturated && a.isSaturated(now) {
+		degraded := a.isDegraded(now) || m.health.State(a.id).Degraded(now)
+		if requireUnsaturated && (degraded || a.isSaturated(now)) {
 			continue
 		}
 		cooldown := a.client.storeCooldown()
 		load := a.effectiveLoad()
 		tier := 0
-		if a.isDegraded(now) {
+		if degraded {
 			tier = 2
 		} else if cooldown > 0 {
 			tier = 1
@@ -1067,12 +1074,6 @@ func (m *Manager) claimPoolCandidate(pool playbackPool, allCands []*managedAccou
 	return chosen
 }
 
-func isAccountDegradingError(err error) bool {
-	return errors.Is(err, ErrSessionExpired) ||
-		errors.Is(err, ErrDeviceLimitReached) ||
-		errors.Is(err, ErrSubscriptionInactive)
-}
-
 func isPoolFailoverError(ctx context.Context, err error) bool {
 	if err == nil || (ctx != nil && ctx.Err() != nil) {
 		return false
@@ -1080,7 +1081,7 @@ func isPoolFailoverError(ctx context.Context, err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	if isAccountDegradingError(err) {
+	if IsAccountFailure(err) {
 		return true
 	}
 	var se *storeStatusError
@@ -1094,9 +1095,16 @@ func isPoolFailoverError(ctx context.Context, err error) bool {
 	return isRetryableStoreError(ctx, err)
 }
 
-func (m *Manager) notifyAccountOutcome(accountID string, err error) {
-	if m != nil && m.onAccountOutcome != nil {
-		m.onAccountOutcome(accountID, err)
+func (m *Manager) recordOutcome(a *managedAccount, err error) {
+	if err == nil {
+		a.clearDegraded()
+	} else if IsAccountFailure(err) {
+		a.markDegraded(m.now(), defaultAccountDegradeCooldown)
+	} else {
+		return
+	}
+	if m.onAccountOutcome != nil && (a.lifetime == nil || a.lifetime.Err() == nil) {
+		m.onAccountOutcome(a.id, err)
 	}
 }
 
@@ -1142,13 +1150,9 @@ func runWithPlaybackPool[T any](
 		a.poolInFlight.Add(1)
 		res, err := fn(a)
 		a.poolInFlight.Add(-1)
+		m.recordOutcome(a, err)
 		if err == nil {
-			a.clearDegraded()
-			m.notifyAccountOutcome(a.id, nil)
 			m.notifyPlaybackRoute(callerCtx, op, adamID, pool, a, false, false)
-		} else if isAccountDegradingError(err) {
-			a.markDegraded(m.now(), defaultAccountDegradeCooldown)
-			m.notifyAccountOutcome(a.id, err)
 		}
 		return res, err
 	}
@@ -1174,19 +1178,14 @@ func runWithPlaybackPool[T any](
 		tried[a.id] = true
 		res, err := fn(a)
 		a.poolInFlight.Add(-1)
+		m.recordOutcome(a, err)
 		if err == nil {
-			a.clearDegraded()
-			m.notifyAccountOutcome(a.id, nil)
 			m.notifyPlaybackRoute(callerCtx, op, adamID, pool, a, isPeer[a.id], len(tried) > 1)
 			return res, nil
 		}
 		lastErr = err
 		if !isPeer[a.id] {
 			lastPrimaryErr = err
-		}
-		if isAccountDegradingError(err) {
-			a.markDegraded(m.now(), defaultAccountDegradeCooldown)
-			m.notifyAccountOutcome(a.id, err)
 		}
 		// Peer regional refusal (3076/3077/3046/-1002): negative-cache this
 		// (target, peer, adamID) without penalizing the peer account's health
