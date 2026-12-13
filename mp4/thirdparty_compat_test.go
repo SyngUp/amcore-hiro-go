@@ -100,7 +100,19 @@ func TestThirdPartyTagCompatEdgeCases(t *testing.T) {
 	customIlstBody = append(customIlstBody, encodeIlstDataAtom("trkn", itunesDataTypeImplicit, []byte{0, 0, 0, 7})...)
 	customIlstBody = append(customIlstBody, encodeIlstDataAtom("disk", itunesDataTypeImplicit, []byte{0, 0, 0, 2})...)
 	customIlstBody = append(customIlstBody, encodeFreeformAtom("com.apple.itunes", "ARTISTS", []string{"One"})...)
-	customIlstBody = append(customIlstBody, encodeFreeformAtom("com.apple.iTunes", "ARTISTS", []string{"Two"})...)
+	customIlstBody = append(customIlstBody, encodeFreeformAtom("com.apple.iTunes", "artists", []string{"Two"})...)
+	// Mutagen-style UTF-8 well-known data types (ISRC=9, URL=15, UPC=25).
+	makeTypedFreeform := func(name string, dt uint32, val string) []byte {
+		return makeRawMP4Box("----",
+			append(append(
+				makeRawMP4Box("mean", append([]byte{0, 0, 0, 0}, []byte("com.apple.iTunes")...)),
+				makeRawMP4Box("name", append([]byte{0, 0, 0, 0}, []byte(name)...))...,
+			), encodeIlstDataAtom("x", dt, []byte(val))[8:]...),
+		)
+	}
+	customIlstBody = append(customIlstBody, makeTypedFreeform("ISRC", itunesDataTypeISRC, "USRC17607839")...)
+	customIlstBody = append(customIlstBody, makeTypedFreeform("URL", itunesDataTypeURL, "https://example.com")...)
+	customIlstBody = append(customIlstBody, makeTypedFreeform("UPC", itunesDataTypeUPC, "012345678905")...)
 	// Binary ---- atom (type=0x15) should not pollute string Custom map, yet stay intact across merge.
 	binFreeform := makeRawMP4Box("----",
 		append(append(
@@ -122,19 +134,54 @@ func TestThirdPartyTagCompatEdgeCases(t *testing.T) {
 		t.Fatalf("4-byte trkn/disk got (%d/%d, %d/%d)", got.TrackNumber, got.TrackTotal, got.DiscNumber, got.DiscTotal)
 	}
 	if !slices.Equal(got.MultiCustom["ARTISTS"], []string{"One", "Two"}) {
-		t.Fatalf("sibling ---- accumulation got %v, want [One Two]", got.MultiCustom["ARTISTS"])
+		t.Fatalf("case-folded sibling ---- accumulation got %v, want [One Two]", got.MultiCustom["ARTISTS"])
+	}
+	if _, leaked := got.Custom["artists"]; leaked {
+		t.Fatalf("mixed-case sibling ---- leaked second key: %v", got.Custom)
+	}
+	if got.Custom["ISRC"] != "USRC17607839" || got.Custom["URL"] != "https://example.com" || got.Custom["UPC"] != "012345678905" {
+		t.Fatalf("typed UTF-8 freeform atoms lost: %+v", got.Custom)
 	}
 	if _, leaked := got.Custom["BINFLAG"]; leaked {
 		t.Fatalf("binary ---- atom leaked into string Custom map: %v", got.Custom)
 	}
 
-	// ReadLyrics also handles UTF-16BE ©lyr.
+	// Round-tripping full TrackTags must keep both mixed-case sibling ---- values.
+	rtIlst := BuildIlstBox(got)
+	rtGot, err := ParseIlstBox(rtIlst)
+	if err != nil {
+		t.Fatalf("ParseIlstBox roundtrip: %v", err)
+	}
+	if !slices.Equal(rtGot.MultiCustom["ARTISTS"], []string{"One", "Two"}) {
+		t.Fatalf("roundtrip MultiCustom[ARTISTS] = %v, want [One Two]", rtGot.MultiCustom["ARTISTS"])
+	}
+
+	// ReadLyrics handles UTF-16BE ©lyr and rejects odd-length UTF-16BE payloads.
 	ftyp := makeRawMP4Box("ftyp", []byte("M4A \x00\x00\x00\x00M4A isom"))
 	moov := makeRawMP4Box("moov", makeRawMP4Box("udta", buildMetaBox(buildItunesHdlrBox(), customIlst)))
 	fileBuf := append(append([]byte(nil), ftyp...), moov...)
 	lyr, err := ReadLyrics(bytes.NewReader(fileBuf), int64(len(fileBuf)))
 	if err != nil || lyr != "第一行\n第二行" {
 		t.Fatalf("ReadLyrics UTF-16BE = (%q, %v), want %q", lyr, err, "第一行\n第二行")
+	}
+	oddIlst := makeRawMP4Box("ilst", encodeIlstDataAtom("\xa9lyr", itunesDataTypeUTF16, []byte{0x00, 'A', 0x00}))
+	oddFile := append(append([]byte(nil), ftyp...), makeRawMP4Box("moov", makeRawMP4Box("udta", buildMetaBox(buildItunesHdlrBox(), oddIlst)))...)
+	if _, err := ReadLyrics(bytes.NewReader(oddFile), int64(len(oddFile))); err == nil {
+		t.Fatal("ReadLyrics accepted odd-length UTF-16BE payload, want error")
+	}
+
+	// FFmpeg mdta "compilation" key is suppressed when cpil is replaced/deleted.
+	keysBody := append([]byte{0, 0, 0, 0, 0, 0, 0, 1}, makeRawMP4Box("mdta", []byte("compilation"))...)
+	mdtaHdlr := makeRawMP4Box("hdlr", append([]byte{0, 0, 0, 0, 0, 0, 0, 0, 'm', 'd', 't', 'a'}, make([]byte, 13)...))
+	mdtaIlst := makeRawMP4Box("ilst", encodeIlstDataAtom("\x00\x00\x00\x01", itunesDataTypeSignedBE, []byte{1}))
+	mdtaMeta := makeRawMP4Box("meta", append(append(append([]byte{0, 0, 0, 0}, mdtaHdlr...), makeRawMP4Box("keys", keysBody)...), mdtaIlst...))
+	mdtaMoov := makeRawMP4Box("moov", makeRawMP4Box("udta", mdtaMeta))
+	clearedMdta, err := ReplaceMoovMeta(mdtaMoov, TrackTags{}, TagWriteOptions{DeleteAtoms: []string{"cpil"}})
+	if err != nil {
+		t.Fatalf("ReplaceMoovMeta(delete cpil on mdta): %v", err)
+	}
+	if bytes.Contains(clearedMdta, []byte{0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x11, 'd', 'a', 't', 'a'}) {
+		t.Fatal("mdta compilation indexed item survived DeleteAtoms:[cpil]")
 	}
 }
 

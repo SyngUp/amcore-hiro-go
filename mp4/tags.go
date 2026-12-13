@@ -109,15 +109,23 @@ type TagWriteOptions struct {
 }
 
 const (
-	itunesDataTypeImplicit uint32 = 0x00
-	itunesDataTypeUTF8     uint32 = 0x01
-	itunesDataTypeUTF16    uint32 = 0x02
-	itunesDataTypeGIF      uint32 = 0x0C
-	itunesDataTypeJPEG     uint32 = 0x0D
-	itunesDataTypePNG      uint32 = 0x0E
-	itunesDataTypeSignedBE uint32 = 0x15
-	itunesDataTypeBMP      uint32 = 0x1B
-	itunesFreeformMean            = "com.apple.iTunes"
+	itunesDataTypeImplicit  uint32 = 0x00
+	itunesDataTypeUTF8      uint32 = 0x01
+	itunesDataTypeUTF16     uint32 = 0x02
+	itunesDataTypeUTF8Sort  uint32 = 0x04
+	itunesDataTypeUTF16Sort uint32 = 0x05
+	itunesDataTypeHTML      uint32 = 0x06
+	itunesDataTypeXML       uint32 = 0x07
+	itunesDataTypeISRC      uint32 = 0x09
+	itunesDataTypeMI3P      uint32 = 0x0A
+	itunesDataTypeGIF       uint32 = 0x0C
+	itunesDataTypeJPEG      uint32 = 0x0D
+	itunesDataTypePNG       uint32 = 0x0E
+	itunesDataTypeURL       uint32 = 0x0F
+	itunesDataTypeSignedBE  uint32 = 0x15
+	itunesDataTypeUPC       uint32 = 0x19
+	itunesDataTypeBMP       uint32 = 0x1B
+	itunesFreeformMean             = "com.apple.iTunes"
 )
 
 // BuildIlstBox encodes tags into a complete iTunes ilst box (including its
@@ -281,6 +289,7 @@ func markReplacedMDTA(moov []byte, slot metadataSlot, replaced map[string]bool) 
 		"title": "\xa9nam", "artist": "\xa9ART", "album": "\xa9alb", "album_artist": "aART",
 		"genre": "\xa9gen", "composer": "\xa9wrt", "date": "\xa9day", "lyrics": "\xa9lyr",
 		"track": "trkn", "disc": "disk", "copyright": "cprt", "publisher": "\xa9pub",
+		"compilation": "cpil",
 	}
 	count := binary.BigEndian.Uint32(moov[off-4:])
 	for i := uint32(1); i <= count; i++ {
@@ -820,6 +829,7 @@ func ParseIlstBox(ilstBox []byte) (TrackTags, error) {
 	}
 
 	var tags TrackTags
+	var customCanon map[string]string
 	for off := hdr; off < end; {
 		typ, childEnd, childHdr, err := nextMP4Box(ilstBox, off, end)
 		if err != nil {
@@ -830,19 +840,22 @@ func ParseIlstBox(ilstBox []byte) (TrackTags, error) {
 
 		if typ == "----" {
 			mean, name, vals := parseFreeformAtom(atom)
-			if strings.EqualFold(mean, itunesFreeformMean) && name != "" && len(vals) > 0 {
+			fold := strings.ToUpper(strings.TrimSpace(name))
+			if strings.EqualFold(mean, itunesFreeformMean) && fold != "" && len(vals) > 0 {
 				if tags.Custom == nil {
 					tags.Custom = make(map[string]string)
+					customCanon = make(map[string]string)
 				}
-				if prev, exists := tags.Custom[name]; exists {
+				if canon, exists := customCanon[fold]; exists {
 					if tags.MultiCustom == nil {
 						tags.MultiCustom = make(map[string][]string)
 					}
-					if len(tags.MultiCustom[name]) == 0 {
-						tags.MultiCustom[name] = []string{prev}
+					if len(tags.MultiCustom[canon]) == 0 {
+						tags.MultiCustom[canon] = []string{tags.Custom[canon]}
 					}
-					tags.MultiCustom[name] = append(tags.MultiCustom[name], vals...)
+					tags.MultiCustom[canon] = append(tags.MultiCustom[canon], vals...)
 				} else {
+					customCanon[fold] = name
 					tags.Custom[name] = vals[0]
 					if len(vals) > 1 {
 						if tags.MultiCustom == nil {
@@ -1025,9 +1038,20 @@ func parseFreeformAtom(atom []byte) (mean, name string, values []string) {
 
 func decodeItunesText(dt uint32, payload []byte) (string, bool) {
 	switch dt {
-	case itunesDataTypeUTF8, itunesDataTypeImplicit:
+	case itunesDataTypeImplicit,
+		itunesDataTypeUTF8,
+		itunesDataTypeUTF8Sort,
+		itunesDataTypeHTML,
+		itunesDataTypeXML,
+		itunesDataTypeISRC,
+		itunesDataTypeMI3P,
+		itunesDataTypeURL,
+		itunesDataTypeUPC:
 		return string(payload), true
-	case itunesDataTypeUTF16:
+	case itunesDataTypeUTF16, itunesDataTypeUTF16Sort:
+		if len(payload)%2 != 0 {
+			return "", false
+		}
 		n := len(payload) / 2
 		units := make([]uint16, n)
 		for i := range n {

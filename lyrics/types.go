@@ -111,6 +111,7 @@ type Line struct {
 // Document is the complete parsed representation of an Apple Music TTML or
 // plain-text lyrics document.
 type Document struct {
+	rootTag          string
 	Timing           TimingMode
 	Language         string           // root xml:lang attribute
 	Agents           []Agent          // <ttm:agent> declarations from <head>

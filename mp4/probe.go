@@ -294,7 +294,10 @@ func ReadLyrics(r io.ReaderAt, size int64) (string, error) {
 	if _, err := io.ReadFull(io.NewSectionReader(r, payloadStart, payloadLen), buf); err != nil {
 		return "", err
 	}
-	text, _ := decodeItunesText(dt, buf)
+	text, ok := decodeItunesText(dt, buf)
+	if !ok {
+		return "", fmt.Errorf("mp4: invalid lyrics payload for data type 0x%x (len=%d)", dt, len(buf))
+	}
 	return text, nil
 }
 

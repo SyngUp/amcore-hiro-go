@@ -28,7 +28,7 @@ func TTMLSidecar(raw string) string {
 		return ""
 	}
 	doc, err := ParseTTML(raw)
-	if err != nil || doc == nil || doc.Timing == TimingNone || !hasAnyTimedLine(doc.Lines) {
+	if err != nil || doc == nil || doc.rootTag != "tt" || doc.Timing == TimingNone || !hasAnyTimedLine(doc.Lines) {
 		return ""
 	}
 	return raw
@@ -53,6 +53,14 @@ func ParseTimestamp(raw string) (time.Duration, error) {
 	if strings.HasSuffix(s, "ms") {
 		num := strings.TrimSpace(strings.TrimSuffix(s, "ms"))
 		return parseScaledDecimal(num, time.Millisecond)
+	}
+	if strings.HasSuffix(s, "h") {
+		num := strings.TrimSpace(strings.TrimSuffix(s, "h"))
+		return parseScaledDecimal(num, time.Hour)
+	}
+	if strings.HasSuffix(s, "m") {
+		num := strings.TrimSpace(strings.TrimSuffix(s, "m"))
+		return parseScaledDecimal(num, time.Minute)
 	}
 	s = strings.TrimSuffix(s, "s")
 	parts := strings.Split(s, ":")
@@ -158,6 +166,7 @@ func ParseTTML(raw string) (*Document, error) {
 	}
 
 	doc := &Document{
+		rootTag:  root.tag,
 		Timing:   parseTimingMode(xmlAttr(root, "itunes:timing", "timing")),
 		Language: xmlAttr(root, "xml:lang", "lang"),
 	}
@@ -586,6 +595,9 @@ func parseXMLTree(raw string) (*xmlNode, error) {
 				node.attrs[name] = a.Value
 			}
 			if len(stack) == 0 {
+				if root != nil {
+					return nil, fmt.Errorf("multiple root XML elements")
+				}
 				root = node
 			} else {
 				parent := stack[len(stack)-1]
@@ -596,6 +608,8 @@ func parseXMLTree(raw string) (*xmlNode, error) {
 		case xml.CharData:
 			if len(stack) > 0 {
 				stack[len(stack)-1].content = append(stack[len(stack)-1].content, xmlContent{text: string(tok)})
+			} else if strings.TrimSpace(string(tok)) != "" {
+				return nil, fmt.Errorf("unexpected text outside root XML element")
 			}
 		case xml.EndElement:
 			if len(stack) > 0 {

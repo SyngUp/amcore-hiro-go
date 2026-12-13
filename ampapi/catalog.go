@@ -587,13 +587,19 @@ func EnrichWithAlbum(song Song, album Collection) Song {
 	if out.ArtistURL == "" {
 		out.ArtistURL = album.ArtistURL
 	}
+	matched := false
 	for _, t := range album.Tracks {
 		if t.ID == song.ID {
 			out.TrackCount = t.TrackCount
 			out.DiscTrackCount = t.DiscTrackCount
 			out.DiscCount = t.DiscCount
+			out.IsCompilation = out.IsCompilation || t.IsCompilation
+			matched = true
 			break
 		}
+	}
+	if !matched && len(album.Tracks) > 0 {
+		out.IsCompilation = out.IsCompilation || album.Tracks[0].IsCompilation
 	}
 	if out.DiscCount == 0 {
 		out.DiscCount = maxDiscNumber(album.Tracks)

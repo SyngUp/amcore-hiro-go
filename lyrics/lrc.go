@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // FormatLRCTime formats a duration as LRC "MM:SS.cc" with centiseconds truncated
@@ -178,11 +180,15 @@ func formatSegments(fallbackText string, segments []TextSegment, wordTiming bool
 	tailRaw := tail.String()
 	line := collapseSpace(headRaw)
 	if hasEnd {
+		if hasStart && maxEnd < lastStart {
+			maxEnd = lastStart
+		}
 		line += "<" + FormatLRCTime(maxEnd) + ">"
 	}
 	if tailClean := collapseSpace(tailRaw); tailClean != "" {
-		if strings.HasSuffix(headRaw, " ") || strings.HasSuffix(headRaw, "\t") ||
-			strings.HasPrefix(tailRaw, " ") || strings.HasPrefix(tailRaw, "\t") {
+		headEnd, _ := utf8.DecodeLastRuneInString(headRaw)
+		tailStart, _ := utf8.DecodeRuneInString(tailRaw)
+		if unicode.IsSpace(headEnd) || unicode.IsSpace(tailStart) {
 			line += " " + tailClean
 		} else {
 			line += tailClean
