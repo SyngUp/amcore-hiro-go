@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -107,6 +108,46 @@ func TestCloseCancelsPendingRegionDiscovery(t *testing.T) {
 		}
 		if len(m.Regions()) != 0 || time.Since(start) > 0 {
 			t.Fatal("shutdown waited for discovery timeout or inferred a region")
+		}
+	})
+}
+
+func TestUnknownRegionsLimitAndStopColdStoreRequests(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var active, peak atomic.Int32
+		m := &Manager{}
+		for range 6 {
+			c := newDispatchTestClient(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				n := active.Add(1)
+				for prev := peak.Load(); prev < n && !peak.CompareAndSwap(prev, n); prev = peak.Load() {
+				}
+				defer active.Add(-1)
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}))
+			c.session.Storefront = "999999"
+			c.store.Profile().Storefront = "999999"
+			m.accounts = append(m.accounts, &managedAccount{client: c})
+		}
+		m.discoverStorefronts()
+		synctest.Wait()
+		if active.Load() != 2 {
+			t.Errorf("initial requests %d", active.Load())
+		}
+		time.Sleep(16 * time.Second)
+		synctest.Wait()
+		time.Sleep(15 * time.Second)
+		synctest.Wait()
+		if peak.Load() > 2 {
+			t.Errorf("discovery overlapped %d Store requests", peak.Load())
+		}
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if active.Load() != 0 {
+			t.Errorf("active Store requests after shutdown %d", active.Load())
 		}
 	})
 }

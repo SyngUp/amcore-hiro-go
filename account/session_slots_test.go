@@ -1,12 +1,14 @@
 package account
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -164,3 +166,38 @@ func TestSlotListingDoesNotRetryFailedBag(t *testing.T) {
 		t.Fatalf("bag %d, list %d, err %v", bags.Load(), lists.Load(), err)
 	}
 }
+
+func TestBagIsSharedUntilLastWaiterLeaves(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var calls, active atomic.Int32
+		c := &StoreClient{http: &http.Client{Transport: bagTestTransport(func(r *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			active.Add(1)
+			defer active.Add(-1)
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})}, bagURL: "https://example.invalid/bag"}
+		first, cancel := context.WithCancel(t.Context())
+		second, stop := context.WithCancel(t.Context())
+		errs := make(chan error, 2)
+		for _, ctx := range []context.Context{first, second} {
+			go func() { _, err := c.LoadBag(ctx); errs <- err }()
+		}
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		if !errors.Is(<-errs, context.Canceled) || active.Load() != 1 || calls.Load() != 1 {
+			t.Fatal("first waiter disrupted shared bag lookup")
+		}
+		stop()
+		synctest.Wait()
+		if !errors.Is(<-errs, context.Canceled) || active.Load() != 0 {
+			t.Fatal("orphaned bag request")
+		}
+	})
+}
+
+type bagTestTransport func(*http.Request) (*http.Response, error)
+
+func (f bagTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

@@ -18,6 +18,7 @@ import (
 
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/internal/plist"
+	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
 
 const (
@@ -587,24 +588,12 @@ type StoreClient struct {
 	userAgent   string
 	provisioner LoginProvisioner
 	bag         map[string]any
-	bagFlight   *bagFlight
+	bagFlight   schedule.FlightGroup[struct{}, map[string]any]
 	storefront  string
 	sap         *SAPSession
-	sapFlight   *sapFlight
+	sapFlight   schedule.FlightGroup[struct{}, *SAPSession]
 	clockOffset time.Duration
 	nowFn       func() time.Time
-}
-
-type bagFlight struct {
-	done chan struct{}
-	bag  map[string]any
-	err  error
-}
-
-type sapFlight struct {
-	done chan struct{}
-	sap  *SAPSession
-	err  error
 }
 
 // NewStoreClient creates a StoreClient bound to a provisioned Store DeviceProfile.
@@ -782,44 +771,31 @@ func (c *StoreClient) LoadBag(ctx context.Context) (map[string]any, error) {
 		c.mu.Unlock()
 		return b, nil
 	}
-	if f := c.bagFlight; f != nil {
-		c.mu.Unlock()
-		select {
-		case <-f.done:
-			return f.bag, f.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	f := &bagFlight{done: make(chan struct{})}
-	c.bagFlight = f
 	c.mu.Unlock()
-
-	go func() {
-		fetchCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	return c.bagFlight.Do(ctx, struct{}{}, func(shared context.Context) (map[string]any, error) {
+		c.mu.Lock()
+		cached := c.bag
+		c.mu.Unlock()
+		if cached != nil {
+			return cached, nil
+		}
+		fetchCtx, cancel := context.WithTimeout(shared, 30*time.Second)
 		defer cancel()
 		doc, err := c.fetchBag(fetchCtx)
-		f.bag, f.err = doc, err
+		if err != nil {
+			return nil, err
+		}
 		c.mu.Lock()
-		if err == nil {
-			c.bag = doc
-			if sf := storefrontFromBag(doc); sf != "" {
-				c.storefront = sf
-			}
+		defer c.mu.Unlock()
+		if err := fetchCtx.Err(); err != nil {
+			return nil, err
 		}
-		if c.bagFlight == f {
-			c.bagFlight = nil
+		c.bag = doc
+		if sf := storefrontFromBag(doc); sf != "" {
+			c.storefront = sf
 		}
-		c.mu.Unlock()
-		close(f.done)
-	}()
-
-	select {
-	case <-f.done:
-		return f.bag, f.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+		return doc, nil
+	})
 }
 
 // BagRequestURL returns the Store URL bag endpoint augmented with the JSON and
@@ -913,41 +889,28 @@ func (c *StoreClient) EnsureSAP(ctx context.Context) (*SAPSession, error) {
 		c.mu.Unlock()
 		return s, nil
 	}
-	if f := c.sapFlight; f != nil {
-		c.mu.Unlock()
-		select {
-		case <-f.done:
-			return f.sap, f.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	f := &sapFlight{done: make(chan struct{})}
-	c.sapFlight = f
 	c.mu.Unlock()
-
-	go func() {
-		fetchCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	return c.sapFlight.Do(ctx, struct{}{}, func(shared context.Context) (*SAPSession, error) {
+		c.mu.Lock()
+		cached := c.sap
+		c.mu.Unlock()
+		if cached != nil && cached.Ready() {
+			return cached, nil
+		}
+		fetchCtx, cancel := context.WithTimeout(shared, 30*time.Second)
 		defer cancel()
 		sap, err := c.openSAP(fetchCtx)
-		f.sap, f.err = sap, err
+		if err != nil {
+			return nil, err
+		}
 		c.mu.Lock()
-		if err == nil {
-			c.sap = sap
+		defer c.mu.Unlock()
+		if err := fetchCtx.Err(); err != nil {
+			return nil, err
 		}
-		if c.sapFlight == f {
-			c.sapFlight = nil
-		}
-		c.mu.Unlock()
-		close(f.done)
-	}()
-
-	select {
-	case <-f.done:
-		return f.sap, f.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+		c.sap = sap
+		return sap, nil
+	})
 }
 
 func (c *StoreClient) openSAP(ctx context.Context) (*SAPSession, error) {

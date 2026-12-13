@@ -56,6 +56,14 @@ func (m *Manager) discoverStorefronts() {
 					}
 				}
 				m.mu.Unlock()
+				// A media-token exchange may outlive its first waiter. Keep its
+				// worker occupied until the bounded exchange actually exits.
+				a.client.tokMu.Lock()
+				f := a.client.tokFlight
+				a.client.tokMu.Unlock()
+				if f != nil {
+					<-f.done
+				}
 			}
 		})
 	}
