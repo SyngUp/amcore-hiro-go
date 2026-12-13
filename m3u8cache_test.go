@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
@@ -51,6 +52,10 @@ func TestM3U8CacheTTLAndLRU(t *testing.T) {
 
 func TestManagerM3U8CachesSingleflightsAndInvalidates(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, testManagerM3U8CachesSingleflightsAndInvalidates)
+}
+
+func testManagerM3U8CachesSingleflightsAndInvalidates(t *testing.T) {
 	dir := t.TempDir()
 	seedTestAccount(t, dir, "us@example.com", "143441-1,29", "10001")
 	seedTestAccount(t, dir, "jp@example.com", "143462-9,29", "10002")
@@ -95,7 +100,7 @@ func TestManagerM3U8CachesSingleflightsAndInvalidates(t *testing.T) {
 		}(i)
 	}
 	<-firstStarted
-	time.Sleep(10 * time.Millisecond)
+	synctest.Wait()
 	close(gate)
 	wg.Wait()
 
@@ -212,6 +217,10 @@ func TestDispatchRetriesTransientEOF(t *testing.T) {
 
 func TestFPSCertificateSingleflight(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, testFPSCertificateSingleflight)
+}
+
+func testFPSCertificateSingleflight(t *testing.T) {
 	certDER := generateTestSelfSignedCert(t)
 	var calls atomic.Int32
 	gate := make(chan struct{})
@@ -243,7 +252,7 @@ func TestFPSCertificateSingleflight(t *testing.T) {
 		}(i)
 	}
 	<-started
-	time.Sleep(10 * time.Millisecond)
+	synctest.Wait()
 	close(gate)
 	wg.Wait()
 

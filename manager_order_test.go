@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/account"
@@ -158,6 +159,10 @@ func TestManagerPrepareKeysConcurrentDedup(t *testing.T) {
 
 func TestManagerPrefetchKeysBackgroundPriorityDoesNotPreempt(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, testManagerPrefetchKeysBackgroundPriorityDoesNotPreempt)
+}
+
+func testManagerPrefetchKeysBackgroundPriorityDoesNotPreempt(t *testing.T) {
 
 	dir := t.TempDir()
 	seedTestAccount(t, dir, "jp1@example.com", "143462-1,31", "20001")
@@ -246,28 +251,19 @@ func TestManagerPrefetchKeysBackgroundPriorityDoesNotPreempt(t *testing.T) {
 		"skd://itunes.apple.com/p200/bg1",
 		"skd://itunes.apple.com/p200/bg2",
 	})
-	deadline := time.Now().Add(2 * time.Second)
-	for cl.storeGate.InFlight() < 3 {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for PrefetchKeys to enter StoreGate (inFlight=%d)", cl.storeGate.InFlight())
-		}
-		time.Sleep(time.Millisecond)
+	synctest.Wait()
+	if cl.storeGate.InFlight() != 3 {
+		t.Fatal("background not queued")
 	}
-
 	fgDone := make(chan struct{})
 	go func() {
 		defer close(fgDone)
 		_, _ = mgr.PrepareKeys(context.Background(), "jp1@example.com", "100", []string{"skd://itunes.apple.com/p200/fg1"})
 	}()
-	for cl.storeGate.InFlight() < 4 {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for PrepareKeys to enter StoreGate (inFlight=%d)", cl.storeGate.InFlight())
-		}
-		time.Sleep(time.Millisecond)
+	synctest.Wait()
+	if cl.storeGate.InFlight() != 4 {
+		t.Fatal("foreground not queued")
 	}
-	// Allow queued waiters to park in the semaphore priority heap before releasing.
-	time.Sleep(10 * time.Millisecond)
-
 	close(releaseBlocker)
 	<-dispDone
 	<-fgDone
