@@ -352,7 +352,7 @@ func TestDecodeALACPacketPrefixCompressedStereoAndMono(t *testing.T) {
 
 	var bw concealBitWriter
 	// CPE(1), inst(0), unused(12)=0, hasSize(1)=1, unusedBytes(2)=1 (extraBits=8), notCompressed(1)=0
-	bw.write((1<<20)|(1<<3)|(1<<1)|0, 23)
+	bw.write((1<<20)|(1<<3)|(1<<1), 23)
 	bw.write(n, 32)
 	bw.write(mixBits, 8)
 	bw.write(mixRes, 8)

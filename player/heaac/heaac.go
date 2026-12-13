@@ -81,7 +81,7 @@ func parseASC(asc []byte) (config, bool) {
 	if aot == 5 || aot == 29 {
 		c.sbr = true
 		c.rate = rate()
-		aot = objectType()
+		objectType() // Consume the core object type, checking for truncation.
 	} else if aot == 2 && channels != 0 {
 		r.bits(1) // frameLengthFlag
 		if r.bits(1) == 1 {

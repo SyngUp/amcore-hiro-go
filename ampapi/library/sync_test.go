@@ -21,7 +21,7 @@ func syncServer(t *testing.T, items func(offset, call int) []string) (*Client, *
 		limit, _ := strconv.Atoi(q.Get("limit"))
 		all := items(off, int(calls.Add(1)))
 		if all == nil {
-			http.Error(w, "denied", 403)
+			http.Error(w, "denied", http.StatusForbidden)
 			return
 		}
 		stop := min(off+limit, len(all))

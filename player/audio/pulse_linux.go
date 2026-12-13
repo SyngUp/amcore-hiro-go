@@ -42,7 +42,7 @@ var (
 
 type sinkHeader struct {
 	name        *byte
-	index       uint32
+	_           uint32 // pa_sink_info.index
 	description *byte
 	spec        paSampleSpec
 }

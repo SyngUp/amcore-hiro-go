@@ -512,8 +512,7 @@ func TestResolveNextURLAndInitialHopSecurity(t *testing.T) {
 
 	// End-to-end pagination test: page 1 returns a poisoned absolute `next` pointing to evilSrv.
 	// Use a dedicated API host (localhost vs 127.0.0.1) so evilSrv is outside AllowedAPIHosts.
-	var apiSrv *httptest.Server
-	apiSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(w, `{"data":[{"id":"1","type":"albums","attributes":{"name":"A"},"relationships":{"tracks":{"data":[{"id":"10","type":"songs","attributes":{"name":"T1"}}],"next":%q}}}]}`, evilSrv.URL+"/steal")
 	}))

@@ -323,11 +323,11 @@ func (c *Client) AcquireWebPlaybackFairPlayLicense(ctx context.Context, mediaUse
 				CustomerMessage: strings.TrimSpace(out.CustomerMessage),
 			}
 		}
-		return nil, fmt.Errorf("Apple Music acquireWebPlaybackLicense rejected SPC (status=%d errorCode=%v)", out.Status, out.ErrorCode)
+		return nil, fmt.Errorf("ampapi: Apple Music acquireWebPlaybackLicense rejected SPC (status=%d errorCode=%v)", out.Status, out.ErrorCode)
 	}
 	lic := strings.TrimSpace(out.License)
 	if lic == "" {
-		return nil, errors.New("Apple Music acquireWebPlaybackLicense returned no license")
+		return nil, errors.New("ampapi: Apple Music acquireWebPlaybackLicense returned no license")
 	}
 	ckc, err := base64.StdEncoding.DecodeString(lic)
 	if err != nil {

@@ -1,7 +1,6 @@
 package account
 
 import (
-	"encoding/binary"
 	"errors"
 	"sync"
 )
@@ -18,14 +17,6 @@ func (r *paramReader) readByte() (byte, error) {
 	b := r.data[r.cursor]
 	r.cursor++
 	return b, nil
-}
-
-func (r *paramReader) readWord() (uint32, error) {
-	b, err := r.read(4)
-	if err != nil {
-		return 0, err
-	}
-	return binary.BigEndian.Uint32(b), nil
 }
 
 func (r *paramReader) read(n int) ([]byte, error) {
