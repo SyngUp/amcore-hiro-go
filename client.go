@@ -308,10 +308,20 @@ func (c *Client) lookupRegion(ctx context.Context) string {
 	}
 	region := account.RegionFromStorefront(c.session.RecordedStorefront(c.store.Profile()))
 	if region == "" && ctx != nil {
-		if tok, _, _, err := c.MediaUserToken(ctx, false); err == nil {
-			if sf, err := c.amp.AccountStorefront(ctx, tok); err == nil && ampapi.ValidStorefront(sf) {
+		for range 2 {
+			tok, _, _, err := c.MediaUserToken(ctx, false)
+			if err != nil {
+				break
+			}
+			sf, err := c.amp.AccountStorefront(ctx, tok)
+			if ampapi.IsUserTokenRejected(err) {
+				c.rejectMediaToken(tok)
+				continue
+			}
+			if err == nil && ampapi.ValidStorefront(sf) {
 				region = sf
 			}
+			break
 		}
 	}
 	if region == "" {

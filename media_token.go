@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/account"
+	"github.com/SyngUp/amcore-hiro-go/internal/tokenctx"
 )
 
 type tokenFlight struct {
@@ -26,6 +27,15 @@ func (c *Client) MediaUserToken(ctx context.Context, forceRefresh bool) (string,
 
 func (c *Client) mediaUserToken(ctx context.Context, force bool, rejected string) (string, time.Time, time.Time, error) {
 	c.tokMu.Lock()
+	if force {
+		if explicit, match := tokenctx.Rejection(ctx, c.mediaToken); explicit {
+			// A newer credential may have won while the request was in flight.
+			force = false
+			if match {
+				rejected = c.mediaToken
+			}
+		}
+	}
 	c.rejectMediaTokenLocked(rejected)
 	if c.tokRetired {
 		c.tokMu.Unlock()

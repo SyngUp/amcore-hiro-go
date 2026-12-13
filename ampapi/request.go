@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/SyngUp/amcore-hiro-go/internal/tokenctx"
 )
 
 const (
@@ -188,7 +190,7 @@ type userRefresh func(string) (string, refreshFunc)
 func WithUserTokenRefresh(ctx context.Context, token string, refresh func(context.Context) (string, error)) context.Context {
 	var renewed atomic.Pointer[string]
 	once := sync.OnceValues(func() (string, error) {
-		next, err := refresh(ctx)
+		next, err := refresh(tokenctx.WithRejection(ctx, token))
 		next = strings.TrimSpace(next)
 		if err == nil && next != "" {
 			renewed.Store(&next)

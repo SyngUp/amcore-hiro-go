@@ -7,16 +7,20 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	amcore "github.com/SyngUp/amcore-hiro-go"
+	"github.com/SyngUp/amcore-hiro-go/account"
 	"github.com/SyngUp/amcore-hiro-go/activity"
 	"github.com/SyngUp/amcore-hiro-go/amhelper"
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/ampapi/browse"
 	"github.com/SyngUp/amcore-hiro-go/ampapi/library"
+	"github.com/SyngUp/amcore-hiro-go/internal/teststate"
 	"github.com/SyngUp/amcore-hiro-go/playback"
 )
 
@@ -368,5 +372,39 @@ func TestCatalogPlaylistFallsBackWhenStorefrontCallbackReturnsEmpty(t *testing.T
 	_, err := d.Catalog().Playlist(t.Context(), "pl.1")
 	if err != nil || token.Load() != 1 || storefront.Load() != 1 || catalog.Load() != 1 {
 		t.Fatalf("token %d, storefront %d, catalog %d, err %v", token.Load(), storefront.Load(), catalog.Load(), err)
+	}
+}
+
+func TestNativeLyricsRejectionClearsSessionEvenIfRenewalFails(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	teststate.Seed(t, dir, "acct", "user@example.test", "143462", "123")
+	file := filepath.Join(dir, "accounts", "acct", "session.json")
+	if err := account.UpdateSessionAMPTokens(file, account.AMPTokens{MediaUserToken: "refused"}); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	api := testAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	})
+	offline := amhelper.NewInProcessRoundTripper(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
+	m, err := amcore.Open(dir, amcore.ManagerOptions{AMPClient: api, HTTPClient: &http.Client{Transport: offline}, DisableDiskKeyCache: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	d := NewData(DataConfig{API: api, Scope: playback.Scope{Storefront: "jp"}, MediaUserToken: func(ctx context.Context, force bool) (string, error) {
+		tok, err := m.MediaUserToken(ctx, "acct", force)
+		return tok.MusicToken, err
+	}})
+	for range 2 {
+		if _, err := d.Lyrics(t.Context(), Song{CatalogID: "123"}, ampapi.LyricsOptions{}); err == nil {
+			t.Fatal("expected auth failure")
+		}
+	}
+	saved, err := account.LoadStoreSession(file)
+	if err != nil || saved.MediaUserToken != "" || calls.Load() != 1 {
+		t.Fatalf("reused refused session on disk or over HTTP: calls %d, err %v", calls.Load(), err)
 	}
 }

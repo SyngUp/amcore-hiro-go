@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/SyngUp/amcore-hiro-go/account"
+	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -247,5 +248,19 @@ func TestLateRefreshCannotOverwriteReplacementSession(t *testing.T) {
 	}
 	if v, _, _, err := c.MediaUserToken(t.Context(), false); v != "" || err == nil {
 		t.Fatal("old login remained usable")
+	}
+}
+
+func TestRejectedStorefrontDoesNotLeaveMediaTokenUsable(t *testing.T) {
+	t.Parallel()
+	c := restoredTokenClient(t, time.Now())
+	c.session.Storefront = "999999"
+	c.store.Profile().Storefront = "999999"
+	c.amp = ampapi.NewClient(ampapi.Config{HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 403, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
+	})}, DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) { return "dev", time.Time{}, nil }})
+	_ = c.Region(t.Context())
+	if c.Session().MediaUserToken != "" {
+		t.Fatal("rejected storefront token remains usable")
 	}
 }
