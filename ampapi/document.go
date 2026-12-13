@@ -289,9 +289,37 @@ type Attributes struct {
 
 	InFavorites bool `json:"inFavorites"`
 	InLibrary   bool `json:"inLibrary"`
+	// InLibraryKnown distinguishes an explicit false from an absent or null
+	// inLibrary. InLibrary remains a bool for callers interested only in true.
+	InLibraryKnown bool `json:"-"`
 
 	DefaultLanguageTag    string   `json:"defaultLanguageTag"`
 	SupportedLanguageTags []string `json:"supportedLanguageTags"`
+}
+
+// Shadow only inLibrary so all other attributes use the normal JSON codec.
+type plainAttributes Attributes
+type attributesJSON struct {
+	*plainAttributes
+	InLibrary *bool `json:"inLibrary,omitempty"`
+}
+
+func (a *Attributes) UnmarshalJSON(data []byte) error {
+	wire := attributesJSON{plainAttributes: (*plainAttributes)(a)}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	a.InLibraryKnown = wire.InLibrary != nil
+	a.InLibrary = a.InLibraryKnown && *wire.InLibrary
+	return nil
+}
+
+func (a Attributes) MarshalJSON() ([]byte, error) {
+	wire := attributesJSON{plainAttributes: (*plainAttributes)(&a)}
+	if a.InLibraryKnown || a.InLibrary {
+		wire.InLibrary = &a.InLibrary
+	}
+	return json.Marshal(wire)
 }
 
 // Relationship represents a JSON:API relationship or view on a Resource.

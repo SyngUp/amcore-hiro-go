@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -528,17 +527,4 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
-}
-
-func parseNextOffset(next string, fallback int) int {
-	next = strings.TrimSpace(next)
-	if next == "" {
-		return 0
-	}
-	if u, err := url.Parse(next); err == nil {
-		if n, err := strconv.Atoi(u.Query().Get("offset")); err == nil && n > 0 {
-			return n
-		}
-	}
-	return fallback
 }
