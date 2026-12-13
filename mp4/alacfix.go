@@ -103,7 +103,7 @@ func InspectMP4Layout(r io.ReaderAt, size int64) (MP4Layout, error) {
 // 4-byte tail overwrite bug where the last 23 bits of PCM audio plus the 3-bit
 // TYPE_END and 6 zero pad bits are clobbered by heap metadata.
 type ALACPacketInspection struct {
-	// BodyEndBit is the bit offset immediately after the last channel element,
+	// BodyEndBit is the bit offset after all channel and auxiliary elements,
 	// or -1 if the packet does not parse as valid ALAC.
 	BodyEndBit int
 	// IsEscape reports whether any channel element in the packet uses ALAC's
@@ -141,18 +141,15 @@ func (s ALACPacketInspection) InvisibleDamagedEscape() bool {
 	return s.DamagedEscape() && s.HasEndTag
 }
 
-// NeedsRepair reports whether patching TYPE_END and zeroing trailing pad bits
-// in place can normalize the packet: either TYPE_END is missing (any packet
-// with at least 3 trailing bits; note that restoring TYPE_END does not remove
-// excess trailing bytes past the 8-bit ceiling checked by [CleanTerminator])
-// or an uncompressed escape frame within the 8-bit padding ceiling has dirty
-// trailing pad bits.
+// NeedsRepair reports whether TYPE_END can be restored in its normal slot,
+// or dirty padding on an escape frame can be cleared in place. Do not erase
+// additional payload when a missing END cannot account for the whole tail.
 func (s ALACPacketInspection) NeedsRepair() bool {
 	if s.BodyEndBit < 0 || s.TrailingPadBits < 0 {
 		return false
 	}
 	if !s.HasEndTag {
-		return true
+		return s.TrailingPadBits <= 7
 	}
 	return s.IsEscape && !s.CleanPadding && s.TrailingPadBits <= 8
 }
@@ -253,7 +250,7 @@ func PatchALACPacketTerminator(packet []byte, bodyEndBit int) bool {
 }
 
 // FindALACBodyEndBit parses packet according to params and returns the bit
-// offset immediately after the last channel element, or -1 if packet does not
+// offset after all channel and auxiliary elements, or -1 if packet does not
 // parse as valid ALAC.
 func FindALACBodyEndBit(packet []byte, params ALACParams) int {
 	bodyEnd, _ := findALACBodyEnd(packet, &params)
@@ -324,17 +321,6 @@ func (r *alacBitReader) skip(n int) error {
 	}
 	r.pos += n
 	return nil
-}
-
-func (r *alacBitReader) readSigned(n int) (int32, error) {
-	out, err := r.read(n)
-	if err != nil {
-		return 0, err
-	}
-	if out&(1<<uint(n-1)) != 0 {
-		return int32(out) - int32(1<<uint(n)), nil
-	}
-	return int32(out), nil
 }
 
 type mp4Atom struct {
@@ -630,32 +616,19 @@ func findALACBodyEndBit(packet []byte, params *ALACParams) int {
 }
 
 func findALACBodyEnd(packet []byte, params *ALACParams) (int, bool) {
-	if params.RiceLimit < 1 || params.RiceLimit > 32 {
-		return findALACBodyEndSlow(packet, params)
+	return scanALACPacket(packet, params, riceAuto, false)
+}
+
+func scanALACPacket(packet []byte, params *ALACParams, mode alacRiceMode, slow bool) (int, bool) {
+	if params.validate() != nil {
+		return -1, false
 	}
-	br := fastALACBitReader{
-		buf:       packet,
-		totalBits: len(packet) * 8,
+	br := fastALACBitReader{buf: packet, totalBits: len(packet) * 8, rice: mode}
+	_, escape, err := br.readPacket(params, nil, slow)
+	if err != nil {
+		return -1, false
 	}
-	channelsUsed := 0
-	lastEnd := -1
-	isEscape := false
-	for br.left() >= 3 {
-		channels, isEnd, elemEscape, err := scanALACElementFast(&br, params)
-		if err != nil {
-			return -1, false
-		}
-		if isEnd {
-			return br.pos, isEscape
-		}
-		isEscape = isEscape || elemEscape
-		lastEnd = br.pos
-		channelsUsed += channels
-		if channelsUsed >= int(params.Channels) {
-			return lastEnd, isEscape
-		}
-	}
-	return lastEnd, isEscape
+	return br.pos, escape
 }
 
 type fastALACBitReader struct {
@@ -699,94 +672,30 @@ func (r *fastALACBitReader) skip(n int) error {
 	return nil
 }
 
-func scanALACElementFast(reader *fastALACBitReader, params *ALACParams) (int, bool, bool, error) {
-	elem, err := reader.read(3)
-	if err != nil {
-		return 0, false, false, err
+func (br *fastALACBitReader) skipAudio(h *alacElement, params *ALACParams, slow bool) error {
+	if h.escape {
+		return br.skip(h.samples * h.channels * int(params.SampleSize))
 	}
-	if elem == 7 {
-		return 0, true, false, nil
+	if err := br.skip(h.samples * h.channels * h.extraBits); err != nil {
+		return err
 	}
-	if elem > 1 && elem != 3 {
-		return 0, false, false, fmt.Errorf("mp4: unsupported ALAC element tag %d", elem)
-	}
-
-	channels := 1
-	if elem == 1 {
-		channels = 2
-	}
-	if err := reader.skip(16); err != nil {
-		return 0, false, false, err
-	}
-	headerFlags, err := reader.read(4)
-	if err != nil {
-		return 0, false, false, err
-	}
-	hasSize := (headerFlags >> 3) & 1
-	extraBits := int((headerFlags>>1)&3) << 3
-	notCompressed := headerFlags & 1
-
-	bps := int(params.SampleSize) - extraBits + channels - 1
-	if bps < 1 || bps > 32 {
-		return 0, false, false, fmt.Errorf("mp4: bad ALAC bits-per-sample %d", bps)
-	}
-	outputSamples := params.MaxSamplesPerFrame
-	if hasSize != 0 {
-		outputSamples, err = reader.read(32)
+	for ch := 0; ch < h.channels; ch++ {
+		mult := h.pred[ch].riceMult
+		if slow {
+			r := alacBitReader{buf: br.buf, pos: br.pos, rice: br.rice}
+			if err := skipALACRice(&r, h.samples, h.bps, mult, params); err != nil {
+				return err
+			}
+			br.pos, br.rice = r.pos, r.rice
+			continue
+		}
+		next, err := skipALACRiceFast(br, h.samples, h.bps, mult, params)
 		if err != nil {
-			return 0, false, false, err
+			return err
 		}
+		br.pos = next
 	}
-	if outputSamples == 0 || outputSamples > params.MaxSamplesPerFrame {
-		return 0, false, false, fmt.Errorf("mp4: bad ALAC output samples %d", outputSamples)
-	}
-
-	if notCompressed != 0 {
-		need64 := int64(outputSamples) * int64(channels) * int64(params.SampleSize)
-		if need64 < 0 || need64 > int64(reader.left()) {
-			return 0, false, true, errALACBitEOF
-		}
-		return channels, false, true, reader.skip(int(need64))
-	}
-
-	if err := reader.skip(16); err != nil {
-		return 0, false, false, err
-	}
-	var riceHistoryMultipliers [2]uint32
-	for ch := 0; ch < channels; ch++ {
-		hdr, err := reader.read(16)
-		if err != nil {
-			return 0, false, false, err
-		}
-		lpcQuant := (hdr >> 8) & 0x0f
-		riceMult := (hdr >> 5) & 0x07
-		lpcOrder := hdr & 0x1f
-		if lpcQuant == 0 || lpcOrder >= params.MaxSamplesPerFrame {
-			return 0, false, false, errors.New("mp4: bad ALAC LPC header")
-		}
-		if err := reader.skip(int(lpcOrder) * 16); err != nil {
-			return 0, false, false, err
-		}
-		riceHistoryMultipliers[ch] = riceMult
-	}
-	if extraBits != 0 {
-		need64 := int64(outputSamples) * int64(channels) * int64(extraBits)
-		if need64 < 0 || need64 > int64(reader.left()) {
-			return 0, false, false, errALACBitEOF
-		}
-		if err := reader.skip(int(need64)); err != nil {
-			return 0, false, false, err
-		}
-	}
-	for ch := 0; ch < channels; ch++ {
-		riceMult := (riceHistoryMultipliers[ch] * uint32(params.RiceHistoryMult)) / 4
-		nextPos, err := skipALACRiceFast(reader, int(outputSamples), bps, riceMult, params)
-		if err != nil {
-			return 0, false, false, err
-		}
-		reader.pos = nextPos
-	}
-	return channels, false, false, nil
+	return nil
 }
 
 // skipALACRiceHotPureGo is the pure-Go fallback (and reference oracle) for
@@ -866,18 +775,8 @@ func (mode *alacRiceMode) legacy(packet []byte, params *ALACParams) bool {
 }
 
 func ricePacketCloses(packet []byte, params *ALACParams, mode alacRiceMode) bool {
-	if params.RiceLimit < 1 || params.RiceLimit > 32 || params.Channels == 0 {
-		return false
-	}
-	br := fastALACBitReader{buf: packet, totalBits: len(packet) * 8, rice: mode}
-	for remaining := int(params.Channels); remaining > 0; {
-		n, end, _, err := scanALACElementFast(&br, params)
-		if err != nil || end || n <= 0 || n > remaining {
-			return false
-		}
-		remaining -= n
-	}
-	return br.left() <= 10 && alacEndTagAt(packet, br.pos) && alacPaddingZero(packet, br.pos+3)
+	end, _ := scanALACPacket(packet, params, mode, false)
+	return end >= 0 && len(packet)*8-end <= 10 && alacEndTagAt(packet, end) && alacPaddingZero(packet, end+3)
 }
 
 func (mode *alacRiceMode) clamp(coded, modifier uint32, packet []byte, params *ALACParams) bool {
@@ -910,7 +809,7 @@ func skipALACRiceFast(reader *fastALACBitReader, samples, bps int, riceHistoryMu
 				if k > limit {
 					k = limit
 				}
-				x, nextPos, err := decodeALACScalarExact(buf, pos, totalBits, k, bps)
+				x, nextPos, err := decodeALACScalarExact(buf, pos, totalBits, k, bps, limit)
 				if err != nil {
 					return 0, err
 				}
@@ -935,31 +834,12 @@ func skipALACRiceFast(reader *fastALACBitReader, samples, bps int, riceHistoryMu
 				}
 			}
 			// Zero-run handling (history < 128 && i+1 < samples).
-			var hLog int
-			if history != 0 {
-				hLog = bits.Len32(history) - 1
-			}
-			k2 := 7 - hLog + int((history+16)>>6)
-			if k2 > limit {
-				k2 = limit
-			}
-			blockSize, nextPos, err := decodeALACScalarExact(buf, pos, totalBits, k2, 16)
+			run, next, modifier, err := decodeALACRun(buf, pos, totalBits, history, limit, samples-i-1)
 			if err != nil {
 				return 0, err
 			}
-			pos = nextPos
-			if blockSize > 0 {
-				if int(blockSize) >= samples-i {
-					if reader.rice == riceLegacyFFmpeg {
-						return 0, errALACBitEOF
-					}
-					blockSize = uint32(samples - i - 1)
-				}
-				i += int(blockSize)
-			}
-			if blockSize <= 0xffff {
-				signModifier = 1
-			}
+			pos, signModifier = next, modifier
+			i += run
 			history = 0
 			i++
 		}
@@ -970,7 +850,7 @@ func skipALACRiceFast(reader *fastALACBitReader, samples, bps int, riceHistoryMu
 		if k > limit {
 			k = limit
 		}
-		x, nextPos, err := decodeALACScalarExact(buf, pos, totalBits, k, bps)
+		x, nextPos, err := decodeALACScalarExact(buf, pos, totalBits, k, bps, limit)
 		if err != nil {
 			return 0, err
 		}
@@ -979,31 +859,12 @@ func skipALACRiceFast(reader *fastALACBitReader, samples, bps int, riceHistoryMu
 		history = alacRiceHistory(history, x+signModifier, riceHistoryMultiplier, clamp)
 		signModifier = 0
 		if history < 128 && i+1 < samples {
-			var hLog int
-			if history != 0 {
-				hLog = bits.Len32(history) - 1
-			}
-			k2 := 7 - hLog + int((history+16)>>6)
-			if k2 > limit {
-				k2 = limit
-			}
-			blockSize, nextPos, err := decodeALACScalarExact(buf, pos, totalBits, k2, 16)
+			run, next, modifier, err := decodeALACRun(buf, pos, totalBits, history, limit, samples-i-1)
 			if err != nil {
 				return 0, err
 			}
-			pos = nextPos
-			if blockSize > 0 {
-				if int(blockSize) >= samples-i {
-					if reader.rice == riceLegacyFFmpeg {
-						return 0, errALACBitEOF
-					}
-					blockSize = uint32(samples - i - 1)
-				}
-				i += int(blockSize)
-			}
-			if blockSize <= 0xffff {
-				signModifier = 1
-			}
+			pos, signModifier = next, modifier
+			i += run
 			history = 0
 		}
 		i++
@@ -1011,7 +872,24 @@ func skipALACRiceFast(reader *fastALACBitReader, samples, bps int, riceHistoryMu
 	return pos, nil
 }
 
-func decodeALACScalarExact(buf []byte, pos, totalBits, k, bps int) (uint32, int, error) {
+// Apple's ag_dec.c uses clz(history)-24, including clz(0) == 32.
+// The Rice limit caps the divisor, not the width of the run suffix.
+func decodeALACRun(buf []byte, pos, totalBits int, history uint32, limit, remaining int) (run, next int, modifier uint32, err error) {
+	k := 8 - bits.Len32(history) + int((history+16)>>6)
+	n, next, err := decodeALACScalarExact(buf, pos, totalBits, k, 16, limit)
+	if err != nil {
+		return 0, pos, 0, err
+	}
+	if int(n) > remaining {
+		return 0, pos, 0, errors.New("mp4: ALAC zero run exceeds frame")
+	}
+	if n < 0xffff {
+		modifier = 1
+	}
+	return int(n), next, modifier, nil
+}
+
+func decodeALACScalarExact(buf []byte, pos, totalBits, k, bps, limit int) (uint32, int, error) {
 	left := totalBits - pos
 	byteIdx := pos >> 3
 	var v uint64
@@ -1055,7 +933,7 @@ func decodeALACScalarExact(buf []byte, pos, totalBits, k, bps int) (uint32, int,
 		return 0, pos, errALACBitEOF
 	}
 	suffix := uint32((w << (uint(prefix) & 63)) >> (uint(64-k) & 63))
-	x = (x << (uint(k) & 31)) - x
+	x = (x << uint(min(k, limit))) - x
 	if suffix > 1 {
 		x += suffix - 1
 		return x, pos + prefix + k, nil
@@ -1069,146 +947,15 @@ func findALACBodyEndBitSlow(packet []byte, params *ALACParams) int {
 }
 
 func findALACBodyEndSlow(packet []byte, params *ALACParams) (int, bool) {
-	reader := newALACBitReader(packet)
-	channelsUsed := 0
-	lastEnd := -1
-	isEscape := false
-	for reader.left() >= 3 {
-		channels, isEnd, elemEscape, err := scanALACElement(reader, params)
-		if err != nil {
-			return -1, false
-		}
-		if isEnd {
-			return reader.pos, isEscape
-		}
-		isEscape = isEscape || elemEscape
-		lastEnd = reader.pos
-		channelsUsed += channels
-		if channelsUsed >= int(params.Channels) {
-			return lastEnd, isEscape
-		}
-	}
-	return lastEnd, isEscape
-}
-
-func scanALACElement(reader *alacBitReader, params *ALACParams) (int, bool, bool, error) {
-	elem, err := reader.read(3)
-	if err != nil {
-		return 0, false, false, err
-	}
-	if elem == 7 {
-		return 0, true, false, nil
-	}
-	if elem > 1 && elem != 3 {
-		return 0, false, false, fmt.Errorf("mp4: unsupported ALAC element tag %d", elem)
-	}
-
-	channels := 1
-	if elem == 1 {
-		channels = 2
-	}
-	if err := reader.skip(16); err != nil {
-		return 0, false, false, err
-	}
-	hasSize, err := reader.read(1)
-	if err != nil {
-		return 0, false, false, err
-	}
-	extraBitsRaw, err := reader.read(2)
-	if err != nil {
-		return 0, false, false, err
-	}
-	extraBits := int(extraBitsRaw) << 3
-	bps := int(params.SampleSize) - extraBits + channels - 1
-	if bps < 1 || bps > 32 {
-		return 0, false, false, fmt.Errorf("mp4: bad ALAC bits-per-sample %d", bps)
-	}
-	notCompressed, err := reader.read(1)
-	if err != nil {
-		return 0, false, false, err
-	}
-	outputSamples := params.MaxSamplesPerFrame
-	if hasSize != 0 {
-		outputSamples, err = reader.read(32)
-		if err != nil {
-			return 0, false, false, err
-		}
-	}
-	if outputSamples == 0 || outputSamples > params.MaxSamplesPerFrame {
-		return 0, false, false, fmt.Errorf("mp4: bad ALAC output samples %d", outputSamples)
-	}
-
-	if notCompressed != 0 {
-		need := int(outputSamples) * channels * int(params.SampleSize)
-		if reader.left() < need {
-			return 0, false, true, errALACBitEOF
-		}
-		return channels, false, true, reader.skip(need)
-	}
-
-	if _, err := reader.read(8); err != nil {
-		return 0, false, false, err
-	}
-	if _, err := reader.read(8); err != nil {
-		return 0, false, false, err
-	}
-	var riceHistoryMultipliers [2]uint32
-	for channel := 0; channel < channels; channel++ {
-		if _, err := reader.read(4); err != nil {
-			return 0, false, false, err
-		}
-		lpcQuant, err := reader.read(4)
-		if err != nil {
-			return 0, false, false, err
-		}
-		riceHistoryMultiplier, err := reader.read(3)
-		if err != nil {
-			return 0, false, false, err
-		}
-		lpcOrder, err := reader.read(5)
-		if err != nil {
-			return 0, false, false, err
-		}
-		if lpcQuant == 0 || lpcOrder >= params.MaxSamplesPerFrame {
-			return 0, false, false, errors.New("mp4: bad ALAC LPC header")
-		}
-		for i := uint32(0); i < lpcOrder; i++ {
-			if _, err := reader.readSigned(16); err != nil {
-				return 0, false, false, err
-			}
-		}
-		riceHistoryMultipliers[channel] = riceHistoryMultiplier
-	}
-	if extraBits != 0 {
-		need := int(outputSamples) * channels * extraBits
-		if reader.left() < need {
-			return 0, false, false, errALACBitEOF
-		}
-		if err := reader.skip(need); err != nil {
-			return 0, false, false, err
-		}
-	}
-	for channel := 0; channel < channels; channel++ {
-		riceHistoryMultiplier := (riceHistoryMultipliers[channel] * uint32(params.RiceHistoryMult)) / 4
-		if err := skipALACRice(reader, int(outputSamples), bps, riceHistoryMultiplier, params); err != nil {
-			return 0, false, false, err
-		}
-	}
-	return channels, false, false, nil
+	return scanALACPacket(packet, params, riceAuto, true)
 }
 
 func skipALACRice(reader *alacBitReader, samples, bps int, riceHistoryMultiplier uint32, params *ALACParams) error {
 	history := uint32(params.RiceInitialHistory)
 	signModifier := uint32(0)
 	limit := int(params.RiceLimit)
-	maxIterations := samples*4 + 100
-	iterations := 0
 	for i := 0; i < samples; {
-		iterations++
-		if iterations > maxIterations {
-			return errors.New("mp4: ALAC rice runaway")
-		}
-		k := alacLog2((history >> 9) + 3)
+		k := bits.Len32((history>>9)+3) - 1
 		if k > limit {
 			k = limit
 		}
@@ -1220,23 +967,12 @@ func skipALACRice(reader *alacBitReader, samples, bps int, riceHistoryMultiplier
 		history = alacRiceHistory(history, x+signModifier, riceHistoryMultiplier, clamp)
 		signModifier = 0
 		if history < 128 && i+1 < samples {
-			k2 := 7 - alacLog2(history) + int((history+16)>>6)
-			if k2 > limit {
-				k2 = limit
-			}
-			blockSize, err := decodeALACScalar(reader, k2, 16)
+			run, next, modifier, err := decodeALACRun(reader.buf, reader.pos, len(reader.buf)*8, history, limit, samples-i-1)
 			if err != nil {
 				return err
 			}
-			if blockSize > 0 {
-				if int(blockSize) >= samples-i {
-					blockSize = uint32(samples - i - 1)
-				}
-				i += int(blockSize)
-			}
-			if blockSize <= 0xffff {
-				signModifier = 1
-			}
+			reader.pos, signModifier = next, modifier
+			i += run
 			history = 0
 		}
 		i++
@@ -1276,13 +1012,6 @@ func decodeALACScalar(reader *alacBitReader, k int, bps int) (uint32, error) {
 		reader.pos += prefix + k - 1
 	}
 	return x, nil
-}
-
-func alacLog2(x uint32) int {
-	if x == 0 {
-		return 0
-	}
-	return bits.Len32(x) - 1
 }
 
 func patchALACTerminator(data []byte, offset int64, size int, bodyEndBit int) bool {

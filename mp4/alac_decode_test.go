@@ -95,7 +95,7 @@ func TestALACRiceHistoryTail(t *testing.T) {
 		end := 32 + tc.k
 		br := fastALACBitReader{buf: buf, totalBits: end}
 		var out [3]int32
-		if err := decodeALACRiceInto(&br, out[:], 17, 40, &params); err != nil || br.pos != end || out[2] != -2 {
+		if err := decodeALACRiceInto(&br, out[:], len(out), 17, 40, &params); err != nil || br.pos != end || out[2] != -2 {
 			t.Errorf("coded %#x: decoded %v at bit %d, want -2 at bit %d: %v", tc.coded, out, br.pos, end, err)
 		}
 		br.pos = 0
@@ -277,7 +277,7 @@ func TestALACRiceEscapeNearPacketEnd(t *testing.T) {
 			payload := uint32(0x13579BDF) & uint32((uint64(1)<<uint(bps))-1)
 			writeALACBits(buf, startBit+9, payload, bps)
 
-			wantScalar, wantNext, err := decodeALACScalarExact(buf, startBit, len(buf)*8, 14, bps)
+			wantScalar, wantNext, err := decodeALACScalarExact(buf, startBit, len(buf)*8, 14, bps, 14)
 			if err != nil {
 				t.Fatalf("bps=%d startBit=%d scalar err: %v", bps, startBit, err)
 			}
@@ -285,7 +285,7 @@ func TestALACRiceEscapeNearPacketEnd(t *testing.T) {
 
 			br := fastALACBitReader{buf: buf, totalBits: len(buf) * 8, pos: startBit}
 			out := make([]int32, 1)
-			if err := decodeALACRiceInto(&br, out, bps, 40, &params); err != nil {
+			if err := decodeALACRiceInto(&br, out, len(out), bps, 40, &params); err != nil {
 				t.Fatalf("bps=%d startBit=%d decodeALACRiceInto err: %v", bps, startBit, err)
 			}
 			if out[0] != wantSigned || br.pos != wantNext {
