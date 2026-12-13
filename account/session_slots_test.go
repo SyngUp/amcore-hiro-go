@@ -171,7 +171,7 @@ func TestBagIsSharedUntilLastWaiterLeaves(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		var calls, active atomic.Int32
-		c := &StoreClient{http: &http.Client{Transport: bagTestTransport(func(r *http.Request) (*http.Response, error) {
+		c := &StoreClient{http: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			calls.Add(1)
 			active.Add(1)
 			defer active.Add(-1)
@@ -197,7 +197,3 @@ func TestBagIsSharedUntilLastWaiterLeaves(t *testing.T) {
 		}
 	})
 }
-
-type bagTestTransport func(*http.Request) (*http.Response, error)
-
-func (f bagTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

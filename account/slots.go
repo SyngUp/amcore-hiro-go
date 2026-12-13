@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -302,9 +303,19 @@ func (c *StoreClient) slotBag(ctx context.Context) (map[string]any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	stage := "bag"
 	bag, err := c.LoadBag(ctx)
 	if err == nil && ctx.Err() == nil {
-		_, _ = c.EnsureSAP(ctx)
+		stage = "SAP"
+		_, err = c.EnsureSAP(ctx)
+	}
+	if err != nil && ctx.Err() == nil {
+		// A failed optional setup must not hide a valid fallback response
+		// or expose signed URLs and response bodies in diagnostics.
+		for errors.Unwrap(err) != nil {
+			err = errors.Unwrap(err)
+		}
+		slog.Debug("account: using device slot fallback", "stage", stage, "cause", fmt.Sprintf("%T", err))
 	}
 	return bag, ctx.Err()
 }
