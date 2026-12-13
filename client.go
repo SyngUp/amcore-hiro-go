@@ -439,12 +439,30 @@ func isRetryableStoreError(ctx context.Context, err error) bool {
 }
 
 type storeStatusError struct {
-	op     string
-	status int
+	op         string
+	status     int
+	retryAfter time.Duration
+}
+
+func newStoreStatusError(op string, status int, header http.Header) *storeStatusError {
+	e := &storeStatusError{op: op, status: status}
+	if status == http.StatusTooManyRequests || header.Get("Retry-After") != "" {
+		e.retryAfter = ampapi.DefaultRetryDelay(header)
+	}
+	return e
 }
 
 func (e *storeStatusError) Error() string {
 	return fmt.Sprintf("amcore: %s HTTP %d", e.op, e.status)
+}
+
+// StoreGate has already exhausted its own retry budget. Let media callers
+// recognize that cooldown without changing other Store error classifications.
+func (e *storeStatusError) Unwrap() error {
+	if e.status == http.StatusTooManyRequests || e.retryAfter > 0 {
+		return ampapi.RequestError{StatusCode: e.status, RetryAfter: e.retryAfter}
+	}
+	return nil
 }
 
 type regionalUnavailableError struct {
@@ -573,7 +591,7 @@ func (c *Client) doStoreRequest(
 		if status == http.StatusOK && c.storeGate != nil {
 			c.storeGate.ObserveSuccess(reqRTT)
 		}
-		if status == http.StatusTooManyRequests {
+		if status == http.StatusTooManyRequests || (isRetryableStoreStatus(status) && respHdr.Get("Retry-After") != "") {
 			delay := delayFn(respHdr)
 			if c.storeGate != nil {
 				c.storeGate.Penalize(delay)
@@ -651,7 +669,8 @@ func (c *Client) Dispatch(ctx context.Context, adamID string) (*DispatchResult, 
 			return nil, err
 		}
 		var respBody []byte
-		status, _, respBody, err = c.doStoreRequest(ctx, http.MethodPost, DispatchURL, map[string]string{
+		var header http.Header
+		status, header, respBody, err = c.doStoreRequest(ctx, http.MethodPost, DispatchURL, map[string]string{
 			"Content-Type": "application/x-apple-plist",
 			"Accept":       "*/*",
 		}, body, account.RequestOptions{})
@@ -662,7 +681,7 @@ func (c *Client) Dispatch(ctx context.Context, adamID string) (*DispatchResult, 
 			if sf := account.ClassifySessionFailure(status, nil); sf != nil {
 				return nil, fmt.Errorf("%w: subPlaybackDispatch %s", ErrSessionExpired, sf.Reason)
 			}
-			return nil, &storeStatusError{op: "subPlaybackDispatch", status: status}
+			return nil, newStoreStatusError("subPlaybackDispatch", status, header)
 		}
 		doc, err = plist.UnmarshalXMLDict(respBody)
 		if err != nil {
@@ -748,7 +767,7 @@ func (c *Client) FetchKey(ctx context.Context, adamID, keyURI string) (*KeyMater
 	if err != nil {
 		return nil, err
 	}
-	status, _, respBody, err := c.doStoreRequest(ctx, http.MethodPost, FPSURL, map[string]string{
+	status, header, respBody, err := c.doStoreRequest(ctx, http.MethodPost, FPSURL, map[string]string{
 		"Content-Type": "application/json",
 	}, body, account.RequestOptions{})
 	if err != nil {
@@ -758,7 +777,7 @@ func (c *Client) FetchKey(ctx context.Context, adamID, keyURI string) (*KeyMater
 		if sf := account.ClassifySessionFailure(status, nil); sf != nil {
 			return nil, fmt.Errorf("%w: /music/fps %s", ErrSessionExpired, sf.Reason)
 		}
-		return nil, &storeStatusError{op: "/music/fps", status: status}
+		return nil, newStoreStatusError("/music/fps", status, header)
 	}
 	var rawDoc map[string]any
 	_ = json.Unmarshal(respBody, &rawDoc)

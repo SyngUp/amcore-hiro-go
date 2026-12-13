@@ -20,6 +20,7 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/account"
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
+	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 )
 
 const (
@@ -1907,6 +1908,9 @@ func (m *Manager) key(ctx context.Context, adamID, keyURI string, keys *KeyStore
 		km, ferr := runWithPlaybackPool(fetchCtx, ctx, m, "key", pool, reqAdam, func(a *managedAccount) (*KeyMaterial, error) {
 			k, kerr := a.client.FetchKey(fetchCtx, reqAdam, keyURI)
 			if kerr != nil && keyURI == PrefetchKeyURI && strings.TrimSpace(adamID) != "" && strings.TrimSpace(adamID) != PrefetchAdamID {
+				if _, cooldown := mediahttp.Cooldown(kerr); cooldown {
+					return nil, kerr
+				}
 				k, kerr = a.client.FetchKey(fetchCtx, strings.TrimSpace(adamID), keyURI)
 			}
 			return k, kerr

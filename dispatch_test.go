@@ -2,6 +2,7 @@ package amcore
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -10,8 +11,56 @@ import (
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/account"
+	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 )
+
+func TestManagerPrefetchKeyDoesNotRestartExhaustedStoreCooldown(t *testing.T) {
+	t.Parallel()
+	cert := makeTestFPSCertDER(t)
+	for _, tc := range []struct{ status, wantCalls int32 }{
+		{http.StatusTooManyRequests, storeMaxRetries + 1},
+		{http.StatusServiceUnavailable, storeMaxRetries + 1},
+		{http.StatusBadRequest, 2}, // A rejected prefetch ID still tries the song ID.
+	} {
+		var hits atomic.Int32
+		cl := newDispatchTestClient(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			hits.Add(1)
+			if r.URL.String() != FPSURL {
+				t.Errorf("unexpected request to %s", r.URL.Path)
+			}
+			h := make(http.Header)
+			if tc.status != http.StatusBadRequest {
+				h.Set("Retry-After", "17")
+			}
+			return &http.Response{
+				StatusCode: int(tc.status),
+				Header:     h,
+				Body:       http.NoBody,
+			}, nil
+		}))
+		cl.retryDelay = func(http.Header) time.Duration { return 0 }
+		cl.certDER = cert
+		mgr, err := Open(t.TempDir(), ManagerOptions{DisableDiskKeyCache: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.accounts = []*managedAccount{{id: "test", region: "us", client: cl}}
+		_, err = mgr.Key(WithAccount(t.Context(), "test"), "123", PrefetchKeyURI)
+		mgr.Close()
+		if hits.Load() != tc.wantCalls || err == nil {
+			t.Fatalf("status %d: hits=%d want=%d err=%v", tc.status, hits.Load(), tc.wantCalls, err)
+		}
+		var re ampapi.RequestError
+		if tc.status != http.StatusBadRequest {
+			if !errors.As(err, &re) || re.StatusCode != int(tc.status) || re.RetryAfter != 17*time.Second {
+				t.Fatalf("lost Store cooldown: %+v, err=%v", re, err)
+			}
+		} else if errors.As(err, &re) {
+			t.Fatalf("unexpected reclassification of HTTP %d: %+v", tc.status, re)
+		}
+	}
+}
 
 func newDispatchTestClient(t *testing.T, rt http.RoundTripper) *Client {
 	t.Helper()
