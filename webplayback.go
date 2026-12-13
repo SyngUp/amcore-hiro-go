@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
@@ -160,10 +161,11 @@ func clampVariantBitrateKbps(kbps, fallback int) int {
 }
 
 type webPlaybackFlight struct {
-	done     chan struct{}
-	promoter *ampapi.PriorityPromoter
-	variants []hls.AudioVariant
-	err      error
+	done        chan struct{}
+	promoter    *ampapi.PriorityPromoter
+	invalidated atomic.Bool
+	variants    []hls.AudioVariant
+	err         error
 }
 
 type webPlaybackCacheItem struct {
@@ -347,12 +349,16 @@ func (m *Manager) WebPlaybackVariants(ctx context.Context, adamID string) ([]hls
 		})
 		if ferr == nil {
 			f.variants = variants
-			m.webPlayback.Put(pool.scope, adamID, variants)
+			if !f.invalidated.Load() {
+				m.webPlayback.Put(pool.scope, adamID, variants)
+			}
 		} else {
 			f.err = ferr
 		}
 		m.wpFlightMu.Lock()
-		delete(m.wpFlights, flightKey)
+		if m.wpFlights[flightKey] == f {
+			delete(m.wpFlights, flightKey)
+		}
 		m.wpFlightMu.Unlock()
 		close(f.done)
 	}()

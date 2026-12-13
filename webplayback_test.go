@@ -199,6 +199,19 @@ func TestManagerWebPlaybackVariantsCacheAndFetchKeyRouting(t *testing.T) {
 	}
 }
 
+func TestIsPoolFailoverErrorHandlesAmpapiRequestError(t *testing.T) {
+	t.Parallel()
+	if !isPoolFailoverError(context.Background(), &ampapi.RequestError{StatusCode: http.StatusServiceUnavailable}) {
+		t.Fatalf("expected HTTP 503 ampapi.RequestError to trigger pool failover")
+	}
+	if !isPoolFailoverError(context.Background(), &ampapi.RequestError{StatusCode: http.StatusTooManyRequests}) {
+		t.Fatalf("expected HTTP 429 ampapi.RequestError to trigger pool failover")
+	}
+	if isPoolFailoverError(context.Background(), &ampapi.RequestError{StatusCode: http.StatusBadRequest}) {
+		t.Fatalf("HTTP 400 ampapi.RequestError must not trigger pool failover")
+	}
+}
+
 func makeTestFPSCertDER(t *testing.T) []byte {
 	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)

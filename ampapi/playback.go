@@ -209,7 +209,8 @@ func isWebPlaybackHLSURL(raw string) bool {
 	if err != nil {
 		return false
 	}
-	return strings.HasSuffix(strings.ToLower(u.Path), ".m3u8")
+	p := strings.ToLower(u.Path)
+	return strings.HasSuffix(p, ".m3u8") || strings.HasSuffix(p, ".m3u")
 }
 
 // WebPlaybackFairPlayAssets requests Apple's webPlayback endpoint for catalog
@@ -223,7 +224,7 @@ func (c *Client) WebPlaybackFairPlayAssets(ctx context.Context, mediaUserToken, 
 	var out struct {
 		FailureType     json.RawMessage `json:"failureType"`
 		CustomerMessage string          `json:"customerMessage"`
-		SongList        []struct {
+		SongList        *[]struct {
 			KeyCertURL   string `json:"hls-key-cert-url"`
 			KeyServerURL string `json:"hls-key-server-url"`
 			Assets       []struct {
@@ -245,8 +246,11 @@ func (c *Client) WebPlaybackFairPlayAssets(ctx context.Context, mediaUserToken, 
 	if err := CheckPlaybackError(out.FailureType, out.CustomerMessage); err != nil {
 		return nil, err
 	}
+	if out.SongList == nil || len(*out.SongList) == 0 {
+		return nil, errors.New("webPlayback assets: empty songList response")
+	}
 	var assets []WebPlaybackAudioAsset
-	for _, song := range out.SongList {
+	for _, song := range *out.SongList {
 		for _, a := range song.Assets {
 			flavor := strings.TrimSpace(a.Flavor)
 			rawURL := strings.TrimSpace(a.URL)

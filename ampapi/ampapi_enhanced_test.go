@@ -716,3 +716,15 @@ func TestWebPlaybackFairPlayAssetsAndAcquireLicense(t *testing.T) {
 		t.Fatalf("status=2002 err = %v, want IsUserTokenRejected", err)
 	}
 }
+
+func TestWebPlaybackFairPlayAssetsRejectsEmptySongList(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	c := newTestClient(t, srv.URL)
+	if _, err := c.WebPlaybackFairPlayAssets(context.Background(), "mut-1", "1436643507"); err == nil {
+		t.Fatalf("expected error on empty {} webPlayback response")
+	}
+}

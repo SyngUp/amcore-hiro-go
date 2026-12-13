@@ -153,6 +153,9 @@ func SelectEnhancedStream(ctx context.Context, opts EnhancedSelectOptions) (*Enh
 		keys := hls.FilterKeysForCodec(media.Keys, codec)
 		if source == "webplayback" {
 			keys = stripPrefetchKey(keys)
+			if len(keys) == 0 {
+				return nil, errors.New("webPlayback media playlist missing FairPlay content key")
+			}
 		}
 		return &EnhancedSelection{
 			MasterURL: masterURL,
@@ -235,9 +238,14 @@ func SelectEnhancedStream(ctx context.Context, opts EnhancedSelectOptions) (*Enh
 		sel, selErr := extractFromVariants("", "webplayback", variants)
 		if selErr != nil && ctx.Err() == nil && !errors.Is(selErr, hls.ErrCodecNotFound) && opts.InvalidateDeviceManifest != nil {
 			opts.InvalidateDeviceManifest(ctx)
-			if freshVariants, freshErr := opts.WebPlaybackFallback(ctx); freshErr == nil && len(freshVariants) > 0 {
-				sel, selErr = extractFromVariants("", "webplayback", freshVariants)
+			freshVariants, freshErr := opts.WebPlaybackFallback(ctx)
+			if freshErr != nil {
+				return nil, fmt.Errorf("request webPlayback variants: %w", freshErr)
 			}
+			if len(freshVariants) == 0 {
+				return nil, noEnhancedErr()
+			}
+			sel, selErr = extractFromVariants("", "webplayback", freshVariants)
 		}
 		if selErr != nil {
 			return nil, fmt.Errorf("select %s media: %w", codec, selErr)
@@ -278,13 +286,21 @@ func SelectEnhancedStream(ctx context.Context, opts EnhancedSelectOptions) (*Enh
 	if err != nil && ctx.Err() == nil && !errors.Is(err, hls.ErrCodecNotFound) && opts.InvalidateDeviceManifest != nil {
 		// Cached device master URL may have expired; invalidate and retry once.
 		opts.InvalidateDeviceManifest(ctx)
-		if freshURL, freshErr := opts.DeviceManifest(ctx); freshErr == nil {
-			freshURL = strings.TrimSpace(freshURL)
-			if freshURL != "" && freshURL != masterURL {
-				sel, err = extractFromMaster(freshURL, "device")
-				if err != nil && ctx.Err() == nil && !errors.Is(err, hls.ErrCodecNotFound) {
-					opts.InvalidateDeviceManifest(ctx)
-				}
+		freshURL, freshErr := opts.DeviceManifest(ctx)
+		if freshErr != nil {
+			if errors.Is(freshErr, fairplay.ErrNoHLSPlaylist) {
+				return tryWebPlayback()
+			}
+			return nil, fmt.Errorf("request device m3u8: %w", freshErr)
+		}
+		freshURL = strings.TrimSpace(freshURL)
+		if freshURL == "" {
+			return tryWebPlayback()
+		}
+		if freshURL != masterURL {
+			sel, err = extractFromMaster(freshURL, "device")
+			if err != nil && ctx.Err() == nil && !errors.Is(err, hls.ErrCodecNotFound) {
+				opts.InvalidateDeviceManifest(ctx)
 			}
 		}
 	}
@@ -325,9 +341,6 @@ func stripPrefetchKey(keys []string) []string {
 		if k != "" && k != hls.PrefetchKey {
 			out = append(out, k)
 		}
-	}
-	if len(out) == 0 {
-		return keys
 	}
 	return out
 }
