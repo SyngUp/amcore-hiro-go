@@ -75,4 +75,11 @@ GOWORK="$GOWORK" go test -race ./...
 ```
 
 
-Before publishing a pair of module tags, verify the root first. Pin the nested module to the published root version, then build both modules with `GOWORK=off` and `-mod=readonly`. Repeat the independent build for consumers once both versions are available.
+To check an unpublished SDK against a consumer, run the following **from the consumer checkout**. The first argument is the Go module directory. The command runs in the caller's working directory. The script creates and removes a temporary workspace and only includes `player` if the consumer requires it.
+
+```bash
+bash "$SDK/scripts/with-local-sdk.sh" . go test ./...
+bash "$SDK/scripts/with-local-sdk.sh" helper npm run check
+```
+
+Set `SDK` to the absolute path of this checkout. This checks source compatibility, not published versions. Before publishing a pair of module tags, verify the root first. Pin the nested module to the published root version, then build both modules with `GOWORK=off` and `-mod=readonly`. Repeat the independent build for consumers once both versions are available.
