@@ -1,6 +1,6 @@
 # Moving to the layered SDK
 
-The root and player are independently versioned Go modules. Applications using only catalog data, library sync or downloads do not need the player. This guide covers the move from RC.2 to [root `v1.4.0-rc.3` and player `v1.3.0-rc.3`](../README.md#installation).
+The root and player are independently versioned Go modules. Applications using only catalog data, library sync or downloads do not need the player. This guide covers [root `v1.4.0` and player `v1.3.0`](../README.md#installation).
 
 ## Adopt one layer at a time
 
@@ -46,8 +46,8 @@ For local integration, run `bash "$SDK/scripts/with-local-sdk.sh" . go test ./..
 After committing each checkout and warming the Go download cache, run the following with `git`, `tar`, `zip` and Go installed. Pass actual module directories, including the helper subdirectory for a nested consumer.
 
 ```sh
-COMPAT_PLAYERS="v1.2.0 v1.3.0-rc.2" \
-  bash scripts/check-candidate.sh v1.4.0-rc.3 v1.3.0-rc.3 \
+COMPAT_PLAYERS="v1.2.0 v1.3.0-rc.3" \
+  bash scripts/check-candidate.sh v1.4.0 v1.3.0 \
     "$RINGO" "$MYGO/helper" "$AMDL"
 ```
 

@@ -11,7 +11,7 @@ Use **[`amsdk`](amsdk)** for data, accounts and downloads. Add **[`player`](play
 With Go 1.27.5 or later, try a catalog search without cloning the repository or signing in:
 
 ```sh
-go run github.com/SyngUp/amcore-hiro-go/cmd/amcore@v1.4.0-rc.3 search 'MyGO!!!!!' --storefront jp
+go run github.com/SyngUp/amcore-hiro-go/cmd/amcore@v1.4.0 search 'MyGO!!!!!' --storefront jp
 ```
 
 The command prints JSON. In Go, the same search returns song references with titles, artists and catalog IDs:
@@ -48,11 +48,11 @@ func main() {
 
 ## Installation
 
-In your application's Go module, install `amsdk` for the quickstart. Add the separately versioned `player` module only if you need audio playback. This guide uses the following release candidates:
+In your application's Go module, install `amsdk` for the quickstart. Add the separately versioned `player` module only if you need audio playback:
 
 ```sh
-go get github.com/SyngUp/amcore-hiro-go/amsdk@v1.4.0-rc.3
-go get github.com/SyngUp/amcore-hiro-go/player@v1.3.0-rc.3  # optional
+go get github.com/SyngUp/amcore-hiro-go/amsdk@v1.4.0
+go get github.com/SyngUp/amcore-hiro-go/player@v1.3.0  # optional
 ```
 
 Save the quickstart as `main.go` and run `go run .` in your module.
