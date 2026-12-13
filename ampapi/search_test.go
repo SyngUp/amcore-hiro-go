@@ -13,9 +13,29 @@ import (
 	"time"
 )
 
-func TestAttributesInLibraryPresence(t *testing.T) {
+func TestEmbeddedAttributesAcceptOuterFields(t *testing.T) {
 	t.Parallel()
-	var a Attributes
+	// Pre-SDK AMDL shadows the bool with a pointer for presence detection.
+	var hit struct {
+		Attributes
+		InLibrary *bool `json:"inLibrary"`
+		Extra     int   `json:"extra"`
+	}
+	if err := json.Unmarshal([]byte(`{"name":"Song","inLibrary":false,"extra":7}`), &hit); err != nil {
+		t.Fatal(err)
+	}
+	if hit.Name != "Song" || hit.InLibrary == nil || *hit.InLibrary || hit.Extra != 7 {
+		t.Fatal("embedded attributes consumed the enclosing object's fields")
+	}
+	raw, err := json.Marshal(hit)
+	if err != nil || !strings.Contains(string(raw), `"extra":7`) || !strings.Contains(string(raw), `"inLibrary":false`) {
+		t.Fatalf("lost enclosing object fields on round trip: %v", err)
+	}
+}
+
+func TestResourceInLibraryPresence(t *testing.T) {
+	t.Parallel()
+	var r Resource
 	for _, tc := range []struct {
 		body      string
 		in, known bool
@@ -25,23 +45,27 @@ func TestAttributesInLibraryPresence(t *testing.T) {
 		{`{"inLibrary":false}`, false, true},
 		{`{"inLibrary":null}`, false, false},
 	} {
-		if err := json.Unmarshal([]byte(tc.body), &a); err != nil {
+		if err := json.Unmarshal([]byte(`{"attributes":`+tc.body+`}`), &r); err != nil {
 			t.Fatal(err)
 		}
-		if a.InLibrary != tc.in || a.InLibraryKnown != tc.known {
+		a := r.Attrs()
+		if r.Attributes == nil || a.InLibrary != tc.in || a.InLibraryKnown != tc.known {
 			t.Fatalf("%s: in=%v known=%v", tc.body, a.InLibrary, a.InLibraryKnown)
 		}
-		b, err := json.Marshal(a)
+		b, err := json.Marshal(r)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var back Attributes
-		if err := json.Unmarshal(b, &back); err != nil || back.InLibrary != tc.in || back.InLibraryKnown != tc.known {
-			t.Fatalf("%s after round trip: in=%v known=%v err=%v", tc.body, back.InLibrary, back.InLibraryKnown, err)
+		var back Resource
+		if err := json.Unmarshal(b, &back); err != nil || back.Attrs().InLibrary != tc.in || back.Attrs().InLibraryKnown != tc.known {
+			t.Fatalf("%s after round trip: in=%v known=%v err=%v", tc.body, back.Attrs().InLibrary, back.Attrs().InLibraryKnown, err)
 		}
 	}
-	if err := json.Unmarshal([]byte(`{"inLibrary":"false"}`), &a); err == nil {
+	if err := json.Unmarshal([]byte(`{"attributes":{"inLibrary":"false"}}`), &r); err == nil {
 		t.Fatal("accepted a non-boolean inLibrary")
+	}
+	if err := json.Unmarshal([]byte(`{"type":"songs","id":"1"}`), &r); err != nil || r.Attributes != nil {
+		t.Fatalf("a mapped pointer gained attributes: %v", err)
 	}
 }
 

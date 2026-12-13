@@ -290,36 +290,12 @@ type Attributes struct {
 	InFavorites bool `json:"inFavorites"`
 	InLibrary   bool `json:"inLibrary"`
 	// InLibraryKnown distinguishes an explicit false from an absent or null
-	// inLibrary. InLibrary remains a bool for callers interested only in true.
+	// inLibrary when decoding a Resource. Standalone Attributes keep the
+	// standard JSON codec for clients embedding them in their own wire types.
 	InLibraryKnown bool `json:"-"`
 
 	DefaultLanguageTag    string   `json:"defaultLanguageTag"`
 	SupportedLanguageTags []string `json:"supportedLanguageTags"`
-}
-
-// Shadow only inLibrary so all other attributes use the normal JSON codec.
-type plainAttributes Attributes
-type attributesJSON struct {
-	*plainAttributes
-	InLibrary *bool `json:"inLibrary,omitempty"`
-}
-
-func (a *Attributes) UnmarshalJSON(data []byte) error {
-	wire := attributesJSON{plainAttributes: (*plainAttributes)(a)}
-	if err := json.Unmarshal(data, &wire); err != nil {
-		return err
-	}
-	a.InLibraryKnown = wire.InLibrary != nil
-	a.InLibrary = a.InLibraryKnown && *wire.InLibrary
-	return nil
-}
-
-func (a Attributes) MarshalJSON() ([]byte, error) {
-	wire := attributesJSON{plainAttributes: (*plainAttributes)(&a)}
-	if a.InLibraryKnown || a.InLibrary {
-		wire.InLibrary = &a.InLibrary
-	}
-	return json.Marshal(wire)
 }
 
 // Relationship represents a JSON:API relationship or view on a Resource.
@@ -350,6 +326,44 @@ type Resource struct {
 	Relationships map[string]*Relationship `json:"relationships,omitempty"`
 	Views         map[string]*Relationship `json:"views,omitempty"`
 	Meta          *ResourceMeta            `json:"meta,omitempty"`
+}
+
+// Shadow the bool at the resource boundary. Methods on Attributes would be
+// promoted to host types embedding it and silently consume their other fields.
+type attributesJSON struct {
+	Attributes
+	InLibrary *bool `json:"inLibrary,omitempty"`
+}
+
+type resourceFields Resource
+type resourceJSON struct {
+	*resourceFields
+	Attributes *attributesJSON `json:"attributes,omitempty"`
+}
+
+func (r *Resource) UnmarshalJSON(data []byte) error {
+	wire := resourceJSON{resourceFields: (*resourceFields)(r)}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	r.Attributes = nil
+	if a := wire.Attributes; a != nil {
+		r.Attributes = &a.Attributes
+		r.Attributes.InLibraryKnown = a.InLibrary != nil
+		r.Attributes.InLibrary = a.InLibrary != nil && *a.InLibrary
+	}
+	return nil
+}
+
+func (r Resource) MarshalJSON() ([]byte, error) {
+	wire := resourceJSON{resourceFields: (*resourceFields)(&r)}
+	if a := r.Attributes; a != nil {
+		wire.Attributes = &attributesJSON{Attributes: *a}
+		if a.InLibraryKnown || a.InLibrary {
+			wire.Attributes.InLibrary = &a.InLibrary
+		}
+	}
+	return json.Marshal(wire)
 }
 
 // Ref returns a lightweight Ref pointing to r.
