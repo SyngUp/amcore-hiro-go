@@ -10,6 +10,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
+	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 )
 
 // resumeWaits controls backoff between HTTP Range recovery attempts when an
@@ -103,7 +106,7 @@ func (b *resumingBody) resume(cause error) error {
 	for b.failed < len(resumeWaits) {
 		wait := resumeWaits[b.failed]
 		b.failed++
-		log.Printf("amhelper: song %s: stream broke at %d/%d bytes (%v); retrying range (%d)", b.id, b.offset, b.size, cause, b.failed)
+		log.Printf("amhelper: song %s: stream broke at %d/%d bytes (%v); retrying range (%d)", b.id, b.offset, b.size, errtext.Media(cause), b.failed)
 		select {
 		case <-time.After(wait):
 		case <-b.ctx.Done():
@@ -118,7 +121,7 @@ func (b *resumingBody) resume(cause error) error {
 			return b.ctx.Err()
 		}
 		var changed errFileChanged
-		if errors.As(err, &changed) {
+		if _, blocked := mediahttp.Cooldown(err); blocked || errors.As(err, &changed) {
 			return err
 		}
 		cause = err
@@ -154,7 +157,7 @@ func (b *resumingBody) rest() (io.ReadCloser, error) {
 		if res.StatusCode == http.StatusOK {
 			return nil, errFileChanged{res.StatusCode}
 		}
-		return nil, fmt.Errorf("range recovery: HTTP %d", res.StatusCode)
+		return nil, mediahttp.Failure(res)
 	}
 	if !strings.HasPrefix(res.Header.Get("Content-Range"), "bytes "+strconv.FormatInt(b.offset, 10)+"-") {
 		_ = res.Body.Close()

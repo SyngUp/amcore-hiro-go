@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -118,6 +120,9 @@ type RequestOptions struct {
 	// when an authenticated call fails with HTTP 401 or 403 (after any
 	// OnUserTokenRejected attempt).
 	AllowAnonymousFallback bool
+	// ReadOnlyPost permits a single 429 retry for a lookup implemented as
+	// POST. Never enable it on a mutation. GET and HEAD retry by default.
+	ReadOnlyPost bool
 }
 
 func (c *Client) resolveRequestURL(pathOrURL string, query url.Values) (string, error) {
@@ -173,6 +178,34 @@ func marshalRequestBody(body any) ([]byte, error) {
 	}
 }
 
+type userRefreshKey struct{}
+type refreshFunc = func(context.Context, string) (string, error)
+type userRefresh func(string) (string, refreshFunc)
+
+// WithUserTokenRefresh scopes renewal to requests already carrying this
+// identity. It never authenticates anonymous requests. Paged operations can
+// resume at the rejected page instead of repeating earlier requests or writes.
+func WithUserTokenRefresh(ctx context.Context, token string, refresh func(context.Context) (string, error)) context.Context {
+	var renewed atomic.Pointer[string]
+	once := sync.OnceValues(func() (string, error) {
+		next, err := refresh(ctx)
+		next = strings.TrimSpace(next)
+		if err == nil && next != "" {
+			renewed.Store(&next)
+		}
+		return next, err
+	})
+	return context.WithValue(ctx, userRefreshKey{}, userRefresh(func(present string) (string, refreshFunc) {
+		if present == "" || present != token {
+			return present, nil
+		}
+		if next := renewed.Load(); next != nil {
+			return *next, nil
+		}
+		return present, func(context.Context, string) (string, error) { return once() }
+	}))
+}
+
 // DoRaw executes an authenticated Apple Music API request with host allowlist
 // enforcement, redirect protection, rate limiting + 429 retry, automatic 401
 // developer token refresh, optional 401/403 user token refresh callback, and
@@ -200,6 +233,9 @@ func (c *Client) DoRaw(ctx context.Context, opts RequestOptions) ([]byte, http.H
 		return nil, nil, err
 	}
 	userToken := opts.MediaUserToken
+	if f, ok := ctx.Value(userRefreshKey{}).(userRefresh); ok && opts.OnUserTokenRejected == nil {
+		userToken, opts.OnUserTokenRejected = f(userToken)
+	}
 	refreshedDev := false
 	refreshedUser := false
 	fellBackAnon := false
@@ -237,7 +273,8 @@ func (c *Client) DoRaw(ctx context.Context, opts RequestOptions) ([]byte, http.H
 				req.Header.Add(k, v)
 			}
 		}
-		return c.doAppleRequest(ctx, req, true)
+		retry := method == http.MethodGet || method == http.MethodHead || method == http.MethodPost && opts.ReadOnlyPost
+		return c.gate.DoWithCooldown(ctx, c.http, req, true, c.retryDelay, retry)
 	}
 
 	for {
@@ -262,7 +299,10 @@ func (c *Client) DoRaw(ctx context.Context, opts RequestOptions) ([]byte, http.H
 				_ = resp.Body.Close()
 				refreshedUser = true
 				freshUser, uerr := opts.OnUserTokenRejected(ctx, userToken)
-				if uerr == nil && strings.TrimSpace(freshUser) != "" && freshUser != userToken {
+				if uerr != nil {
+					return nil, nil, uerr
+				}
+				if strings.TrimSpace(freshUser) != "" && freshUser != userToken {
 					userToken = freshUser
 					continue
 				}
@@ -270,9 +310,6 @@ func (c *Client) DoRaw(ctx context.Context, opts RequestOptions) ([]byte, http.H
 					fellBackAnon = true
 					userToken = ""
 					continue
-				}
-				if uerr != nil {
-					return nil, nil, uerr
 				}
 				return nil, resp.Header, newRequestError(resp, excerpt)
 			}

@@ -28,9 +28,14 @@ const (
 
 // Config configures a Client. Zero fields receive safe production defaults.
 type Config struct {
-	HTTPClient             *http.Client
-	Logger                 *slog.Logger
-	Language               string
+	HTTPClient *http.Client
+	Logger     *slog.Logger
+	// Language overrides the catalog language tag (default "en-US").
+	Language string
+	// OmitDefaultLanguage lets Apple choose the storefront language instead
+	// of sending the built-in catalog ("en-US") and lyrics ("en") defaults.
+	// Explicit languages and cached lyrics languages still take precedence.
+	OmitDefaultLanguage    bool
 	TokenTTL               time.Duration
 	MaxParallelRequests    int
 	RequestsPerSecond      int
@@ -50,13 +55,14 @@ type Config struct {
 
 // Client is a concurrent-safe Apple Music AMP API & WebPlayback client.
 type Client struct {
-	http             *http.Client
-	logger           *slog.Logger
-	language         string
-	tokenTTL         time.Duration
-	gate             *RequestGate
-	retryDelay       func(http.Header) time.Duration
-	devTokenProvider DeveloperTokenProvider
+	http                *http.Client
+	logger              *slog.Logger
+	language            string
+	omitDefaultLanguage bool
+	tokenTTL            time.Duration
+	gate                *RequestGate
+	retryDelay          func(http.Header) time.Duration
+	devTokenProvider    DeveloperTokenProvider
 
 	apiBase               string
 	webPlayerBase         string
@@ -87,7 +93,7 @@ func NewClient(cfg Config) *Client {
 		logger = slog.Default()
 	}
 	lang := strings.TrimSpace(cfg.Language)
-	if lang == "" {
+	if lang == "" && !cfg.OmitDefaultLanguage {
 		lang = "en-US"
 	}
 	ttl := cfg.TokenTTL
@@ -99,15 +105,7 @@ func NewClient(cfg Config) *Client {
 	playbackURL := firstNonEmpty(cfg.WebPlaybackURL, DefaultWebPlaybackURL)
 	licenseURL := firstNonEmpty(cfg.WebPlaybackLicenseURL, DefaultWebPlaybackLicenseURL)
 
-	allowedHosts := make(map[string]struct{}, len(DefaultAllowedAPIHosts)+len(cfg.AllowedAPIHosts)+4)
-	for _, h := range DefaultAllowedAPIHosts {
-		allowedHosts[strings.ToLower(strings.TrimSpace(h))] = struct{}{}
-	}
-	for _, h := range cfg.AllowedAPIHosts {
-		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
-			allowedHosts[h] = struct{}{}
-		}
-	}
+	allowedHosts := apiHosts(cfg.AllowedAPIHosts)
 	for _, raw := range []string{apiBase, playbackURL, licenseURL} {
 		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
 			allowedHosts[strings.ToLower(u.Hostname())] = struct{}{}
@@ -148,6 +146,7 @@ func NewClient(cfg Config) *Client {
 		http:                  &hc,
 		logger:                logger,
 		language:              lang,
+		omitDefaultLanguage:   cfg.OmitDefaultLanguage,
 		tokenTTL:              ttl,
 		gate:                  gate,
 		retryDelay:            retryDelay,
@@ -173,9 +172,17 @@ func (c *Client) APIBase() string {
 	return c.apiBase
 }
 
-// Language returns the client's default catalog language tag (e.g. "en-US").
+// Language returns the client's catalog language tag ("en-US" by default),
+// or "" when the language query parameter should be omitted.
 func (c *Client) Language() string {
 	return c.language
+}
+
+func (c *Client) catalogQuery(q url.Values) url.Values {
+	if c.language != "" {
+		q.Set("l", c.language)
+	}
+	return q
 }
 
 // RequestGate returns the client's shared Apple request gate so callers fetching
@@ -197,6 +204,12 @@ func (c *Client) DeveloperToken(ctx context.Context) (string, error) {
 	return c.webToken.get(ctx)
 }
 
+// CachedDeveloperToken returns only an unexpired cached developer JWT. It
+// never invokes the provider, starts a scrape, or waits for one to finish.
+func (c *Client) CachedDeveloperToken() (string, bool) {
+	return c.webToken.current()
+}
+
 // RefreshDeveloperToken invalidates rejected (if still current) and acquires a
 // fresh developer JWT.
 func (c *Client) RefreshDeveloperToken(ctx context.Context, rejected string) (string, error) {
@@ -212,18 +225,9 @@ func (c *Client) get(ctx context.Context, endpoint string, params url.Values, ou
 }
 
 func (c *Client) getWithUserToken(ctx context.Context, endpoint string, params url.Values, mediaUserToken string, out any) error {
-	if len(params) > 0 {
-		endpoint += "?" + params.Encode()
-	}
-	resp, err := c.doWithWebAuth(ctx, appleRequest{
-		method:         http.MethodGet,
-		url:            endpoint,
-		mediaUserToken: mediaUserToken,
-	})
-	if err != nil {
-		return err
-	}
-	return decodeAPIResponse(resp, out)
+	return c.DoJSON(ctx, RequestOptions{
+		PathOrURL: endpoint, Query: params, MediaUserToken: mediaUserToken,
+	}, out)
 }
 
 func firstNonEmpty(values ...string) string {

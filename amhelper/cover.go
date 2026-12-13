@@ -21,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 )
 
 const (
@@ -174,7 +176,7 @@ func (c *covers) handlePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := c.keepOnce(r.Context(), name, body.URL, true); err != nil {
-		reply(w, http.StatusBadGateway, errorBody{"failed", err.Error()})
+		fail(w, err)
 		return
 	}
 	reply(w, http.StatusOK, map[string]bool{"ok": true})
@@ -208,7 +210,7 @@ func (c *covers) handleGet(w http.ResponseWriter, r *http.Request) {
 			if r.Context().Err() != nil {
 				return
 			}
-			reply(w, http.StatusBadGateway, errorBody{"failed", err.Error()})
+			fail(w, err)
 			return
 		}
 	}
@@ -260,7 +262,7 @@ func (c *covers) keepOnce(ctx context.Context, name, link string, overwrite bool
 }
 
 func (c *covers) keep(ctx context.Context, dst, link string) error {
-	if err := os.MkdirAll(c.dir, 0o755); err != nil {
+	if err := os.MkdirAll(c.dir, 0o700); err != nil {
 		return err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
@@ -273,7 +275,7 @@ func (c *covers) keep(ctx context.Context, dst, link string) error {
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return fmt.Errorf("cover: HTTP %d", res.StatusCode)
+		return mediahttp.Failure(res)
 	}
 	img, _, err := image.Decode(io.LimitReader(res.Body, coverMost))
 	if err != nil {
@@ -295,7 +297,9 @@ func (c *covers) keep(ctx context.Context, dst, link string) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	_ = os.Chmod(tmpName, 0o644)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return os.Rename(tmpName, dst)
 }
 

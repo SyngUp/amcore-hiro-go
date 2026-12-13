@@ -118,6 +118,7 @@ func RedactProxyURL(raw string) string {
 type ProxyTransport struct {
 	transport    *http.Transport
 	gsaTransport *http.Transport
+	borrowed     http.RoundTripper
 	proxyURL     func() string
 
 	mu       sync.Mutex
@@ -127,7 +128,8 @@ type ProxyTransport struct {
 	parseErr error
 }
 
-// NewProxyTransport creates a hot-swappable [ProxyTransport].
+// NewProxyTransport creates a hot-swappable [ProxyTransport]. If the default
+// transport is wrapped, provide BaseTransport to configure proxies or TLS.
 func NewProxyTransport(proxyURL func() string, opts ProxyOptions) *ProxyTransport {
 	maxPar := opts.MaxParallel
 	if maxPar <= 0 {
@@ -150,8 +152,12 @@ func NewProxyTransport(proxyURL func() string, opts ProxyOptions) *ProxyTranspor
 	if opts.BaseTransport != nil {
 		transport = opts.BaseTransport.Clone()
 	} else {
+		base, ok := http.DefaultTransport.(*http.Transport)
+		if !ok {
+			return &ProxyTransport{borrowed: http.DefaultTransport, proxyURL: proxyURL}
+		}
 		dialer := &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
-		transport = http.DefaultTransport.(*http.Transport).Clone()
+		transport = base.Clone()
 		transport.DialContext = dialer.DialContext
 		transport.TLSHandshakeTimeout = tlsTimeout
 		transport.ResponseHeaderTimeout = headerTimeout
@@ -230,12 +236,31 @@ func (pt *ProxyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
+	if pt.transport == nil {
+		return roundTripBorrowed(pt.borrowed, req, proxy)
+	}
 	if proxy != nil {
 		req = req.WithContext(context.WithValue(req.Context(), proxyContextKey{}, proxy))
 	}
 	resp, err := pt.transportForRequest(req).RoundTrip(req)
 	if err != nil {
 		return nil, sanitizeProxyErrorWithURL(err, proxy)
+	}
+	return resp, nil
+}
+
+// An opaque transport may enforce the host's network policy. Never bypass it
+// with a fresh dialer or silently ignore explicit routing requirements.
+func roundTripBorrowed(rt http.RoundTripper, req *http.Request, proxy *url.URL) (*http.Response, error) {
+	if rt == nil || proxy != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, errors.New("cdnhttp: custom routing requires BaseTransport when http.DefaultTransport is wrapped")
+	}
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		return nil, SanitizeProxyError(err)
 	}
 	return resp, nil
 }

@@ -37,12 +37,11 @@ func (c *Client) SongsByISRC(ctx context.Context, storefront, isrc string) ([]So
 	if !isrcPattern.MatchString(code) {
 		return nil, fmt.Errorf("ampapi: invalid ISRC %q", isrc)
 	}
-	params := url.Values{
+	params := c.catalogQuery(url.Values{
 		"filter[isrc]": {code},
 		"include":      {"albums,artists"},
 		"extend":       {"extendedAssetUrls"},
-		"l":            {c.language},
-	}
+	})
 	endpoint := fmt.Sprintf("%s/v1/catalog/%s/songs", c.apiBase, storefront)
 	var resp struct {
 		Data []rawSong `json:"data"`

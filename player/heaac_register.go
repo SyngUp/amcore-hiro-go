@@ -2,4 +2,6 @@
 
 package player
 
-import _ "github.com/SyngUp/amcore-hiro-go/player/heaac" // HE-AAC in MP4
+import "github.com/SyngUp/amcore-hiro-go/player/heaac" // HE-AAC in MP4
+
+var newRadioCodec = heaac.NewCodec

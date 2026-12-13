@@ -116,7 +116,11 @@ func (rt *inProcessRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 		defer func() {
 			stopCancel()
 			if rec := recover(); rec != nil {
-				rw.finish(fmt.Errorf("amhelper in-process panic: %v", rec))
+				if rec == http.ErrAbortHandler {
+					rw.finish(io.ErrUnexpectedEOF)
+				} else {
+					rw.finish(fmt.Errorf("amhelper in-process panic: %v", rec))
+				}
 				return
 			}
 			if err := ctx.Err(); err != nil {

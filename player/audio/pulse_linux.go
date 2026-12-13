@@ -1,0 +1,242 @@
+//go:build linux && (amd64 || arm64)
+
+package audio
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+	"unsafe"
+
+	"github.com/ebitengine/purego"
+)
+
+// The simple API follows the default device but cannot verify a pin. Named
+// streams use libpulse directly so a server cannot silently redirect a sink.
+var (
+	pulseNativeOnce              sync.Once
+	pulseNativeErr               error
+	paLoopNew                    func() uintptr
+	paLoopAPI                    func(uintptr) uintptr
+	paLoopIterate                func(uintptr, int32, uintptr) int32
+	paLoopFree                   func(uintptr)
+	paContextNew                 func(uintptr, string) uintptr
+	paConnect                    func(uintptr, uintptr, uint32, uintptr) int32
+	paContextState               func(uintptr) int32
+	paDisconnect, paContextUnref func(uintptr)
+	paSinks                      func(uintptr, uintptr, uintptr) uintptr
+	paOperationState             func(uintptr) int32
+	paOperationUnref             func(uintptr)
+	paNewStream                  func(uintptr, string, *paSampleSpec, uintptr) uintptr
+	paPlay                       func(uintptr, string, *paBufferAttr, uint32, uintptr, uintptr) int32
+	paStreamState                func(uintptr) int32
+	paStreamSink                 func(uintptr) string
+	paWritable                   func(uintptr) uintptr
+	paWrite                      func(uintptr, unsafe.Pointer, uintptr, uintptr, int64, int32) int32
+	paStop                       func(uintptr) int32
+	paUnref                      func(uintptr)
+	sinkCallback                 uintptr
+	enumerations                 sync.Map
+)
+
+type sinkHeader struct {
+	name        *byte
+	_           uint32 // pa_sink_info.index
+	description *byte
+	spec        paSampleSpec
+}
+
+func pulseString(b *byte) string {
+	if b == nil {
+		return ""
+	}
+	for i := 0; i < 4096; i++ {
+		if *(*byte)(unsafe.Add(unsafe.Pointer(b), i)) == 0 {
+			return string(unsafe.Slice(b, i))
+		}
+	}
+	return ""
+}
+
+func loadNativePulse() error {
+	pulseNativeOnce.Do(func() {
+		l, err := purego.Dlopen("libpulse.so.0", purego.RTLD_NOW|purego.RTLD_LOCAL)
+		if err != nil {
+			pulseNativeErr = err
+			return
+		}
+		purego.RegisterLibFunc(&paLoopNew, l, "pa_mainloop_new")
+		purego.RegisterLibFunc(&paLoopAPI, l, "pa_mainloop_get_api")
+		purego.RegisterLibFunc(&paLoopIterate, l, "pa_mainloop_iterate")
+		purego.RegisterLibFunc(&paLoopFree, l, "pa_mainloop_free")
+		purego.RegisterLibFunc(&paContextNew, l, "pa_context_new")
+		purego.RegisterLibFunc(&paConnect, l, "pa_context_connect")
+		purego.RegisterLibFunc(&paContextState, l, "pa_context_get_state")
+		purego.RegisterLibFunc(&paDisconnect, l, "pa_context_disconnect")
+		purego.RegisterLibFunc(&paContextUnref, l, "pa_context_unref")
+		purego.RegisterLibFunc(&paSinks, l, "pa_context_get_sink_info_list")
+		purego.RegisterLibFunc(&paOperationState, l, "pa_operation_get_state")
+		purego.RegisterLibFunc(&paOperationUnref, l, "pa_operation_unref")
+		purego.RegisterLibFunc(&paNewStream, l, "pa_stream_new")
+		purego.RegisterLibFunc(&paPlay, l, "pa_stream_connect_playback")
+		purego.RegisterLibFunc(&paStreamState, l, "pa_stream_get_state")
+		purego.RegisterLibFunc(&paStreamSink, l, "pa_stream_get_device_name")
+		purego.RegisterLibFunc(&paWritable, l, "pa_stream_writable_size")
+		purego.RegisterLibFunc(&paWrite, l, "pa_stream_write")
+		purego.RegisterLibFunc(&paStop, l, "pa_stream_disconnect")
+		purego.RegisterLibFunc(&paUnref, l, "pa_stream_unref")
+		sinkCallback = purego.NewCallback(func(c uintptr, info *sinkHeader, eol int32, user uintptr) {
+			if info == nil || eol != 0 {
+				return
+			}
+			if value, ok := enumerations.Load(c); ok {
+				list := value.(*[]Device)
+				*list = append(*list, Device{ID: "pulse:" + pulseString(info.name), Name: pulseString(info.description), Backend: "pulse", SampleRate: int(info.spec.rate)})
+			}
+		})
+	})
+	return pulseNativeErr
+}
+
+type nativePulse struct {
+	loop, c, s uintptr
+	sink       string
+}
+
+func (p *nativePulse) close() {
+	if p.s != 0 {
+		paStop(p.s)
+		paUnref(p.s)
+	}
+	if p.c != 0 {
+		paDisconnect(p.c)
+		paContextUnref(p.c)
+	}
+	if p.loop != 0 {
+		paLoopFree(p.loop)
+	}
+}
+func (p *nativePulse) pump(ctx context.Context, deadline time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if time.Now().After(deadline) {
+		return fmt.Errorf("%w: PulseAudio timed out", ErrDevice)
+	}
+	n := paLoopIterate(p.loop, 0, 0)
+	if n < 0 || paContextState(p.c) > 4 || (p.s != 0 && paStreamState(p.s) > 2) {
+		return ErrDevice
+	}
+	if n == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	return nil
+}
+func (p *nativePulse) connect(ctx context.Context, until time.Time) error {
+	if err := loadNativePulse(); err != nil {
+		return err
+	}
+	p.loop = paLoopNew()
+	if p.loop == 0 {
+		return ErrDevice
+	}
+	p.c = paContextNew(paLoopAPI(p.loop), appName())
+	if p.c == 0 || paConnect(p.c, 0, 1, 0) < 0 {
+		return ErrDevice
+	}
+	for paContextState(p.c) != 4 {
+		if err := p.pump(ctx, until); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func pulseDevices(ctx context.Context) ([]Device, error) {
+	p := &nativePulse{}
+	defer p.close()
+	until := time.Now().Add(2 * time.Second)
+	if err := p.connect(ctx, until); err != nil {
+		return nil, err
+	}
+	var list []Device
+	enumerations.Store(p.c, &list)
+	defer enumerations.Delete(p.c)
+	op := paSinks(p.c, sinkCallback, 0)
+	if op == 0 {
+		return nil, ErrDevice
+	}
+	defer paOperationUnref(op)
+	for paOperationState(op) == 0 {
+		if err := p.pump(ctx, until); err != nil {
+			return nil, err
+		}
+	}
+	if paOperationState(op) != 1 {
+		return nil, ErrDevice
+	}
+	return list, nil
+}
+
+func openPulseSink(sink string, ahead time.Duration, rate, n int) (device, error) {
+	p := &nativePulse{sink: sink}
+	success := false
+	defer func() {
+		if !success {
+			p.close()
+		}
+	}()
+	until := time.Now().Add(2 * time.Second)
+	if err := p.connect(context.Background(), until); err != nil {
+		return nil, err
+	}
+	spec := paSampleSpec{format: paSampleFloat32LE, rate: uint32(rate), channels: channels}
+	p.s = paNewStream(p.c, appName(), &spec, 0)
+	if p.s == 0 {
+		return nil, ErrDevice
+	}
+	attr := paBufferAttr{maxLength: ^uint32(0), tLength: uint32(int64(ahead)*int64(rate)/int64(time.Second)) * 8, preBuf: ^uint32(0), minReq: uint32(n) * 8, fragSize: ^uint32(0)}
+	const dontMove = 0x0200
+	if paPlay(p.s, sink, &attr, dontMove, 0, 0) < 0 {
+		return nil, ErrDevice
+	}
+	for paStreamState(p.s) != 2 {
+		if err := p.pump(context.Background(), until); err != nil {
+			return nil, err
+		}
+	}
+	if paStreamSink(p.s) != sink {
+		return nil, fmt.Errorf("%w: PulseAudio redirected the selected sink", ErrDevice)
+	}
+	success = true
+	return p, nil
+}
+
+func (p *nativePulse) write(samples []float32) error {
+	deadline := time.Now().Add(2 * time.Second)
+	for len(samples) > 0 {
+		if err := p.pump(context.Background(), deadline); err != nil {
+			return err
+		}
+		if paStreamSink(p.s) != p.sink {
+			return ErrDevice
+		}
+		size := paWritable(p.s)
+		if size == ^uintptr(0) {
+			return ErrDevice
+		}
+		n := min(len(samples), int(size/8)*channels)
+		if n == 0 {
+			continue
+		}
+		if paWrite(p.s, unsafe.Pointer(&samples[0]), uintptr(n*4), 0, 0, 0) < 0 {
+			return ErrDevice
+		}
+		samples = samples[n:]
+	}
+	return nil
+}
+func (p *nativePulse) smoothClock() bool { return true }
+func (p *nativePulse) outputStatus() OutputStatus {
+	return OutputStatus{Backend: "pulse", Format: "float32"}
+}

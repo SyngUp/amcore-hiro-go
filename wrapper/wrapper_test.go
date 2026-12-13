@@ -17,6 +17,21 @@ import (
 	"time"
 )
 
+func TestWrappedDefaultTransport(t *testing.T) {
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	wrapped := &struct{ http.RoundTripper }{original}
+	http.DefaultTransport = wrapped
+	client, err := NewClient(Config{Address: "https://example.invalid"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if client.http.Transport.(tokenTransport).next != wrapped {
+		t.Fatal("lost host transport")
+	}
+}
+
 func TestSplitAndRedactAddress(t *testing.T) {
 	t.Parallel()
 	clean, tok := SplitAddressToken("https://my_secret_key@wrapper.example.com/")

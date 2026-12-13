@@ -10,7 +10,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/hls"
 )
@@ -66,6 +68,294 @@ func makeMediaPlaylist(mapURI string, keyURIs ...string) string {
 	}
 	lines = append(lines, `#EXT-X-MAP:URI="`+mapURI+`",BYTERANGE="1024@0"`, "#EXTINF:4.0,", mapURI, "#EXT-X-ENDLIST")
 	return strings.Join(lines, "\n") + "\n"
+}
+
+func TestResolveEnhancedVariantsInventory(t *testing.T) {
+	t.Parallel()
+	const catalog = "https://cdn.example/catalog.m3u8"
+	const device = "https://cdn.example/device.m3u8"
+	master := makeMasterPlaylist(`#EXT-X-STREAM-INF:AUDIO="audio-alac-stereo-48000-24"`, "48.m3u8")
+	hiRes := makeMasterPlaylist(`#EXT-X-STREAM-INF:AUDIO="audio-alac-stereo-96000-24"`, "96.m3u8")
+	for _, tc := range []struct {
+		name, deviceURL, wantSource string
+		cap, wantRate, dispatches   int
+	}{
+		{"capped", device, "catalog", 48000, 48000, 0},
+		{"higher tier", device, "device", 96000, 96000, 1},
+		{"same URL", catalog, "device", 96000, 48000, 1},
+		{"device absent", "", "catalog", 96000, 48000, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var calls int
+			hits := map[string]int{}
+			set, err := ResolveEnhancedVariants(t.Context(), EnhancedSelectOptions{
+				EnhancedHLS: catalog, HiResLossless: true, MaxSampleRate: tc.cap,
+				FetchText: func(_ context.Context, uri string) (string, error) {
+					hits[uri]++
+					switch uri {
+					case catalog:
+						return master, nil
+					case device:
+						return hiRes, nil
+					default:
+						t.Fatalf("inventory fetched %s", uri)
+						return "", nil
+					}
+				},
+				DeviceManifest: func(context.Context) (string, error) {
+					calls++
+					if tc.deviceURL == "" {
+						return "", fairplay.ErrNoHLSPlaylist
+					}
+					return tc.deviceURL, nil
+				},
+				WebPlaybackFallback: func(context.Context) ([]hls.AudioVariant, error) {
+					t.Fatal("unexpected WebPlayback")
+					return nil, nil
+				},
+			})
+			if err != nil || set.Source != tc.wantSource || len(set.Variants) != 1 || set.Variants[0].SampleRate != tc.wantRate ||
+				calls != tc.dispatches || hits[catalog] != 1 || hits[device] > 1 {
+				t.Fatalf("set=%+v err=%v calls=%d hits=%v", set, err, calls, hits)
+			}
+		})
+	}
+}
+
+func TestEnhancedMediaRejectionSwitchesSourceAndRefreshesOnce(t *testing.T) {
+	t.Parallel()
+	const base = "https://cdn.example/"
+	for _, sameMedia := range []bool{false, true} {
+		var devices, evictions int
+		hits := map[string]int{}
+		expired := errors.New("expired media URL")
+		opts := EnhancedSelectOptions{
+			Codec: "aac", EnhancedHLS: base + "catalog.m3u8",
+			DeviceManifest: func(context.Context) (string, error) {
+				devices++
+				if devices == 1 {
+					return base + "device.m3u8", nil
+				}
+				return base + "fresh.m3u8", nil
+			},
+			InvalidateDeviceManifest: func(context.Context) { evictions++ },
+			FetchText: func(_ context.Context, uri string) (string, error) {
+				hits[uri]++
+				switch uri {
+				case base + "catalog.m3u8", base + "device.m3u8", base + "fresh.m3u8":
+					media := "expired.m3u8"
+					if uri == base+"fresh.m3u8" && !sameMedia {
+						media = "good.m3u8"
+					}
+					return makeMasterPlaylist(`#EXT-X-STREAM-INF:AUDIO="audio-stereo-256"`, media), nil
+				case base + "good.m3u8":
+					return makeMediaPlaylist("init.mp4", "skd://test/c22"), nil
+				default:
+					return "", expired
+				}
+			},
+		}
+		sel, err := SelectEnhancedStream(t.Context(), opts)
+		if sameMedia {
+			if !errors.Is(err, expired) || evictions != 2 {
+				t.Fatalf("stale refresh: err=%v evictions=%d", err, evictions)
+			}
+		} else if err != nil || sel.Source != "device" || sel.MediaURI != base+"init.mp4" || evictions != 1 {
+			t.Fatalf("fresh refresh: sel=%+v err=%v evictions=%d", sel, err, evictions)
+		}
+		if devices != 2 || hits[base+"expired.m3u8"] != 1 || hits[base+"catalog.m3u8"] != 1 {
+			t.Fatalf("unexpected retries: devices=%d hits=%v", devices, hits)
+		}
+	}
+}
+
+func TestEnhancedRejectsLegacyAssetsAndGuardsCodec(t *testing.T) {
+	t.Parallel()
+	const legacy = "https://cdn.example/track.M4P?token=legacy"
+	variants := []hls.AudioVariant{
+		{Audio: "audio-stereo-256", URI: legacy},
+		{Audio: "audio-HE-stereo-64", URI: "https://cdn.example/low.m3u8"},
+	}
+	var wp int
+	opts := EnhancedSelectOptions{
+		EnhancedHLS:    legacy,
+		DeviceManifest: func(context.Context) (string, error) { return legacy, nil },
+		FetchText: func(context.Context, string) (string, error) {
+			t.Fatal("inventory, .m4p or missing codec must not request a playlist")
+			return "", nil
+		},
+		WebPlaybackFallback: func(context.Context) ([]hls.AudioVariant, error) {
+			wp++
+			return variants, nil
+		},
+	}
+	set, err := ResolveEnhancedVariants(t.Context(), opts)
+	if err != nil || set.Source != "webplayback" || len(set.Variants) != 1 || set.Variants[0] != variants[1] || variants[0].URI != legacy {
+		t.Fatalf("set=%+v err=%v variants=%v", set, err, variants)
+	}
+	for _, codec := range []string{"alac", "xhe", "atmos", "aac-binaural", "unknown", "aac"} {
+		opts.Codec = codec
+		if _, err := SelectEnhancedStream(t.Context(), opts); !errors.Is(err, hls.ErrCodecNotFound) {
+			t.Fatalf("%s: %v", codec, err)
+		}
+	}
+	if wp != 2 {
+		t.Fatalf("WebPlayback calls=%d, want inventory and AAC only", wp)
+	}
+}
+
+func TestEnhancedDistinguishesRequestAndOperationTimeouts(t *testing.T) {
+	t.Parallel()
+	const catalog = "https://cdn.example/catalog"
+	const device = "https://cdn.example/device"
+	var dispatches int
+	opts := EnhancedSelectOptions{
+		EnhancedHLS: catalog, Codec: "aac",
+		DeviceManifest: func(context.Context) (string, error) {
+			dispatches++
+			return device, nil
+		},
+		FetchText: func(ctx context.Context, uri string) (string, error) {
+			switch uri {
+			case catalog:
+				request, cancel := context.WithTimeout(ctx, 0)
+				defer cancel()
+				return "", request.Err()
+			case device:
+				return makeMasterPlaylist(`#EXT-X-STREAM-INF:AUDIO="audio-stereo-256"`, "audio.m3u8"), nil
+			default:
+				return makeMediaPlaylist("audio.mp4", "skd://itunes.apple.com/content"), nil
+			}
+		},
+	}
+	if set, err := ResolveEnhancedVariants(t.Context(), opts); err != nil || set.Source != "device" {
+		t.Fatalf("inventory: %+v, %v", set, err)
+	}
+	if sel, err := SelectEnhancedStream(t.Context(), opts); err != nil || sel.Source != "device" {
+		t.Fatalf("selection: %+v, %v", sel, err)
+	}
+	expired, cancel := context.WithTimeout(t.Context(), 0)
+	defer cancel()
+	if _, err := SelectEnhancedStream(expired, opts); !errors.Is(err, context.DeadlineExceeded) || dispatches != 2 {
+		t.Fatalf("expired operation: %v, dispatches=%d", err, dispatches)
+	}
+}
+
+func TestEnhancedPreservesFailuresAndCooldowns(t *testing.T) {
+	t.Parallel()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Retry-After", "17")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+	var devices, evictions, wp int
+	opts := EnhancedSelectOptions{
+		HTTPClient: srv.Client(), EnhancedHLS: srv.URL + "/master?signature=private",
+		DeviceManifest:           func(context.Context) (string, error) { devices++; return "", fairplay.ErrNoHLSPlaylist },
+		InvalidateDeviceManifest: func(context.Context) { evictions++ },
+		WebPlaybackFallback:      func(context.Context) ([]hls.AudioVariant, error) { wp++; return nil, nil },
+	}
+	_, err := ResolveEnhancedVariants(t.Context(), opts)
+	d := Diagnose(err)
+	if d.Status != 429 || d.RetryAfter != 17*time.Second || strings.Contains(err.Error(), "private") || devices != 0 || hits.Load() != 1 {
+		t.Fatalf("catalog cooldown: %v (%+v), devices=%d hits=%d", err, d, devices, hits.Load())
+	}
+	opts.Codec = "aac"
+	opts.EnhancedHLS = ""
+	opts.WebPlaybackFallback = func(context.Context) ([]hls.AudioVariant, error) {
+		wp++
+		return []hls.AudioVariant{{Audio: "audio-stereo-256", URI: srv.URL}}, nil
+	}
+	_, err = SelectEnhancedStream(t.Context(), opts)
+	if d := Diagnose(err); d.Status != 429 || d.RetryAfter != 17*time.Second || wp != 1 || evictions != 0 || hits.Load() != 2 {
+		t.Fatalf("WebPlayback cooldown: %+v wp=%d evictions=%d hits=%d", d, wp, evictions, hits.Load())
+	}
+	opts.DeviceManifest = func(context.Context) (string, error) { devices++; return srv.URL, nil }
+	opts.FetchText = func(context.Context, string) (string, error) {
+		return "", ampapi.RequestError{StatusCode: 503, RetryAfter: time.Minute}
+	}
+	_, err = SelectEnhancedStream(t.Context(), opts)
+	if d := Diagnose(err); d.RetryAfter != time.Minute || devices != 2 || evictions != 0 {
+		t.Fatalf("device cooldown: %+v devices=%d evictions=%d", d, devices, evictions)
+	}
+}
+
+func TestEnhancedInventoryRetainsCatalogFailure(t *testing.T) {
+	t.Parallel()
+	want := errors.New("catalog fetch failed")
+	for _, deviceURL := range []string{"", "https://cdn.example/master.m3u8"} {
+		var hits int
+		opts := EnhancedSelectOptions{
+			EnhancedHLS: "https://cdn.example/master.m3u8", HiResLossless: true,
+			FetchText:           func(context.Context, string) (string, error) { hits++; return "", want },
+			DeviceManifest:      func(context.Context) (string, error) { return deviceURL, nil },
+			WebPlaybackFallback: func(context.Context) ([]hls.AudioVariant, error) { return nil, nil },
+		}
+		if _, err := ResolveEnhancedVariants(t.Context(), opts); !errors.Is(err, want) || hits != 1 {
+			t.Fatalf("err=%v requests=%d", err, hits)
+		}
+	}
+}
+
+func TestResolveEnhancedVariantsRequiresRequestedRenditionWithoutMedia(t *testing.T) {
+	t.Parallel()
+	const web = "https://cdn.example/web"
+	const device = "https://cdn.example/device"
+	var fetches []string
+	opts := EnhancedSelectOptions{
+		Codec: "aac", EnhancedHLS: web, MaxBitRate: 192_000,
+		DeviceManifest: func(context.Context) (string, error) { return device, nil },
+		FetchText: func(_ context.Context, uri string) (string, error) {
+			fetches = append(fetches, uri)
+			if uri == web {
+				return makeMasterPlaylist(`#EXT-X-STREAM-INF:AUDIO="audio-stereo-256"`, "high.m3u8"), nil
+			}
+			return makeMasterPlaylist(`#EXT-X-STREAM-INF:AUDIO="audio-stereo-192"`, "low.m3u8"), nil
+		},
+	}
+	set, err := ResolveEnhancedVariants(t.Context(), opts)
+	if err != nil || set.MasterURL != device || !slices.Equal(fetches, []string{web, device}) {
+		t.Fatalf("set=%+v err=%v fetches=%v", set, err, fetches)
+	}
+	opts.MaxBitRate = 128_000
+	if _, err := ResolveEnhancedVariants(t.Context(), opts); !errors.Is(err, hls.ErrCodecNotFound) {
+		t.Fatalf("expected strict rejection, got %v", err)
+	}
+}
+
+func TestEnhancedRefreshesWebPlaybackMediaWithoutRedispatch(t *testing.T) {
+	t.Parallel()
+	var dispatches, web, invalidated int
+	const stale = "https://cdn.example/expired"
+	const fresh = "https://cdn.example/refreshed"
+	sel, err := SelectEnhancedStream(t.Context(), EnhancedSelectOptions{
+		Codec: "he-aac",
+		DeviceManifest: func(context.Context) (string, error) {
+			dispatches++
+			return "", fairplay.ErrNoHLSPlaylist
+		},
+		InvalidateDeviceManifest: func(context.Context) { invalidated++ },
+		WebPlaybackFallback: func(context.Context) ([]hls.AudioVariant, error) {
+			web++
+			uri := stale
+			if invalidated != 0 {
+				uri = fresh
+			}
+			return []hls.AudioVariant{{URI: uri, Audio: "audio-HE-stereo-64"}}, nil
+		},
+		FetchText: func(_ context.Context, uri string) (string, error) {
+			if uri == stale {
+				return "", ampapi.RequestError{StatusCode: http.StatusForbidden}
+			}
+			return makeMediaPlaylist("low.mp4", "skd://example/afs_test"), nil
+		},
+	})
+	if err != nil || sel.Variant.URI != fresh || web != 2 || invalidated != 1 || dispatches != 1 {
+		t.Fatalf("sel=%+v err=%v dispatch=%d web=%d invalidated=%d", sel, err, dispatches, web, invalidated)
+	}
 }
 
 func TestSelectEnhancedStreamFastPathsEscalationAndRetry(t *testing.T) {

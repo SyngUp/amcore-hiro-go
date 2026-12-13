@@ -236,7 +236,7 @@ func TestEngineOpensKeptSongWithoutURL(t *testing.T) {
 
 	h, err := e.OpenTrack(context.Background(), TrackRequest{
 		Key: "first", TrackID: "song", CacheID: "song", Quality: "high", URL: srv.URL + "/song.m4a",
-		Info: &StreamInfo{Type: "m4a", Quality: "high", Size: int64(len(b)), Gain: -3},
+		Info: &StreamInfo{Type: "m4a", Quality: "high", Size: int64(len(b)), Gain: -3, RequestedQuality: "hires", FallbackReason: "temporary"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -247,12 +247,25 @@ func TestEngineOpensKeptSongWithoutURL(t *testing.T) {
 	h.Close()
 
 	probe, err := e.OpenTrack(context.Background(), TrackRequest{
-		Key: "probe", TrackID: "song", CacheID: "song", Quality: "high",
+		Key: "probe", TrackID: "song", CacheID: "song", Quality: "efficient",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer probe.Close()
+	if _, err = e.Activate(probe, ActivationRequest{Paused: true}); err != nil {
+		t.Fatal(err)
+	}
+	if path := e.SignalPath(); !path.Cached || path.RequestedQuality != "efficient" || path.Quality != "high" || path.FallbackReason != "" {
+		t.Fatalf("stale cache selection %+v", path)
+	}
+	resolved, err := e.OpenTrack(t.Context(), TrackRequest{TrackID: "song", Quality: "high", Info: &StreamInfo{Quality: "high", RequestedQuality: "lossless", FallbackReason: "stability"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resolved.Close()
+	if st := resolved.Info; st.RequestedQuality != "lossless" || st.FallbackReason != "stability" {
+		t.Fatalf("lost current selection %+v", st)
+	}
 	if got := atomic.LoadInt32(requests); got != 1 {
 		t.Fatalf("downloaded %d times, want once", got)
 	}
@@ -565,5 +578,48 @@ func TestEngineSpectrumIsOptIn(t *testing.T) {
 	_, spec = h.Stream.Source()
 	if spec == nil {
 		t.Fatal("no spectrum measured with WithSpectrum")
+	}
+}
+
+// A canceled RPC interrupts a missing init segment while an accepted stream
+// stays attached to the account until its handle is closed.
+func TestPrepareTrackContextLifetime(t *testing.T) {
+	e := NewEngine(Events{})
+	defer e.Close()
+	started := make(chan struct{})
+	stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+	}))
+	defer stalled.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() { <-started; cancel() }()
+	if h, err := e.PrepareTrack(ctx, t.Context(), TrackRequest{TrackID: "slow", URL: stalled.URL}); h != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("slow init: %v %v", h, err)
+	}
+	_, data, _ := m4aServer(t)
+	send := make(chan struct{})
+	streaming := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b := *data
+		w.Write(b[:len(b)-1])
+		w.(http.Flusher).Flush()
+		select {
+		case <-send:
+			w.Write(b[len(b)-1:])
+		case <-r.Context().Done():
+		}
+	}))
+	defer streaming.Close()
+	init, finish := context.WithTimeout(t.Context(), 3*time.Second)
+	h, err := e.PrepareTrack(init, t.Context(), TrackRequest{TrackID: "ok", URL: streaming.URL})
+	finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	close(send)
+	waitFor(t, "remaining body", 2*time.Second, h.Download.Done)
+	if err := h.Download.Err(); err != nil {
+		t.Fatalf("RPC cancellation stopped playback: %v", err)
 	}
 }

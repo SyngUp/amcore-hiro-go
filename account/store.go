@@ -277,7 +277,10 @@ func (j *CookieJar) All() []Cookie {
 	return out
 }
 
-// CDNHeader returns all cookies joined as name=value for CDN requests.
+// CDNHeader returns all stored cookies joined as name=value.
+//
+// Deprecated: this includes credentials without domain or path filtering.
+// Never attach this value to a playlist or media request.
 func (j *CookieJar) CDNHeader() string {
 	all := j.All()
 	if len(all) == 0 {

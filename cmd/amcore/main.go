@@ -1,6 +1,4 @@
-// Command amcore is the pure-Go native Apple Music CLI for device identity,
-// account login, connectivity checks, and direct FairPlay ALAC/Atmos/AAC
-// track downloading and decryption.
+// Command amcore is a pure-Go Apple Music SDK client without audio dependencies.
 package main
 
 import (
@@ -11,12 +9,15 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/account"
+	"github.com/SyngUp/amcore-hiro-go/download"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 )
 
@@ -43,13 +44,27 @@ func main() {
 		err = cmdSlots(args)
 	case "unbind":
 		err = cmdUnbind(args)
-	case "run":
-		err = cmdRun(args)
+	case "search", "download", "library", "replay", "run":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		if cmd == "run" {
+			err = cmdRun(ctx, args)
+		} else {
+			err = cmdSDK(ctx, cmd, args, os.Stdout)
+		}
+		stop()
 	case "-h", "--help", "help":
 		usage()
 		return
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q\n", cmd)
+		fmt.Fprintln(os.Stderr, "unknown command")
+		usage()
+		os.Exit(2)
+	}
+	if errors.Is(err, flag.ErrHelp) {
+		usage()
+		return
+	}
+	if errors.Is(err, errUsage) {
 		usage()
 		os.Exit(2)
 	}
@@ -62,7 +77,17 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, `amcore — pure-Go native Apple Music core CLI
 
-Usage:
+Music (JSON output):
+  amcore search <term> [--storefront <cc>]
+  amcore download <song-id> [--quality efficient|high|lossless|hires] [--out <file.m4a>] [--overwrite]
+  amcore library songs [--limit 1..100] [--offset <n>]
+  amcore replay
+
+Use --state <dir> (default ~/.amcore) and --account <id|email|region> to select a login.
+Search with --storefront is anonymous. Song IDs can be catalog IDs or library IDs (i.*).
+For playback and audio devices use amplay. Slots are registered account devices.
+
+Account and native tools:
   amcore identity --username <email> | --android-id <16hex>
   amcore device verify --state <dir>
   amcore accounts --state <dir>
@@ -70,7 +95,7 @@ Usage:
   amcore check --state <dir> [--account <id|email|region>]
   amcore slots --state <dir> [--account <id|email|region>]
   amcore unbind --state <dir> --guid <guid> [--account <id|email|region>]
-  amcore run <url-or-adamId> --state <dir> [--quality alac|hires|lossless|aac|atmos] [--out <file.m4a>]`)
+  amcore run <url-or-adamId> --state <dir> [--account <selector>] [--quality alac|hires|lossless|aac|atmos] [--out <file.m4a>]`)
 }
 
 func defaultStateDir() string {
@@ -226,37 +251,37 @@ func cmdUnbind(args []string) error {
 	return nil
 }
 
-func cmdRun(args []string) error {
-	fs := flag.NewFlagSet("run", flag.ExitOnError)
+func cmdRun(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	stateDir := fs.String("state", defaultStateDir(), "state directory")
 	acct := fs.String("account", "", "account selector")
 	quality := fs.String("quality", "alac", "quality: alac, hires, lossless, aac, atmos")
 	out := fs.String("out", "", "output .m4a path")
-	_ = fs.Parse(args)
-	if fs.NArg() < 1 {
-		return errors.New("usage: amcore run <url-or-adamId> --state <dir>")
-	}
-	adamID, err := parseAdamID(fs.Arg(0))
+	input, err := parseFlags(fs, args, true)
 	if err != nil {
 		return err
+	}
+	adamID, err := parseAdamID(input)
+	if err != nil {
+		return errors.New("expected a track URL or numeric song ID")
 	}
 	mgr, err := amcore.Open(*stateDir, amcore.ManagerOptions{})
 	if err != nil {
-		return err
+		return sdkError(err)
 	}
 	defer mgr.Close()
 	cl, _, err := mgr.Account(*acct)
 	if err != nil {
-		return err
+		return sdkError(err)
 	}
 	outPath := *out
 	if outPath == "" {
 		outPath = adamID + ".m4a"
 	}
-	res, err := downloadAndDecrypt(context.Background(), cl, adamID, *quality, outPath)
+	res, err := download.Native(ctx, cl, adamID, *quality, download.File{Path: outPath, Overwrite: true})
 	if err != nil {
-		return err
+		return sdkError(err)
 	}
-	fmt.Printf("Saved %s (%d bytes, %s)\n", res.OutputPath, res.Bytes, res.Title)
+	fmt.Printf("Saved %s (%d bytes, %s)\n", res.Path, res.Bytes, res.Title)
 	return nil
 }

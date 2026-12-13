@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -250,6 +251,10 @@ func TestPostWebPlaybackAndCheckPlaybackError(t *testing.T) {
 }
 
 func TestFlightGroupAndCacheWaiterIsolationAndLRU(t *testing.T) {
+	synctest.Test(t, testFlightGroupAndCacheWaiterIsolationAndLRU)
+}
+
+func testFlightGroupAndCacheWaiterIsolationAndLRU(t *testing.T) {
 	fg := NewFlightGroup[string, string]()
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -286,10 +291,9 @@ func TestFlightGroupAndCacheWaiterIsolationAndLRU(t *testing.T) {
 			return "should-not-run", nil
 		})
 	}()
-	// Give waiter 2 a moment to attach.
-	time.Sleep(15 * time.Millisecond)
+	synctest.Wait()
 	cancel1()
-	time.Sleep(15 * time.Millisecond)
+	synctest.Wait()
 	if upstreamCanceled.Load() {
 		t.Fatal("upstream canceled while waiter 2 is still waiting")
 	}
@@ -304,9 +308,7 @@ func TestFlightGroupAndCacheWaiterIsolationAndLRU(t *testing.T) {
 	}
 
 	// Cache byte-bounded LRU + TTL + errors never cached.
-	now := time.Now()
 	cache := NewCache[string, string](1000)
-	cache.now = func() time.Time { return now }
 
 	var calls atomic.Int32
 	_, err := cache.Do(context.Background(), "err-key", time.Minute, nil, func(context.Context) (string, error) {
@@ -331,7 +333,7 @@ func TestFlightGroupAndCacheWaiterIsolationAndLRU(t *testing.T) {
 	if got, ok := cache.Get("k2"); !ok || got != "v2" {
 		t.Fatalf("expected k2 cached, got %q %v", got, ok)
 	}
-	now = now.Add(2 * time.Minute)
+	time.Sleep(2 * time.Minute)
 	if _, ok := cache.Get("k2"); ok {
 		t.Fatal("expected TTL expiry of k2")
 	}

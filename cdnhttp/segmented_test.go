@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
 
 func deterministicPayload(n int) []byte {
@@ -248,8 +248,8 @@ func TestSegmentedDownloaderMultiSegmentAndAdaptiveChunkSize(t *testing.T) {
 		PerTrack:   4,
 		MinBytes:   128 << 10,
 		ChunkBytes: 64 << 10,
-		ExtraConns: ampapi.NewSemaphore(4),
-		HedgeConns: ampapi.NewSemaphore(2),
+		ExtraConns: schedule.NewSemaphore(4),
+		HedgeConns: schedule.NewSemaphore(2),
 		ByteBudget: NewByteBudget(128 << 10),
 	})
 
@@ -515,7 +515,7 @@ func TestCheckpointStreamYieldsPermitOnCatchUp(t *testing.T) {
 	}
 
 	stream := NewCheckpointStream(path, int64(len(part1)), int64(len(part1)+len(part2)))
-	sem := ampapi.NewSemaphore(1)
+	sem := schedule.NewSemaphore(1)
 
 	reader, err := stream.OpenReader(context.Background(), sem.Acquire, nil)
 	if err != nil {

@@ -135,7 +135,7 @@ func (c *Client) CreatePlaylist(ctx context.Context, mediaUserToken, name, descr
 	if len(doc.Data) == 0 || doc.Data[0] == nil {
 		return Item{}, ampapi.NonRetryableError("library: Apple Music returned no created playlist")
 	}
-	item := mapResourceToItem(&doc, doc.Data[0])
+	item := ItemFromResource(&doc, doc.Data[0])
 	item.CanEdit = true
 	return item, nil
 }
@@ -225,7 +225,7 @@ func (c *Client) RemovePlaylistTracks(ctx context.Context, mediaUserToken, playl
 			want[id] = true
 		}
 	}
-	tracks, err := c.allResourcePages(ctx, mediaUserToken, fmt.Sprintf("/v1/me/library/playlists/%s/tracks", url.PathEscape(pid)), 5000)
+	tracks, err := c.AllPlaylistTracks(ctx, mediaUserToken, pid)
 	if err != nil {
 		if ampapi.IsNotFound(err) {
 			return ErrTrackNotFound
@@ -262,33 +262,34 @@ func (c *Client) RemovePlaylistTracks(ctx context.Context, mediaUserToken, playl
 	return nil
 }
 
-// ReorderPlaylistTracks moves an audio track from index from to index to among
-// the playlist's audio songs ("songs" / "library-songs"), keeping any
-// interspersed "music-videos" / "library-music-videos" at their exact original
-// positions, and persists the full order via PUT /v1/me/library/playlists/{id}/tracks.
-func (c *Client) ReorderPlaylistTracks(ctx context.Context, mediaUserToken, playlistID string, from, to int) error {
+// AllPlaylistTracks reads the complete ordered list including duplicate songs
+// and videos. It never returns a partial list suitable only for display.
+func (c *Client) AllPlaylistTracks(ctx context.Context, mediaUserToken, playlistID string) ([]*ampapi.Resource, error) {
 	if err := c.requireClientAndToken(mediaUserToken); err != nil {
-		return err
+		return nil, err
 	}
 	pid := strings.TrimSpace(playlistID)
 	if pid == "" {
-		return ampapi.NonRetryableError("library: playlistID is required")
+		return nil, ampapi.NonRetryableError("library: playlistID is required")
 	}
-	tracks, err := c.allResourcePages(ctx, mediaUserToken, fmt.Sprintf("/v1/me/library/playlists/%s/tracks", url.PathEscape(pid)), 5000)
-	if err != nil {
-		return err
-	}
+	return c.allResourcePages(ctx, mediaUserToken, fmt.Sprintf("/v1/me/library/playlists/%s/tracks", url.PathEscape(pid)), 5000)
+}
+
+// ReorderedTracks returns a shallow copy with a song moved among the audio
+// occurrences. Videos keep their exact positions. Hosts maintaining pending
+// edits can apply this to their current order instead of a stale server copy.
+func ReorderedTracks(tracks []*ampapi.Resource, from, to int) ([]*ampapi.Resource, error) {
 	var songPositions []int
 	for i, t := range tracks {
-		if t != nil && (t.Type == "songs" || t.Type == "library-songs") {
+		if t == nil || t.ID == "" || t.Type == "" {
+			return nil, ErrUnstablePage
+		}
+		if t.Type == "songs" || t.Type == "library-songs" {
 			songPositions = append(songPositions, i)
 		}
 	}
 	if from < 0 || to < 0 || from >= len(songPositions) || to >= len(songPositions) {
-		return ErrInvalidPosition
-	}
-	if from == to {
-		return nil
+		return nil, ErrInvalidPosition
 	}
 	songs := make([]*ampapi.Resource, len(songPositions))
 	for i, idx := range songPositions {
@@ -301,11 +302,22 @@ func (c *Client) ReorderPlaylistTracks(ctx context.Context, mediaUserToken, play
 	for i, idx := range songPositions {
 		reordered[idx] = songs[i]
 	}
+	return reordered, nil
+}
+
+// ReorderPlaylistTracks moves an audio occurrence and persists the full list.
+func (c *Client) ReorderPlaylistTracks(ctx context.Context, mediaUserToken, playlistID string, from, to int) error {
+	pid := strings.TrimSpace(playlistID)
+	tracks, err := c.AllPlaylistTracks(ctx, mediaUserToken, pid)
+	if err != nil {
+		return err
+	}
+	reordered, err := ReorderedTracks(tracks, from, to)
+	if err != nil || from == to {
+		return err
+	}
 	data := make([]map[string]string, 0, len(reordered))
 	for _, t := range reordered {
-		if t == nil {
-			continue
-		}
 		data = append(data, map[string]string{"id": t.ID, "type": t.Type})
 	}
 	return c.api.DoJSON(ctx, ampapi.RequestOptions{
@@ -348,7 +360,7 @@ func (c *Client) ListPins(ctx context.Context, mediaUserToken string) ([]Pin, er
 		if r == nil {
 			continue
 		}
-		item := mapResourceToItem(&doc, ref)
+		item := ItemFromResource(&doc, ref)
 		pos := item.PositionUUID
 		if pos == "" && r.Meta != nil && r.Meta.LibraryPin != nil {
 			pos = r.Meta.LibraryPin.PositionUUID
@@ -478,33 +490,62 @@ func (c *Client) ContinuousStation(ctx context.Context, mediaUserToken string, s
 	return res, nil
 }
 
+// Every caller mutates the collection after this scan. The cap is a safety
+// limit, not permission to replace a playlist or inspect an album prefix.
 func (c *Client) allResourcePages(ctx context.Context, mediaUserToken, path string, maxItems int) ([]*ampapi.Resource, error) {
 	var out []*ampapi.Resource
 	next := path
 	base := url.Values{"limit": {"100"}}
 	seen := make(map[string]struct{})
-	for next != "" && len(out) < maxItems {
-		if _, dup := seen[next]; dup {
-			break
+	total := 0
+	for next != "" {
+		target := ampapi.ContinueNextURL(next, base)
+		u, err := url.Parse(target)
+		if err != nil || u.EscapedPath() != path || len(out) >= maxItems {
+			return nil, ErrUnstablePage
 		}
-		seen[next] = struct{}{}
+		if offset := u.Query().Get("offset"); offset != "" && offset != strconv.Itoa(len(out)) {
+			return nil, ErrUnstablePage
+		}
+		if _, dup := seen[u.RawQuery]; dup {
+			return nil, ErrUnstablePage
+		}
+		seen[u.RawQuery] = struct{}{}
 		var doc ampapi.Document
-		err := c.api.DoJSON(ctx, ampapi.RequestOptions{
+		err = c.api.DoJSON(ctx, ampapi.RequestOptions{
 			Method:         http.MethodGet,
-			PathOrURL:      ampapi.ContinueNextURL(next, base),
+			PathOrURL:      target,
 			MediaUserToken: mediaUserToken,
 		}, &doc)
 		if err != nil {
+			// Only a missing first page can mean an unindexed album.
+			if len(out) > 0 && ampapi.IsNotFound(err) {
+				return nil, ErrUnstablePage
+			}
 			return nil, err
+		}
+		if doc.Meta != nil && doc.Meta.Total > 0 {
+			if total != 0 && doc.Meta.Total != total || doc.Meta.Total > maxItems {
+				return nil, ErrUnstablePage
+			}
+			total = doc.Meta.Total
+		}
+		next = strings.TrimSpace(doc.Next)
+		if doc.Data == nil || len(doc.Data) == 0 && next != "" || len(out)+len(doc.Data) > maxItems {
+			return nil, ErrUnstablePage
 		}
 		for _, ref := range doc.Data {
 			if r := doc.Resolve(ref); r != nil {
-				out = append(out, r)
-			} else if ref != nil {
-				out = append(out, ref)
+				ref = r
 			}
+			if ref == nil || ref.ID == "" || ref.Type == "" {
+				return nil, ErrUnstablePage
+			}
+			out = append(out, ref)
 		}
-		next = strings.TrimSpace(doc.Next)
+	}
+	if total != 0 && len(out) != total {
+		return nil, ErrUnstablePage
 	}
 	return out, nil
 }

@@ -1,0 +1,277 @@
+package download
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"os"
+	"strings"
+
+	amcore "github.com/SyngUp/amcore-hiro-go"
+	"github.com/SyngUp/amcore-hiro-go/hls"
+	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
+	"github.com/SyngUp/amcore-hiro-go/internal/httprange"
+	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
+	"github.com/SyngUp/amcore-hiro-go/mp4"
+	"github.com/SyngUp/amcore-hiro-go/playback"
+)
+
+// Native downloads a catalog song using a single authenticated client and
+// a concrete HLS codec (including ALAC, AC-3 or EC-3). Legacy AAC and HE-AAC
+// use WebPlayback on that same account. Use amsdk.Session.DownloadSong for
+// automatic tier selection, library uploads and account routing.
+func Native(ctx context.Context, c *amcore.Client, adamID, quality string, dst File) (_ *Result, err error) {
+	if c == nil {
+		return nil, errors.New("download: native client required")
+	}
+	defer func() { err = errtext.Media(err) }()
+	return native(ctx, c, adamID, quality, dst)
+}
+
+// Keep dispatch, optional WebPlayback and key acquisition on the same client.
+type nativeClient interface {
+	Dispatch(context.Context, string) (*amcore.DispatchResult, error)
+	WebPlaybackVariants(context.Context, string) ([]hls.AudioVariant, error)
+	FetchKey(context.Context, string, string) (*amcore.KeyMaterial, error)
+	CDNHeaders() map[string]string
+	HTTPClient() *http.Client
+}
+
+func native(ctx context.Context, c nativeClient, adamID, quality string, dst File) (*Result, error) {
+	if quality == "" {
+		quality = "alac"
+	}
+	codec, limits := resolveQuality(quality)
+	hc := c.HTTPClient()
+	// A playlist can switch origins at every level. Preserve the host's
+	// transport and timeouts but never reuse its Store jar or credentials.
+	if hc != nil && hc.Jar != nil {
+		mediaClient := *hc
+		mediaClient.Jar = nil
+		hc = &mediaClient
+	}
+	headers := map[string]string{"User-Agent": c.CDNHeaders()["User-Agent"]}
+	var title string
+	sel, err := playback.SelectEnhancedStream(ctx, playback.EnhancedSelectOptions{
+		SongID: adamID, Codec: codec, MaxSampleRate: limits.MaxSampleRate, MaxBitDepth: limits.MaxBitDepth,
+		DeviceManifest: func(ctx context.Context) (string, error) {
+			disp, err := c.Dispatch(ctx, adamID)
+			if err != nil {
+				return "", err
+			}
+			title = disp.Title
+			return disp.MasterURL, nil
+		},
+		WebPlaybackFallback: func(ctx context.Context) ([]hls.AudioVariant, error) {
+			return c.WebPlaybackVariants(ctx, adamID)
+		},
+		FetchText: func(ctx context.Context, uri string) (string, error) {
+			return mediahttp.Playlist(ctx, hc, uri, headers, 8<<20)
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("download: select %s stream: %w", quality, err)
+	}
+	keySource, err := nativeKeySource(ctx, c, adamID, sel)
+	if err != nil {
+		return nil, err
+	}
+	n, err := dst.save(ctx, func(out *os.File) error {
+		transfer, cancel := context.WithCancel(ctx)
+		defer cancel()
+		r := openHLSByteStream(transfer, hc, sel.Media, headers)
+		defer r.Close()
+		w := &progressWriter{w: out, progress: dst.Progress}
+		return mp4.DecryptStream(transfer, r, w, keySource, mp4.StreamOptions{
+			Mode: mp4.OutputPassthrough, DurationSeconds: sel.Media.Duration, Check: mp4.PlausibilityChecker(codec),
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	variant := sel.Variant
+	actual := codec
+	if codec == hls.CodecALAC {
+		actual = "lossless"
+		if variant.SampleRate > 48000 {
+			actual = "hires"
+		}
+	}
+	return &Result{Path: dst.Path, Bytes: n, Title: title, Selection: playback.SelectionResult{
+		RequestedQuality: quality, ActualQuality: actual, Codec: codec, SampleRate: variant.SampleRate, BitDepth: variant.BitDepth, BitRate: variant.BitRate(),
+	}}, nil
+}
+
+func nativeKeySource(ctx context.Context, c nativeClient, adamID string, sel *playback.EnhancedSelection) (mp4.KeySource, error) {
+	// The selector already removed unrelated codec keys and the synthetic
+	// WebPlayback prefetch key. Don't fetch unused keys for segmented media.
+	active := make(map[string]bool)
+	for _, seg := range sel.Media.Segments {
+		if seg.KeyURI != "" {
+			active[seg.KeyURI] = true
+		}
+	}
+	var uniqueURIs []string
+	for _, uri := range sel.Keys {
+		if active[uri] {
+			uniqueURIs = append(uniqueURIs, uri)
+		}
+	}
+	if len(uniqueURIs) == 0 {
+		uniqueURIs = sel.Keys
+	}
+	if len(uniqueURIs) == 0 {
+		return nil, errors.New("amcore: media playlist has no FairPlay key URI")
+	}
+
+	decrypters := make(map[string]mp4.SampleDecrypter, len(uniqueURIs))
+	for _, uri := range uniqueURIs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		reqAdam := adamID
+		if uri == hls.PrefetchKey {
+			reqAdam = amcore.PrefetchAdamID
+		}
+		km, err := c.FetchKey(ctx, reqAdam, uri)
+		if _, cooldown := mediahttp.Cooldown(err); err != nil && reqAdam != adamID && !cooldown && ctx.Err() == nil {
+			km, err = c.FetchKey(ctx, adamID, uri)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("download: acquire key: %w", err)
+		}
+		dec, err := mp4.NewFairPlayDecrypter(km.Key)
+		if err != nil {
+			return nil, err
+		}
+		decrypters[uri] = dec
+	}
+
+	return func(sdi int, _ bool) (mp4.SampleDecrypter, error) {
+		if sdi >= 1 && sdi <= len(sel.Keys) {
+			if d, ok := decrypters[sel.Keys[sdi-1]]; ok {
+				return d, nil
+			}
+		}
+		if sdi >= 1 && sdi <= len(uniqueURIs) {
+			return decrypters[uniqueURIs[sdi-1]], nil
+		}
+		return decrypters[uniqueURIs[len(uniqueURIs)-1]], nil
+	}, nil
+}
+
+func resolveQuality(quality string) (string, hls.SelectOptions) {
+	q := strings.ToLower(strings.TrimSpace(quality))
+	switch q {
+	case "hires", "hi-res":
+		return hls.CodecALAC, hls.SelectOptions{MaxSampleRate: 192000, MaxBitDepth: 24}
+	case "lossless":
+		return hls.CodecALAC, hls.SelectOptions{MaxSampleRate: 48000, MaxBitDepth: 24}
+	case "alac":
+		return hls.CodecALAC, hls.SelectOptions{}
+	default:
+		return hls.NormalizeAudioCodec(q), hls.SelectOptions{}
+	}
+}
+
+func openHLSByteStream(ctx context.Context, hc *http.Client, media hls.MediaPlaylist, headers map[string]string) io.ReadCloser {
+	pr, pw := io.Pipe()
+	go func() {
+		err := streamHLS(ctx, hc, media, headers, pw)
+		_ = pw.CloseWithError(err)
+	}()
+	return pr
+}
+
+func streamHLS(ctx context.Context, hc *http.Client, media hls.MediaPlaylist, headers map[string]string, w io.Writer) error {
+	if total := contiguousSize(media); total > 0 {
+		return fetchInto(ctx, hc, media.MediaURI, headers, nil, total, w)
+	}
+	if media.MediaURI != "" {
+		if err := fetchInto(ctx, hc, media.MediaURI, headers, media.MapRange, 0, w); err != nil {
+			return fmt.Errorf("init segment: %w", err)
+		}
+	}
+	for i, seg := range media.Segments {
+		if err := fetchInto(ctx, hc, seg.URI, headers, seg.ByteRange, 0, w); err != nil {
+			return fmt.Errorf("segment %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// contiguousSize preserves the promised byte count even when replacing
+// many adjacent ranges with a single GET. A complete fragment can end at
+// any earlier boundary, so the MP4 parser alone cannot detect a short body.
+func contiguousSize(media hls.MediaPlaylist) int64 {
+	if media.MediaURI == "" || media.MapRange == nil || media.MapRange.Offset != 0 || media.MapRange.Length <= 0 || len(media.Segments) == 0 {
+		return 0
+	}
+	total := media.MapRange.Length
+	for _, seg := range media.Segments {
+		br := seg.ByteRange
+		if seg.URI != media.MediaURI || br == nil || br.Offset != total || br.Length <= 0 || br.Length > math.MaxInt64-total {
+			return 0
+		}
+		total += br.Length
+	}
+	return total
+}
+
+func fetchInto(ctx context.Context, hc *http.Client, rawURL string, headers map[string]string, br *hls.ByteRange, expected int64, w io.Writer) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return err
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Del("Range")
+	if br != nil {
+		if br.Offset < 0 || br.Length <= 0 || br.Offset > math.MaxInt64-br.Length {
+			return errors.New("download: invalid byte range")
+		}
+		expected = br.Length
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", br.Offset, br.Offset+br.Length-1))
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		return mediahttp.Failure(resp)
+	}
+	if br != nil {
+		if resp.StatusCode != http.StatusPartialContent {
+			return errors.New("download: server ignored byte range")
+		}
+		if err := httprange.Validate(resp.Header.Get("Content-Range"), br.Offset, br.Length); err != nil {
+			return err
+		}
+	} else if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Range") != "" {
+		return errors.New("download: unexpected partial response")
+	}
+	if expected <= 0 {
+		expected = resp.ContentLength
+	}
+	if expected == 0 || expected > 0 && resp.ContentLength >= 0 && resp.ContentLength != expected {
+		return io.ErrUnexpectedEOF
+	}
+	var body io.Reader = resp.Body
+	if expected > 0 && expected < math.MaxInt64 {
+		body = io.LimitReader(body, expected+1)
+	}
+	n, err := io.Copy(w, body)
+	if err != nil {
+		return err
+	}
+	if n == 0 || expected > 0 && n != expected {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}

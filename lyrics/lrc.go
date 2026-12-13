@@ -14,9 +14,9 @@ func FormatLRCTime(d time.Duration) string {
 		d = 0
 	}
 	ms := d / time.Millisecond
-	totalSec := ms / 1000
-	mins := totalSec / 60
-	secs := totalSec % 60
+	seconds := ms / 1000
+	mins := seconds / 60
+	secs := seconds % 60
 	cs := (ms % 1000) / 10
 	return left2(mins) + ":" + left2(secs) + "." + left2(cs)
 }

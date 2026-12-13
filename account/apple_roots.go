@@ -208,39 +208,32 @@ func annotateGSATLSError(err error) error {
 
 // httpClientForGSA returns an *http.Client scoped strictly to Apple GSA
 // provisioning requests. It trusts Apple's embedded root CAs while preserving
-// caller proxy, timeout, dialer, and custom RootCAs settings when base uses
-// nil or *http.Transport, and refuses HTTP redirects to non-GSA hosts. The
-// returned cleanup closes idle connections on any temporary cloned transport.
+// caller proxy, timeout, dialer, and custom RootCAs settings when using
+// *http.Transport. Other transports keep their own TLS policy. The client
+// refuses HTTP redirects to non-GSA hosts. Cleanup closes idle connections
+// on any temporary cloned transport.
 func httpClientForGSA(base *http.Client) (*http.Client, func()) {
 	noop := func() {}
 	if base == nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.TLSClientConfig = WithAppleRootCAs(tr.TLSClientConfig)
-		return &http.Client{
-			Transport:     tr,
-			Timeout:       30 * time.Second,
-			CheckRedirect: gsaCheckRedirect(nil),
-		}, tr.CloseIdleConnections
+		base = &http.Client{Timeout: 30 * time.Second}
 	}
 
 	cl := *base
 	cl.CheckRedirect = gsaCheckRedirect(base.CheckRedirect)
-
-	if base.Transport == nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.TLSClientConfig = WithAppleRootCAs(tr.TLSClientConfig)
-		cl.Transport = tr
-		return &cl, tr.CloseIdleConnections
+	if cl.Transport == nil {
+		cl.Transport = http.DefaultTransport
 	}
 
-	tr, ok := base.Transport.(*http.Transport)
+	tr, ok := cl.Transport.(*http.Transport)
 	if !ok {
 		return &cl, noop
 	}
-	if tr.TLSClientConfig != nil && tr.TLSClientConfig.RootCAs == SystemAndAppleRootCAs() {
+	// Clone before inspecting TLS settings. net/http may still be initializing
+	// HTTP/2 on the shared transport.
+	cloned := tr.Clone()
+	if cloned.TLSClientConfig != nil && cloned.TLSClientConfig.RootCAs == SystemAndAppleRootCAs() {
 		return &cl, noop
 	}
-	cloned := tr.Clone()
 	cloned.TLSClientConfig = WithAppleRootCAs(cloned.TLSClientConfig)
 	cl.Transport = cloned
 	return &cl, cloned.CloseIdleConnections

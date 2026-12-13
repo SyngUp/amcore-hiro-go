@@ -2,8 +2,7 @@
 // for authentication, device provisioning, FairPlay Streaming key acquisition,
 // playlist dispatch, and hardware-accelerated media decryption.
 //
-// Call [Open] with a persistent state directory to obtain a multi-account
-// [Manager] shared in-process across playback ([amhelper], [playback], [player])
-// and download pipelines without any external runtime, emulator, or loopback
-// wrapper HTTP daemon.
+// Applications usually start with github.com/SyngUp/amcore-hiro-go/amsdk.
+// Use [Open] directly when the host owns account selection, login or device
+// management. The resulting [Manager] can be shared with the SDK in-process.
 package amcore

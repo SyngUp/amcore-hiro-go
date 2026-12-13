@@ -12,6 +12,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
+	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 )
 
 // Parallel HTTP Range prefetch settings for Apple CDN media files.
@@ -90,7 +93,7 @@ func openSongMedia(ctx context.Context, client *http.Client, mediaURL, id string
 	default:
 		status := res.StatusCode
 		_ = res.Body.Close()
-		return nil, status, fmt.Errorf("media: HTTP %d", status)
+		return nil, status, mediahttp.Failure(res)
 	}
 }
 
@@ -106,7 +109,7 @@ func openPlainMedia(ctx context.Context, client *http.Client, mediaURL, id strin
 	if res.StatusCode != http.StatusOK {
 		status := res.StatusCode
 		_ = res.Body.Close()
-		return nil, status, fmt.Errorf("media: HTTP %d", status)
+		return nil, status, mediahttp.Failure(res)
 	}
 	return newResumingBody(ctx, client, mediaURL, id, res), res.StatusCode, nil
 }
@@ -306,7 +309,7 @@ func (p *parallelRangeBody) fetchChunk(start, end int64) ([]byte, error) {
 			return nil, p.ctx.Err()
 		}
 		var changed errFileChanged
-		if errors.As(err, &changed) {
+		if _, blocked := mediahttp.Cooldown(err); blocked || errors.As(err, &changed) {
 			return nil, err
 		}
 		if err == nil || err == io.EOF {
@@ -318,7 +321,7 @@ func (p *parallelRangeBody) fetchChunk(start, end int64) ([]byte, error) {
 		wait := resumeWaits[failed]
 		failed++
 		log.Printf("amhelper: song %s: range %d-%d broke at %d/%d bytes (%v); retrying (%d)",
-			p.id, start, end, start+int64(got), p.total, err, failed)
+			p.id, start, end, start+int64(got), p.total, errtext.Media(err), failed)
 		select {
 		case <-time.After(wait):
 		case <-p.ctx.Done():
@@ -347,7 +350,7 @@ func (p *parallelRangeBody) fetchRangeOnce(start, end int64, dst []byte) (int, e
 		if res.StatusCode == http.StatusOK {
 			return 0, errFileChanged{res.StatusCode}
 		}
-		return 0, fmt.Errorf("range prefetch: HTTP %d", res.StatusCode)
+		return 0, mediahttp.Failure(res)
 	}
 	if !strings.HasPrefix(res.Header.Get("Content-Range"), "bytes "+strconv.FormatInt(start, 10)+"-") {
 		return 0, errFileChanged{res.StatusCode}

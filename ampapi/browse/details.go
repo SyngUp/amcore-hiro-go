@@ -1090,14 +1090,15 @@ func (c *Client) allPaginatedResources(ctx context.Context, path string, baseQue
 	next := path
 	seen := make(map[string]struct{})
 	for next != "" && len(out) < maxItems {
-		if _, dup := seen[next]; dup {
-			break
+		pageURL := ampapi.ContinueNextURL(next, baseQuery)
+		if _, dup := seen[pageURL]; dup {
+			return nil, ampapi.ErrRepeatedPage
 		}
-		seen[next] = struct{}{}
+		seen[pageURL] = struct{}{}
 		var doc ampapi.Document
 		err := c.api.DoJSON(ctx, ampapi.RequestOptions{
 			Method:                 http.MethodGet,
-			PathOrURL:              ampapi.ContinueNextURL(next, baseQuery),
+			PathOrURL:              pageURL,
 			MediaUserToken:         mut,
 			AllowAnonymousFallback: mut != "" && !strings.HasPrefix(next, "/v1/me"),
 		}, &doc)

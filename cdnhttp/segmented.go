@@ -20,7 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
 
 const (
@@ -316,10 +316,10 @@ type SegmentedOptions struct {
 	SyncEvery int64
 	// ExtraConns is the global extra Range connection semaphore shared across
 	// concurrent downloads (nil allocates one with DefaultMaxGlobalExtraConns).
-	ExtraConns *ampapi.Semaphore
+	ExtraConns *schedule.Semaphore
 	// HedgeConns is the global speculative tail-hedge connection semaphore
 	// (nil allocates one with DefaultMaxGlobalHedges).
-	HedgeConns *ampapi.Semaphore
+	HedgeConns *schedule.Semaphore
 	// ByteBudget is the global out-of-order segment memory budget shared across
 	// concurrent downloads (nil allocates one with DefaultGlobalSegmentBudget).
 	ByteBudget *ByteBudget
@@ -369,8 +369,8 @@ type SegmentedDownloader struct {
 	chunkBytes   int64
 	stallTimeout time.Duration
 	syncEvery    int64
-	extraConns   *ampapi.Semaphore
-	hedgeConns   *ampapi.Semaphore
+	extraConns   *schedule.Semaphore
+	hedgeConns   *schedule.Semaphore
 	byteBudget   *ByteBudget
 	hedge        HedgePolicy
 	logger       *slog.Logger
@@ -409,11 +409,11 @@ func NewSegmentedDownloader(opts SegmentedOptions) *SegmentedDownloader {
 	}
 	extraConns := opts.ExtraConns
 	if extraConns == nil {
-		extraConns = ampapi.NewSemaphore(DefaultMaxGlobalExtraConns)
+		extraConns = schedule.NewSemaphore(DefaultMaxGlobalExtraConns)
 	}
 	hedgeConns := opts.HedgeConns
 	if hedgeConns == nil {
-		hedgeConns = ampapi.NewSemaphore(DefaultMaxGlobalHedges)
+		hedgeConns = schedule.NewSemaphore(DefaultMaxGlobalHedges)
 	}
 	budget := opts.ByteBudget
 	if budget == nil {

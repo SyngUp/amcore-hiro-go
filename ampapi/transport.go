@@ -30,6 +30,18 @@ var DefaultAllowedAPIHosts = []string{
 	"api.music.apple.com",
 }
 
+func apiHosts(extra []string) map[string]struct{} {
+	hosts := make(map[string]struct{}, len(DefaultAllowedAPIHosts)+len(extra))
+	for _, list := range [][]string{DefaultAllowedAPIHosts, extra} {
+		for _, h := range list {
+			if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+				hosts[h] = struct{}{}
+			}
+		}
+	}
+	return hosts
+}
+
 var sensitiveAuthHeaders = []string{
 	"Authorization",
 	"Media-User-Token",
@@ -73,61 +85,96 @@ func validateAuthURL(u *url.URL, allowedHosts map[string]struct{}, allowInsecure
 	return nil
 }
 
-func hasSensitiveAuth(h http.Header) bool {
+func sensitiveAuthHeader(name string) bool {
 	for _, k := range sensitiveAuthHeaders {
-		if h.Get(k) != "" {
+		if strings.EqualFold(k, name) {
 			return true
 		}
 	}
 	return false
 }
 
+func hasSensitiveAuth(h http.Header) bool {
+	for name, values := range h {
+		if !sensitiveAuthHeader(name) {
+			continue
+		}
+		for _, v := range values {
+			if v != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func stripSensitiveAuth(h http.Header) {
-	for _, k := range sensitiveAuthHeaders {
-		h.Del(k)
+	for name := range h {
+		if sensitiveAuthHeader(name) {
+			delete(h, name)
+		}
 	}
 }
 
-func makeCheckRedirect(allowedHosts map[string]struct{}, allowInsecureHTTP bool) func(req *http.Request, via []*http.Request) error {
-	return func(req *http.Request, via []*http.Request) error {
-		if len(via) >= maxRedirects {
-			stripSensitiveAuth(req.Header)
-			return ErrRedirectLimit
-		}
-		if req.URL == nil {
-			stripSensitiveAuth(req.Header)
-			return ErrRedirectDisallowed
-		}
-		if !allowInsecureHTTP && !strings.EqualFold(req.URL.Scheme, "https") {
-			stripSensitiveAuth(req.Header)
-			return fmt.Errorf("%w: non-HTTPS redirect to %q", ErrRedirectDisallowed, req.URL.Scheme)
-		}
+type redirectPolicy struct {
+	allowedHosts       map[string]struct{}
+	allowInsecureHTTP  bool
+	allowAnonymousHTTP bool
+	restoreAuth        bool
+}
 
-		// Determine if the original or current request carried Apple credentials.
-		authed := hasSensitiveAuth(req.Header)
-		if !authed && len(via) > 0 {
-			authed = hasSensitiveAuth(via[0].Header)
-		}
-		if authed {
-			host := strings.ToLower(req.URL.Hostname())
-			if _, ok := allowedHosts[host]; !ok {
-				stripSensitiveAuth(req.Header)
-				return fmt.Errorf("%w: refusing to forward credentials to host %q", ErrRedirectDisallowed, host)
-			}
-			// Re-apply auth headers only on verified allowed Apple API hosts (Go's
-			// net/http strips Authorization across host changes by default).
-			if len(via) > 0 {
-				for _, k := range sensitiveAuthHeaders {
-					if v := via[0].Header.Get(k); v != "" && req.Header.Get(k) == "" {
-						req.Header.Set(k, v)
-					}
-				}
-			}
-		} else {
-			stripSensitiveAuth(req.Header)
-		}
+var appleRedirects = redirectPolicy{allowedHosts: apiHosts(nil), allowAnonymousHTTP: true}
+
+// CheckAppleRedirect is an http.Client.CheckRedirect guard for mixed Apple
+// API and public artwork traffic. Anonymous redirects may use HTTP or HTTPS
+// on any host. Apple credentials require HTTPS and a default API host; this
+// guard never restores headers that net/http removed. NewClient additionally
+// restricts anonymous redirects and manages its own trusted API endpoints.
+func CheckAppleRedirect(req *http.Request, via []*http.Request) error {
+	return appleRedirects.check(req, via)
+}
+
+func makeCheckRedirect(allowedHosts map[string]struct{}, allowInsecureHTTP bool) func(req *http.Request, via []*http.Request) error {
+	return redirectPolicy{
+		allowedHosts:      allowedHosts,
+		allowInsecureHTTP: allowInsecureHTTP,
+		restoreAuth:       true,
+	}.check
+}
+
+func (p redirectPolicy) check(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirects {
+		stripSensitiveAuth(req.Header)
+		return ErrRedirectLimit
+	}
+	if req.URL == nil {
+		stripSensitiveAuth(req.Header)
+		return ErrRedirectDisallowed
+	}
+	// net/http may already have removed Authorization from the new request.
+	authed := hasSensitiveAuth(req.Header) || len(via) > 0 && hasSensitiveAuth(via[0].Header)
+	allowHTTP := p.allowInsecureHTTP || !authed && p.allowAnonymousHTTP
+	if !strings.EqualFold(req.URL.Scheme, "https") && !(allowHTTP && strings.EqualFold(req.URL.Scheme, "http")) {
+		stripSensitiveAuth(req.Header)
+		return fmt.Errorf("%w: unsupported redirect scheme %q", ErrRedirectDisallowed, req.URL.Scheme)
+	}
+	if !authed {
+		stripSensitiveAuth(req.Header)
 		return nil
 	}
+	host := strings.ToLower(req.URL.Hostname())
+	if _, ok := p.allowedHosts[host]; !ok {
+		stripSensitiveAuth(req.Header)
+		return fmt.Errorf("%w: refusing to forward credentials to host %q", ErrRedirectDisallowed, host)
+	}
+	if p.restoreAuth && len(via) > 0 && validateAuthURL(via[0].URL, p.allowedHosts, p.allowInsecureHTTP) == nil {
+		for _, k := range sensitiveAuthHeaders {
+			if v := via[0].Header.Get(k); v != "" && req.Header.Get(k) == "" {
+				req.Header.Set(k, v)
+			}
+		}
+	}
+	return nil
 }
 
 // RequestError represents a non-2xx HTTP response from an Apple Music endpoint.
@@ -333,24 +380,4 @@ func newRequestError(resp *http.Response, body []byte) *RequestError {
 		}
 	}
 	return re
-}
-
-func decodeAPIResponse(resp *http.Response, out any) error {
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyExcerptBytes))
-		return newRequestError(resp, body)
-	}
-	if out == nil {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxCatalogResponseBytes))
-		return nil
-	}
-	raw, err := ReadLimited(resp.Body, maxCatalogResponseBytes)
-	if err != nil {
-		return err
-	}
-	if len(strings.TrimSpace(string(raw))) == 0 {
-		return nil
-	}
-	return json.Unmarshal(raw, out)
 }

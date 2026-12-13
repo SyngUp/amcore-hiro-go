@@ -2,6 +2,7 @@ package ampapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -610,11 +611,10 @@ func (c *Client) SongMetadata(ctx context.Context, storefront, id string) (Song,
 	var resp struct {
 		Data []rawSong `json:"data"`
 	}
-	params := url.Values{
+	params := c.catalogQuery(url.Values{
 		"include": {"albums,artists"},
 		"extend":  {"extendedAssetUrls"},
-		"l":       {c.language},
-	}
+	})
 	endpoint := fmt.Sprintf("%s/v1/catalog/%s/songs/%s", c.apiBase, storefront, id)
 	if err := c.get(ctx, endpoint, params, &resp); err != nil {
 		return Song{}, err
@@ -658,12 +658,11 @@ func (c *Client) SongsBatch(ctx context.Context, storefront string, ids []string
 		var resp struct {
 			Data []rawSong `json:"data"`
 		}
-		params := url.Values{
+		params := c.catalogQuery(url.Values{
 			"ids":     {strings.Join(chunk, ",")},
 			"include": {"albums,artists"},
 			"extend":  {"extendedAssetUrls"},
-			"l":       {c.language},
-		}
+		})
 		endpoint := fmt.Sprintf("%s/v1/catalog/%s/songs", c.apiBase, storefront)
 		if err := c.get(ctx, endpoint, params, &resp); err != nil {
 			return nil, err
@@ -689,13 +688,12 @@ func (c *Client) Album(ctx context.Context, storefront, id string) (Collection, 
 	var resp struct {
 		Data []rawAlbum `json:"data"`
 	}
-	params := url.Values{
+	params := c.catalogQuery(url.Values{
 		"include":        {"tracks,artists,record-labels"},
 		"include[songs]": {"artists"},
 		"extend":         {"artistUrl"},
 		"extend[songs]":  {"extendedAssetUrls"},
-		"l":              {c.language},
-	}
+	})
 	endpoint := fmt.Sprintf("%s/v1/catalog/%s/albums/%s", c.apiBase, storefront, id)
 	if err := c.get(ctx, endpoint, params, &resp); err != nil {
 		return Collection{}, err
@@ -721,14 +719,13 @@ func (c *Client) AlbumsBatch(ctx context.Context, storefront string, ids []strin
 		var resp struct {
 			Data []rawAlbum `json:"data"`
 		}
-		params := url.Values{
+		params := c.catalogQuery(url.Values{
 			"ids":            {strings.Join(chunk, ",")},
 			"include":        {"tracks,artists"},
 			"include[songs]": {"artists"},
 			"extend":         {"artistUrl"},
 			"extend[songs]":  {"extendedAssetUrls"},
-			"l":              {c.language},
-		}
+		})
 		if err := c.get(ctx, endpoint, params, &resp); err != nil {
 			if IsNotFound(err) {
 				continue
@@ -827,10 +824,7 @@ func (c *Client) Playlist(ctx context.Context, storefront, id, mediaUserToken st
 	var resp struct {
 		Data []rawPlaylist `json:"data"`
 	}
-	params := url.Values{
-		"include[songs]": {"artists"},
-		"l":              {c.language},
-	}
+	params := c.catalogQuery(url.Values{"include[songs]": {"artists"}})
 	endpoint := fmt.Sprintf("%s/v1/catalog/%s/playlists/%s", c.apiBase, storefront, id)
 	if err := c.get(ctx, endpoint, params, &resp); err != nil {
 		return Collection{}, err
@@ -865,7 +859,7 @@ func (c *Client) PlaylistSummary(ctx context.Context, storefront, id, mediaUserT
 	var resp struct {
 		Data []rawPlaylist `json:"data"`
 	}
-	params := url.Values{"l": {c.language}}
+	params := c.catalogQuery(url.Values{})
 	endpoint := fmt.Sprintf("%s/v1/catalog/%s/playlists/%s", c.apiBase, storefront, id)
 	if err := c.get(ctx, endpoint, params, &resp); err != nil {
 		return Collection{}, err
@@ -885,7 +879,8 @@ func (c *Client) libraryPlaylistArtworkURL(ctx context.Context, storefront, id, 
 		Data []rawPlaylist `json:"data"`
 	}
 	endpoint := fmt.Sprintf("%s/v1/catalog/%s/playlists/%s", c.apiBase, storefront, id)
-	if err := c.getWithUserToken(ctx, endpoint, url.Values{"include": {"library"}, "l": {c.language}}, mediaUserToken, &resp); err != nil {
+	params := c.catalogQuery(url.Values{"include": {"library"}})
+	if err := c.getWithUserToken(ctx, endpoint, params, mediaUserToken, &resp); err != nil {
 		return ""
 	}
 	if len(resp.Data) == 0 {
@@ -905,7 +900,7 @@ func (c *Client) Artist(ctx context.Context, storefront, id string) (Artist, err
 		Data []rawArtist `json:"data"`
 	}
 	endpoint := fmt.Sprintf("%s/v1/catalog/%s/artists/%s", c.apiBase, storefront, id)
-	if err := c.get(ctx, endpoint, url.Values{"l": {c.language}}, &resp); err != nil {
+	if err := c.get(ctx, endpoint, c.catalogQuery(url.Values{}), &resp); err != nil {
 		return Artist{}, err
 	}
 	if len(resp.Data) == 0 {
@@ -920,10 +915,7 @@ func (c *Client) ArtistAlbums(ctx context.Context, storefront, id string) (Artis
 	var resp struct {
 		Data []rawArtist `json:"data"`
 	}
-	params := url.Values{
-		"include": {"albums"},
-		"l":       {c.language},
-	}
+	params := c.catalogQuery(url.Values{"include": {"albums"}})
 	endpoint := fmt.Sprintf("%s/v1/catalog/%s/artists/%s", c.apiBase, storefront, id)
 	if err := c.get(ctx, endpoint, params, &resp); err != nil {
 		return ArtistAlbums{}, err
@@ -950,10 +942,7 @@ func (c *Client) ArtistAlbumsPage(ctx context.Context, storefront, id string, of
 	if limit <= 0 {
 		limit = 25
 	}
-	params := url.Values{
-		"limit": {strconv.Itoa(limit)},
-		"l":     {c.language},
-	}
+	params := c.catalogQuery(url.Values{"limit": {strconv.Itoa(limit)}})
 	if offset > 0 {
 		params.Set("offset", strconv.Itoa(offset))
 	}
@@ -1017,10 +1006,7 @@ func (c *Client) ArtistDiscography(ctx context.Context, storefront, id string, v
 	var resp struct {
 		Data []rawArtist `json:"data"`
 	}
-	params := url.Values{
-		"views": {strings.Join(viewNames, ",")},
-		"l":     {c.language},
-	}
+	params := c.catalogQuery(url.Values{"views": {strings.Join(viewNames, ",")}})
 	endpoint := fmt.Sprintf("%s/v1/catalog/%s/artists/%s", c.apiBase, storefront, id)
 	if err := c.get(ctx, endpoint, params, &resp); err != nil {
 		return ArtistDiscography{}, err
@@ -1035,10 +1021,7 @@ func (c *Client) ArtistDiscography(ctx context.Context, storefront, id string, v
 		err    error
 	}
 	results := make([]shelfResult, len(views))
-	pageDefaults := url.Values{
-		"limit": {"100"},
-		"l":     {c.language},
-	}
+	pageDefaults := c.catalogQuery(url.Values{"limit": {"100"}})
 	var wg sync.WaitGroup
 	for i, v := range views {
 		first, ok := raw.Views[string(v)]
@@ -1116,7 +1099,7 @@ func (c *Client) Station(ctx context.Context, storefront, id string) (StationInf
 		} `json:"data"`
 	}
 	endpoint := fmt.Sprintf("%s/v1/catalog/%s/stations/%s", c.apiBase, storefront, id)
-	if err := c.get(ctx, endpoint, url.Values{"l": {c.language}}, &resp); err != nil {
+	if err := c.get(ctx, endpoint, c.catalogQuery(url.Values{}), &resp); err != nil {
 		return StationInfo{}, err
 	}
 	if len(resp.Data) == 0 {
@@ -1143,11 +1126,10 @@ func (c *Client) StationNextTracks(ctx context.Context, id, mediaUserToken strin
 	if limit <= 0 {
 		limit = defaultStationNextLimit
 	}
-	params := url.Values{
+	params := c.catalogQuery(url.Values{
 		"include[songs]": {"artists,albums"},
 		"limit":          {strconv.Itoa(limit)},
-		"l":              {c.language},
-	}
+	})
 	var out struct {
 		Data []rawSong `json:"data"`
 	}
@@ -1191,10 +1173,7 @@ func (c *Client) fetchResourceMotionArtwork(ctx context.Context, storefront, res
 		} `json:"data"`
 	}
 	endpoint := fmt.Sprintf("%s/v1/catalog/%s/%s/%s", c.apiBase, storefront, resourceType, id)
-	params := url.Values{
-		"extend": {"editorialVideo"},
-		"l":      {c.language},
-	}
+	params := c.catalogQuery(url.Values{"extend": {"editorialVideo"}})
 	if err := c.get(ctx, endpoint, params, &out); err != nil {
 		return MotionArtwork{}, fmt.Errorf("fetch motion artwork: %w", err)
 	}
@@ -1273,11 +1252,10 @@ func (c *Client) MotionArtworkBatch(ctx context.Context, storefront, kind string
 
 	for start := 0; start < len(ask); start += batchSize {
 		chunk := ask[start:min(start+batchSize, len(ask))]
-		q := url.Values{
+		q := c.catalogQuery(url.Values{
 			"ids":               {strings.Join(chunk, ",")},
 			"format[resources]": {"map"},
-			"l":                 {c.language},
-		}
+		})
 		for k, vals := range baseQuery {
 			q[k] = vals
 		}
@@ -1351,18 +1329,22 @@ func pickMotionClip(clips ...rawMotionClip) rawMotionClip {
 	return rawMotionClip{}
 }
 
+// ErrRepeatedPage means a catalog listing looped before it could be completed.
+// Discard the partial result, not legitimate duplicate entries in a playlist.
+var ErrRepeatedPage = errors.New("ampapi: repeated catalog page")
+
 func (c *Client) allTrackPages(ctx context.Context, first rawSongPage, extendAssetURLs bool) ([]rawSong, error) {
 	tracks := append([]rawSong(nil), first.Data...)
 	seen := make(map[string]struct{})
 	for next := strings.TrimSpace(first.Next); next != ""; {
-		if _, dup := seen[next]; dup {
-			break
-		}
-		seen[next] = struct{}{}
 		nextURL, err := c.resolveTrackNextURL(next, extendAssetURLs)
 		if err != nil {
 			return nil, err
 		}
+		if _, dup := seen[nextURL]; dup {
+			return nil, ErrRepeatedPage
+		}
+		seen[nextURL] = struct{}{}
 		var page rawSongPage
 		if err := c.get(ctx, nextURL, nil, &page); err != nil {
 			return nil, err
@@ -1395,10 +1377,6 @@ func (c *Client) allAlbumPages(ctx context.Context, first rawAlbumPage, defaults
 	albums := append([]rawAlbum(nil), first.Data...)
 	seen := make(map[string]struct{})
 	for next := strings.TrimSpace(first.Next); next != ""; {
-		if _, dup := seen[next]; dup {
-			break
-		}
-		seen[next] = struct{}{}
 		nextURL, err := c.resolveNextURL(next)
 		if err != nil {
 			return nil, err
@@ -1406,6 +1384,10 @@ func (c *Client) allAlbumPages(ctx context.Context, first rawAlbumPage, defaults
 		if len(defaults) > 0 {
 			nextURL = ContinueNextURL(nextURL, defaults)
 		}
+		if _, dup := seen[nextURL]; dup {
+			return nil, ErrRepeatedPage
+		}
+		seen[nextURL] = struct{}{}
 		var page rawAlbumPage
 		if err := c.get(ctx, nextURL, nil, &page); err != nil {
 			if len(defaults) > 0 && IsNotFound(err) {

@@ -30,9 +30,12 @@ var wanted = defaultRate
 // it was to run at before, so that a pause doesn't open it again. That is
 // not always the rate it runs at: a device may have refused it. Under mu.
 func wantedRate() int {
+	if selected.rate > 0 {
+		return selected.rate
+	}
 	for i := len(voices) - 1; i >= 0; i-- {
 		if v := voices[i]; v.playing && !v.closed {
-			wanted = min(max(int(math.Round(v.rate)), lowestRate), highestRate)
+			wanted = v.outputRate()
 			break
 		}
 	}
@@ -62,7 +65,18 @@ func rewindHeard(faded int64) {
 	last := min(heard()+faded, mixed)
 	n := 0
 	for _, v := range voices {
-		if !v.closed {
+		if !v.closed && !v.seekable() {
+			// Dropped hardware frames cannot be recovered from live radio.
+			// Continue with the PCM still buffered in this voice and decoder.
+			v.marks = v.marks[:0]
+		} else if !v.closed {
+			if t := v.link; t != nil && t.played > 0 {
+				b := t.next.v
+				pos := int64(b.position(b.posAt(last)))
+				b.src.seek(pos)
+				b.reset(pos)
+				t.played = int64(math.Round(float64(pos) * float64(sampleRate) / (b.rate * b.speed)))
+			}
 			f := int64(v.position(v.posAt(last)))
 			v.src.seek(f)
 			v.reset(f)
@@ -143,6 +157,9 @@ type source interface {
 // A voice is a player's state: its source, where it is, and how it
 // resamples to the output.
 type voice struct {
+	owner  *Output
+	bits   int
+	fx     *processing
 	src    source
 	rate   float64
 	mono   bool
@@ -155,6 +172,9 @@ type voice struct {
 	closed  bool
 	orphan  bool // its Player is gone: close at the end
 	atEnd   bool // played to its end, for mix to tell the OnEnd listeners
+
+	link, queued *Transition
+	pinnedRate   int
 
 	onEnd   []endListener
 	nextEnd uint64
@@ -207,6 +227,9 @@ type mark struct {
 // reset starts the voice over at frame f of its source, which the caller
 // has moved there.
 func (v *voice) reset(f int64) {
+	if v.fx != nil {
+		v.fx.processor.Reset()
+	}
 	v.hist = [4][2]float32{}
 	// Three frames come in before the first output: the second is f.
 	v.idx = f - 3
@@ -311,6 +334,12 @@ func (v *voice) position(p float64) float64 {
 func (v *voice) close() {
 	if v.closed {
 		return
+	}
+	if v.link != nil {
+		v.link.cancel()
+	}
+	if v.queued != nil {
+		v.queued.cancel()
 	}
 	v.closed = true
 	v.playing = false
@@ -434,15 +463,22 @@ func (v *voice) retarget(t [4]float32) {
 // its frame at, and reports whether it is still active: false once at its
 // end, or faded out.
 func (v *voice) mix(out []float32, master float64, at, heard int64) bool {
-	v.mark(at, heard)
-	n, ok := v.play(out, master)
-	v.mark(at+int64(n), heard)
+	_, ok := v.render(out, master, at, heard)
 	return ok
 }
 
 // play adds the voice's next frames to out and returns how many it moved
 // through its source for, and whether it is still active.
 func (v *voice) play(out []float32, master float64) (int, bool) {
+	if selected.owner != nil {
+		if !v.playing || !v.exact(selected) {
+			return 0, false
+		}
+		// A direct stream never passes through a gain ramp, including after
+		// pause, device changes or a seek.
+		v.snap = true
+		master = 1
+	}
 	v.retarget(v.gains(master))
 	// At the output's rate, step is 1 and phase stays whole, where the
 	// spline gives the frame itself: the source plays as decoded.
@@ -621,17 +657,25 @@ func mixVoices(out []float32, fading bool) bool {
 			n++
 			continue
 		}
-		if v.closed || !v.mix(out, volume, at, h) {
-			if v.atEnd {
-				v.atEnd = false
-				for _, l := range v.onEnd {
-					go l.fn()
+		if v.closed {
+			v.retire()
+			continue
+		}
+		if v.link != nil && v.playing && !v.loop {
+			next := v.link.mix(out, volume, at, h)
+			if next != v {
+				v.retire()
+				if next == nil {
+					continue
 				}
+				v = next
 			}
-			v.active = false
-			if v.orphan {
-				v.close()
-			}
+		} else if !v.mix(out, volume, at, h) {
+			v.retire()
+			continue
+		}
+		if v.atEnd {
+			v.retire()
 			continue
 		}
 		voices[n] = v
@@ -650,4 +694,17 @@ func mixVoices(out []float32, fading bool) bool {
 		out[i] = min(max(s, -1), 1)
 	}
 	return n > 0
+}
+
+func (v *voice) retire() {
+	if v.atEnd {
+		v.atEnd = false
+		for _, l := range v.onEnd {
+			go l.fn()
+		}
+	}
+	v.active = false
+	if v.orphan {
+		v.close()
+	}
 }

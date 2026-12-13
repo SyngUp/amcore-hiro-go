@@ -145,8 +145,13 @@ func WithAppleRootCAs(cfg *tls.Config) *tls.Config {
 }
 
 func defaultStoreHTTPClient() *http.Client {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		// The host owns the transport and its network policy.
+		return &http.Client{Transport: http.DefaultTransport, Timeout: 30 * time.Second}
+	}
 	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
-	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr := base.Clone()
 	tr.DialContext = dialer.DialContext
 	tr.TLSHandshakeTimeout = 15 * time.Second
 	tr.ResponseHeaderTimeout = 30 * time.Second
@@ -434,12 +439,30 @@ func isRetryableStoreError(ctx context.Context, err error) bool {
 }
 
 type storeStatusError struct {
-	op     string
-	status int
+	op         string
+	status     int
+	retryAfter time.Duration
+}
+
+func newStoreStatusError(op string, status int, header http.Header) *storeStatusError {
+	e := &storeStatusError{op: op, status: status}
+	if status == http.StatusTooManyRequests || header.Get("Retry-After") != "" {
+		e.retryAfter = ampapi.DefaultRetryDelay(header)
+	}
+	return e
 }
 
 func (e *storeStatusError) Error() string {
 	return fmt.Sprintf("amcore: %s HTTP %d", e.op, e.status)
+}
+
+// StoreGate has already exhausted its own retry budget. Let media callers
+// recognize that cooldown without changing other Store error classifications.
+func (e *storeStatusError) Unwrap() error {
+	if e.status == http.StatusTooManyRequests || e.retryAfter > 0 {
+		return ampapi.RequestError{StatusCode: e.status, RetryAfter: e.retryAfter}
+	}
+	return nil
 }
 
 type regionalUnavailableError struct {
@@ -568,7 +591,7 @@ func (c *Client) doStoreRequest(
 		if status == http.StatusOK && c.storeGate != nil {
 			c.storeGate.ObserveSuccess(reqRTT)
 		}
-		if status == http.StatusTooManyRequests {
+		if status == http.StatusTooManyRequests || (isRetryableStoreStatus(status) && respHdr.Get("Retry-After") != "") {
 			delay := delayFn(respHdr)
 			if c.storeGate != nil {
 				c.storeGate.Penalize(delay)
@@ -646,7 +669,8 @@ func (c *Client) Dispatch(ctx context.Context, adamID string) (*DispatchResult, 
 			return nil, err
 		}
 		var respBody []byte
-		status, _, respBody, err = c.doStoreRequest(ctx, http.MethodPost, DispatchURL, map[string]string{
+		var header http.Header
+		status, header, respBody, err = c.doStoreRequest(ctx, http.MethodPost, DispatchURL, map[string]string{
 			"Content-Type": "application/x-apple-plist",
 			"Accept":       "*/*",
 		}, body, account.RequestOptions{})
@@ -657,7 +681,7 @@ func (c *Client) Dispatch(ctx context.Context, adamID string) (*DispatchResult, 
 			if sf := account.ClassifySessionFailure(status, nil); sf != nil {
 				return nil, fmt.Errorf("%w: subPlaybackDispatch %s", ErrSessionExpired, sf.Reason)
 			}
-			return nil, &storeStatusError{op: "subPlaybackDispatch", status: status}
+			return nil, newStoreStatusError("subPlaybackDispatch", status, header)
 		}
 		doc, err = plist.UnmarshalXMLDict(respBody)
 		if err != nil {
@@ -743,7 +767,7 @@ func (c *Client) FetchKey(ctx context.Context, adamID, keyURI string) (*KeyMater
 	if err != nil {
 		return nil, err
 	}
-	status, _, respBody, err := c.doStoreRequest(ctx, http.MethodPost, FPSURL, map[string]string{
+	status, header, respBody, err := c.doStoreRequest(ctx, http.MethodPost, FPSURL, map[string]string{
 		"Content-Type": "application/json",
 	}, body, account.RequestOptions{})
 	if err != nil {
@@ -753,7 +777,7 @@ func (c *Client) FetchKey(ctx context.Context, adamID, keyURI string) (*KeyMater
 		if sf := account.ClassifySessionFailure(status, nil); sf != nil {
 			return nil, fmt.Errorf("%w: /music/fps %s", ErrSessionExpired, sf.Reason)
 		}
-		return nil, &storeStatusError{op: "/music/fps", status: status}
+		return nil, newStoreStatusError("/music/fps", status, header)
 	}
 	var rawDoc map[string]any
 	_ = json.Unmarshal(respBody, &rawDoc)
@@ -891,12 +915,12 @@ func (c *Client) MediaUserToken(ctx context.Context, forceRefresh bool) (token s
 		c.session.APIToken = tokens.APIToken
 		c.session.APITokenExpiresAt = tokens.APITokenExpiresAt
 		c.session.MediaUserTokenAcquiredAt = tokens.AcquiredAt
-		sessPath := c.sessionPath
-		c.tokMu.Unlock()
-
-		if sessPath != "" {
-			_ = account.UpdateSessionAMPTokens(sessPath, tokens)
+		// Replacement and logout hold the same lock while changing the
+		// on-disk login. Never retain a writable path across that boundary.
+		if c.sessionPath != "" {
+			_ = account.UpdateSessionAMPTokens(c.sessionPath, tokens)
 		}
+		c.tokMu.Unlock()
 		f.token = tokens.MediaUserToken
 		f.refreshed = now
 		f.nextExpiry = exp
@@ -947,19 +971,14 @@ func (c *Client) RemoveDeviceSlot(ctx context.Context, guid string) error {
 	return c.store.RemoveDeviceSlot(ctx, c.session, guid)
 }
 
-// CDNHeaders returns the User-Agent and Cookie headers used when fetching CDN playlists/segments.
+// CDNHeaders returns the public headers for CDN playlists and segments.
+// Media URLs can point outside the Store's origin. Never send Store cookies.
 func (c *Client) CDNHeaders() map[string]string {
 	ua := c.session.UserAgent
 	if ua == "" {
 		ua = account.DefaultAgent
 	}
-	h := map[string]string{"User-Agent": ua}
-	if c.session.Cookies != nil {
-		if ch := c.session.Cookies.CDNHeader(); ch != "" {
-			h["Cookie"] = ch
-		}
-	}
-	return h
+	return map[string]string{"User-Agent": ua}
 }
 
 func extractTrackTitle(doc map[string]any) string {

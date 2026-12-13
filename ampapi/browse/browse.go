@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -155,6 +154,7 @@ type Item struct {
 	Kind         ItemKind
 	ID           string
 	CatalogID    string
+	LibraryID    string // original library song ID even when ID is the catalog pairing
 	RawType      string
 	Title        string
 	Subtitle     string
@@ -386,6 +386,9 @@ func mapItem(doc *ampapi.Document, raw *ampapi.Resource) (Item, bool) {
 		}
 	case "songs", "library-songs":
 		it.Kind = ItemSong
+		if r.Type == "library-songs" {
+			it.LibraryID = r.ID
+		}
 		it.ID = ampapi.ResolveSongID(r)
 		if ampapi.IsCatalogID(it.ID) {
 			it.CatalogID = it.ID
@@ -524,17 +527,4 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
-}
-
-func parseNextOffset(next string, fallback int) int {
-	next = strings.TrimSpace(next)
-	if next == "" {
-		return 0
-	}
-	if u, err := url.Parse(next); err == nil {
-		if n, err := strconv.Atoi(u.Query().Get("offset")); err == nil && n > 0 {
-			return n
-		}
-	}
-	return fallback
 }

@@ -289,6 +289,10 @@ type Attributes struct {
 
 	InFavorites bool `json:"inFavorites"`
 	InLibrary   bool `json:"inLibrary"`
+	// InLibraryKnown distinguishes an explicit false from an absent or null
+	// inLibrary when decoding a Resource. Standalone Attributes keep the
+	// standard JSON codec for clients embedding them in their own wire types.
+	InLibraryKnown bool `json:"-"`
 
 	DefaultLanguageTag    string   `json:"defaultLanguageTag"`
 	SupportedLanguageTags []string `json:"supportedLanguageTags"`
@@ -322,6 +326,44 @@ type Resource struct {
 	Relationships map[string]*Relationship `json:"relationships,omitempty"`
 	Views         map[string]*Relationship `json:"views,omitempty"`
 	Meta          *ResourceMeta            `json:"meta,omitempty"`
+}
+
+// Shadow the bool at the resource boundary. Methods on Attributes would be
+// promoted to host types embedding it and silently consume their other fields.
+type attributesJSON struct {
+	Attributes
+	InLibrary *bool `json:"inLibrary,omitempty"`
+}
+
+type resourceFields Resource
+type resourceJSON struct {
+	*resourceFields
+	Attributes *attributesJSON `json:"attributes,omitempty"`
+}
+
+func (r *Resource) UnmarshalJSON(data []byte) error {
+	wire := resourceJSON{resourceFields: (*resourceFields)(r)}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	r.Attributes = nil
+	if a := wire.Attributes; a != nil {
+		r.Attributes = &a.Attributes
+		r.Attributes.InLibraryKnown = a.InLibrary != nil
+		r.Attributes.InLibrary = a.InLibrary != nil && *a.InLibrary
+	}
+	return nil
+}
+
+func (r Resource) MarshalJSON() ([]byte, error) {
+	wire := resourceJSON{resourceFields: (*resourceFields)(&r)}
+	if a := r.Attributes; a != nil {
+		wire.Attributes = &attributesJSON{Attributes: *a}
+		if a.InLibraryKnown || a.InLibrary {
+			wire.Attributes.InLibrary = &a.InLibrary
+		}
+	}
+	return json.Marshal(wire)
 }
 
 // Ref returns a lightweight Ref pointing to r.
@@ -467,8 +509,18 @@ func ResolveSongID(res *Resource) string {
 		if play.CatalogID != "" {
 			return string(play.CatalogID)
 		}
+		if res.Type == "library-songs" && IsCatalogID(string(play.GlobalID)) {
+			return string(play.GlobalID)
+		}
 		if play.ReportingID != "" && IsCatalogID(play.ReportingID) {
 			return play.ReportingID
+		}
+	}
+	if res.Type == "library-songs" {
+		for _, ref := range res.Related("catalog").Data {
+			if ref != nil && ref.Type == "songs" && IsCatalogID(ref.ID) {
+				return ref.ID
+			}
 		}
 	}
 	return res.ID
@@ -476,7 +528,7 @@ func ResolveSongID(res *Resource) string {
 
 // IsUploadedLibrarySong reports whether res is an iCloud uploaded library song
 // with no catalog counterpart (type == "library-songs", playParams.kind == "song",
-// library playParams.id, and neither catalogId nor numeric reportingId).
+// library playParams.id, and no resolvable catalog counterpart).
 func IsUploadedLibrarySong(res *Resource) bool {
 	if res == nil || res.Type != "library-songs" {
 		return false
@@ -485,8 +537,7 @@ func IsUploadedLibrarySong(res *Resource) bool {
 	return play != nil &&
 		play.Kind == "song" &&
 		IsLibrarySongID(play.ID) &&
-		play.CatalogID == "" &&
-		!IsCatalogID(play.ReportingID)
+		!IsCatalogID(ResolveSongID(res))
 }
 
 // ContinueNextURL merges any query parameters from baseQuery that are absent

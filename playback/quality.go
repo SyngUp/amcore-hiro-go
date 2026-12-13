@@ -39,8 +39,16 @@ func Ask(level, atmos string) string {
 }
 
 // SplitAsk is the level and the Dolby Atmos setting an [Ask] joined; an Atmos
-// setting it doesn't know is [AtmosOff].
+// setting it doesn't know is [AtmosOff]. A standalone Atmos request or
+// rendition name uses the high tier as its stereo fallback.
 func SplitAsk(ask string) (level, atmos string) {
+	ask = strings.ToLower(strings.TrimSpace(ask))
+	switch ask {
+	case "atmos-headphones", "atmos-binaural":
+		return "high", AtmosHeadphones
+	case "atmos-speakers", "atmos-downmix":
+		return "high", AtmosSpeakers
+	}
 	level, atmos, _ = strings.Cut(ask, "+")
 	if _, ok := AtmosQualities[atmos]; !ok {
 		atmos = AtmosOff

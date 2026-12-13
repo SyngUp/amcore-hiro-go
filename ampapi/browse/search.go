@@ -12,12 +12,6 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
 )
 
-const (
-	defaultSearchLimit     = 21
-	defaultBubbleTypes     = "activities,albums,apple-curators,artists,curators,editorial-items,music-movies,music-videos,playlists,record-labels,songs,stations,tv-episodes,uploaded-videos"
-	defaultFlatSearchTypes = "songs,albums,playlists,artists"
-)
-
 var defaultSearchGroupOrder = []string{
 	"top", "artist", "album", "song", "playlist",
 	"radio_episode", "station", "music_video", "video_extra", "category",
@@ -74,7 +68,8 @@ type SearchGroup struct {
 }
 
 // SearchResult holds grouped search hits, per-group next offsets, and optional
-// per-group inLibrary flags (populated when MediaUserToken was accepted).
+// per-group inLibrary flags. Only positive marks are included; use ampapi.Client.Search
+// to distinguish a negative mark from a missing one.
 type SearchResult struct {
 	Term       string
 	Groups     []SearchGroup
@@ -124,95 +119,24 @@ func (c *Client) Search(ctx context.Context, storefront, term string, opts Searc
 	if !ampapi.ValidStorefront(sf) {
 		return SearchResult{}, fmt.Errorf("browse: invalid storefront %q", storefront)
 	}
-	limit := opts.Limit
-	if limit <= 0 {
-		if opts.ServerBubbles || len(opts.Groups) > 0 {
-			limit = defaultSearchLimit
-		} else {
-			limit = 25
-		}
-	}
-	typesParam := defaultFlatSearchTypes
-	if len(opts.Types) > 0 {
-		typesParam = strings.Join(opts.Types, ",")
-	} else if opts.ServerBubbles || len(opts.Groups) > 0 {
-		typesParam = defaultBubbleTypes
-	}
-
-	params := url.Values{
-		"term":              {term},
-		"types":             {typesParam},
-		"limit":             {strconv.Itoa(limit)},
-		"extend":            {"artistUrl"},
-		"platform":          {"web"},
-		"format[resources]": {"map"},
-	}
-	if lang := c.resolveLang(opts.Language); lang != "" {
-		params.Set("l", lang)
-	}
-	if opts.Offset > 0 {
-		params.Set("offset", strconv.Itoa(opts.Offset))
-	}
-	if opts.ServerBubbles || len(opts.Groups) > 0 {
-		params.Set("with", "serverBubbles")
-		params.Set("art[url]", "f")
-		params.Set("art[music-videos:url]", "c")
-		params.Set("relate[albums]", "artists")
-		params.Set("relate[songs]", "albums")
-		params.Set("include[albums]", "artists")
-		params.Set("include[music-videos]", "artists")
-		params.Set("include[stations]", "radio-show")
-		params.Set("include[songs]", "artists")
-		params.Set("fields[artists]", "url,name,artwork")
-		params.Set("omit[resource]", "autos")
-	} else {
-		if strings.Contains(typesParam, "songs") {
-			params.Set("include[songs]", "albums,artists")
-		}
-		if strings.Contains(typesParam, "albums") {
-			params.Set("include[albums]", "artists")
-		}
-	}
-	if len(opts.Groups) > 0 {
-		params.Set("groups", strings.Join(opts.Groups, ","))
-	}
-
-	path := fmt.Sprintf("/v1/catalog/%s/search", sf)
-	var resp rawGroupedResponse[*rawGroupList]
-	var err error
-	if mut := strings.TrimSpace(opts.MediaUserToken); mut != "" {
-		authedParams := cloneValues(params)
-		if !opts.ServerBubbles && len(opts.Groups) == 0 {
-			authedParams.Set("extend", "artistUrl,inLibrary")
-		} else {
-			authedParams.Set("extend[songs]", "extendedAssetUrls,inLibrary")
-		}
-		err = c.api.DoJSON(ctx, ampapi.RequestOptions{
-			Method:         http.MethodGet,
-			PathOrURL:      path,
-			Query:          authedParams,
-			MediaUserToken: mut,
-		}, &resp)
-		if err != nil && ampapi.IsUserTokenRejected(err) {
-			resp = rawGroupedResponse[*rawGroupList]{}
-			err = c.api.DoJSON(ctx, ampapi.RequestOptions{
-				Method:    http.MethodGet,
-				PathOrURL: path,
-				Query:     params,
-			}, &resp)
-		}
-	} else {
-		err = c.api.DoJSON(ctx, ampapi.RequestOptions{
-			Method:    http.MethodGet,
-			PathOrURL: path,
-			Query:     params,
-		}, &resp)
-	}
+	resp, err := c.api.Search(ctx, sf, term, ampapi.SearchOptions{
+		Types:          opts.Types,
+		Groups:         opts.Groups,
+		ServerBubbles:  opts.ServerBubbles,
+		Mapped:         true,
+		Limit:          opts.Limit,
+		Offset:         opts.Offset,
+		Language:       opts.Language,
+		MediaUserToken: opts.MediaUserToken,
+	})
 	if err != nil {
 		return SearchResult{}, err
 	}
 
-	order := resp.order()
+	var order []string
+	if resp.Meta != nil {
+		order = resp.Meta.Results.Order
+	}
 	if len(order) == 0 {
 		order = make([]string, 0, len(resp.Results))
 		for _, k := range defaultSearchGroupOrder {
@@ -227,7 +151,7 @@ func (c *Client) Search(ctx context.Context, storefront, term string, opts Searc
 		}
 	}
 
-	doc := resp.doc()
+	doc := &resp.Document
 	res := SearchResult{
 		Term:       term,
 		NextOffset: make(map[string]int),
@@ -246,9 +170,8 @@ func (c *Client) Search(ctx context.Context, storefront, term string, opts Searc
 		if style == "" {
 			style = shelfStyle(items)
 		}
-		nextOff := parseNextOffset(g.Next, opts.Offset+limit)
-		if nextOff > 0 {
-			res.NextOffset[key] = nextOff
+		if g.NextOffset > 0 {
+			res.NextOffset[key] = g.NextOffset
 		}
 		for _, ref := range g.Data {
 			if r := doc.Resolve(ref); r != nil && r.Attributes != nil && r.Attrs().InLibrary {
@@ -264,7 +187,7 @@ func (c *Client) Search(ctx context.Context, storefront, term string, opts Searc
 			Style:      style,
 			Items:      items,
 			Next:       strings.TrimSpace(g.Next),
-			NextOffset: nextOff,
+			NextOffset: g.NextOffset,
 		})
 	}
 	return res, nil
@@ -354,12 +277,4 @@ func (c *Client) SearchLanding(ctx context.Context, storefront string, opts Sear
 		Title:    "Search",
 		Sections: buildRecommendationSections(&doc),
 	}, nil
-}
-
-func cloneValues(in url.Values) url.Values {
-	out := make(url.Values, len(in))
-	for k, vals := range in {
-		out[k] = slices.Clone(vals)
-	}
-	return out
 }

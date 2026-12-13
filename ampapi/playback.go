@@ -145,6 +145,7 @@ func (c *Client) PostWebPlayback(ctx context.Context, endpoint, mediaUserToken s
 	}
 	return c.DoJSON(ctx, RequestOptions{
 		Method:          http.MethodPost,
+		ReadOnlyPost:    true,
 		PathOrURL:       endpoint,
 		Body:            payload,
 		MediaUserToken:  mediaUserToken,
@@ -171,7 +172,9 @@ func (c *Client) UploadAsset(ctx context.Context, mediaUserToken, libraryID stri
 	payload := map[string]any{
 		"universalLibraryId": libraryID,
 		"isLibrary":          true,
-		"language":           c.language,
+	}
+	if c.language != "" {
+		payload["language"] = c.language
 	}
 	if err := c.PostWebPlayback(ctx, c.webPlaybackURL, mediaUserToken, payload, &out); err != nil {
 		return "", fmt.Errorf("webPlayback upload: %w", err)
@@ -320,11 +323,11 @@ func (c *Client) AcquireWebPlaybackFairPlayLicense(ctx context.Context, mediaUse
 				CustomerMessage: strings.TrimSpace(out.CustomerMessage),
 			}
 		}
-		return nil, fmt.Errorf("Apple Music acquireWebPlaybackLicense rejected SPC (status=%d errorCode=%v)", out.Status, out.ErrorCode)
+		return nil, fmt.Errorf("ampapi: Apple Music acquireWebPlaybackLicense rejected SPC (status=%d errorCode=%v)", out.Status, out.ErrorCode)
 	}
 	lic := strings.TrimSpace(out.License)
 	if lic == "" {
-		return nil, errors.New("Apple Music acquireWebPlaybackLicense returned no license")
+		return nil, errors.New("ampapi: Apple Music acquireWebPlaybackLicense returned no license")
 	}
 	ckc, err := base64.StdEncoding.DecodeString(lic)
 	if err != nil {
@@ -346,7 +349,7 @@ func parseFailureType(raw json.RawMessage) string {
 type LyricsOptions struct {
 	// Language sets l[lyrics]. When empty, the cached storefront
 	// DefaultLanguageTag (from AccountStorefront/Storefront) is preferred
-	// before falling back to "en".
+	// before falling back to "en" (omitted with Config.OmitDefaultLanguage).
 	Language string
 	// Script sets l[script] (e.g. "en-Latn", "ja-Latn"). When empty, l[script] is omitted.
 	Script string
@@ -374,12 +377,12 @@ func (c *Client) SongLyricsWithHint(ctx context.Context, storefront, songID, med
 	if lang == "" {
 		lang = c.cachedStorefrontLanguage(storefront)
 	}
-	if lang == "" {
+	if lang == "" && !c.omitDefaultLanguage {
 		lang = "en"
 	}
-	params := url.Values{
-		"l[lyrics]": {lang},
-		"extend":    {"ttmlLocalizations"},
+	params := url.Values{"extend": {"ttmlLocalizations"}}
+	if lang != "" {
+		params.Set("l[lyrics]", lang)
 	}
 	if script := strings.TrimSpace(opts.Script); script != "" {
 		params.Set("l[script]", script)

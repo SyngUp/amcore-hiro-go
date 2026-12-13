@@ -20,6 +20,7 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/account"
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
+	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 )
 
 const (
@@ -111,6 +112,10 @@ type ManagerOptions struct {
 	// storefronts. Default CrossRegionOff strictly isolates requests to the
 	// target storefront.
 	CrossRegionMode CrossRegionMode
+	// Health optionally supplies additional host observations when ranking
+	// pooled candidates. Feed it from OnAccountOutcome and other host calls.
+	// Explicit account selection is never overridden.
+	Health *AccountHealth
 	// OnAccountOutcome is an optional callback invoked after a pooled playback
 	// call succeeds (err == nil) or hits an account-level error
 	// (ErrSessionExpired, ErrDeviceLimitReached, ErrSubscriptionInactive).
@@ -122,9 +127,15 @@ type ManagerOptions struct {
 }
 
 type managedAccount struct {
+	// Created on the first playback binding under Manager.mu. Each login
+	// owns a different lifetime, even if the storefront and ID are unchanged.
+	lifetime      context.Context
+	retire        context.CancelFunc
+	loginRevision uint64
 	id            string
 	name          string
 	dir           string
+	duplicateDirs []string // older managers could persist both canonical and legacy sessions
 	region        string
 	dsid          string
 	client        *Client
@@ -223,13 +234,7 @@ type keyFlight struct {
 	err      error
 }
 
-type m3u8Flight struct {
-	done        chan struct{}
-	promoter    *ampapi.PriorityPromoter
-	invalidated atomic.Bool
-	url         string
-	err         error
-}
+type m3u8Flight = manifestFlight[string]
 
 type leaseFlight struct {
 	done  chan struct{}
@@ -253,11 +258,14 @@ type Manager struct {
 	storeBurst       int
 	crossRegionMode  CrossRegionMode
 	crossRegion      *crossRegionCache
+	health           *AccountHealth
 	onAccountOutcome func(accountID string, err error)
 	onPlaybackRoute  func(ctx context.Context, ev PlaybackRouteEvent)
 
 	mu              sync.RWMutex
+	bindingsClosed  bool
 	accounts        []*managedAccount
+	poolRevision    uint64 // changes whenever a login is added, replaced or removed
 	accountOrder    []string
 	defaultAccount  string
 	logins          map[string]*pendingLogin
@@ -267,14 +275,12 @@ type Manager struct {
 
 	flightMu     sync.Mutex
 	flights      map[string]*keyFlight
-	m3u8FlightMu sync.Mutex
+	manifestMu   sync.Mutex
 	m3u8Flights  map[string]*m3u8Flight
-	wpFlightMu   sync.Mutex
 	wpFlights    map[string]*webPlaybackFlight
 	leaseMu      sync.Mutex
 	leases       map[string]*LeaseState
 	leaseFlights map[string]*leaseFlight
-	leaseGen     map[string]uint64
 	lbMu         sync.Mutex
 	lbCursor     atomic.Uint64
 }
@@ -337,6 +343,7 @@ func Open(stateDir string, opts ManagerOptions) (*Manager, error) {
 		storeBurst:       opts.StoreRequestBurst,
 		crossRegionMode:  opts.CrossRegionMode,
 		crossRegion:      newCrossRegionCache(),
+		health:           opts.Health,
 		onAccountOutcome: opts.OnAccountOutcome,
 		onPlaybackRoute:  opts.OnPlaybackRoute,
 		logins:           map[string]*pendingLogin{},
@@ -345,7 +352,6 @@ func Open(stateDir string, opts ManagerOptions) (*Manager, error) {
 		wpFlights:        map[string]*webPlaybackFlight{},
 		leases:           map[string]*LeaseState{},
 		leaseFlights:     map[string]*leaseFlight{},
-		leaseGen:         map[string]uint64{},
 	}
 	m.loadAccounts()
 	m.loadDefaultAccount()
@@ -396,10 +402,22 @@ func (m *Manager) KeyStore() *KeyStore {
 }
 
 // Close releases resources held by m, clears pending login credentials, and
-// stops all local playback leases.
+// stops all local playback leases. It revokes existing playback bindings
+// and prevents creating new ones.
 func (m *Manager) Close() error {
 	now := m.now()
 	m.mu.Lock()
+	m.bindingsClosed = true
+	for _, a := range m.accounts {
+		if a.retire != nil {
+			a.retire()
+		}
+		if a.client != nil {
+			a.client.tokMu.Lock()
+			a.client.sessionPath = ""
+			a.client.tokMu.Unlock()
+		}
+	}
 	for id, p := range m.logins {
 		delete(m.logins, id)
 		if p != nil {
@@ -410,22 +428,14 @@ func (m *Manager) Close() error {
 			}
 		}
 	}
-	m.mu.Unlock()
 	m.leaseMu.Lock()
-	if m.leaseGen == nil {
-		m.leaseGen = map[string]uint64{}
+	for _, l := range m.leases {
+		l.Stop(now)
 	}
-	for id, l := range m.leases {
-		if l != nil {
-			l.Stop(now)
-		}
-		delete(m.leases, id)
-		m.leaseGen[id]++
-	}
-	for id := range m.leaseFlights {
-		m.leaseGen[id]++
-	}
+	clear(m.leases)
+	clear(m.leaseFlights)
 	m.leaseMu.Unlock()
+	m.mu.Unlock()
 	return nil
 }
 
@@ -511,22 +521,9 @@ func legacyInstanceUUID(username string) string {
 }
 
 func (m *Manager) loadAccounts() {
-	seen := map[string]bool{}
-	// 1. Direct single-account state directory (device.json + session.json/store.json)
-	if cl, err := OpenStateDir(m.stateDir, m.clientOptions(m.stateDir)); err == nil {
-		name := readAccountName(m.stateDir, cl)
-		id := AccountID(name)
-		seen[id] = true
-		m.accounts = append(m.accounts, &managedAccount{
-			id:     id,
-			name:   name,
-			dir:    m.stateDir,
-			region: cl.Region(context.Background()),
-			dsid:   cl.Session().DSID,
-			client: cl,
-		})
-	}
-	// 2. Multi-account directories: accounts/<id>/ (canonical) and instances/<id>/ (legacy Hiro layout)
+	// Preserve the existing precedence: single-account root, canonical,
+	// legacy. Record duplicate session locations so logout covers them too.
+	m.loadAccount(m.stateDir, "")
 	for _, sub := range []string{"accounts", "instances"} {
 		parent := filepath.Join(m.stateDir, sub)
 		entries, err := os.ReadDir(parent)
@@ -534,26 +531,41 @@ func (m *Manager) loadAccounts() {
 			continue
 		}
 		for _, e := range entries {
-			if !e.IsDir() || seen[e.Name()] {
-				continue
+			if e.IsDir() {
+				m.loadAccount(filepath.Join(parent, e.Name()), e.Name())
 			}
-			dir := filepath.Join(parent, e.Name())
-			cl, err := OpenStateDir(dir, m.clientOptions(dir))
-			if err != nil {
-				continue
-			}
-			name := readAccountName(dir, cl)
-			seen[e.Name()] = true
-			m.accounts = append(m.accounts, &managedAccount{
-				id:     e.Name(),
-				name:   name,
-				dir:    dir,
-				region: cl.Region(context.Background()),
-				dsid:   cl.Session().DSID,
-				client: cl,
-			})
 		}
 	}
+}
+
+func (m *Manager) loadAccount(dir, id string) {
+	cl, err := OpenStateDir(dir, m.clientOptions(dir))
+	if err != nil {
+		return
+	}
+	name, dsid := readAccountName(dir, cl), cl.Session().DSID
+	if id == "" {
+		id = AccountID(name)
+	}
+	for _, a := range m.accounts {
+		// Never merge accounts solely on a display name, device or region.
+		if a.dsid == dsid && (a.id == id ||
+			(a.name != dsid && matchesLoginID(id, a.name)) ||
+			(name != dsid && matchesLoginID(a.id, name))) {
+			a.duplicateDirs = append(a.duplicateDirs, dir)
+			if a.name == dsid {
+				a.name = name
+			}
+			return
+		}
+		if a.id == id {
+			return
+		}
+	}
+	m.accounts = append(m.accounts, &managedAccount{
+		id: id, name: name, dir: dir, region: cl.Region(context.Background()),
+		dsid: dsid, client: cl,
+	})
 }
 
 func (m *Manager) defaultStatePath() string {
@@ -563,11 +575,13 @@ func (m *Manager) defaultStatePath() string {
 func (m *Manager) loadDefaultAccount() {
 	raw, err := os.ReadFile(m.defaultStatePath())
 	if err == nil {
-		m.defaultAccount = strings.TrimSpace(string(raw))
+		if i := m.accountIndexLocked(strings.TrimSpace(string(raw))); i >= 0 {
+			m.defaultAccount = m.accounts[i].id
+		}
 	}
 }
 
-func readAccountName(dir string, cl *Client) string {
+func identityUsername(dir string) string {
 	if raw, err := os.ReadFile(filepath.Join(dir, "identity.json")); err == nil {
 		var idDoc struct {
 			Username string `json:"username"`
@@ -576,6 +590,13 @@ func readAccountName(dir string, cl *Client) string {
 			return strings.TrimSpace(idDoc.Username)
 		}
 	}
+	return ""
+}
+
+func readAccountName(dir string, cl *Client) string {
+	if name := identityUsername(dir); name != "" {
+		return name
+	}
 	if cl != nil && cl.Session() != nil && cl.Session().DSID != "" {
 		return cl.Session().DSID
 	}
@@ -583,17 +604,13 @@ func readAccountName(dir string, cl *Client) string {
 }
 
 func (m *Manager) infoOf(a *managedAccount, defSel string) AccountInfo {
-	isDef := false
-	if defSel != "" {
-		isDef = a.matches(defSel)
-	}
 	return AccountInfo{
 		ID:      a.id,
 		Name:    a.name,
 		Region:  a.region,
 		DSID:    a.dsid,
 		Ready:   true,
-		Default: isDef,
+		Default: defSel != "" && a.id == defSel,
 	}
 }
 
@@ -602,16 +619,119 @@ func (a *managedAccount) matches(selector string) bool {
 	if s == "" {
 		return false
 	}
-	if strings.EqualFold(a.id, s) || strings.EqualFold(a.name, s) {
+	if matchesAccountSelector(a.id, a.name, a.dsid, s) {
 		return true
 	}
-	if a.dsid != "" && a.dsid == s {
-		return true
-	}
-	if a.name != "" && strings.EqualFold(legacyInstanceUUID(a.name), s) {
-		return true
+	for _, dir := range a.duplicateDirs {
+		if strings.EqualFold(filepath.Base(dir), s) {
+			return true
+		}
 	}
 	return false
+}
+
+// Keep selectors derived from account snapshots consistent with Manager,
+// including legacy directories and logins that lack identity.json.
+func matchesAccountSelector(id, name, dsid, sel string) bool {
+	return strings.EqualFold(id, sel) || strings.EqualFold(name, sel) ||
+		(dsid != "" && dsid == sel) || (name != "" && matchesLoginID(sel, name)) ||
+		(name == dsid && matchesLoginID(id, sel))
+}
+
+// An actual directory ID takes precedence over derived aliases. Never
+// choose between conflicting identities by account order during logout.
+func (m *Manager) accountIndexLocked(sel string) int {
+	if sel == "" {
+		return -1
+	}
+	for i, a := range m.accounts {
+		if strings.EqualFold(a.id, sel) {
+			return i
+		}
+	}
+	match := -1
+	for i, a := range m.accounts {
+		if a.matches(sel) {
+			if match >= 0 {
+				return -1
+			}
+			match = i
+		}
+	}
+	return match
+}
+
+func matchesLoginID(id, username string) bool {
+	switch len(id) {
+	case 32:
+		return strings.EqualFold(id, AccountID(username))
+	case 36:
+		return strings.EqualFold(id, legacyInstanceUUID(username)) ||
+			strings.EqualFold(id, legacyInstanceUUID(strings.ToLower(username)))
+	}
+	return false
+}
+
+// A login accepts a username, not an arbitrary selector. In particular, a
+// username that looks like another account's DSID must never select its device.
+func (m *Manager) loginAccountLocked(user string) (*managedAccount, error) {
+	var existing *managedAccount
+	for _, a := range m.accounts {
+		matches := strings.EqualFold(a.name, user)
+		if a.name == a.dsid {
+			// When identity.json is absent the display name is just the DSID.
+			if a.dir == m.stateDir {
+				matches = a.client != nil && matchesLoginDevice(a.client.Profile(), user)
+			} else {
+				matches = matchesLoginID(a.id, user)
+			}
+		}
+		if matches {
+			if existing != nil {
+				return nil, fmt.Errorf("%w: conflicting stored accounts", ErrCredentialsUnusable)
+			}
+			existing = a
+		}
+	}
+	return existing, nil
+}
+
+func matchesLoginDevice(profile *account.DeviceProfile, user string) bool {
+	aid, err := fairplay.AndroidIDFromUsername(user)
+	return err == nil && profile != nil && strings.EqualFold(profile.AndroidID, aid)
+}
+
+// A profile can outlive a session, including after logout. Check deterministic
+// legacy paths even if Open could not load an authenticated account there.
+func (m *Manager) loginDevice(user string, existing *managedAccount) (string, *account.DeviceProfile, error) {
+	if existing != nil {
+		profile, err := account.LoadProfile(filepath.Join(existing.dir, "device.json"))
+		return existing.dir, profile, err
+	}
+	canonical := filepath.Join(m.stateDir, "accounts", AccountID(user))
+	dirs := []string{canonical, filepath.Join(m.stateDir, "instances", legacyInstanceUUID(user))}
+	if lower := strings.ToLower(user); lower != user {
+		dirs = append(dirs, filepath.Join(m.stateDir, "instances", legacyInstanceUUID(lower)))
+	}
+	for _, dir := range dirs {
+		if name := identityUsername(dir); name != "" && !strings.EqualFold(name, user) {
+			return "", nil, fmt.Errorf("%w: conflicting stored username", ErrCredentialsUnusable)
+		}
+		profile, err := account.LoadProfile(filepath.Join(dir, "device.json"))
+		if !errors.Is(err, os.ErrNotExist) {
+			return dir, profile, err
+		}
+	}
+	// A single-account root may coexist with unrelated managed accounts.
+	// Never use its device for an unidentified or different user.
+	name := identityUsername(m.stateDir)
+	if name == "" || strings.EqualFold(name, user) {
+		profile, err := account.LoadProfile(filepath.Join(m.stateDir, "device.json"))
+		if (name != "" && !errors.Is(err, os.ErrNotExist)) || matchesLoginDevice(profile, user) {
+			return m.stateDir, profile, err
+		}
+	}
+	return canonical, nil, nil
 }
 
 // Accounts lists all authenticated accounts managed by m.
@@ -659,17 +779,11 @@ func (m *Manager) SetDefault(selector string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if sel != "" {
-		found := false
-		for _, a := range m.accounts {
-			if a.matches(sel) {
-				sel = a.id
-				found = true
-				break
-			}
-		}
-		if !found {
+		i := m.accountIndexLocked(sel)
+		if i < 0 {
 			return fmt.Errorf("%w: %s", ErrAccountNotFound, selector)
 		}
+		sel = m.accounts[i].id
 	}
 	m.defaultAccount = sel
 	_ = writeAtomic(m.defaultStatePath(), []byte(sel+"\n"), 0o600)
@@ -729,22 +843,24 @@ func (m *Manager) applyAccountOrderLocked() {
 func (m *Manager) pick(selector string) (*managedAccount, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.pickLocked(selector)
+}
+
+func (m *Manager) pickLocked(selector string) (*managedAccount, error) {
 	if len(m.accounts) == 0 {
 		return nil, ErrNoAccount
 	}
 	sel := strings.TrimSpace(selector)
 	if sel != "" {
-		for _, a := range m.accounts {
-			if a.matches(sel) {
-				return a, nil
-			}
+		if i := m.accountIndexLocked(sel); i >= 0 {
+			return m.accounts[i], nil
 		}
 		var firstRegion *managedAccount
 		for _, a := range m.accounts {
 			if !strings.EqualFold(a.region, sel) {
 				continue
 			}
-			if m.defaultAccount != "" && a.matches(m.defaultAccount) {
+			if m.defaultAccount != "" && a.id == m.defaultAccount {
 				return a, nil
 			}
 			if firstRegion == nil {
@@ -758,7 +874,7 @@ func (m *Manager) pick(selector string) (*managedAccount, error) {
 	}
 	if m.defaultAccount != "" {
 		for _, a := range m.accounts {
-			if a.matches(m.defaultAccount) {
+			if a.id == m.defaultAccount {
 				return a, nil
 			}
 		}
@@ -766,8 +882,19 @@ func (m *Manager) pick(selector string) (*managedAccount, error) {
 	return m.accounts[0], nil
 }
 
-func regionScopeKey(region string) string {
-	return "region:" + strings.ToLower(strings.TrimSpace(region))
+// Cache and flight keys must change together. A dispatch that finishes
+// after another login can only populate its original, now retired scope.
+func (a *managedAccount) playbackScope() string {
+	return fmt.Sprintf("account:%d:%s:%s", a.loginRevision, a.region, a.id)
+}
+
+// regionScopeLocked identifies a snapshot of the load-balanced pool.
+func (m *Manager) regionScopeLocked(region string) string {
+	return fmt.Sprintf("region:%d:%s", m.poolRevision, normRegion(region))
+}
+
+func (a *managedAccount) playbackPool() playbackPool {
+	return playbackPool{primary: []*managedAccount{a}, scope: a.playbackScope(), explicit: true}
 }
 
 type playbackPool struct {
@@ -799,14 +926,8 @@ func (m *Manager) pickPlaybackPool(selector, adamID string, allowCrossRegion boo
 	var targetRegion string
 	var primary []*managedAccount
 	if sel != "" {
-		for _, a := range m.accounts {
-			if a.matches(sel) {
-				return playbackPool{
-					primary:  []*managedAccount{a},
-					scope:    a.id,
-					explicit: true,
-				}, nil
-			}
+		if i := m.accountIndexLocked(sel); i >= 0 {
+			return m.accounts[i].playbackPool(), nil
 		}
 		for _, a := range m.accounts {
 			if strings.EqualFold(a.region, sel) {
@@ -821,7 +942,7 @@ func (m *Manager) pickPlaybackPool(selector, adamID string, allowCrossRegion boo
 		def := m.accounts[0]
 		if m.defaultAccount != "" {
 			for _, a := range m.accounts {
-				if a.matches(m.defaultAccount) {
+				if a.id == m.defaultAccount {
 					def = a
 					break
 				}
@@ -838,14 +959,14 @@ func (m *Manager) pickPlaybackPool(selector, adamID string, allowCrossRegion boo
 		if len(primary) == 0 {
 			return playbackPool{
 				primary: []*managedAccount{def},
-				scope:   def.id,
+				scope:   def.playbackScope(),
 			}, nil
 		}
 	}
 
 	pool := playbackPool{
 		primary: primary,
-		scope:   regionScopeKey(targetRegion),
+		scope:   m.regionScopeLocked(targetRegion),
 		region:  targetRegion,
 	}
 	if !allowCrossRegion || m.crossRegionMode == CrossRegionOff || targetRegion == "" {
@@ -887,13 +1008,14 @@ func (m *Manager) selectPoolCandidateLocked(cands []*managedAccount, tried map[s
 		if a == nil || (tried != nil && tried[a.id]) {
 			continue
 		}
-		if requireUnsaturated && a.isSaturated(now) {
+		degraded := a.isDegraded(now) || m.health.State(a.id).Degraded(now)
+		if requireUnsaturated && (degraded || a.isSaturated(now)) {
 			continue
 		}
 		cooldown := a.client.storeCooldown()
 		load := a.effectiveLoad()
 		tier := 0
-		if a.isDegraded(now) {
+		if degraded {
 			tier = 2
 		} else if cooldown > 0 {
 			tier = 1
@@ -949,12 +1071,6 @@ func (m *Manager) claimPoolCandidate(pool playbackPool, allCands []*managedAccou
 	return chosen
 }
 
-func isAccountDegradingError(err error) bool {
-	return errors.Is(err, ErrSessionExpired) ||
-		errors.Is(err, ErrDeviceLimitReached) ||
-		errors.Is(err, ErrSubscriptionInactive)
-}
-
 func isPoolFailoverError(ctx context.Context, err error) bool {
 	if err == nil || (ctx != nil && ctx.Err() != nil) {
 		return false
@@ -962,7 +1078,7 @@ func isPoolFailoverError(ctx context.Context, err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	if isAccountDegradingError(err) {
+	if IsAccountFailure(err) {
 		return true
 	}
 	var se *storeStatusError
@@ -976,9 +1092,16 @@ func isPoolFailoverError(ctx context.Context, err error) bool {
 	return isRetryableStoreError(ctx, err)
 }
 
-func (m *Manager) notifyAccountOutcome(accountID string, err error) {
-	if m != nil && m.onAccountOutcome != nil {
-		m.onAccountOutcome(accountID, err)
+func (m *Manager) recordOutcome(a *managedAccount, err error) {
+	if err == nil {
+		a.clearDegraded()
+	} else if IsAccountFailure(err) {
+		a.markDegraded(m.now(), defaultAccountDegradeCooldown)
+	} else {
+		return
+	}
+	if m.onAccountOutcome != nil && (a.lifetime == nil || a.lifetime.Err() == nil) {
+		m.onAccountOutcome(a.id, err)
 	}
 }
 
@@ -1024,13 +1147,9 @@ func runWithPlaybackPool[T any](
 		a.poolInFlight.Add(1)
 		res, err := fn(a)
 		a.poolInFlight.Add(-1)
+		m.recordOutcome(a, err)
 		if err == nil {
-			a.clearDegraded()
-			m.notifyAccountOutcome(a.id, nil)
 			m.notifyPlaybackRoute(callerCtx, op, adamID, pool, a, false, false)
-		} else if isAccountDegradingError(err) {
-			a.markDegraded(m.now(), defaultAccountDegradeCooldown)
-			m.notifyAccountOutcome(a.id, err)
 		}
 		return res, err
 	}
@@ -1056,19 +1175,14 @@ func runWithPlaybackPool[T any](
 		tried[a.id] = true
 		res, err := fn(a)
 		a.poolInFlight.Add(-1)
+		m.recordOutcome(a, err)
 		if err == nil {
-			a.clearDegraded()
-			m.notifyAccountOutcome(a.id, nil)
 			m.notifyPlaybackRoute(callerCtx, op, adamID, pool, a, isPeer[a.id], len(tried) > 1)
 			return res, nil
 		}
 		lastErr = err
 		if !isPeer[a.id] {
 			lastPrimaryErr = err
-		}
-		if isAccountDegradingError(err) {
-			a.markDegraded(m.now(), defaultAccountDegradeCooldown)
-			m.notifyAccountOutcome(a.id, err)
 		}
 		// Peer regional refusal (3076/3077/3046/-1002): negative-cache this
 		// (target, peer, adamID) without penalizing the peer account's health
@@ -1175,9 +1289,12 @@ func (m *Manager) StartLogin(ctx context.Context, username, password string) (Lo
 	}
 
 	id := AccountID(user)
-	acctDir := filepath.Join(m.stateDir, "accounts", id)
 
 	m.mu.Lock()
+	if m.bindingsClosed {
+		m.mu.Unlock()
+		return LoginResult{}, os.ErrClosed
+	}
 	m.pruneExpiredLoginsLocked(m.now())
 	if cur := m.logins[id]; cur != nil {
 		if cur.busy {
@@ -1187,22 +1304,22 @@ func (m *Manager) StartLogin(ctx context.Context, username, password string) (Lo
 		delete(m.logins, id)
 		cur.wipe()
 	}
-	existing := false
-	for _, a := range m.accounts {
-		if a.id == id {
-			existing = true
-			break
-		}
+	existing, matchErr := m.loginAccountLocked(user)
+	if matchErr != nil {
+		m.mu.Unlock()
+		return LoginResult{}, matchErr
 	}
-	if !existing && len(m.accounts) >= maxManagedAccounts {
+	if existing == nil && len(m.accounts) >= maxManagedAccounts {
 		m.mu.Unlock()
 		return LoginResult{}, ErrAccountLimit
 	}
 	m.mu.Unlock()
 
-	profile, loadErr := account.LoadProfile(filepath.Join(acctDir, "device.json"))
-	if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
-		profile = nil
+	acctDir, profile, loadErr := m.loginDevice(user, existing)
+	if loadErr != nil {
+		// Provisioning over an unreadable profile could consume another device
+		// slot and destroy the only copy of this device's state.
+		return LoginResult{}, fmt.Errorf("amcore: load login device: %w", loadErr)
 	}
 	devID, idErr := resolveLoginIdentity(acctDir, user, profile)
 	if idErr != nil {
@@ -1234,6 +1351,10 @@ func (m *Manager) StartLogin(ctx context.Context, username, password string) (Lo
 	if errors.Is(err, account.ErrTwoFactorRequired) {
 		now := m.now()
 		m.mu.Lock()
+		if m.bindingsClosed {
+			m.mu.Unlock()
+			return LoginResult{}, os.ErrClosed
+		}
 		m.pruneExpiredLoginsLocked(now)
 		if prev := m.logins[id]; prev != nil && !prev.busy {
 			prev.wipe()
@@ -1425,29 +1546,72 @@ func (m *Manager) SubmitTwoFactor(ctx context.Context, loginID, code string) (Lo
 
 func (m *Manager) finalizeAccount(ctx context.Context, id, username, dir string, profile *account.DeviceProfile, sess *account.StoreSession) (AccountInfo, error) {
 	if profile != nil && strings.TrimSpace(profile.Agent) != "" {
-		if profile.PlatformName == "" || strings.EqualFold(profile.PlatformName, "store") || strings.EqualFold(profile.PlatformName, "android") {
-			profile.Agent = fairplay.NormalizeAndroidUserAgent(profile.Agent)
+		profile.Agent = profile.UserAgent()
+	}
+	// Region discovery may need HTTP. Do it before locking the manager or
+	// exposing a session path that still belongs to the previous login.
+	cl, err := NewClient(profile, sess, m.clientOptions(""))
+	if err != nil {
+		return AccountInfo{}, err
+	}
+	reg := cl.Region(ctx)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// Keep legacy accounts in place. Their public ID, default selection and
+	// device all survive a replacement, including when given a canonical path.
+	if m.bindingsClosed {
+		return AccountInfo{}, os.ErrClosed
+	}
+	loginID := id
+	old, err := m.loginAccountLocked(username)
+	if err != nil {
+		return AccountInfo{}, err
+	}
+	if old != nil {
+		if old.dsid != "" && old.dsid != sess.DSID {
+			return AccountInfo{}, fmt.Errorf("%w: conflicting stored account", ErrCredentialsUnusable)
+		}
+		dir = old.dir
+	}
+	if dir != m.stateDir {
+		id = filepath.Base(dir)
+	}
+	for _, a := range m.accounts {
+		if a != old && (a.id == id || a.dir == dir) {
+			return AccountInfo{}, fmt.Errorf("%w: conflicting login directory", ErrCredentialsUnusable)
 		}
 	}
 	if err := account.SaveProfile(filepath.Join(dir, "device.json"), profile); err != nil {
 		return AccountInfo{}, err
 	}
-	if err := account.SaveRunSession(filepath.Join(dir, "session.json"), sess); err != nil {
-		return AccountInfo{}, err
-	}
-	if idJSON, err := json.MarshalIndent(map[string]string{
+	idJSON, err := json.MarshalIndent(map[string]string{
 		"username":   username,
 		"android_id": profile.AndroidID,
 		"guid":       profile.GUID,
 		"device_id":  profile.DeviceID,
-	}, "", "  "); err == nil {
-		_ = writeAtomic(filepath.Join(dir, "identity.json"), idJSON, 0o600)
-	}
-	cl, err := NewClient(profile, sess, m.clientOptions(dir))
+	}, "", "  ")
 	if err != nil {
 		return AccountInfo{}, err
 	}
-	reg := cl.Region(ctx)
+	if err := writeAtomic(filepath.Join(dir, "identity.json"), idJSON, 0o600); err != nil {
+		return AccountInfo{}, err
+	}
+	sessionPath := filepath.Join(dir, "session.json")
+	if old != nil && old.client != nil {
+		old.client.tokMu.Lock()
+		defer old.client.tokMu.Unlock()
+	}
+	cl.stateDir = dir
+	cl.tokMu.Lock()
+	err = account.SaveRunSession(sessionPath, sess)
+	if err == nil {
+		cl.sessionPath = sessionPath
+	}
+	cl.tokMu.Unlock()
+	if err != nil {
+		return AccountInfo{}, err
+	}
 
 	ma := &managedAccount{
 		id:     id,
@@ -1458,79 +1622,96 @@ func (m *Manager) finalizeAccount(ctx context.Context, id, username, dir string,
 		client: cl,
 	}
 
-	m.mu.Lock()
-	m.clearPendingLoginLocked(id)
-	replaced := false
-	for i, a := range m.accounts {
-		if a.id == id {
-			m.accounts[i] = ma
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
+	m.clearPendingLoginLocked(loginID)
+	m.poolRevision++
+	ma.loginRevision = m.poolRevision
+	if old != nil {
+		ma.duplicateDirs = old.duplicateDirs
+		m.retireAccountLocked(old)
+		m.accounts[slices.Index(m.accounts, old)] = ma
+	} else {
 		m.accounts = append(m.accounts, ma)
 	}
 	m.applyAccountOrderLocked()
-	if m.defaultAccount == "" {
+	if m.defaultAccount == "" || (old != nil && old.id != id && old.id == m.defaultAccount) {
 		m.defaultAccount = id
 		_ = writeAtomic(m.defaultStatePath(), []byte(id+"\n"), 0o600)
 	}
-	def := m.defaultAccount
-	m.mu.Unlock()
-	return m.infoOf(ma, def), nil
+	return m.infoOf(ma, m.defaultAccount), nil
 }
 
-// RemoveAccount logs out and removes the stored account matching selector.
+// Caller holds m.mu and the old client's tokMu from before replacing or
+// removing the session file, so a late token write cannot restore it.
+func (m *Manager) retireAccountLocked(a *managedAccount) {
+	if a.retire != nil {
+		a.retire()
+	}
+	if a.client != nil {
+		a.client.sessionPath = ""
+	}
+	m.stopLeaseLocked(a.id)
+	m.clearManifestScope(a.playbackScope())
+}
+
+// RemoveAccount logs out the stored account matching selector. Keep the
+// provisioned device and unrelated files, including in a single-account root.
 func (m *Manager) RemoveAccount(selector string) error {
 	sel := strings.TrimSpace(selector)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for i, a := range m.accounts {
-		if a.matches(sel) {
-			m.clearPendingLoginLocked(a.id)
-			m.accounts = append(m.accounts[:i], m.accounts[i+1:]...)
-			if a.dir != m.stateDir {
-				_ = os.RemoveAll(a.dir)
+	i := m.accountIndexLocked(sel)
+	if i < 0 {
+		return fmt.Errorf("%w: %s", ErrAccountNotFound, selector)
+	}
+	a := m.accounts[i]
+	wasDefault := a.id == m.defaultAccount
+	if a.client != nil {
+		a.client.tokMu.Lock()
+		defer a.client.tokMu.Unlock()
+	}
+	// Remove fallbacks first so a failed logout leaves the primary
+	// session intact. Never recursively delete a caller-owned directory.
+	for _, dir := range append(slices.Clone(a.duplicateDirs), a.dir) {
+		if dir == "" {
+			continue
+		}
+		for _, name := range []string{"store.json", "session.json"} {
+			if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("amcore: remove login: %w", err)
 			}
-			m.m3u8.DeleteAccount(a.id)
-			m.webPlayback.DeleteAccount(a.id)
-			if a.region != "" {
-				stillHasRegion := false
-				for _, rem := range m.accounts {
-					if strings.EqualFold(rem.region, a.region) {
-						stillHasRegion = true
-						break
-					}
-				}
-				if !stillHasRegion {
-					m.m3u8.DeleteAccount(regionScopeKey(a.region))
-					m.webPlayback.DeleteAccount(regionScopeKey(a.region))
-					m.crossRegion.deleteRegion(a.region)
-				}
-			}
-			m.leaseMu.Lock()
-			if m.leaseGen == nil {
-				m.leaseGen = map[string]uint64{}
-			}
-			m.leaseGen[a.id]++
-			if l := m.leases[a.id]; l != nil {
-				l.Stop(m.now())
-			}
-			delete(m.leases, a.id)
-			m.leaseMu.Unlock()
-			if m.defaultAccount == a.id {
-				if len(m.accounts) > 0 {
-					m.defaultAccount = m.accounts[0].id
-				} else {
-					m.defaultAccount = ""
-				}
-				_ = writeAtomic(m.defaultStatePath(), []byte(m.defaultAccount+"\n"), 0o600)
-			}
-			return nil
 		}
 	}
-	return fmt.Errorf("%w: %s", ErrAccountNotFound, selector)
+	m.clearPendingLoginLocked(a.id)
+	for id, p := range m.logins {
+		if p != nil && a.dir != "" && p.dir == a.dir {
+			m.clearPendingLoginLocked(id)
+		}
+	}
+	m.retireAccountLocked(a)
+	m.accounts = append(m.accounts[:i], m.accounts[i+1:]...)
+	if a.region != "" {
+		stillHasRegion := false
+		for _, rem := range m.accounts {
+			if strings.EqualFold(rem.region, a.region) {
+				stillHasRegion = true
+				break
+			}
+		}
+		if !stillHasRegion {
+			m.clearManifestScope(m.regionScopeLocked(a.region))
+			m.crossRegion.deleteRegion(a.region)
+		}
+	}
+	m.poolRevision++
+	if wasDefault {
+		if len(m.accounts) > 0 {
+			m.defaultAccount = m.accounts[0].id
+		} else {
+			m.defaultAccount = ""
+		}
+		_ = writeAtomic(m.defaultStatePath(), []byte(m.defaultAccount+"\n"), 0o600)
+	}
+	return nil
 }
 
 func detachedFlightContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
@@ -1577,64 +1758,32 @@ func (m *Manager) M3U8(ctx context.Context, adamID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if u, noHLS, ok := m.m3u8.GetState(pool.scope, adamID); ok {
-		if noHLS {
-			return "", fmt.Errorf("amcore: %w", ErrNoHLSPlaylist)
-		}
-		return u, nil
-	}
+	return m.manifest(ctx, adamID, pool)
+}
 
-	flightKey := m3u8CacheKey(pool.scope, adamID)
-	m.m3u8FlightMu.Lock()
-	if f, ok := m.m3u8Flights[flightKey]; ok {
-		m.m3u8FlightMu.Unlock()
-		f.promoter.PromoteFromContext(ctx)
-		select {
-		case <-f.done:
-			return f.url, f.err
-		case <-ctx.Done():
-			return "", ctx.Err()
-		}
-	}
-	baseFetchCtx, cancel := detachedFlightContext(ctx, detachedFlightTimeout)
-	promoter, fetchCtx := ampapi.NewPriorityPromoter(baseFetchCtx)
-	f := &m3u8Flight{done: make(chan struct{}), promoter: promoter}
-	m.m3u8Flights[flightKey] = f
-	m.m3u8FlightMu.Unlock()
-
-	go func() {
-		// Use a detached queue ceiling (preserving StoreGate priority and
-		// allowing coalesced higher-priority callers to promote this flight)
-		// while Client.doStoreRequest enforces the per-attempt 30s HTTP timeout.
-		defer cancel()
-		res, ferr := runWithPlaybackPool(fetchCtx, ctx, m, "m3u8", pool, adamID, func(a *managedAccount) (*DispatchResult, error) {
-			return a.client.Dispatch(fetchCtx, adamID)
-		})
-		if ferr == nil {
-			f.url = res.MasterURL
-			if !f.invalidated.Load() {
-				m.m3u8.Put(pool.scope, adamID, res.MasterURL)
+func (m *Manager) manifest(ctx context.Context, adamID string, pool playbackPool) (string, error) {
+	return resolveManifest(ctx, m, m.m3u8Flights, pool, adamID, "m3u8",
+		func() (string, error, bool) {
+			u, noHLS, hit := m.m3u8.GetState(pool.scope, adamID)
+			if noHLS {
+				return "", fmt.Errorf("amcore: %w", ErrNoHLSPlaylist), true
 			}
-		} else {
-			if errors.Is(ferr, fairplay.ErrNoHLSPlaylist) && !f.invalidated.Load() {
+			return u, nil, hit
+		},
+		func(work context.Context, a *managedAccount) (string, error) {
+			res, err := a.client.Dispatch(work, adamID)
+			if err != nil {
+				return "", err
+			}
+			return res.MasterURL, nil
+		},
+		func(url string, err error) {
+			if err == nil {
+				m.m3u8.Put(pool.scope, adamID, url)
+			} else if errors.Is(err, fairplay.ErrNoHLSPlaylist) {
 				m.m3u8.PutNoHLS(pool.scope, adamID)
 			}
-			f.err = ferr
-		}
-		m.m3u8FlightMu.Lock()
-		if m.m3u8Flights[flightKey] == f {
-			delete(m.m3u8Flights, flightKey)
-		}
-		m.m3u8FlightMu.Unlock()
-		close(f.done)
-	}()
-
-	select {
-	case <-f.done:
-		return f.url, f.err
-	case <-ctx.Done():
-		return "", ctx.Err()
-	}
+		})
 }
 
 func (m *Manager) invalidateFlightsForScopes(scopes []string, adamID string) {
@@ -1650,23 +1799,7 @@ func (m *Manager) invalidateFlightsForScopes(scopes []string, adamID string) {
 		}
 		return false
 	}
-	m.m3u8FlightMu.Lock()
-	for k, f := range m.m3u8Flights {
-		if matchKey(k) {
-			f.invalidated.Store(true)
-			delete(m.m3u8Flights, k)
-		}
-	}
-	m.m3u8FlightMu.Unlock()
-
-	m.wpFlightMu.Lock()
-	for k, f := range m.wpFlights {
-		if matchKey(k) {
-			f.invalidated.Store(true)
-			delete(m.wpFlights, k)
-		}
-	}
-	m.wpFlightMu.Unlock()
+	m.forgetManifestFlightsLocked(matchKey)
 }
 
 // InvalidateM3U8 evicts cached master playlist URLs for adamID. When ctx carries
@@ -1682,26 +1815,34 @@ func (m *Manager) InvalidateM3U8(ctx context.Context, adamID string) {
 		if pool, err := m.pickPlaybackPool(sel, "", false); err == nil {
 			scopes := make([]string, 0, 1+2*len(pool.primary))
 			scopes = append(scopes, pool.scope)
-			m.m3u8.Delete(pool.scope, adamID)
-			m.webPlayback.Delete(pool.scope, adamID)
+			m.mu.RLock()
 			for _, a := range pool.primary {
-				scopes = append(scopes, a.id)
-				m.m3u8.Delete(a.id, adamID)
-				m.webPlayback.Delete(a.id, adamID)
+				scopes = append(scopes, a.playbackScope())
 				if a.region != "" {
-					rs := regionScopeKey(a.region)
-					scopes = append(scopes, rs)
-					m.m3u8.Delete(rs, adamID)
-					m.webPlayback.Delete(rs, adamID)
+					scopes = append(scopes, m.regionScopeLocked(a.region))
 				}
 			}
-			m.invalidateFlightsForScopes(scopes, adamID)
+			m.mu.RUnlock()
+			m.invalidateManifests(scopes, adamID)
 			return
 		}
 	}
-	m.m3u8.DeleteAdamID(adamID)
-	m.webPlayback.DeleteAdamID(adamID)
-	m.invalidateFlightsForScopes(nil, adamID)
+	m.invalidateManifests(nil, adamID)
+}
+
+func (m *Manager) invalidateManifests(scopes []string, adamID string) {
+	m.manifestMu.Lock()
+	defer m.manifestMu.Unlock()
+	m.invalidateFlightsForScopes(scopes, adamID)
+	if len(scopes) == 0 {
+		m.m3u8.DeleteAdamID(adamID)
+		m.webPlayback.DeleteAdamID(adamID)
+		return
+	}
+	for _, scope := range scopes {
+		m.m3u8.Delete(scope, adamID)
+		m.webPlayback.Delete(scope, adamID)
+	}
 }
 
 // Key returns a hardware-accelerated *fairplay.Key for (adamID, keyURI),
@@ -1710,25 +1851,38 @@ func (m *Manager) InvalidateM3U8(ctx context.Context, adamID string) {
 // verified cross-region when enabled) accounts when routed by region or default
 // selector.
 func (m *Manager) Key(ctx context.Context, adamID, keyURI string) (*fairplay.Key, error) {
+	return m.key(ctx, adamID, keyURI, m.keys, nil)
+}
+
+func (m *Manager) key(ctx context.Context, adamID, keyURI string, keys *KeyStore, bound *managedAccount) (*fairplay.Key, error) {
 	keyURI = strings.TrimSpace(keyURI)
 	if keyURI == "" {
 		return nil, errors.New("amcore: empty keyURI")
 	}
-	if k, ok := m.keys.Get(keyURI); ok {
+	if k, ok := keys.Get(keyURI); ok {
 		return k, nil
 	}
 	reqAdam := strings.TrimSpace(adamID)
 	if keyURI == PrefetchKeyURI {
 		reqAdam = PrefetchAdamID
 	}
-	pool, err := m.pickPlaybackPool(accountFromContext(ctx), reqAdam, true)
-	if err != nil {
-		return nil, err
+	var pool playbackPool
+	if bound != nil {
+		pool = bound.playbackPool()
+	} else {
+		var err error
+		pool, err = m.pickPlaybackPool(accountFromContext(ctx), reqAdam, true)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	flightKey := pool.scope + "\x00" + keyURI
 	if !pool.explicit {
 		flightKey = "global\x00" + keyURI
+	}
+	if keys != m.keys {
+		flightKey = "bound\x00" + flightKey
 	}
 	m.flightMu.Lock()
 	if f, ok := m.flights[flightKey]; ok {
@@ -1756,13 +1910,16 @@ func (m *Manager) Key(ctx context.Context, adamID, keyURI string) (*fairplay.Key
 		km, ferr := runWithPlaybackPool(fetchCtx, ctx, m, "key", pool, reqAdam, func(a *managedAccount) (*KeyMaterial, error) {
 			k, kerr := a.client.FetchKey(fetchCtx, reqAdam, keyURI)
 			if kerr != nil && keyURI == PrefetchKeyURI && strings.TrimSpace(adamID) != "" && strings.TrimSpace(adamID) != PrefetchAdamID {
+				if _, cooldown := mediahttp.Cooldown(kerr); cooldown {
+					return nil, kerr
+				}
 				k, kerr = a.client.FetchKey(fetchCtx, strings.TrimSpace(adamID), keyURI)
 			}
 			return k, kerr
 		})
 		if ferr == nil {
 			f.key = km.Key
-			m.keys.Put(keyURI, km.Key)
+			keys.Put(keyURI, km.Key)
 		} else {
 			f.err = ferr
 		}
@@ -1912,6 +2069,10 @@ func (m *Manager) MediaUserToken(ctx context.Context, selector string, forceRefr
 	if err != nil {
 		return Token{}, err
 	}
+	return a.mediaUserToken(ctx, forceRefresh)
+}
+
+func (a *managedAccount) mediaUserToken(ctx context.Context, forceRefresh bool) (Token, error) {
 	tok, ref, exp, err := a.client.MediaUserToken(ctx, forceRefresh)
 	if err != nil {
 		return Token{}, err
@@ -1987,20 +2148,26 @@ func (m *Manager) EnsurePlaybackLease(ctx context.Context, selector, adamID stri
 	if selector == "" {
 		selector = accountFromContext(ctx)
 	}
-	a, err := m.pick(selector)
+	// Hold the login stable until we own leaseMu. A replacement must not
+	// slip between picking the client and registering its flight.
+	now := m.now()
+	m.mu.RLock()
+	if m.bindingsClosed {
+		m.mu.RUnlock()
+		return nil, os.ErrClosed
+	}
+	a, err := m.pickLocked(selector)
 	if err != nil {
+		m.mu.RUnlock()
 		return nil, err
 	}
-	now := m.now()
 	m.leaseMu.Lock()
+	m.mu.RUnlock()
 	if m.leases == nil {
 		m.leases = map[string]*LeaseState{}
 	}
 	if m.leaseFlights == nil {
 		m.leaseFlights = map[string]*leaseFlight{}
-	}
-	if m.leaseGen == nil {
-		m.leaseGen = map[string]uint64{}
 	}
 	existing := m.leases[a.id]
 	if existing != nil && !existing.IsExpired(now) && !existing.NeedsRenew(now, DefaultLeaseRenewBuffer) {
@@ -2022,7 +2189,6 @@ func (m *Manager) EnsurePlaybackLease(ctx context.Context, selector, adamID stri
 	}
 	f := &leaseFlight{done: make(chan struct{})}
 	m.leaseFlights[a.id] = f
-	gen := m.leaseGen[a.id]
 	var prevCopy *LeaseState
 	if existing != nil && !existing.IsExpired(now) {
 		prevCopy = existing.Clone()
@@ -2042,23 +2208,17 @@ func (m *Manager) EnsurePlaybackLease(ctx context.Context, selector, adamID stri
 			next, lerr = a.client.StartLease(fetchCtx)
 		}
 		m.leaseMu.Lock()
-		if lerr == nil && next != nil {
-			if m.leaseGen[a.id] == gen {
-				m.leases[a.id] = next
-				f.lease = next.Clone()
-			} else {
-				// StopLease, RemoveAccount, or Close invalidated this account
-				// while the request was in flight; drop the stale lease rather
-				// than resurrecting it in cache.
-				next.Stop(m.now())
-				f.lease = next.Clone()
-			}
-		} else {
-			f.err = lerr
-		}
 		if m.leaseFlights[a.id] == f {
 			delete(m.leaseFlights, a.id)
+			if lerr == nil && next != nil {
+				m.leases[a.id] = next
+			}
+		} else {
+			// This login or lease was retired. Only its original waiters
+			// receive a stopped snapshot, never the next login.
+			next.Stop(m.now())
 		}
+		f.lease, f.err = next.Clone(), lerr
 		m.leaseMu.Unlock()
 		close(f.done)
 	}()
@@ -2076,19 +2236,18 @@ func (m *Manager) EnsurePlaybackLease(ctx context.Context, selector, adamID stri
 
 // StopLease stops and drops the cached local playback lease for selector (zero HTTP calls).
 func (m *Manager) StopLease(selector string) {
-	a, err := m.pick(selector)
-	if err != nil {
-		return
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if a, err := m.pickLocked(selector); err == nil {
+		m.stopLeaseLocked(a.id)
 	}
-	now := m.now()
+}
+
+// Caller holds m.mu. Detaching the flight also revokes its right to publish.
+func (m *Manager) stopLeaseLocked(id string) {
 	m.leaseMu.Lock()
-	if m.leaseGen == nil {
-		m.leaseGen = map[string]uint64{}
-	}
-	m.leaseGen[a.id]++
-	if l := m.leases[a.id]; l != nil {
-		l.Stop(now)
-	}
-	delete(m.leases, a.id)
-	m.leaseMu.Unlock()
+	defer m.leaseMu.Unlock()
+	m.leases[id].Stop(m.now())
+	delete(m.leases, id)
+	delete(m.leaseFlights, id)
 }

@@ -1,14 +1,11 @@
 package ampapi
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -113,9 +110,18 @@ func (t *tokenCache) get(ctx context.Context) (string, error) {
 }
 
 func (t *tokenCache) forceRefresh(ctx context.Context, rejected string) (string, error) {
-	t.invalidate(rejected)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	t.refreshMu.Lock()
 	defer t.refreshMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	// Keep invalidation and refresh under the same lock. A concurrent cache
+	// miss must not fill the gap by asking the provider for the rejected JWT
+	// again with forceRefresh=false.
+	t.invalidate(rejected)
 	if token, ok := t.current(); ok {
 		return token, nil
 	}
@@ -300,70 +306,4 @@ func (c *Client) runTokenRefresher(ctx context.Context, interval time.Duration) 
 			}
 		}
 	}
-}
-
-type appleRequest struct {
-	method          string
-	url             string
-	body            []byte
-	mediaUserToken  string
-	userTokenHeader string
-}
-
-func (c *Client) doWithWebAuth(ctx context.Context, r appleRequest) (*http.Response, error) {
-	parsedURL, err := url.Parse(r.url)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateAuthURL(parsedURL, c.allowedHosts, c.allowInsecureHTTP); err != nil {
-		return nil, err
-	}
-	send := func(token string) (*http.Response, error) {
-		var body io.Reader
-		if r.body != nil {
-			body = bytes.NewReader(r.body)
-		}
-		req, err := http.NewRequestWithContext(ctx, r.method, r.url, body)
-		if err != nil {
-			return nil, err
-		}
-		if r.body != nil {
-			payload := r.body
-			req.GetBody = func() (io.ReadCloser, error) {
-				return io.NopCloser(bytes.NewReader(payload)), nil
-			}
-			req.Header.Set("Content-Type", "application/json")
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		if r.mediaUserToken != "" {
-			hdr := r.userTokenHeader
-			if hdr == "" {
-				hdr = "Media-User-Token"
-			}
-			req.Header.Set(hdr, r.mediaUserToken)
-		}
-		req.Header.Set("Origin", "https://music.apple.com")
-		req.Header.Set("Referer", "https://music.apple.com/")
-		req.Header.Set("User-Agent", defaultUserAgent)
-		return c.doAppleRequest(ctx, req, true)
-	}
-
-	token, err := c.webToken.get(ctx)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := send(token)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusUnauthorized {
-		return resp, nil
-	}
-	_ = resp.Body.Close()
-
-	fresh, err := c.webToken.forceRefresh(ctx, token)
-	if err != nil {
-		return nil, err
-	}
-	return send(fresh)
 }

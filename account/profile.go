@@ -50,7 +50,8 @@ func (p *DeviceProfile) UserAgent() string {
 	if p == nil {
 		return DefaultAgent
 	}
-	isAndroid := p.PlatformName == "" || strings.EqualFold(p.PlatformName, "store") || strings.EqualFold(p.PlatformName, "android")
+	platform := strings.TrimSpace(p.PlatformName)
+	isAndroid := platform == "" || strings.EqualFold(platform, "store") || strings.EqualFold(platform, "android")
 	if strings.TrimSpace(p.Agent) != "" {
 		if isAndroid {
 			return fairplay.NormalizeAndroidUserAgent(p.Agent)
@@ -174,7 +175,7 @@ func UnmarshalDeviceProfile(raw []byte) (*DeviceProfile, error) {
 	if sf == "" {
 		sf = DefaultStorefront
 	}
-	pn := j.PlatformName
+	pn := strings.TrimSpace(j.PlatformName)
 	if pn == "" {
 		pn = "store"
 	}

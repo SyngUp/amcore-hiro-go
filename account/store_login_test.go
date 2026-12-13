@@ -615,8 +615,11 @@ func TestDeviceProfileNormalizesLegacyAndroidDTAndTurkeyStorefront(t *testing.T)
 		PlatformName: "store",
 		Agent:        "Music/6.0 Android/13 model/CPH2451 build/TP1A.220905.001 (dt:64)",
 	}
-	if got := p.UserAgent(); got != "Music/6.0 Android/13 model/CPH2451 build/TP1A.220905.001 (dt:66)" {
-		t.Fatalf("UserAgent() = %q", got)
+	for _, platform := range []string{"store", "  android ", " \t"} {
+		p.PlatformName = platform
+		if got := p.UserAgent(); got != "Music/6.0 Android/13 model/CPH2451 build/TP1A.220905.001 (dt:66)" {
+			t.Fatalf("UserAgent() = %q", got)
+		}
 	}
 	loc, tz := StorefrontRegion("143480-2,31")
 	if loc != "tr_TR" || tz != "Europe/Istanbul" {

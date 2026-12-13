@@ -103,6 +103,7 @@ jobs:
           root_ver=$(awk '$1 == "github.com/SyngUp/amcore-hiro-go" { print $2; exit }' player/go.mod)
           printf 'go 1.27.5\n\nuse (\n\t%s\n\t%s/player\n)\n\nreplace github.com/SyngUp/amcore-hiro-go %s => %s\n' "$PWD" "$PWD" "$root_ver" "$PWD" > "$gowork"
           export GOWORK="$gowork"
+          bash scripts/check-module-boundaries.sh
           for mod in . player; do
             echo "=== go vet ($mod) ==="
             (cd "$mod" && go vet ./...)

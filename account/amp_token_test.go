@@ -141,8 +141,7 @@ func TestStoreClientGETContentTypeAndNoSignAndExchange(t *testing.T) {
 	apiJWT := makeTestJWT(t, map[string]any{"exp": 1900000000})
 	var gotAPITokenCT, gotAPITokenMethod, gotCreateCT, gotCreateSig, gotCreateBody string
 
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/apiToken":
 			gotAPITokenMethod = r.Method

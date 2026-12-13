@@ -1,0 +1,304 @@
+package audio
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+)
+
+// Device identifies a process-local route. An empty ID follows the system
+// default. SampleRate is zero where the backend cannot report it.
+type Device struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Backend    string `json:"backend"`
+	Default    bool   `json:"default,omitempty"`
+	SampleRate int    `json:"sampleRate,omitempty"`
+	Exclusive  bool   `json:"exclusive,omitempty"`
+}
+
+// Devices returns available outputs without changing any system settings.
+// The first entry always follows the OS default output.
+func Devices(ctx context.Context) ([]Device, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	extra, err := listDevices(ctx)
+	return append([]Device{{Name: "System default", Backend: "default", Default: true}}, extra...), err
+}
+
+// OutputStatus distinguishes the mixer clock from a verified device rate.
+// BitPerfect describes an exclusive PCM route. The source codec is checked
+// separately by the high-level engine.
+type OutputStatus struct {
+	DeviceID     string `json:"deviceId"`
+	Backend      string `json:"backend"`
+	Format       string `json:"format"`
+	SampleRate   int    `json:"sampleRate"`
+	HardwareRate int    `json:"hardwareRate,omitempty"`
+	BitDepth     int    `json:"bitDepth,omitempty"`
+	Exclusive    bool   `json:"exclusive"`
+	BitPerfect   bool   `json:"bitPerfect"`
+	Active       bool   `json:"active"`
+}
+
+type deviceReporter interface{ outputStatus() OutputStatus }
+
+// Output gives one engine ownership of a direct route. The system output is
+// shared by all other players in this process. Its zero value is usable.
+type Output struct{ lease bool }
+type route struct {
+	id         string
+	owner      *Output
+	bits, rate int
+}
+
+type routeChange struct {
+	ctx   context.Context
+	route route
+	done  chan error
+}
+
+var (
+	// Protected by mu. Only the output goroutine calls a native open or close.
+	selected     route
+	pending      *routeChange
+	status       OutputStatus
+	previous     route
+	openNamed    = openNamedDevice
+	switchGate   = make(chan struct{}, 1)
+	ErrExclusive = errors.New("audio: exclusive output requires one unprocessed stereo player at the exact device format")
+	ErrDevice    = errors.New("audio: output device unavailable")
+)
+
+// Status describes the last known state of the process output.
+func Status() OutputStatus {
+	mu.Lock()
+	defer mu.Unlock()
+	return status
+}
+
+// Select changes the shared output. A failed or canceled change restores
+// the previous route and resumes at the last heard frame.
+func (o *Output) Select(ctx context.Context, id string) error {
+	return o.change(ctx, route{id: id})
+}
+
+// Reserve requests an exact integer hardware route, never an emulated
+// shared-mode fallback. Only players bound to o may play until Release.
+func (o *Output) Reserve(ctx context.Context, id string, rate, bits int) error {
+	if o == nil || id == "" || rate < lowestRate || rate > highestRate || bits != 16 && bits != 24 {
+		return ErrExclusive
+	}
+	return o.change(ctx, route{id: id, rate: rate, bits: bits, owner: o})
+}
+
+func (o *Output) change(ctx context.Context, next route) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if strings.ContainsRune(next.id, 0) {
+		return ErrDevice
+	}
+	select {
+	case switchGate <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-switchGate }()
+	mu.Lock()
+	if selected.owner != nil && selected.owner != o {
+		mu.Unlock()
+		return ErrExclusive
+	}
+	if testMode {
+		mu.Unlock()
+		return ErrDevice
+	}
+	if next.owner != nil {
+		if volume != 1 {
+			mu.Unlock()
+			return ErrExclusive
+		}
+		for _, v := range voices {
+			if v.closed || !v.playing {
+				continue
+			}
+			if v.owner != o || !v.exact(next) || (v.link != nil && (v.link.overlap != 0 || !v.link.next.v.exact(next))) {
+				mu.Unlock()
+				return ErrExclusive
+			}
+		}
+	}
+	if selected == next && (next.id == "" || status.Active) {
+		mu.Unlock()
+		return nil
+	}
+	job := &routeChange{ctx: ctx, route: next, done: make(chan error, 1)}
+	pending = job
+	reopens++
+	wakeOutput()
+	mu.Unlock()
+	// Native opens cannot be canceled mid-call. Canceling the request prevents
+	// commit and lets another caller take the gate as soon as it returns.
+	select {
+	case err := <-job.done:
+		return err
+	case <-ctx.Done():
+		mu.Lock()
+		if pending == job {
+			pending = nil
+			mu.Unlock()
+			return ctx.Err()
+		}
+		mu.Unlock()
+		return <-job.done
+	}
+}
+
+// Release relinquishes an exclusive route, restoring the prior selection.
+func (o *Output) Release() {
+	mu.Lock()
+	defer mu.Unlock()
+	if o != nil && pending != nil && pending.route.owner == o {
+		pending.done <- context.Canceled
+		pending = nil
+	}
+	if o == nil || selected.owner != o {
+		return
+	}
+	o.lease = false
+	selected, previous = previous, route{}
+	status = OutputStatus{DeviceID: selected.id}
+	reopens++
+	wakeOutput()
+}
+
+// Bind associates a stopped player with its engine and source PCM precision.
+func (o *Output) Bind(p *Player, bits int) {
+	mu.Lock()
+	defer mu.Unlock()
+	if !p.v.active && p.v.queued == nil {
+		p.v.owner, p.v.bits = o, bits
+	}
+}
+
+func (v *voice) exact(r route) bool {
+	return v.owner == r.owner && !v.mono && v.bits == r.bits && int(v.rate) == r.rate && v.pan == 0 && v.speed == 1 && v.volume == 1 && v.fx == nil && v.st == nil
+}
+
+func outputPlan() (route, *routeChange) {
+	mu.Lock()
+	defer mu.Unlock()
+	if pending != nil {
+		return pending.route, pending
+	}
+	return selected, nil
+}
+
+func openRoute(r route, lat time.Duration, rate int) (device, int, error) {
+	if r.id == "" {
+		return openOutput(lat, rate)
+	}
+	mu.Lock()
+	opener := openNamed
+	mu.Unlock()
+	d, n, err := opener(r, lat, rate)
+	if err == nil && r.owner != nil {
+		rep, ok := d.(deviceReporter)
+		if !ok {
+			d.close()
+			return nil, 0, ErrExclusive
+		}
+		info := rep.outputStatus()
+		if !info.Exclusive || !info.BitPerfect || info.HardwareRate != r.rate || info.BitDepth != r.bits {
+			d.close()
+			return nil, 0, ErrExclusive
+		}
+	}
+	return d, n, err
+}
+
+// commitRoute runs on the native output thread. Rejection leaves selected
+// unchanged so the next iteration opens the previous device.
+func commitRoute(r route, job *routeChange, d device, rate int, err error) bool {
+	info := OutputStatus{DeviceID: r.id}
+	if err == nil {
+		if rep, ok := d.(deviceReporter); ok {
+			info = rep.outputStatus()
+		} else {
+			info.Format = "float32"
+		}
+		info.DeviceID, info.SampleRate, info.Active = r.id, rate, true
+
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if job != nil {
+		if pending != job {
+			return false
+		}
+		if job.ctx.Err() != nil {
+			err = job.ctx.Err()
+		}
+		pending = nil
+		if err != nil {
+			job.done <- err
+			return false
+		}
+		if selected.owner != nil {
+			selected.owner.lease = false
+		}
+		if r.owner != nil {
+			if selected.owner == nil {
+				previous = selected
+			}
+			r.owner.lease = true
+		} else {
+			previous = route{}
+		}
+		selected = r
+		status = info
+		job.done <- nil
+	} else {
+		if selected != r {
+			return false
+		}
+		status = info
+	}
+	return true
+}
+
+func routeClosed() {
+	mu.Lock()
+	status = OutputStatus{DeviceID: selected.id}
+	mu.Unlock()
+}
+
+// The reservation also guards against a second player starting while a new
+// native device is opening. Callers hold mu.
+func exclusiveRoute() route {
+	if pending != nil && pending.route.owner != nil {
+		return pending.route
+	}
+	return selected
+}
+func (v *voice) direct() bool {
+	return v.owner != nil && exclusiveRoute().owner == v.owner
+}
+
+// Available checks whether another engine owns the device.
+func (o *Output) Available() bool {
+	mu.Lock()
+	defer mu.Unlock()
+	r := exclusiveRoute()
+	return r.owner == nil || r.owner == o
+}
+
+// OwnsExclusive reports whether this engine owns the selected direct route.
+func (o *Output) OwnsExclusive() bool {
+	mu.Lock()
+	defer mu.Unlock()
+	return o != nil && o.lease && selected.owner == o
+}
