@@ -301,7 +301,7 @@ func (g *RequestGate) Do(ctx context.Context, client *http.Client, req *http.Req
 
 // DoWith429Retry executes req like Do, penalizing requests to that upstream
 // host via the gate's host-scoped cooldown on HTTP 429 and automatically
-// retrying once if the request body can be rewound via req.GetBody (or has no body).
+// retrying at most once if the request body can be rewound via req.GetBody (or has no body).
 func (g *RequestGate) DoWith429Retry(
 	ctx context.Context,
 	client *http.Client,
@@ -318,6 +318,10 @@ func (g *RequestGate) DoWithCooldown(ctx context.Context, client *http.Client, r
 	if retryDelay == nil {
 		retryDelay = DefaultRetryDelay
 	}
+	maxRetries := 0
+	if retry {
+		maxRetries = EffectiveMaxRetries(ctx, 1)
+	}
 	for attempt := 0; ; attempt++ {
 		resp, err := g.Do(ctx, client, req, rateLimited)
 		if err != nil {
@@ -327,7 +331,7 @@ func (g *RequestGate) DoWithCooldown(ctx context.Context, client *http.Client, r
 			return resp, nil
 		}
 		g.PenalizeHost(requestHost(req), retryDelay(resp.Header))
-		if !retry || attempt == 1 {
+		if attempt >= maxRetries {
 			return resp, nil
 		}
 		next, ok := rewindRequest(req)

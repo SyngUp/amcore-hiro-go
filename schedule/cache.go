@@ -3,6 +3,7 @@ package schedule
 import (
 	"container/list"
 	"context"
+	"slices"
 	"time"
 )
 
@@ -16,10 +17,18 @@ type cacheEntry[K comparable, V any] struct {
 	element   *list.Element
 }
 
+// A successful batch may omit a key even when the zero value is valid.
+type cacheResult[V any] struct {
+	value   V
+	present bool
+}
+
+type cacheCall[V any] = flightCall[cacheResult[V]]
+
 // Cache is a concurrent-safe, byte-bounded LRU + TTL cache with
 // waiter-isolated singleflight coalescing. Errors are never cached.
 type Cache[K comparable, V any] struct {
-	flights    FlightGroup[K, V] // its mutex protects the completed entries too
+	flights    FlightGroup[K, cacheResult[V]] // its mutex protects the completed entries too
 	entries    map[K]*cacheEntry[K, V]
 	lru        list.List
 	totalBytes int64
@@ -109,29 +118,187 @@ func (c *Cache[K, V]) Do(
 	if c == nil {
 		return fetch(ctx)
 	}
-	if err := ctx.Err(); err != nil {
-		var zero V
-		return zero, err
-	}
-	c.flights.mu.Lock()
-	if value, ok := c.getLocked(key); ok {
-		c.flights.mu.Unlock()
-		return value, nil
-	}
-	if ttl <= 0 {
-		return c.flights.doLocked(ctx, key, fetch, nil)
-	}
-	// Run user code (including costFn) outside the cache lock.
-	var cost int64
-	return c.flights.doLocked(ctx, key, func(ctx context.Context) (V, error) {
-		value, err := fetch(ctx)
-		if err == nil && costFn != nil {
-			cost = costFn(value)
+	for {
+		if err := ctx.Err(); err != nil {
+			var zero V
+			return zero, err
 		}
-		return value, err
-	}, func(value V) {
-		c.putLocked(key, value, cost, ttl)
-	})
+		c.flights.mu.Lock()
+		if value, ok := c.getLocked(key); ok {
+			c.flights.mu.Unlock()
+			return value, nil
+		}
+		// Run user code (including costFn) outside the cache lock.
+		var cost int64
+		result, err := c.flights.doLocked(ctx, key, func(ctx context.Context) (cacheResult[V], error) {
+			value, err := fetch(ctx)
+			if err == nil && ttl > 0 && costFn != nil {
+				cost = costFn(value)
+			}
+			return cacheResult[V]{value: value, present: err == nil}, err
+		}, func(result cacheResult[V]) {
+			if ttl > 0 {
+				c.putLocked(key, result.value, cost, ttl)
+			}
+		})
+		if err != nil || result.present {
+			return result.value, err
+		}
+		// A joined batch omitted the key. Coalesce a single-key lookup
+		// to get the precise value or error instead of returning a false hit.
+	}
+}
+
+// DoBatch shares cached values and in-flight lookups with Do and other batches.
+// fetch receives only new misses, once, in first-seen order. Omitted keys are
+// neither returned nor cached. On a partial failure, returned values still
+// succeed and the error applies to unresolved keys. The caller that ran fetch
+// also receives its error even if all requested values were returned.
+func (c *Cache[K, V]) DoBatch(
+	ctx context.Context,
+	keys []K,
+	ttl time.Duration,
+	costFn func(V) int64,
+	fetch func(context.Context, []K) (map[K]V, error),
+) (map[K]V, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(keys) == 0 {
+		return map[K]V{}, nil
+	}
+	unique := make([]K, 0, len(keys))
+	// Reuse the deduplication map to track the calls this caller joins.
+	waiting := make(map[K]*cacheCall[V], len(keys))
+	for _, key := range keys {
+		if _, ok := waiting[key]; !ok {
+			waiting[key] = nil
+			unique = append(unique, key)
+		}
+	}
+	if c == nil {
+		return fetch(ctx, unique)
+	}
+
+	values := make(map[K]V, len(unique))
+	var missing []K
+	g := &c.flights
+	g.mu.Lock()
+	for _, key := range unique {
+		if value, ok := c.getLocked(key); ok {
+			values[key] = value
+			delete(waiting, key)
+		} else if call := g.entries[key]; call != nil {
+			call.waiters++
+			waiting[key] = call
+		} else {
+			missing = append(missing, key)
+		}
+	}
+
+	var fetchErr error
+	var promoter *PriorityPromoter
+	if len(missing) > 0 {
+		batchCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		promoter, batchCtx = NewPriorityPromoter(batchCtx)
+		c.registerBatchLocked(missing, waiting, promoter, cancel)
+		g.mu.Unlock()
+
+		go func() {
+			defer cancel()
+			fetched, err := fetch(batchCtx, slices.Clone(missing))
+			fetchErr = err
+			c.publishBatch(missing, waiting, fetched, err, ttl, costFn)
+		}()
+	} else {
+		g.mu.Unlock()
+		if len(waiting) == 0 {
+			return values, nil
+		}
+	}
+	for _, call := range waiting {
+		if call.promoter != promoter {
+			call.promoter.PromoteFromContext(ctx)
+		}
+	}
+
+	// Even after cancellation, visit every call to detach this waiter.
+	// Waiting in input order makes error selection deterministic.
+	var firstErr error
+	for _, key := range unique {
+		if call := waiting[key]; call != nil {
+			result, err := g.wait(ctx, key, call)
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
+			if result.present {
+				values[key] = result.value
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// All owned calls have closed done, publishing fetchErr as well.
+	if firstErr == nil {
+		firstErr = fetchErr
+	}
+	return values, firstErr
+}
+
+func (c *Cache[K, V]) registerBatchLocked(keys []K, calls map[K]*cacheCall[V], promoter *PriorityPromoter, cancel context.CancelFunc) {
+	// FlightGroup.wait calls cancelKey under flights.mu when a key loses
+	// its last waiter. The other keys still own the shared request.
+	active := len(keys)
+	cancelKey := func() {
+		active--
+		if active == 0 {
+			cancel()
+		}
+	}
+	if c.flights.entries == nil {
+		c.flights.entries = make(map[K]*cacheCall[V], len(keys))
+	}
+	for _, key := range keys {
+		call := &cacheCall[V]{done: make(chan struct{}), cancel: cancelKey, waiters: 1, promoter: promoter}
+		c.flights.entries[key] = call
+		calls[key] = call
+	}
+}
+
+func (c *Cache[K, V]) publishBatch(keys []K, calls map[K]*cacheCall[V], fetched map[K]V, err error, ttl time.Duration, costFn func(V) int64) {
+	var costs []int64
+	if ttl > 0 && costFn != nil {
+		costs = make([]int64, len(keys))
+		for i, key := range keys {
+			if value, ok := fetched[key]; ok {
+				costs[i] = costFn(value)
+			}
+		}
+	}
+
+	g := &c.flights
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for i, key := range keys {
+		call := calls[key]
+		call.val.value, call.val.present = fetched[key]
+		if !call.val.present {
+			call.err = err
+		}
+		// A canceled key may already have been claimed by a newer flight.
+		if g.entries[key] == call {
+			delete(g.entries, key)
+			if call.val.present && ttl > 0 {
+				var cost int64
+				if costs != nil {
+					cost = costs[i]
+				}
+				c.putLocked(key, call.val.value, cost, ttl)
+			}
+		}
+		close(call.done)
+	}
 }
 
 // Delete removes key from the cache if it is a completed entry.
