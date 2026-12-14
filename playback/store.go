@@ -36,7 +36,7 @@ func (r *Resolver) loadState() {
 	now := time.Now().UnixMilli()
 	if st.Audio != nil {
 		for id, a := range st.Audio {
-			if now-a.At < audioCacheFor.Milliseconds() {
+			if a = a.active(now); a.TraitsKnown || a.MasterKnown {
 				r.state.Audio[id] = a
 			}
 		}
@@ -88,42 +88,86 @@ func (r *Resolver) persistLocked() error {
 }
 
 type audioInfo struct {
-	lossless bool
-	hiRes    bool
-	atmos    bool
-	master   string
+	traitsKnown bool
+	lossless    bool
+	hiRes       bool
+	atmos       bool
+	masterKnown bool
+	master      string
 }
 
+func (a *audioInfo) apply(h AudioHints) {
+	if h.TraitsKnown {
+		a.traitsKnown = true
+		a.lossless, a.hiRes, a.atmos = false, false, false
+		for _, trait := range h.Traits {
+			switch trait {
+			case "lossless":
+				a.lossless = true
+			case "hi-res-lossless":
+				a.hiRes, a.lossless = true, true
+			case "atmos":
+				a.atmos = true
+			}
+		}
+	}
+	if h.MasterKnown {
+		a.masterKnown, a.master = true, sanitizeMasterURL(h.MasterURL)
+	}
+}
+
+// Old files have one timestamp and no presence flags. Only positive traits
+// prove that the old writer saw a list. A URL proves nothing about traits.
+func (a audioEntry) active(now int64) audioEntry {
+	a.TraitsKnown = a.TraitsKnown || a.Lossless || a.HiRes || a.Atmos
+	if a.MasterAt == 0 {
+		a.MasterAt = a.At
+	}
+	a.MasterKnown = a.MasterKnown || a.Master != ""
+	if now-a.At >= audioCacheFor.Milliseconds() {
+		a.TraitsKnown, a.Lossless, a.HiRes, a.Atmos = false, false, false, false
+	}
+	if now-a.MasterAt >= audioCacheFor.Milliseconds() {
+		a.MasterKnown, a.Master = false, ""
+	}
+	return a
+}
+
+// The bool reports traits presence only. A master may exist independently.
 func (r *Resolver) cachedAudio(id string) (audioInfo, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	a, ok := r.state.Audio[id]
-	if !ok || time.Now().UnixMilli()-a.At >= audioCacheFor.Milliseconds() {
-		return audioInfo{}, false
-	}
-	return audioInfo{lossless: a.Lossless, hiRes: a.HiRes, atmos: a.Atmos, master: a.Master}, true
+	a := r.state.Audio[id].active(time.Now().UnixMilli())
+	return audioInfo{
+		traitsKnown: a.TraitsKnown, lossless: a.Lossless || a.HiRes, hiRes: a.HiRes, atmos: a.Atmos,
+		masterKnown: a.MasterKnown, master: sanitizeMasterURL(a.Master),
+	}, a.TraitsKnown
 }
 
-func (r *Resolver) rememberAudio(id string, a audioInfo) {
+func (r *Resolver) rememberAudio(id string, hints AudioHints) {
+	var a audioInfo
+	a.apply(hints)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := time.Now().UnixMilli()
-	if prev, ok := r.state.Audio[id]; ok && now-prev.At < audioCacheFor.Milliseconds() {
-		if a.master == "" && prev.Master != "" {
-			a.master = prev.Master
-		}
-		if prev.Lossless == a.lossless && prev.HiRes == a.hiRes && prev.Atmos == a.atmos && prev.Master == a.master && now-prev.At < int64(24*time.Hour/time.Millisecond) {
-			return
+	prev := r.state.Audio[id].active(now)
+	next := prev
+	// A partial refresh must not extend the other field's lifetime.
+	const refreshAfter = int64(24 * time.Hour / time.Millisecond)
+	if a.traitsKnown && (!prev.TraitsKnown || prev.Lossless != a.lossless || prev.HiRes != a.hiRes || prev.Atmos != a.atmos || now-prev.At >= refreshAfter) {
+		next.TraitsKnown, next.At = true, now
+		next.Lossless, next.HiRes, next.Atmos = a.lossless, a.hiRes, a.atmos
+	}
+	if a.masterKnown && (!prev.MasterKnown || prev.Master != a.master || now-prev.MasterAt >= refreshAfter) {
+		next.MasterKnown, next.Master, next.MasterAt = true, a.master, now
+		if !next.TraitsKnown {
+			next.At = now
 		}
 	}
-	r.state.Audio[id] = audioEntry{
-		Lossless: a.lossless,
-		HiRes:    a.hiRes,
-		Atmos:    a.atmos,
-		Master:   a.master,
-		At:       now,
+	if next != prev {
+		r.state.Audio[id] = next
+		r.saveStateLocked()
 	}
-	r.saveStateLocked()
 }
 
 func negativeKey(id, quality string) string { return id + "/" + quality }

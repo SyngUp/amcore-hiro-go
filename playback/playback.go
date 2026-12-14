@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/amhelper"
@@ -47,6 +48,7 @@ type Request struct {
 	Quality string
 	Policy  QualityPolicy
 	Ahead   bool
+	Hints   AudioHints // optional catalog facts, ignored in Strict mode
 }
 
 // Stream is everything a player needs to open a resolved track. URL is
@@ -93,6 +95,7 @@ type HelperBaseFunc func(ctx context.Context) (string, error)
 // Config configures a Resolver.
 type Config struct {
 	Scope      Scope
+	Hints      *HintStore // optional public catalog facts shared with browsing
 	HTTPClient *http.Client
 
 	// API may be a preconfigured ampapi client (useful in tests). Otherwise
@@ -206,11 +209,14 @@ type state struct {
 }
 
 type audioEntry struct {
-	Lossless bool   `json:"lossless"`
-	HiRes    bool   `json:"hiRes"`
-	Atmos    bool   `json:"atmos"`
-	Master   string `json:"master,omitempty"`
-	At       int64  `json:"at"`
+	TraitsKnown bool   `json:"traitsKnown,omitempty"`
+	MasterKnown bool   `json:"masterKnown,omitempty"`
+	MasterAt    int64  `json:"masterAt,omitempty"`
+	Lossless    bool   `json:"lossless"`
+	HiRes       bool   `json:"hiRes"`
+	Atmos       bool   `json:"atmos"`
+	Master      string `json:"master,omitempty"`
+	At          int64  `json:"at"`
 }
 
 type prepareCall struct {
@@ -222,8 +228,17 @@ type prepareCall struct {
 	err      error
 }
 
+// Include the effective facts so a new explicit hint cannot reuse a plan
+// prepared with a different candidate set or master.
+type planKey struct {
+	kind        Kind
+	id, quality string
+	policy      QualityPolicy
+	audio       audioInfo
+}
+
 type cachedPlanEntry struct {
-	key     string
+	key     planKey
 	plan    *streamPlan
 	expires time.Time
 }
@@ -239,11 +254,13 @@ type Resolver struct {
 	helperBase     HelperBaseFunc
 	cacheDir       string
 	scope          Scope
+	hints          *HintStore
+	hintRegion     atomic.Pointer[string]
 
 	mu        sync.Mutex
 	state     state
-	calls     map[string]*prepareCall
-	plans     map[string]*list.Element
+	calls     map[planKey]*prepareCall
+	plans     map[planKey]*list.Element
 	planOrder *list.List
 	cacheErr  error
 	closed    bool
@@ -283,12 +300,13 @@ func New(cfg Config) (*Resolver, error) {
 		helperBase:     cfg.HelperBase,
 		cacheDir:       cfg.Scope.Dir(cfg.CacheDir),
 		scope:          cfg.Scope,
+		hints:          cfg.Hints,
 		state: state{
 			Audio:   map[string]audioEntry{},
 			NoAudio: map[string]int64{},
 		},
-		calls:     map[string]*prepareCall{},
-		plans:     map[string]*list.Element{},
+		calls:     map[planKey]*prepareCall{},
+		plans:     map[planKey]*list.Element{},
 		planOrder: list.New(),
 	}
 	r.loadState()
@@ -298,8 +316,27 @@ func New(cfg Config) (*Resolver, error) {
 // AMPClient returns the shared API client, including the resolver's request gate.
 func (r *Resolver) AMPClient() *ampapi.Client { return r.api }
 
-func requestKey(req Request) string {
-	return string(req.Kind) + "|" + req.ID + "|" + strings.ToLower(strings.TrimSpace(req.Quality)) + req.Policy.key()
+func (r *Resolver) requestKey(req Request) planKey {
+	key := planKey{kind: req.Kind, id: req.ID, quality: req.Quality, policy: req.Policy}
+	if req.Policy.Mode == Strict || req.Kind == KindUpload || req.Kind == KindRadio ||
+		strings.HasPrefix(req.ID, "ra.") || strings.HasPrefix(req.ID, "i.") {
+		return key
+	}
+	audio, _ := r.cachedAudio(req.ID)
+	audio.apply(req.Hints)
+	if r.hints != nil && (!audio.traitsKnown || !audio.masterKnown) {
+		sf := r.scope.Storefront
+		if region := r.hintRegion.Load(); region != nil {
+			sf = *region
+		}
+		if h, ok := r.hints.Lookup(sf, req.ID); ok {
+			h.TraitsKnown = h.TraitsKnown && !audio.traitsKnown
+			h.MasterKnown = h.MasterKnown && !audio.masterKnown
+			audio.apply(h)
+		}
+	}
+	key.audio = audio
+	return key
 }
 
 // PreparedOrPreparing reports whether a request was resolved successfully in
@@ -307,7 +344,7 @@ func requestKey(req Request) string {
 // warming.
 func (r *Resolver) PreparedOrPreparing(req Request) bool {
 	normalizeRequest(&req)
-	key := requestKey(req)
+	key := r.requestKey(req)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.cachedPlanLocked(key) != nil || r.calls[key] != nil
@@ -339,7 +376,7 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) (*Stream, error) {
 // does not cancel a stream another caller is already playing.
 func (r *Resolver) Invalidate(req Request) {
 	normalizeRequest(&req)
-	key := requestKey(req)
+	key := r.requestKey(req)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.calls, key)
@@ -349,7 +386,7 @@ func (r *Resolver) Invalidate(req Request) {
 	}
 }
 
-func (r *Resolver) cachedPlanLocked(key string) *streamPlan {
+func (r *Resolver) cachedPlanLocked(key planKey) *streamPlan {
 	el := r.plans[key]
 	if el == nil {
 		return nil
@@ -369,7 +406,16 @@ func (r *Resolver) prepare(ctx context.Context, req Request) (*streamPlan, error
 	if err := validateRequest(req); err != nil {
 		return nil, err
 	}
-	key := requestKey(req)
+	// A callback may already know this immutable identity's storefront.
+	// Never ask AMP or the token provider to populate optional hints.
+	if r.hints != nil && req.Policy.Mode != Strict && ampapi.IsCatalogID(req.ID) &&
+		(req.Kind == KindCatalog || req.Kind == KindLibrary) && r.scope.Storefront == "" &&
+		r.hintRegion.Load() == nil && r.storefront != nil {
+		if sf, err := r.storefront(ctx); err == nil && strings.TrimSpace(sf) != "" {
+			r.hintRegion.CompareAndSwap(nil, &sf)
+		}
+	}
+	key := r.requestKey(req)
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -411,7 +457,7 @@ func (r *Resolver) prepare(ctx context.Context, req Request) (*streamPlan, error
 		r.calls[key] = call
 		r.mu.Unlock()
 
-		plan, err := r.executePrepare(callCtx, req)
+		plan, err := r.executePrepare(callCtx, req, key.audio)
 		canceled := callCtx.Err() != nil
 		cancel()
 		if canceled {

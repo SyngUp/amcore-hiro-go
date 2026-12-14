@@ -119,7 +119,7 @@ func candidatesFor(ask qualityAsk, audio audioInfo, known bool) []candidate {
 	return out
 }
 
-func (r *Resolver) prepareFairPlay(ctx context.Context, req Request, audio audioInfo, known bool, c candidate, ahead, noAtmos bool) (*streamPlan, error) {
+func (r *Resolver) prepareFairPlay(ctx context.Context, req Request, audio audioInfo, c candidate, ahead, noAtmos bool) (*streamPlan, error) {
 	missKey := c.quality + req.Policy.key()
 	if req.Policy.Mode != Strict && r.noAudioKnown(req.ID, missKey) {
 		return nil, errCandidateMissing
@@ -129,9 +129,9 @@ func (r *Resolver) prepareFairPlay(ctx context.Context, req Request, audio audio
 		return nil, err
 	}
 	q := url.Values{}
-	if req.Policy.Mode != Strict && known && audio.master != "" {
+	if req.Policy.Mode != Strict && audio.master != "" {
 		q.Set("master", audio.master)
-		if c.quality == "hires" && audio.hiRes {
+		if c.quality == "hires" && (audio.hiRes || !audio.traitsKnown) {
 			q.Set("device", "1")
 		}
 	}
@@ -219,7 +219,7 @@ func (r *Resolver) prepareFairPlay(ctx context.Context, req Request, audio audio
 
 var errCandidateMissing = errors.New("candidate missing")
 
-func (r *Resolver) executePrepare(ctx context.Context, req Request) (*streamPlan, error) {
+func (r *Resolver) executePrepare(ctx context.Context, req Request, audio audioInfo) (*streamPlan, error) {
 	if req.Kind == KindRadio || strings.HasPrefix(req.ID, "ra.") {
 		if req.Policy.Mode == Strict && req.Quality != "live" || req.Policy.limited() {
 			return nil, unavailableQuality()
@@ -250,22 +250,15 @@ func (r *Resolver) executePrepare(ctx context.Context, req Request) (*streamPlan
 		return nil, unavailableQuality()
 	}
 	ask := splitQuality(req.Quality)
-	var audio audioInfo
-	known := false
-	// Use already-noted catalog traits and enhancedHls URL as a zero-RTT hint
-	// without blocking playback start on an extra amp-api metadata round-trip.
-	if req.Policy.Mode != Strict {
-		audio, known = r.cachedAudio(req.ID)
-	}
-	noAtmos := ask.atmos != "" && known && !audio.atmos
-	cs, wanted := req.Policy.candidates(ask, audio, known)
+	noAtmos := ask.atmos != "" && audio.traitsKnown && !audio.atmos
+	cs, wanted := req.Policy.candidates(ask, audio, audio.traitsKnown)
 	var lastErr error
 	limited := false
 	for _, c := range cs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		plan, err := r.prepareFairPlay(ctx, req, audio, known, c, req.Ahead, noAtmos)
+		plan, err := r.prepareFairPlay(ctx, req, audio, c, req.Ahead, noAtmos)
 		if err == nil {
 			plan.requested = req.Quality
 			if plan.quality != wanted {
@@ -358,19 +351,19 @@ func (r *Resolver) NoteAudio(id string, traits []string) {
 // directly from Apple's CDN without a subPlaybackDispatch round-trip when the
 // catalog manifest already satisfies the requested quality.
 func (r *Resolver) NoteAudioMaster(id string, traits []string, masterURL string) {
-	a := audioInfo{master: sanitizeMasterURL(masterURL)}
-	for _, trait := range traits {
-		switch trait {
-		case "lossless":
-			a.lossless = true
-		case "hi-res-lossless":
-			a.hiRes = true
-			a.lossless = true
-		case "atmos":
-			a.atmos = true
-		}
+	r.NoteHints(id, AudioHints{
+		TraitsKnown: len(traits) > 0, Traits: traits,
+		MasterKnown: strings.TrimSpace(masterURL) != "", MasterURL: masterURL,
+	})
+}
+
+// NoteHints merges explicit observations into this resolver's scoped cache.
+// Use TraitsKnown with an empty list only for a confirmed empty response.
+func (r *Resolver) NoteHints(id string, hints AudioHints) {
+	if id = strings.TrimSpace(id); id == "" || !hints.TraitsKnown && !hints.MasterKnown {
+		return
 	}
-	r.rememberAudio(id, a)
+	r.rememberAudio(id, hints)
 }
 
 func sanitizeMasterURL(raw string) string {
@@ -379,7 +372,7 @@ func sanitizeMasterURL(raw string) string {
 		return ""
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" {
+	if err != nil || u.Scheme != "https" || u.User != nil {
 		return ""
 	}
 	host := strings.ToLower(u.Hostname())

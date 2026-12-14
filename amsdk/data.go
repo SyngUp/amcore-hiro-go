@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/ampapi/browse"
@@ -18,6 +19,7 @@ type Data struct{ services }
 
 type DataConfig struct {
 	API            *ampapi.Client
+	Hints          *playback.HintStore // share with SessionConfig.Playback.Hints for ID-only playback
 	Scope          playback.Scope
 	MediaUserToken playback.MediaUserTokenFunc // optional for public catalog calls
 	Storefront     playback.StorefrontFunc     // used only when Scope has no storefront
@@ -32,7 +34,7 @@ func NewData(cfg DataConfig) *Data {
 	if cfg.API == nil {
 		cfg.API = ampapi.NewClient(ampapi.Config{})
 	}
-	return &Data{services{api: cfg.API, identity: cfg.Scope, token: cfg.MediaUserToken, region: cfg.Storefront, current: cfg.Current}}
+	return &Data{services{api: cfg.API, hints: cfg.Hints, identity: cfg.Scope, token: cfg.MediaUserToken, region: cfg.Storefront, current: cfg.Current}}
 }
 
 // FixedToken is for hosts that already manage renewal. The SDK will not
@@ -42,12 +44,14 @@ func FixedToken(token string) playback.MediaUserTokenFunc {
 }
 
 type services struct {
-	api      *ampapi.Client
-	owner    *Session
-	identity playback.Scope
-	token    playback.MediaUserTokenFunc
-	region   playback.StorefrontFunc
-	current  func() bool
+	api        *ampapi.Client
+	hints      *playback.HintStore
+	discovered atomic.Pointer[string]
+	owner      *Session
+	identity   playback.Scope
+	token      playback.MediaUserTokenFunc
+	region     playback.StorefrontFunc
+	current    func() bool
 }
 
 func (d *services) checkIdentity() error {
@@ -101,7 +105,98 @@ func call[T any](ctx context.Context, d *services, auth access, fn func(context.
 	if err != nil {
 		return zero, err
 	}
+	if auth == personal && d.hints != nil {
+		if sf := d.knownStorefront(); sf != "" {
+			d.noteResult(sf, result)
+		}
+	}
 	return result, nil
+}
+
+// Only use an already known storefront for personal endpoints. Never fetch
+// an account token or issue another request just to collect hints.
+func (d *services) knownStorefront() string {
+	if sf := d.discovered.Load(); sf != nil {
+		return *sf
+	}
+	return strings.ToLower(strings.TrimSpace(d.identity.Storefront))
+}
+
+// Called after the final identity check. Library summaries (library.Item
+// and library.Song) and artist metadata carry no audio capability fields.
+func (d *services) noteResult(sf string, result any) {
+	note := func(s Song) {
+		if !s.Uploaded && s.CatalogID != "" {
+			d.hints.Note(sf, s.CatalogID, s.Hints)
+		}
+	}
+	items := func(rows []browse.Item) {
+		for _, it := range rows {
+			if s, ok := BrowseSong(it); ok {
+				note(s)
+			}
+		}
+	}
+	switch v := result.(type) {
+	case ampapi.Song:
+		note(CatalogSong(v))
+	case ampapi.Collection:
+		for _, track := range v.Tracks {
+			note(CatalogSong(track))
+		}
+	case browse.SearchResult:
+		for _, g := range v.Groups {
+			items(g.Items)
+		}
+	case *browse.Page:
+		if v != nil {
+			for _, section := range v.Sections {
+				if section.Seed != nil {
+					items([]browse.Item{*section.Seed})
+				}
+				items(section.Items)
+			}
+		}
+	case []Song:
+		for _, s := range v {
+			note(s)
+		}
+	case library.ContinuousResult:
+		for _, track := range v.Tracks {
+			note(CatalogSong(track))
+		}
+	case []*ampapi.Resource:
+		d.noteResources(sf, v)
+	case library.ReplaySummary:
+		if v.TopSongs != nil {
+			d.noteResources(sf, v.TopSongs.Data)
+		}
+	}
+}
+
+func (d *services) noteResources(sf string, tracks []*ampapi.Resource) {
+	for _, r := range tracks {
+		if r == nil || r.Type != "songs" && r.Type != "library-songs" {
+			continue
+		}
+		d.noteResource(sf, r)
+		if r.Type == "library-songs" {
+			for _, cat := range r.Related("catalog").Data {
+				if cat != nil && cat.Type == "songs" {
+					d.noteResource(sf, cat)
+				}
+			}
+		}
+	}
+}
+
+func (d *services) noteResource(sf string, r *ampapi.Resource) {
+	a := r.Attrs()
+	var master string
+	if a.ExtendedAssetURLs != nil {
+		master = a.ExtendedAssetURLs.EnhancedHLS
+	}
+	d.hints.Note(sf, ampapi.ResolveSongID(r), catalogHints(a.AudioTraits, master, a.ExtendedAssetURLs != nil))
 }
 
 func (d *services) userContext(ctx context.Context) (context.Context, string, error) {
@@ -159,10 +254,17 @@ func (d *services) resolveStorefront(ctx context.Context, token string, discover
 		}
 	}
 	if sf == "" && token != "" {
-		return d.api.AccountStorefront(ctx, token)
+		var err error
+		sf, err = d.api.AccountStorefront(ctx, token)
+		if err != nil {
+			return "", err
+		}
 	}
 	if !ampapi.ValidStorefront(sf) {
 		return "", errors.New("amsdk: a valid storefront is required")
+	}
+	if d.hints != nil && d.identity.Storefront == "" {
+		d.discovered.CompareAndSwap(nil, &sf)
 	}
 	return sf, nil
 }
@@ -172,14 +274,29 @@ type Catalog struct{ d *services }
 
 func (d *services) Catalog() Catalog { return Catalog{d} }
 
+// Keep the exact storefront used for this HTTP call, even if concurrent
+// callbacks resolve different storefronts before the response arrives.
+func catalogCall[T any](ctx context.Context, d *services, auth access, fetch func(context.Context, string, string) (T, error)) (T, error) {
+	var sf string
+	result, err := call(ctx, d, auth, func(ctx context.Context, token string) (T, error) {
+		var err error
+		sf, err = d.resolveStorefront(ctx, token, auth == public)
+		if err != nil {
+			var zero T
+			return zero, err
+		}
+		return fetch(ctx, sf, token)
+	})
+	if err == nil && d.hints != nil {
+		d.noteResult(sf, result)
+	}
+	return result, err
+}
+
 // Search returns the complete grouped result, including pagination and
 // artwork. Authentication is always taken from the bound identity.
 func (c Catalog) Search(ctx context.Context, term string, opts browse.SearchOptions) (browse.SearchResult, error) {
-	return call(ctx, c.d, optionalUser, func(ctx context.Context, token string) (browse.SearchResult, error) {
-		sf, err := c.d.storefront(ctx, token)
-		if err != nil {
-			return browse.SearchResult{}, err
-		}
+	return catalogCall(ctx, c.d, optionalUser, func(ctx context.Context, sf, token string) (browse.SearchResult, error) {
 		opts.MediaUserToken = token
 		return browse.New(c.d.api).Search(ctx, sf, term, opts)
 	})
@@ -203,12 +320,7 @@ func (d *services) SearchSongs(ctx context.Context, term string) ([]Song, error)
 }
 
 func metadata[T any](ctx context.Context, d *services, id string, fetch func(context.Context, string, string) (T, error)) (T, error) {
-	return call(ctx, d, public, func(ctx context.Context, _ string) (T, error) {
-		sf, err := d.resolveStorefront(ctx, "", true)
-		if err != nil {
-			var zero T
-			return zero, err
-		}
+	return catalogCall(ctx, d, public, func(ctx context.Context, sf, _ string) (T, error) {
 		return fetch(ctx, sf, id)
 	})
 }
@@ -233,21 +345,13 @@ func (c Catalog) Playlist(ctx context.Context, id string) (ampapi.Collection, er
 			return c.d.api.Playlist(ctx, sf, id, "")
 		})
 	}
-	return call(ctx, c.d, optionalUser, func(ctx context.Context, token string) (ampapi.Collection, error) {
-		sf, err := c.d.storefront(ctx, token)
-		if err != nil {
-			return ampapi.Collection{}, err
-		}
+	return catalogCall(ctx, c.d, optionalUser, func(ctx context.Context, sf, token string) (ampapi.Collection, error) {
 		return c.d.api.Playlist(ctx, sf, id, token)
 	})
 }
 
 func (c Catalog) Charts(ctx context.Context, opts browse.ChartsOptions) (*browse.Page, error) {
-	return call(ctx, c.d, optionalUser, func(ctx context.Context, token string) (*browse.Page, error) {
-		sf, err := c.d.storefront(ctx, token)
-		if err != nil {
-			return nil, err
-		}
+	return catalogCall(ctx, c.d, optionalUser, func(ctx context.Context, sf, token string) (*browse.Page, error) {
 		opts.MediaUserToken = token
 		return browse.New(c.d.api).Charts(ctx, sf, opts)
 	})
