@@ -2,8 +2,32 @@
 # Rehearse two unpublished module versions using committed files only.
 # Nothing is tagged, and the candidate sums never enter the real module cache.
 set -euo pipefail
+run_tests=0
+if [[ ${CHECK_CONSUMER_TESTS:-0} == 1 ]]; then
+  run_tests=1
+fi
+while (( $# > 0 )); do
+  case "$1" in
+    --test)
+      run_tests=1
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      echo "unknown option: $1" >&2
+      echo "usage: bash $0 [--test] <root-version> <player-version> [consumer-module-dir ...]" >&2
+      exit 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
 if (( $# < 2 )); then
-  echo "usage: bash $0 <root-version> <player-version> [consumer-module-dir ...]" >&2
+  echo "usage: bash $0 [--test] <root-version> <player-version> [consumer-module-dir ...]" >&2
   exit 2
 fi
 root_version=$1 player_version=$2
@@ -73,6 +97,28 @@ check_consumer() {
     fi
   done
   go -C "$dir" build -mod=readonly ./...
+  if (( run_tests )); then
+    local mod_name
+    mod_name=$(go -C "$dir" list -mod=readonly -m -f '{{.Path}}')
+    case "$mod_name" in
+      ringo)
+        echo "Testing $mod_name offline contract suite..."
+        go -C "$dir" test -mod=readonly ./internal/applemusic -run 'Test(E2ERingo|Playback|Source|Reset)'
+        ;;
+      *mygo-music-apple-music*)
+        echo "Testing $mod_name offline contract suite..."
+        go -C "$dir" test -mod=readonly ./...
+        ;;
+      amdl)
+        echo "Testing $mod_name offline contract suite..."
+        go -C "$dir" test -mod=readonly ./internal/applemusic ./internal/wrapper
+        ;;
+      *)
+        echo "Vetting $mod_name (unknown consumer, no contract test mapping)..."
+        go -C "$dir" vet -mod=readonly ./...
+        ;;
+    esac
+  fi
 }
 
 # Compile both actual archives, even when no downstreams are supplied.
@@ -98,6 +144,17 @@ for consumer in "$@"; do
   dest=$(mktemp -d "$tmp/consumer.XXXXXX")
   commit=$(git -C "$consumer" rev-parse HEAD)
   top=$(git -C "$consumer" rev-parse --show-toplevel)
+  if git -C "$top" rev-parse --verify --quiet origin/main >/dev/null; then
+    if ! git -C "$top" merge-base --is-ancestor origin/main "$commit"; then
+      if [[ ${ALLOW_STALE_CONSUMER:-0} != 1 ]]; then
+        origin_main=$(git -C "$top" rev-parse --short origin/main)
+        head_short=$(git -C "$top" rev-parse --short "$commit")
+        echo "error: consumer $consumer HEAD ($head_short) does not contain origin/main ($origin_main); sync the downstream checkout or set ALLOW_STALE_CONSUMER=1" >&2
+        exit 1
+      fi
+      echo "warning: consumer $consumer HEAD ($commit) does not contain origin/main (allowed by ALLOW_STALE_CONSUMER=1)" >&2
+    fi
+  fi
   echo "Checking $consumer ($commit)"
   # Archive from the repository root so a nested module keeps its prefix.
   git -C "$top" archive "$commit" | tar -xf - -C "$dest"
