@@ -119,7 +119,7 @@ func candidatesFor(ask qualityAsk, audio audioInfo, known bool) []candidate {
 	return out
 }
 
-func (r *Resolver) prepareFairPlay(ctx context.Context, req Request, c candidate, ahead, noAtmos bool) (*streamPlan, error) {
+func (r *Resolver) prepareFairPlay(ctx context.Context, req Request, audio audioInfo, known bool, c candidate, ahead, noAtmos bool) (*streamPlan, error) {
 	missKey := c.quality + req.Policy.key()
 	if req.Policy.Mode != Strict && r.noAudioKnown(req.ID, missKey) {
 		return nil, errCandidateMissing
@@ -129,6 +129,12 @@ func (r *Resolver) prepareFairPlay(ctx context.Context, req Request, c candidate
 		return nil, err
 	}
 	q := url.Values{}
+	if req.Policy.Mode != Strict && known && audio.master != "" {
+		q.Set("master", audio.master)
+		if c.quality == "hires" && audio.hiRes {
+			q.Set("device", "1")
+		}
+	}
 	if c.hlsKind != "" {
 		q.Set("kind", c.hlsKind)
 	}
@@ -141,6 +147,7 @@ func (r *Resolver) prepareFairPlay(ctx context.Context, req Request, c candidate
 	if req.Policy.MaxBitRate > 0 {
 		q.Set("maxBitRate", strconv.Itoa(req.Policy.MaxBitRate))
 	}
+	songQuery := q.Encode()
 	if ahead {
 		q.Set("ahead", "1")
 	}
@@ -171,8 +178,8 @@ func (r *Resolver) prepareFairPlay(ctx context.Context, req Request, c candidate
 		return nil, err
 	}
 	songURL := base + "/song/" + url.PathEscape(req.ID) + ".m4a"
-	if enc := q.Encode(); enc != "" {
-		songURL += "?" + enc
+	if songQuery != "" {
+		songURL += "?" + songQuery
 	}
 	bitRate := out.BitRate
 	if bitRate == 0 {
@@ -245,11 +252,9 @@ func (r *Resolver) executePrepare(ctx context.Context, req Request) (*streamPlan
 	ask := splitQuality(req.Quality)
 	var audio audioInfo
 	known := false
-	// Use already-noted catalog traits as a zero-RTT hint, but never block
-	// playback start on an extra amp-api metadata round-trip when traits were
-	// not preloaded: /prepare fetches the authoritative HLS master playlist and
-	// reuses the engine's cached master URL across candidate fallbacks.
-	if req.Policy.Mode != Strict && (ask.atmos != "" || IsLossless(ask.level)) {
+	// Use already-noted catalog traits and enhancedHls URL as a zero-RTT hint
+	// without blocking playback start on an extra amp-api metadata round-trip.
+	if req.Policy.Mode != Strict {
 		audio, known = r.cachedAudio(req.ID)
 	}
 	noAtmos := ask.atmos != "" && known && !audio.atmos
@@ -260,7 +265,7 @@ func (r *Resolver) executePrepare(ctx context.Context, req Request) (*streamPlan
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		plan, err := r.prepareFairPlay(ctx, req, c, req.Ahead, noAtmos)
+		plan, err := r.prepareFairPlay(ctx, req, audio, known, c, req.Ahead, noAtmos)
 		if err == nil {
 			plan.requested = req.Quality
 			if plan.quality != wanted {
@@ -345,7 +350,15 @@ func (r *Resolver) materialize(ctx context.Context, plan *streamPlan) (*Stream, 
 // resolving a song needn't ask the catalog again. Apps may call it; resolution
 // works without it.
 func (r *Resolver) NoteAudio(id string, traits []string) {
-	a := audioInfo{}
+	r.NoteAudioMaster(id, traits, "")
+}
+
+// NoteAudioMaster records catalog audio traits along with the optional catalog
+// extendedAssetUrls.enhancedHls master playlist URL so /prepare can fetch
+// directly from Apple's CDN without a subPlaybackDispatch round-trip when the
+// catalog manifest already satisfies the requested quality.
+func (r *Resolver) NoteAudioMaster(id string, traits []string, masterURL string) {
+	a := audioInfo{master: sanitizeMasterURL(masterURL)}
 	for _, trait := range traits {
 		switch trait {
 		case "lossless":
@@ -358,6 +371,25 @@ func (r *Resolver) NoteAudio(id string, traits []string) {
 		}
 	}
 	r.rememberAudio(id, a)
+}
+
+func sanitizeMasterURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "apple.com" && !strings.HasSuffix(host, ".apple.com") {
+		return ""
+	}
+	if strings.HasSuffix(strings.ToLower(u.Path), ".m4p") {
+		return ""
+	}
+	return raw
 }
 
 // CanonicalHLSCodec exposes the codec spelling amhelper expects for callers

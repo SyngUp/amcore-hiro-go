@@ -260,3 +260,27 @@ func TestSemaphoreTryAcquire(t *testing.T) {
 		release2()
 	})
 }
+
+func TestInheritPriorityPreservesParentPromoterWithoutCancel(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		sem := NewSemaphore(1)
+		hold, _ := sem.TryAcquire()
+
+		parentCtx, cancelParent := context.WithCancel(WithPriority(context.Background(), BackgroundPriority))
+		parentPromoter, tracked := NewPriorityPromoter(parentCtx)
+		detached := InheritPriority(context.Background(), tracked)
+		cancelParent()
+		if detached.Err() != nil {
+			t.Fatalf("InheritPriority retained parent cancellation: %v", detached.Err())
+		}
+
+		_, childCtx := NewPriorityPromoter(detached)
+		other := acquireInBackground(sem, WithPriority(context.Background(), 1))
+		promoted := acquireInBackground(sem, childCtx)
+		parentPromoter.PromoteFromContext(context.Background())
+
+		release := releaseAndExpect(t, hold, "inherited promoted child", promoted, other)
+		releaseAndExpect(t, release, "other", other)()
+	})
+}

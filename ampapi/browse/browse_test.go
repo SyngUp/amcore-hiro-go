@@ -354,3 +354,56 @@ func TestRichAlbumArtistLabelAndPlaylist(t *testing.T) {
 		t.Fatalf("RichPlaylist = %+v, %v", pl, err)
 	}
 }
+
+func TestBrowseSongEnhancedHLSAndLibraryCatalogInheritance(t *testing.T) {
+	const hlsURL = "https://aod-ssl.itunes.apple.com/itunes-assets/HLSMusic/v4/test/master.m3u8"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/catalog/us/albums/200":
+			_, _ = w.Write([]byte(`{
+				"data":[{"id":"200","type":"albums"}],
+				"resources":{
+					"albums":{"200":{"id":"200","type":"albums","attributes":{"name":"Test"},"relationships":{"tracks":{"data":[{"id":"s1","type":"songs"}]}}}},
+					"songs":{"s1":{"id":"s1","type":"songs","attributes":{"name":"Track 1","audioTraits":["lossless"],"extendedAssetUrls":{"enhancedHls":"` + hlsURL + `"}}}}
+				}
+			}`))
+		case "/v1/me/library/albums/l.200":
+			_, _ = w.Write([]byte(`{
+				"data":[{
+					"id":"l.200","type":"library-albums",
+					"attributes":{"name":"Lib Test","trackCount":1},
+					"relationships":{
+						"tracks":{"data":[{
+							"id":"i.1","type":"library-songs",
+							"attributes":{"name":"Track 1","playParams":{"id":"i.1","catalogId":"s1"}},
+							"relationships":{"catalog":{"data":[{"id":"s1","type":"songs","attributes":{"name":"Track 1","audioTraits":["lossless","hi-res-lossless"],"extendedAssetUrls":{"enhancedHls":"` + hlsURL + `"}}}]}}
+						}]}
+					}
+				}]
+			}`))
+		case "/v1/me/library/albums/l.200/tracks":
+			_, _ = w.Write([]byte(`{
+				"data":[{
+					"id":"i.1","type":"library-songs",
+					"attributes":{"name":"Track 1","playParams":{"id":"i.1","catalogId":"s1"}},
+					"relationships":{"catalog":{"data":[{"id":"s1","type":"songs","attributes":{"name":"Track 1","audioTraits":["lossless","hi-res-lossless"],"extendedAssetUrls":{"enhancedHls":"` + hlsURL + `"}}}]}}
+				}]
+			}`))
+		case "/v1/catalog/us/songs/s1":
+			_, _ = w.Write([]byte(`{"data":[{"id":"s1","type":"songs"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestBrowseClient(t, srv.URL)
+	alb, err := c.RichAlbum(context.Background(), "us", "200", DetailOptions{})
+	if err != nil || len(alb.Tracks) != 1 || alb.Tracks[0].EnhancedHLS != hlsURL {
+		t.Fatalf("catalog EnhancedHLS = %+v, %v", alb, err)
+	}
+	lib, err := c.RichAlbum(context.Background(), "us", "l.200", DetailOptions{MediaUserToken: "mut"})
+	if err != nil || len(lib.Tracks) != 1 || lib.Tracks[0].EnhancedHLS != hlsURL || len(lib.Tracks[0].AudioTraits) != 2 {
+		t.Fatalf("library inherited EnhancedHLS/traits = %+v, %v", lib.Tracks, err)
+	}
+}

@@ -165,6 +165,14 @@ func (s *Session) NoteAudio(id string, traits []string) {
 	}
 }
 
+// NoteAudioMaster records traits and the catalog enhancedHls URL learned while
+// browsing the same storefront.
+func (s *Session) NoteAudioMaster(id string, traits []string, masterURL string) {
+	if s.check() == nil {
+		s.resolver.NoteAudioMaster(id, traits, masterURL)
+	}
+}
+
 // Invalidate drops a plan before re-resolving an expired stream.
 func (s *Session) Invalidate(req playback.Request) { s.resolver.Invalidate(req) }
 

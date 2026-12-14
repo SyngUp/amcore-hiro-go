@@ -181,6 +181,7 @@ type Item struct {
 	ReleaseDate  string
 	Genre        string
 	AudioTraits  []string
+	EnhancedHLS  string
 	Popular      bool
 	InLibrary    bool
 	InFavorites  bool
@@ -392,6 +393,20 @@ func mapItem(doc *ampapi.Document, raw *ampapi.Resource) (Item, bool) {
 		it.ID = ampapi.ResolveSongID(r)
 		if ampapi.IsCatalogID(it.ID) {
 			it.CatalogID = it.ID
+		}
+		if a.ExtendedAssetURLs != nil && a.ExtendedAssetURLs.EnhancedHLS != "" {
+			it.EnhancedHLS = a.ExtendedAssetURLs.EnhancedHLS
+		}
+		if r.Type == "library-songs" {
+			if cats := doc.All(r.Related("catalog").Data); len(cats) > 0 {
+				ca := cats[0].Attrs()
+				if len(it.AudioTraits) == 0 && len(ca.AudioTraits) > 0 {
+					it.AudioTraits = ca.AudioTraits
+				}
+				if it.EnhancedHLS == "" && ca.ExtendedAssetURLs != nil && ca.ExtendedAssetURLs.EnhancedHLS != "" {
+					it.EnhancedHLS = ca.ExtendedAssetURLs.EnhancedHLS
+				}
+			}
 		}
 		it.Subtitle = a.ArtistName
 		it.AlbumName = a.AlbumName

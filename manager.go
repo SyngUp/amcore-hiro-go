@@ -2219,15 +2219,7 @@ func (m *Manager) RemoveAccount(selector string) error {
 }
 
 func detachedFlightContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
-	base := context.Background()
-	if parent != nil {
-		if p, ok := ampapi.PriorityFromContext(parent); ok {
-			base = ampapi.WithPriority(base, p)
-		}
-		if sp, ok := ampapi.SubpriorityFromContext(parent); ok {
-			base = ampapi.WithSubpriority(base, sp)
-		}
-	}
+	base := ampapi.InheritPriority(context.Background(), parent)
 	return context.WithTimeout(base, timeout)
 }
 

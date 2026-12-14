@@ -46,6 +46,12 @@ func NewPriorityPromoter(parent context.Context) (*PriorityPromoter, context.Con
 	return schedule.NewPriorityPromoter(parent)
 }
 
+// InheritPriority copies priority, subpriority, and any parent PriorityPromoter
+// from src onto dst without retaining src's cancellation or unrelated values.
+func InheritPriority(dst, src context.Context) context.Context {
+	return schedule.InheritPriority(dst, src)
+}
+
 // NewSemaphore creates a priority semaphore allowing up to limit holders.
 func NewSemaphore(limit int) *Semaphore {
 	return schedule.NewSemaphore(limit)

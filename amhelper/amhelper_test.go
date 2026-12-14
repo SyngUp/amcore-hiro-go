@@ -17,18 +17,22 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	mp4ff "github.com/Eyevinn/mp4ff/mp4"
 	amcore "github.com/SyngUp/amcore-hiro-go"
+	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
+	"github.com/SyngUp/amcore-hiro-go/hls"
 	ammp4 "github.com/SyngUp/amcore-hiro-go/mp4"
 )
 
@@ -1086,5 +1090,527 @@ func TestHelperDoesNotEchoSignedMediaURLs(t *testing.T) {
 	if r.Code != http.StatusBadGateway || json.Unmarshal(r.Body.Bytes(), &got) != nil || got.Code != "failed" ||
 		strings.Contains(got.Message, "token-in-path") || strings.Contains(got.Message, "private") || !strings.Contains(got.Message, "unexpected EOF") {
 		t.Fatal("unsafe or unclassified helper error")
+	}
+}
+
+func TestCatalogMasterFastPathAndDeviceFallback(t *testing.T) {
+	fpKey, ct, _ := loadFairPlayGolden(t)
+	mp4Data, headLen := buildEncryptedFairPlayMP4(t, ct, 4)
+
+	master48 := `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-48000-24",NAME="ALAC48",SAMPLE-RATE=48000,BIT-DEPTH=24
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1500000,BANDWIDTH=1600000,AUDIO="audio-alac-stereo-48000-24"
+alac48.m3u8
+`
+	master96 := `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-96000-24",NAME="ALAC96",SAMPLE-RATE=96000,BIT-DEPTH=24
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=3200000,BANDWIDTH=3500000,AUDIO="audio-alac-stereo-96000-24"
+alac96.m3u8
+`
+	master192 := `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-192000-24",NAME="ALAC192",SAMPLE-RATE=192000,BIT-DEPTH=24
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=6200000,BANDWIDTH=6500000,AUDIO="audio-alac-stereo-192000-24"
+alac192.m3u8
+`
+	mediaM3U8 := fmt.Sprintf(`#EXTM3U
+#EXT-X-TARGETDURATION:15
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="%s",KEYFORMAT="com.apple.streamingkeydelivery"
+#EXT-X-MAP:URI="song.mp4",BYTERANGE="%d@0"
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://itunes.apple.com/1720704575/c23",KEYFORMAT="com.apple.streamingkeydelivery"
+#EXTINF:1.0,
+#EXT-X-BYTERANGE:%d@%d
+song.mp4
+#EXT-X-ENDLIST
+`, hls.PrefetchKey, headLen, len(mp4Data)-headLen, headLen)
+
+	mockCDN := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cat48.m3u8":
+			_, _ = w.Write([]byte(master48))
+		case "/dev96.m3u8":
+			_, _ = w.Write([]byte(master96))
+		case "/cat192.m3u8":
+			_, _ = w.Write([]byte(master192))
+		case "/alac48.m3u8", "/alac96.m3u8", "/alac192.m3u8":
+			_, _ = w.Write([]byte(mediaM3U8))
+		case "/song.mp4":
+			http.ServeContent(w, r, "song.mp4", time.Time{}, bytes.NewReader(mp4Data))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockCDN.Close()
+
+	eng := &fakeEngine{
+		ready:   true,
+		regions: []string{"us"},
+		m3u8URL: "https://aod.itunes.apple.com/dev96.m3u8",
+		fpKey:   fpKey,
+	}
+	srv, err := StartInProcess(Config{Engine: eng, Apple: mockCDN.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	client := &http.Client{Transport: srv.RoundTripper()}
+
+	type prepResp struct {
+		Track
+		Timings Timings `json:"timings"`
+	}
+	getPrep := func(path string) prepResp {
+		t.Helper()
+		res, err := client.Get(srv.BaseURL() + path)
+		if err != nil || res.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = (%v, %v)", path, res, err)
+		}
+		defer res.Body.Close()
+		var out prepResp
+		if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// 1. Non-Hi-Res catalog master skips M3U8 completely.
+	p1 := getPrep("/prepare/101?maxRate=192000&maxBits=24&master=" + url.QueryEscape("https://aod.itunes.apple.com/cat48.m3u8"))
+	if p1.SampleRate != 48000 || p1.Timings.Source != "catalog" || eng.m3u8Hits.Load() != 0 {
+		t.Fatalf("catalog fast path = %+v, m3u8Hits=%d", p1, eng.m3u8Hits.Load())
+	}
+
+	// 2. device=1 with catalog 48kHz falls back to M3U8 and upgrades to 96kHz.
+	p2 := getPrep("/prepare/102?maxRate=192000&maxBits=24&device=1&master=" + url.QueryEscape("https://aod.itunes.apple.com/cat48.m3u8"))
+	if p2.SampleRate != 96000 || p2.Timings.Source != "native" || eng.m3u8Hits.Load() != 1 {
+		t.Fatalf("device fallback = %+v, m3u8Hits=%d", p2, eng.m3u8Hits.Load())
+	}
+
+	// 3. device=1 with catalog 192kHz/24-bit satisfies ceiling and skips M3U8.
+	p3 := getPrep("/prepare/103?maxRate=192000&maxBits=24&device=1&master=" + url.QueryEscape("https://aod.itunes.apple.com/cat192.m3u8"))
+	if p3.SampleRate != 192000 || p3.Timings.Source != "catalog" || eng.m3u8Hits.Load() != 1 {
+		t.Fatalf("catalog 192kHz fast path = %+v, m3u8Hits=%d", p3, eng.m3u8Hits.Load())
+	}
+
+	// 4. Stale 404 catalog master falls back cleanly to M3U8.
+	p4 := getPrep("/prepare/104?maxRate=192000&maxBits=24&master=" + url.QueryEscape("https://aod.itunes.apple.com/missing.m3u8"))
+	if p4.SampleRate != 96000 || p4.Timings.Source != "native" || eng.m3u8Hits.Load() != 2 {
+		t.Fatalf("stale master fallback = %+v, m3u8Hits=%d", p4, eng.m3u8Hits.Load())
+	}
+}
+
+func buildTwoKeyFairPlayMP4(t *testing.T, ct1, ct2 []byte, samplesPerFrag int) (fullMP4 []byte, headLen int) {
+	t.Helper()
+	init := mp4ff.CreateEmptyInit()
+	trak := init.AddEmptyTrack(44100, "audio", "und")
+	entry := mp4ff.NewAudioSampleEntryBox("enca")
+	sinf := &mp4ff.SinfBox{}
+	sinf.AddChild(&mp4ff.FrmaBox{DataFormat: "alac"})
+	sinf.AddChild(&mp4ff.SchmBox{SchemeType: "cbcs", SchemeVersion: 0x00010000})
+	schi := &mp4ff.SchiBox{}
+	schi.AddChild(&mp4ff.TencBox{
+		Version:               1,
+		DefaultCryptByteBlock: 1,
+		DefaultIsProtected:    1,
+		DefaultKID:            make(mp4ff.UUID, 16),
+		DefaultConstantIV:     make([]byte, 16),
+	})
+	sinf.AddChild(schi)
+	entry.AddChild(sinf)
+	trak.Mdia.Minf.Stbl.Stsd.AddChild(entry)
+	trak.Mdia.Minf.Stbl.Stsd.AddChild(entry)
+
+	var initBuf bytes.Buffer
+	if err := init.Encode(&initBuf); err != nil {
+		t.Fatal(err)
+	}
+	head := appendLudtToInit(t, initBuf.Bytes(), 167, 176, 782, 727)
+
+	var out bytes.Buffer
+	out.Write(head)
+	var dt uint64
+	for fragIdx, spec := range []struct {
+		sdIndex uint32
+		ct      []byte
+	}{
+		{1, ct1},
+		{2, ct2},
+	} {
+		frag, err := mp4ff.CreateFragment(uint32(fragIdx+1), trak.Tkhd.TrackID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frag.Moof.Traf.Tfhd.Flags |= mp4ff.TfhdSampleDescriptionIndexPresentFlag
+		frag.Moof.Traf.Tfhd.SampleDescriptionIndex = spec.sdIndex
+		for range samplesPerFrag {
+			frag.AddFullSample(mp4ff.FullSample{
+				Sample:     mp4ff.NewSample(mp4ff.SyncSampleFlags, 4096, uint32(len(spec.ct)), 0),
+				DecodeTime: dt,
+				Data:       bytes.Clone(spec.ct),
+			})
+			dt += 4096
+		}
+		if err := frag.Encode(&out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return out.Bytes(), len(head)
+}
+
+type hookEngine struct {
+	fakeEngine
+	m3u8Fn func(context.Context, string) (string, error)
+	keyFn  func(context.Context, string, string) (*fairplay.Key, error)
+}
+
+func (h *hookEngine) M3U8(ctx context.Context, id string) (string, error) {
+	if h.m3u8Fn != nil {
+		return h.m3u8Fn(ctx, id)
+	}
+	return h.fakeEngine.M3U8(ctx, id)
+}
+
+func (h *hookEngine) Key(ctx context.Context, id, uri string) (*fairplay.Key, error) {
+	if h.keyFn != nil {
+		return h.keyFn(ctx, id, uri)
+	}
+	return h.fakeEngine.Key(ctx, id, uri)
+}
+
+func TestPrefetchKeyFirstStreamsBeforeTrackKeyAndMarksFailure(t *testing.T) {
+	pt1 := make([]byte, 256+7)
+	pt1[0] = 0x20
+	for i := 3; i < len(pt1); i++ {
+		pt1[i] = byte(i*17 + 3)
+	}
+	pt2 := make([]byte, 256+7)
+	pt2[0] = 0x20
+	for i := 3; i < len(pt2); i++ {
+		pt2[i] = byte(i*29 + 11)
+	}
+	prefKey, ct1 := encryptCBCS(t, bytes.Repeat([]byte{0x12}, 16), bytes.Repeat([]byte{0x34}, 16), pt1)
+	trackKey, ct2 := encryptCBCS(t, bytes.Repeat([]byte{0x56}, 16), bytes.Repeat([]byte{0x78}, 16), pt2)
+
+	// 12 samples at 44100/4096 (>1s) ensures OutputRefragment flushes moof #0 before moof #1 is needed.
+	mp4Data, headLen := buildTwoKeyFairPlayMP4(t, ct1, ct2, 12)
+	master := `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-44100-16",NAME="ALAC44",SAMPLE-RATE=44100,BIT-DEPTH=16
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1000000,BANDWIDTH=1100000,AUDIO="audio-alac-stereo-44100-16"
+alac44.m3u8
+`
+	mediaM3U8 := fmt.Sprintf(`#EXTM3U
+#EXT-X-TARGETDURATION:15
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="%s",KEYFORMAT="com.apple.streamingkeydelivery"
+#EXT-X-MAP:URI="song.mp4",BYTERANGE="%d@0"
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://itunes.apple.com/1001/c23",KEYFORMAT="com.apple.streamingkeydelivery"
+#EXTINF:2.2,
+#EXT-X-BYTERANGE:%d@%d
+song.mp4
+#EXT-X-ENDLIST
+`, hls.PrefetchKey, headLen, len(mp4Data)-headLen, headLen)
+
+	mockCDN := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/master.m3u8":
+			_, _ = w.Write([]byte(master))
+		case "/alac44.m3u8":
+			_, _ = w.Write([]byte(mediaM3U8))
+		case "/song.mp4":
+			http.ServeContent(w, r, "song.mp4", time.Time{}, bytes.NewReader(mp4Data))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockCDN.Close()
+
+	releaseTrackKey := make(chan struct{})
+	var failTrackKey atomic.Bool
+	eng := &hookEngine{
+		fakeEngine: fakeEngine{
+			ready:   true,
+			regions: []string{"us"},
+			m3u8URL: "https://aod.itunes.apple.com/master.m3u8",
+		},
+		keyFn: func(ctx context.Context, id, uri string) (*fairplay.Key, error) {
+			if uri == hls.PrefetchKey {
+				return prefKey, nil
+			}
+			if failTrackKey.Load() {
+				return nil, amcore.ErrRegionalUnavailable
+			}
+			select {
+			case <-releaseTrackKey:
+				return trackKey, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	}
+
+	srv, err := StartInProcess(Config{Engine: eng, Apple: mockCDN.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	client := &http.Client{Transport: srv.RoundTripper()}
+
+	// 1. /prepare must return immediately while TrackKey is still blocked.
+	prepRes, err := client.Get(srv.BaseURL() + "/prepare/1001")
+	if err != nil || prepRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET /prepare/1001 while TrackKey blocked = (%v, %v)", prepRes, err)
+	}
+	prepRes.Body.Close()
+
+	// 2. /song must send headers and flush moof #0 BEFORE TrackKey unblocks!
+	songRes, err := client.Get(srv.BaseURL() + "/song/1001.m4a")
+	if err != nil || songRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET /song/1001.m4a = (%v, %v)", songRes, err)
+	}
+	defer songRes.Body.Close()
+
+	var buf bytes.Buffer
+	firstChunkDone := make(chan error, 1)
+	go func() {
+		tmp := make([]byte, 4096)
+		for buf.Len() < headLen+len(pt1)*6 {
+			n, rerr := songRes.Body.Read(tmp)
+			if n > 0 {
+				buf.Write(tmp[:n])
+			}
+			if rerr != nil {
+				firstChunkDone <- rerr
+				return
+			}
+		}
+		firstChunkDone <- nil
+	}()
+	select {
+	case rerr := <-firstChunkDone:
+		if rerr != nil {
+			t.Fatalf("failed to stream moof #0 before TrackKey unblocked: %v", rerr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for moof #0 to flush before TrackKey unblocked")
+	}
+
+	// 3. Unblock TrackKey and verify both fragments decrypt to exact plaintext.
+	close(releaseTrackKey)
+	rest, err := io.ReadAll(songRes.Body)
+	if err != nil {
+		t.Fatalf("read remainder of /song: %v", err)
+	}
+	buf.Write(rest)
+	decoded, err := mp4ff.DecodeFile(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("DecodeFile: %v", err)
+	}
+	var samples [][]byte
+	for _, seg := range decoded.Segments {
+		for _, frag := range seg.Fragments {
+			ss, err := frag.GetFullSamples(decoded.Init.Moov.Mvex.Trex)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, s := range ss {
+				samples = append(samples, s.Data)
+			}
+		}
+	}
+	if len(samples) != 24 {
+		t.Fatalf("decoded %d samples, want 24", len(samples))
+	}
+	for i := 0; i < 12; i++ {
+		if !bytes.Equal(samples[i], pt1) {
+			t.Fatalf("moof #0 sample %d mismatch", i)
+		}
+	}
+	for i := 12; i < 24; i++ {
+		if !bytes.Equal(samples[i], pt2) {
+			t.Fatalf("moof #1 sample %d mismatch", i)
+		}
+	}
+
+	// 4. Failure guard: when deferred TrackKey fails on /song, needsFullKeys is
+	// marked so the retry /prepare fails synchronously with HTTP 404 region.
+	failTrackKey.Store(true)
+	songFail, err := client.Get(srv.BaseURL() + "/song/1002.m4a")
+	if err == nil {
+		_, readErr := io.ReadAll(songFail.Body)
+		songFail.Body.Close()
+		if songFail.StatusCode == http.StatusOK && readErr == nil {
+			t.Fatal("expected /song/1002.m4a to fail when TrackKey returns regional error")
+		}
+	}
+	retryPrep, err := client.Get(srv.BaseURL() + "/prepare/1002")
+	if err != nil {
+		t.Fatalf("retry /prepare/1002 error: %v", err)
+	}
+	defer retryPrep.Body.Close()
+	if retryPrep.StatusCode != http.StatusNotFound {
+		t.Fatalf("retry /prepare/1002 status = %d, want 404 region", retryPrep.StatusCode)
+	}
+	var eb errorBody
+	_ = json.NewDecoder(retryPrep.Body).Decode(&eb)
+	if eb.Code != "region" {
+		t.Fatalf("retry /prepare/1002 body = %+v, want code=region", eb)
+	}
+}
+
+func TestAheadPriorityPromotionAndWaiterCancellation(t *testing.T) {
+	fpKey, ct, _ := loadFairPlayGolden(t)
+	mp4Data, headLen := buildEncryptedFairPlayMP4(t, ct, 4)
+	master := `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-48000-24",NAME="ALAC48",SAMPLE-RATE=48000,BIT-DEPTH=24
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1500000,BANDWIDTH=1600000,AUDIO="audio-alac-stereo-48000-24"
+alac48.m3u8
+`
+	mediaM3U8 := fmt.Sprintf(`#EXTM3U
+#EXT-X-TARGETDURATION:15
+#EXT-X-MAP:URI="song.mp4",BYTERANGE="%d@0"
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://itunes.apple.com/2001/c23",KEYFORMAT="com.apple.streamingkeydelivery"
+#EXTINF:1.0,
+#EXT-X-BYTERANGE:%d@%d
+song.mp4
+#EXT-X-ENDLIST
+`, headLen, len(mp4Data)-headLen, headLen)
+
+	mockCDN := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/master.m3u8":
+			_, _ = w.Write([]byte(master))
+		case "/alac48.m3u8":
+			_, _ = w.Write([]byte(mediaM3U8))
+		case "/song.mp4":
+			http.ServeContent(w, r, "song.mp4", time.Time{}, bytes.NewReader(mp4Data))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockCDN.Close()
+
+	sem := ampapi.NewSemaphore(1)
+	hold, ok := sem.TryAcquire()
+	if !ok {
+		t.Fatal("TryAcquire failed")
+	}
+
+	var gotPriority atomic.Int64
+	var hasPriority atomic.Bool
+	aheadQueued := make(chan struct{})
+	cancelObserved := make(chan struct{})
+	var mu sync.Mutex
+	var order []string
+
+	eng := &hookEngine{
+		fakeEngine: fakeEngine{
+			ready:   true,
+			regions: []string{"us"},
+			fpKey:   fpKey,
+		},
+		m3u8Fn: func(ctx context.Context, id string) (string, error) {
+			if id == "2002" {
+				close(aheadQueued)
+				<-ctx.Done()
+				close(cancelObserved)
+				return "", ctx.Err()
+			}
+			if p, ok := ampapi.PriorityFromContext(ctx); ok {
+				hasPriority.Store(true)
+				gotPriority.Store(p)
+			}
+			rel, err := sem.Acquire(ctx)
+			if err != nil {
+				return "", err
+			}
+			mu.Lock()
+			order = append(order, "promoted-resolve")
+			mu.Unlock()
+			rel()
+			return "https://aod.itunes.apple.com/master.m3u8", nil
+		},
+	}
+
+	srv, err := StartInProcess(Config{Engine: eng, Apple: mockCDN.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	client := &http.Client{Transport: srv.RoundTripper()}
+
+	// 1. Sole waiter cancel on /prepare/2002?ahead=1 cancels in-flight s.find!
+	cctx, cancel := context.WithCancel(context.Background())
+	reqCancel, _ := http.NewRequestWithContext(cctx, http.MethodGet, srv.BaseURL()+"/prepare/2002?ahead=1", nil)
+	go func() {
+		if res, err := client.Do(reqCancel); err == nil {
+			res.Body.Close()
+		}
+	}()
+	<-aheadQueued
+	cancel()
+	select {
+	case <-cancelObserved:
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceling sole waiter did not cancel in-flight s.find")
+	}
+
+	// 2. Start /prepare/2001?ahead=1 (BackgroundPriority), queue a priority-1 waiter,
+	// then join with foreground /prepare/2001 -> must promote ahead of priority-1 waiter!
+	aheadDone := make(chan int, 1)
+	go func() {
+		res, err := client.Get(srv.BaseURL() + "/prepare/2001?ahead=1")
+		if err != nil {
+			aheadDone <- 0
+			return
+		}
+		res.Body.Close()
+		aheadDone <- res.StatusCode
+	}()
+	// Wait until ahead has entered sem.Acquire.
+	deadline := time.Now().Add(2 * time.Second)
+	for sem.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !hasPriority.Load() || gotPriority.Load() != ampapi.BackgroundPriority {
+		t.Fatalf("ahead request priority = (%v, %d), want BackgroundPriority", hasPriority.Load(), gotPriority.Load())
+	}
+
+	otherDone := make(chan struct{})
+	go func() {
+		rel, err := sem.Acquire(ampapi.WithPriority(context.Background(), 1))
+		if err == nil {
+			mu.Lock()
+			order = append(order, "prio-1")
+			mu.Unlock()
+			rel()
+		}
+		close(otherDone)
+	}()
+	for sem.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	fgDone := make(chan int, 1)
+	go func() {
+		res, err := client.Get(srv.BaseURL() + "/prepare/2001")
+		if err != nil {
+			fgDone <- 0
+			return
+		}
+		res.Body.Close()
+		fgDone <- res.StatusCode
+	}()
+	// Give fg a moment to join s.resolving and call PromoteFromContext before releasing hold.
+	time.Sleep(30 * time.Millisecond)
+	hold()
+
+	if code := <-fgDone; code != http.StatusOK {
+		t.Fatalf("fg /prepare/2001 status = %d", code)
+	}
+	if code := <-aheadDone; code != http.StatusOK {
+		t.Fatalf("ahead /prepare/2001 status = %d", code)
+	}
+	<-otherDone
+	mu.Lock()
+	defer mu.Unlock()
+	if len(order) != 2 || order[0] != "promoted-resolve" {
+		t.Fatalf("semaphore grant order = %v, want promoted-resolve before prio-1", order)
 	}
 }

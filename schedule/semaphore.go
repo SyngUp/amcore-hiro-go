@@ -94,6 +94,27 @@ func NewPriorityPromoter(parent context.Context) (*PriorityPromoter, context.Con
 	return p, context.WithValue(parent, priorityPromoterKey{}, p)
 }
 
+// InheritPriority copies priority, subpriority, and any parent PriorityPromoter
+// from src onto dst without retaining src's cancellation or unrelated values.
+func InheritPriority(dst, src context.Context) context.Context {
+	if dst == nil {
+		dst = context.Background()
+	}
+	if src == nil {
+		return dst
+	}
+	if p, ok := PriorityFromContext(src); ok {
+		dst = WithPriority(dst, p)
+	}
+	if sp, ok := SubpriorityFromContext(src); ok {
+		dst = WithSubpriority(dst, sp)
+	}
+	if promoter := promoterFromContext(src); promoter != nil {
+		dst = context.WithValue(dst, priorityPromoterKey{}, promoter)
+	}
+	return dst
+}
+
 func promoterFromContext(ctx context.Context) *PriorityPromoter {
 	if ctx == nil {
 		return nil

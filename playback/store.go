@@ -91,6 +91,7 @@ type audioInfo struct {
 	lossless bool
 	hiRes    bool
 	atmos    bool
+	master   string
 }
 
 func (r *Resolver) cachedAudio(id string) (audioInfo, bool) {
@@ -100,17 +101,27 @@ func (r *Resolver) cachedAudio(id string) (audioInfo, bool) {
 	if !ok || time.Now().UnixMilli()-a.At >= audioCacheFor.Milliseconds() {
 		return audioInfo{}, false
 	}
-	return audioInfo{lossless: a.Lossless, hiRes: a.HiRes, atmos: a.Atmos}, true
+	return audioInfo{lossless: a.Lossless, hiRes: a.HiRes, atmos: a.Atmos, master: a.Master}, true
 }
 
 func (r *Resolver) rememberAudio(id string, a audioInfo) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	now := time.Now().UnixMilli()
+	if prev, ok := r.state.Audio[id]; ok && now-prev.At < audioCacheFor.Milliseconds() {
+		if a.master == "" && prev.Master != "" {
+			a.master = prev.Master
+		}
+		if prev.Lossless == a.lossless && prev.HiRes == a.hiRes && prev.Atmos == a.atmos && prev.Master == a.master && now-prev.At < int64(24*time.Hour/time.Millisecond) {
+			return
+		}
+	}
 	r.state.Audio[id] = audioEntry{
 		Lossless: a.lossless,
 		HiRes:    a.hiRes,
 		Atmos:    a.atmos,
-		At:       time.Now().UnixMilli(),
+		Master:   a.master,
+		At:       now,
 	}
 	r.saveStateLocked()
 }

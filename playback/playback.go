@@ -206,14 +206,17 @@ type state struct {
 }
 
 type audioEntry struct {
-	Lossless bool  `json:"lossless"`
-	HiRes    bool  `json:"hiRes"`
-	Atmos    bool  `json:"atmos"`
-	At       int64 `json:"at"`
+	Lossless bool   `json:"lossless"`
+	HiRes    bool   `json:"hiRes"`
+	Atmos    bool   `json:"atmos"`
+	Master   string `json:"master,omitempty"`
+	At       int64  `json:"at"`
 }
 
 type prepareCall struct {
+	ahead    bool
 	canceled bool
+	cancel   context.CancelFunc
 	done     chan struct{}
 	plan     *streamPlan
 	err      error
@@ -381,27 +384,45 @@ func (r *Resolver) prepare(ctx context.Context, req Request) (*streamPlan, error
 			return plan, nil
 		}
 		if call := r.calls[key]; call != nil {
-			r.mu.Unlock()
-			select {
-			case <-call.done:
-				// Canceling a speculative warm-up must not cancel a foreground
-				// listener who happened to join the same request.
-				if call.canceled {
-					continue
+			if req.Ahead || !call.ahead {
+				r.mu.Unlock()
+				select {
+				case <-call.done:
+					// Canceling a speculative warm-up must not cancel a foreground
+					// listener who happened to join the same request.
+					if call.canceled {
+						continue
+					}
+					return call.plan, call.err
+				case <-ctx.Done():
+					return nil, ctx.Err()
 				}
-				return call.plan, call.err
-			case <-ctx.Done():
-				return nil, ctx.Err()
 			}
+			// A foreground play must never block behind a slow or low-priority
+			// speculative warm-up; cancel it and supersede it immediately.
+			call.cancel()
 		}
-		call := &prepareCall{done: make(chan struct{})}
+		callCtx, cancel := context.WithCancel(ctx)
+		call := &prepareCall{
+			ahead:  req.Ahead,
+			cancel: cancel,
+			done:   make(chan struct{}),
+		}
 		r.calls[key] = call
 		r.mu.Unlock()
 
-		call.plan, call.err = r.executePrepare(ctx, req)
-		if err := ctx.Err(); err != nil {
-			call.plan, call.err, call.canceled = nil, err, true
+		plan, err := r.executePrepare(callCtx, req)
+		canceled := callCtx.Err() != nil
+		cancel()
+		if canceled {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				err = ctxErr
+			} else {
+				err = context.Canceled
+			}
+			plan = nil
 		}
+		call.plan, call.err, call.canceled = plan, err, canceled
 		r.mu.Lock()
 		if r.calls[key] == call {
 			delete(r.calls, key)

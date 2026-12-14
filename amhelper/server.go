@@ -18,6 +18,7 @@ import (
 	"time"
 
 	amcore "github.com/SyngUp/amcore-hiro-go"
+	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/cdnhttp"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/hls"
@@ -137,6 +138,7 @@ func startServer(cfg Config, listenTCP bool) (*Server, error) {
 		tracks:            newLRU[cachedTrack](tracksKept),
 		prefixes:          newLRU[mediaPrefix](prefixesKept),
 		resolving:         map[string]*resolveCall{},
+		fullKeysUntil:     map[string]time.Time{},
 	}
 
 	for k, t := range ts.load() {
@@ -248,17 +250,21 @@ type server struct {
 	uploads           *uploads
 	disableALACRepair bool
 
-	mu        sync.Mutex
-	tracks    *lru[cachedTrack]
-	prefixes  *lru[mediaPrefix]
-	resolving map[string]*resolveCall
+	mu            sync.Mutex
+	tracks        *lru[cachedTrack]
+	prefixes      *lru[mediaPrefix]
+	resolving     map[string]*resolveCall
+	fullKeysUntil map[string]time.Time
 }
 
 type resolveCall struct {
-	done chan struct{}
-	t    Track
-	tm   Timings
-	err  error
+	done     chan struct{}
+	promoter *ampapi.PriorityPromoter
+	cancel   context.CancelFunc
+	waiters  int
+	t        Track
+	tm       Timings
+	err      error
 }
 
 type cachedTrack struct {
@@ -347,6 +353,8 @@ func (s *server) token(eng FairPlayEngine, w http.ResponseWriter, r *http.Reques
 type trackRequest struct {
 	id                           string
 	ahead                        bool
+	master                       string
+	device                       bool
 	hlsCodec                     string
 	maxRate, maxBits, maxBitRate int
 }
@@ -354,9 +362,15 @@ type trackRequest struct {
 func parseTrackRequest(r *http.Request, id string) (trackRequest, error) {
 	q := r.URL.Query()
 	hlsCodec, ok := normalizeKind(q.Get("kind"))
+	master := strings.TrimSpace(q.Get("master"))
+	if master != "" && (!appleURL(master) || legacyAsset(master)) {
+		master = ""
+	}
 	req := trackRequest{
 		id:       id,
 		ahead:    q.Get("ahead") == "1",
+		master:   master,
+		device:   q.Get("device") == "1",
 		hlsCodec: hlsCodec,
 	}
 	req.maxRate, _ = strconv.Atoi(q.Get("maxRate"))
@@ -371,6 +385,91 @@ func parseTrackRequest(r *http.Request, id string) (trackRequest, error) {
 	return req, nil
 }
 
+func requestContext(r *http.Request, req trackRequest) context.Context {
+	ctx := r.Context()
+	if req.ahead {
+		return ampapi.WithPriority(ctx, ampapi.BackgroundPriority)
+	}
+	return ctx
+}
+
+const (
+	fullKeysCooldown = 2 * time.Minute
+	warmKeysTimeout  = 30 * time.Second
+)
+
+func (s *server) needsFullKeys(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	until, ok := s.fullKeysUntil[id]
+	if !ok {
+		return false
+	}
+	if time.Now().After(until) {
+		delete(s.fullKeysUntil, id)
+		return false
+	}
+	return true
+}
+
+func (s *server) markNeedsFullKeys(id string) {
+	if id == "" {
+		return
+	}
+	now := time.Now()
+	s.mu.Lock()
+	if s.fullKeysUntil == nil {
+		s.fullKeysUntil = map[string]time.Time{}
+	}
+	if len(s.fullKeysUntil) >= 256 {
+		for k, until := range s.fullKeysUntil {
+			if now.After(until) {
+				delete(s.fullKeysUntil, k)
+			}
+		}
+	}
+	s.fullKeysUntil[id] = now.Add(fullKeysCooldown)
+	s.mu.Unlock()
+}
+
+func (s *server) clearNeedsFullKeys(id string) {
+	s.mu.Lock()
+	delete(s.fullKeysUntil, id)
+	s.mu.Unlock()
+}
+
+func (s *server) canDeferTrackKeys(req trackRequest, t Track) bool {
+	return !req.ahead && len(t.Keys) > 1 && t.Keys[0] == hls.PrefetchKey && !s.needsFullKeys(req.id)
+}
+
+func (s *server) warmKeysAsync(parent context.Context, eng FairPlayEngine, req trackRequest, uris []string, deferred bool) {
+	if len(uris) == 0 {
+		return
+	}
+	copied := append([]string(nil), uris...)
+	var base context.Context
+	switch {
+	case req.ahead:
+		base = ampapi.InheritPriority(s.base(), parent)
+		if _, ok := ampapi.PriorityFromContext(base); !ok {
+			base = ampapi.WithPriority(base, ampapi.BackgroundPriority)
+		}
+	case deferred:
+		// Warm per-song keys ahead of moof #1 while staying below untagged
+		// interactive plays (e.g. rapid skips) and above ahead prefetch.
+		base = ampapi.WithPriority(s.base(), 0)
+	default:
+		base = ampapi.InheritPriority(s.base(), parent)
+	}
+	go func() {
+		c, cancel := context.WithTimeout(base, warmKeysTimeout)
+		defer cancel()
+		if _, err := fetchKeys(c, eng, req.id, copied); err != nil && deferred && c.Err() == nil && s.base().Err() == nil {
+			s.markNeedsFullKeys(req.id)
+		}
+	}()
+}
+
 func (r trackRequest) cacheKey() string {
 	key := fmt.Sprintf("%s/%d/%d", r.id, r.maxRate, r.maxBits)
 	if r.maxBitRate > 0 {
@@ -383,6 +482,9 @@ func (r trackRequest) cacheKey() string {
 }
 
 func (s *server) resolve(ctx context.Context, eng FairPlayEngine, req trackRequest, tm *Timings, warm bool) (Track, error) {
+	if err := ctx.Err(); err != nil {
+		return Track{}, err
+	}
 	cacheKey := req.cacheKey()
 	s.mu.Lock()
 	if c, ok := s.tracks.get(cacheKey); ok && time.Since(c.at) < trackTTL {
@@ -391,29 +493,54 @@ func (s *server) resolve(ctx context.Context, eng FairPlayEngine, req trackReque
 		return c.t, nil
 	}
 	call, ok := s.resolving[cacheKey]
-	if !ok {
-		call = &resolveCall{done: make(chan struct{})}
+	if ok {
+		call.waiters++
+		s.mu.Unlock()
+		call.promoter.PromoteFromContext(ctx)
+	} else {
+		workBase := ampapi.InheritPriority(s.base(), ctx)
+		workCtx, timeoutCancel := context.WithTimeout(workBase, time.Minute)
+		workCtx, callCancel := context.WithCancel(workCtx)
+		promoter, workCtx := ampapi.NewPriorityPromoter(workCtx)
+		call = &resolveCall{
+			done:     make(chan struct{}),
+			promoter: promoter,
+			cancel:   callCancel,
+			waiters:  1,
+		}
 		s.resolving[cacheKey] = call
+		s.mu.Unlock()
 		go func() {
-			c, cancel := context.WithTimeout(s.base(), time.Minute)
-			defer cancel()
-			call.t, call.err = s.find(c, eng, req, &call.tm, warm)
+			defer timeoutCancel()
+			defer callCancel()
+			t, err := s.find(workCtx, eng, req, &call.tm, warm)
 			s.mu.Lock()
-			delete(s.resolving, cacheKey)
-			if call.err == nil {
-				s.tracks.put(cacheKey, cachedTrack{t: call.t, at: time.Now()})
-				s.trackStore.save(s.allTracks)
+			call.t, call.err = t, err
+			if s.resolving[cacheKey] == call {
+				delete(s.resolving, cacheKey)
+				if err == nil {
+					s.tracks.put(cacheKey, cachedTrack{t: t, at: time.Now()})
+					s.trackStore.save(s.allTracks)
+				}
 			}
 			s.mu.Unlock()
 			close(call.done)
 		}()
 	}
-	s.mu.Unlock()
 	select {
 	case <-call.done:
 		*tm = call.tm
 		return call.t, call.err
 	case <-ctx.Done():
+		s.mu.Lock()
+		call.waiters--
+		if call.waiters == 0 {
+			if s.resolving[cacheKey] == call {
+				delete(s.resolving, cacheKey)
+			}
+			call.cancel()
+		}
+		s.mu.Unlock()
 		return Track{}, ctx.Err()
 	}
 }
@@ -435,12 +562,73 @@ func (s *server) forgetTrack(req trackRequest) {
 }
 
 func (s *server) find(ctx context.Context, eng FairPlayEngine, req trackRequest, tm *Timings, warm bool) (Track, error) {
+	selectOpts := hls.SelectOptions{
+		MaxSampleRate: req.maxRate,
+		MaxBitDepth:   req.maxBits,
+		MaxBitRate:    req.maxBitRate,
+	}
+	var onKeys func([]string)
+	var onPrefix func(string, mediaPrefix)
+	if warm {
+		onKeys = func(uris []string) {
+			if s.canDeferTrackKeys(req, Track{Keys: uris}) {
+				s.warmKeysAsync(ctx, eng, req, uris[:1], false)
+				s.warmKeysAsync(ctx, eng, req, uris[1:], true)
+				return
+			}
+			s.warmKeysAsync(ctx, eng, req, uris, false)
+		}
+		onPrefix = func(mediaURL string, p mediaPrefix) {
+			s.mu.Lock()
+			s.prefixes.put(mediaURL, p)
+			s.mu.Unlock()
+		}
+	}
+
+	// Try the catalog enhancedHls master playlist first when supplied, skipping
+	// subPlaybackDispatch whenever it already satisfies the requested rendition.
+	var catVariants []hls.AudioVariant
+	var catErr error
+	if req.master != "" {
+		start := time.Now()
+		body, err := getText(ctx, s.cdn, req.master)
+		tm.Master = time.Since(start).Milliseconds()
+		if err != nil {
+			catErr = err
+			if _, blocked := mediahttp.Cooldown(err); blocked || ctx.Err() != nil {
+				return Track{}, err
+			}
+		} else {
+			catVariants = hls.ParseAudioMaster(body, req.master)
+			needsDevice := req.device && req.hlsCodec == hls.CodecALAC &&
+				(req.maxRate <= 0 || req.maxRate > 48000) &&
+				!hls.MasterSatisfiesALAC(catVariants, req.maxRate, req.maxBits)
+			if !needsDevice && len(catVariants) > 0 {
+				catTM := *tm
+				catTM.Source = "catalog"
+				tr, err := resolveTrack(ctx, s.cdn, catVariants, req.hlsCodec, selectOpts, &catTM, onKeys, onPrefix)
+				if err == nil {
+					*tm = catTM
+					return tr, nil
+				}
+				catErr = err
+				if _, blocked := mediahttp.Cooldown(err); blocked || ctx.Err() != nil {
+					return Track{}, err
+				}
+			}
+		}
+	}
+
 	start := time.Now()
 	master, err := eng.M3U8(ctx, req.id)
 	tm.M3U8 = time.Since(start).Milliseconds()
 	tm.Source = "native"
 	var variants []hls.AudioVariant
 	if errors.Is(err, amcore.ErrNoHLSPlaylist) {
+		if len(catVariants) > 0 && catErr == nil && req.hlsCodec == hls.CodecALAC {
+			tm.Source = "catalog"
+			return resolveTrack(ctx, s.cdn, catVariants, req.hlsCodec, selectOpts, tm, onKeys, onPrefix)
+		}
 		fallback, ok := eng.(interface {
 			WebPlaybackVariants(context.Context, string) ([]hls.AudioVariant, error)
 		})
@@ -450,35 +638,28 @@ func (s *server) find(ctx context.Context, eng FairPlayEngine, req trackRequest,
 		tm.Source = "webplayback"
 		variants, err = fallback.WebPlaybackVariants(ctx, req.id)
 	} else if err == nil {
-		start = time.Now()
-		var body string
-		body, err = getText(ctx, s.cdn, master)
-		tm.Master = time.Since(start).Milliseconds()
-		if err == nil {
-			variants = hls.ParseAudioMaster(body, master)
+		if req.master != "" && master == req.master && len(catVariants) > 0 {
+			if errors.Is(catErr, errNoAudio) || errors.Is(catErr, errAudioLimit) {
+				return Track{}, catErr
+			}
+			if catErr == nil {
+				variants = catVariants
+			}
+		}
+		if len(variants) == 0 {
+			start = time.Now()
+			var body string
+			body, err = getText(ctx, s.cdn, master)
+			tm.Master = time.Since(start).Milliseconds()
+			if err == nil {
+				variants = hls.ParseAudioMaster(body, master)
+			}
 		}
 	}
 	if err != nil {
 		return Track{}, err
 	}
-	var onKeys func([]string)
-	var onPrefix func(string, mediaPrefix)
-	if warm {
-		onKeys = func(uris []string) {
-			copied := append([]string(nil), uris...)
-			go func() {
-				c, cancel := context.WithTimeout(s.base(), time.Minute)
-				defer cancel()
-				_, _ = fetchKeys(c, eng, req.id, copied)
-			}()
-		}
-		onPrefix = func(mediaURL string, p mediaPrefix) {
-			s.mu.Lock()
-			s.prefixes.put(mediaURL, p)
-			s.mu.Unlock()
-		}
-	}
-	return resolveTrack(ctx, s.cdn, variants, req.hlsCodec, hls.SelectOptions{MaxSampleRate: req.maxRate, MaxBitDepth: req.maxBits, MaxBitRate: req.maxBitRate}, tm, onKeys, onPrefix)
+	return resolveTrack(ctx, s.cdn, variants, req.hlsCodec, selectOpts, tm, onKeys, onPrefix)
 }
 
 func (s *server) findOnly(eng FairPlayEngine, w http.ResponseWriter, r *http.Request) {
@@ -488,7 +669,7 @@ func (s *server) findOnly(eng FairPlayEngine, w http.ResponseWriter, r *http.Req
 		return
 	}
 	var tm Timings
-	t, err := s.resolve(r.Context(), eng, req, &tm, false)
+	t, err := s.resolve(requestContext(r, req), eng, req, &tm, false)
 	if err != nil {
 		fail(w, err)
 		return
@@ -505,7 +686,7 @@ func (s *server) prepare(eng FairPlayEngine, w http.ResponseWriter, r *http.Requ
 		reply(w, http.StatusBadRequest, errorBody{"badRequest", err.Error()})
 		return
 	}
-	ctx := r.Context()
+	ctx := requestContext(r, req)
 	var tm Timings
 	t, err := s.resolve(ctx, eng, req, &tm, true)
 	if err != nil {
@@ -513,9 +694,18 @@ func (s *server) prepare(eng FairPlayEngine, w http.ResponseWriter, r *http.Requ
 		return
 	}
 	start := time.Now()
-	if _, err := fetchKeys(ctx, eng, req.id, t.Keys); err != nil {
-		fail(w, err)
-		return
+	if s.canDeferTrackKeys(req, t) {
+		s.warmKeysAsync(ctx, eng, req, t.Keys[1:], true)
+		if _, err := fetchKeys(ctx, eng, req.id, t.Keys[:1]); err != nil {
+			fail(w, err)
+			return
+		}
+	} else {
+		if _, err := fetchKeys(ctx, eng, req.id, t.Keys); err != nil {
+			fail(w, err)
+			return
+		}
+		s.clearNeedsFullKeys(req.id)
 	}
 	tm.Keys = time.Since(start).Milliseconds()
 	log.Printf("amhelper: prepare %s%s: %s (%s); m3u8 %dms, master %dms, media %dms, head %dms, keys %dms",
@@ -526,6 +716,18 @@ func (s *server) prepare(eng FairPlayEngine, w http.ResponseWriter, r *http.Requ
 	}{t, tm})
 }
 
+func fetchKey(ctx context.Context, eng FairPlayEngine, adamID, keyURI string) (*fairplay.Key, error) {
+	reqAdam := adamID
+	if keyURI == hls.PrefetchKey {
+		reqAdam = amcore.PrefetchAdamID
+	}
+	k, err := eng.Key(ctx, reqAdam, keyURI)
+	if err != nil && reqAdam == amcore.PrefetchAdamID {
+		k, err = eng.Key(ctx, adamID, keyURI)
+	}
+	return k, err
+}
+
 func fetchKeys(ctx context.Context, eng FairPlayEngine, adamID string, uris []string) ([]*fairplay.Key, error) {
 	keys := make([]*fairplay.Key, len(uris))
 	errs := make([]error, len(uris))
@@ -534,15 +736,7 @@ func fetchKeys(ctx context.Context, eng FairPlayEngine, adamID string, uris []st
 		wg.Add(1)
 		go func(idx int, keyURI string) {
 			defer wg.Done()
-			reqAdam := adamID
-			if keyURI == hls.PrefetchKey {
-				reqAdam = amcore.PrefetchAdamID
-			}
-			k, err := eng.Key(ctx, reqAdam, keyURI)
-			if err != nil && reqAdam == amcore.PrefetchAdamID {
-				k, err = eng.Key(ctx, adamID, keyURI)
-			}
-			keys[idx], errs[idx] = k, err
+			keys[idx], errs[idx] = fetchKey(ctx, eng, adamID, keyURI)
 		}(i, uri)
 	}
 	wg.Wait()
@@ -557,7 +751,7 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 		reply(w, http.StatusBadRequest, errorBody{"badRequest", "not a song"})
 		return
 	}
-	ctx := r.Context()
+	ctx := requestContext(r, req)
 	var t Track
 	var keys []*fairplay.Key
 	var ready time.Duration
@@ -570,10 +764,22 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 			fail(w, err)
 			return
 		}
-		keys, err = fetchKeys(ctx, eng, id, t.Keys)
-		if err != nil {
-			fail(w, err)
-			return
+		if s.canDeferTrackKeys(req, t) {
+			s.warmKeysAsync(ctx, eng, req, t.Keys[1:], true)
+			prefKeys, kerr := fetchKeys(ctx, eng, id, t.Keys[:1])
+			if kerr != nil {
+				fail(w, kerr)
+				return
+			}
+			keys = make([]*fairplay.Key, len(t.Keys))
+			keys[0] = prefKeys[0]
+		} else {
+			keys, err = fetchKeys(ctx, eng, id, t.Keys)
+			if err != nil {
+				fail(w, err)
+				return
+			}
+			s.clearNeedsFullKeys(id)
 		}
 		ready = time.Since(start)
 		var prefix *mediaPrefix
@@ -596,6 +802,7 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 		}
 		log.Printf("amhelper: song %s: cached media URL expired (HTTP %d); re-resolving", id, status)
 		s.forgetTrack(req)
+		req.master = ""
 		if inv, ok := eng.(interface{ InvalidateM3U8(context.Context, string) }); ok {
 			inv.InvalidateM3U8(ctx, id)
 		}
@@ -625,10 +832,16 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 			if i < 0 || i >= len(keys) {
 				i = 0
 			}
-			if fresh {
-				eng.InvalidateKey(t.Keys[i])
-				k, kerr := eng.Key(ctx, id, t.Keys[i])
+			if fresh || keys[i] == nil {
+				if fresh {
+					eng.InvalidateKey(t.Keys[i])
+				}
+				k, kerr := fetchKey(ctx, eng, id, t.Keys[i])
 				if kerr != nil {
+					if !fresh && ctx.Err() == nil {
+						s.markNeedsFullKeys(id)
+						s.forgetTrack(req)
+					}
 					return nil, kerr
 				}
 				keys[i] = k
@@ -674,7 +887,16 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 
 func appleURL(raw string) bool {
 	u, err := url.Parse(raw)
-	return err == nil && u.Scheme == "https" && (u.Hostname() == "apple.com" || strings.HasSuffix(u.Hostname(), ".apple.com"))
+	if err != nil || u.Scheme != "https" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "apple.com" || strings.HasSuffix(host, ".apple.com")
+}
+
+func legacyAsset(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && strings.HasSuffix(strings.ToLower(u.Path), ".m4p")
 }
 
 func cdnClient(stand string) (*http.Client, error) {
@@ -684,9 +906,9 @@ func cdnClient(stand string) (*http.Client, error) {
 func cdnClientWithEdge(stand string, edge *cdnhttp.EdgeTransport) (*http.Client, error) {
 	if edge == nil {
 		edge = cdnhttp.NewEdgeTransport(cdnhttp.EdgeTransportOptions{
-			DialTimeout:           30 * time.Second,
-			TLSHandshakeTimeout:   15 * time.Second,
-			ResponseHeaderTimeout: 30 * time.Second,
+			DialTimeout:           10 * time.Second,
+			TLSHandshakeTimeout:   8 * time.Second,
+			ResponseHeaderTimeout: 15 * time.Second,
 		})
 	}
 	if stand == "" {
