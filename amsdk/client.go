@@ -39,6 +39,7 @@ type Client struct {
 	cache    string
 	http     *http.Client
 	sessions map[string]*Session
+	hints    *playback.HintStore
 	closed   bool
 	closeErr error
 }
@@ -48,7 +49,7 @@ func Open(cfg Config) (*Client, error) {
 	if cfg.Manager != nil && cfg.StateDir != "" {
 		return nil, errors.New("amsdk: supply either Manager or StateDir")
 	}
-	c := &Client{manager: cfg.Manager, cache: cfg.CacheDir, account: cfg.Account, sessions: make(map[string]*Session)}
+	c := &Client{manager: cfg.Manager, cache: cfg.CacheDir, account: cfg.Account, sessions: make(map[string]*Session), hints: playback.NewHintStore()}
 	if c.manager == nil {
 		m, err := amcore.Open(cfg.StateDir, cfg.ManagerOptions)
 		if err != nil {
@@ -88,17 +89,7 @@ func subdir(dir, kind string) string {
 	return filepath.Join(dir, kind)
 }
 
-// Session returns the lazily opened playback session for the selected login.
-// Closing one session does not affect others. A later call reopens it.
-func (c *Client) Session(ctx context.Context) (*Session, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
-		return nil, ErrClosed
-	}
+func (c *Client) selectedScope(ctx context.Context) (playback.Scope, error) {
 	var (
 		info amcore.AccountInfo
 		err  error
@@ -111,9 +102,59 @@ func (c *Client) Session(ctx context.Context) (*Session, error) {
 		_, info, err = c.manager.Account(c.account)
 	}
 	if err != nil {
+		return playback.Scope{}, err
+	}
+	return playback.Scope{AccountID: info.ID, Storefront: info.Region}, nil
+}
+
+// Data binds discovery to the selected login without starting a media host.
+// Sessions on this client reuse its public catalog hints by storefront.
+func (c *Client) Data(ctx context.Context) (*Data, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	scope := playback.Scope{AccountID: info.ID, Storefront: info.Region}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, ErrClosed
+	}
+	scope, err := c.selectedScope(ctx)
+	if err != nil {
+		return nil, err
+	}
+	bound, err := c.bind(scope)
+	if err != nil {
+		return nil, err
+	}
+	return NewData(DataConfig{
+		Scope: scope, API: c.manager.AMPClient(), Hints: c.hints,
+		Current: func() bool {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return !c.closed && bound.Lifetime().Err() == nil
+		},
+		MediaUserToken: func(ctx context.Context, refresh bool) (string, error) {
+			t, err := bound.MediaUserToken(ctx, scope.AccountID, refresh)
+			return t.MusicToken, err
+		},
+	}), nil
+}
+
+// Session returns the lazily opened playback session for the selected login.
+// Closing one session does not affect others. A later call reopens it.
+func (c *Client) Session(ctx context.Context) (*Session, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, ErrClosed
+	}
+	scope, err := c.selectedScope(ctx)
+	if err != nil {
+		return nil, err
+	}
 	key := scope.Key()
 	if s := c.sessions[key]; s != nil {
 		if s.check() == nil {
@@ -134,7 +175,7 @@ func (c *Client) Session(ctx context.Context) (*Session, error) {
 
 // Account selection and binding may straddle a replacement login. Never
 // apply an old storefront's scope to a newly selected account.
-func (c *Client) openNativeSession(scope playback.Scope) (*Session, error) {
+func (c *Client) bind(scope playback.Scope) (*amcore.PlaybackAccount, error) {
 	bound, err := c.manager.BindPlayback(scope.AccountID)
 	if err != nil {
 		return nil, err
@@ -143,8 +184,16 @@ func (c *Client) openNativeSession(scope playback.Scope) (*Session, error) {
 	if err != nil || scope.AccountID != info.ID || scope.Storefront != info.Region {
 		return nil, errors.Join(ErrStaleAccount, err)
 	}
+	return bound, nil
+}
+
+func (c *Client) openNativeSession(scope playback.Scope) (*Session, error) {
+	bound, err := c.bind(scope)
+	if err != nil {
+		return nil, err
+	}
 	return NewSession(SessionConfig{
-		Playback: playback.Config{Scope: scope, API: c.manager.AMPClient(), CacheDir: subdir(c.cache, "playback")},
+		Playback: playback.Config{Scope: scope, Hints: c.hints, API: c.manager.AMPClient(), CacheDir: subdir(c.cache, "playback")},
 		Helper:   amhelper.Config{Engine: bound, Cache: subdir(c.cache, "tracks"), Covers: subdir(c.cache, "covers"), Uploads: subdir(c.cache, "uploads")},
 	})
 }
@@ -178,6 +227,7 @@ func (c *Client) Close() error {
 			c.closeErr = errors.Join(c.closeErr, s.Close())
 		}
 		c.sessions = nil
+		c.hints.Clear()
 		if c.owned {
 			c.closeErr = errors.Join(c.closeErr, c.manager.Close())
 		}

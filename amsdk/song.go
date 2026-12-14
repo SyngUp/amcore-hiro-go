@@ -3,6 +3,7 @@ package amsdk
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,6 +23,7 @@ type Song struct {
 	ArtworkURL                   string
 	Duration                     time.Duration
 	Uploaded                     bool
+	Hints                        playback.AudioHints
 }
 
 // ErrSongID means the supplied identity cannot be used for this operation.
@@ -37,10 +39,18 @@ func SongFromID(id string) Song {
 	return Song{CatalogID: id}
 }
 
+func catalogHints(traits []string, master string, present bool) playback.AudioHints {
+	return playback.AudioHints{
+		TraitsKnown: traits != nil, Traits: slices.Clone(traits),
+		MasterKnown: present || master != "", MasterURL: master,
+	}
+}
+
 // CatalogSong keeps the catalog identity, even when an album provides the cover.
 func CatalogSong(s ampapi.Song) Song {
 	art, _ := s.DisplayArtwork()
-	song := Song{CatalogID: s.ID, Title: s.Name, ArtistName: s.ArtistName, AlbumName: s.AlbumName,
+	song := Song{Hints: catalogHints(s.AudioTraits, s.EnhancedHLS, s.ExtendedAssetURLsKnown),
+		CatalogID: s.ID, Title: s.Name, ArtistName: s.ArtistName, AlbumName: s.AlbumName,
 		ArtworkURL: art, Duration: time.Duration(s.DurationInMillis) * time.Millisecond}
 	if ampapi.IsLibrarySongID(s.ID) {
 		song.LibraryID, song.CatalogID = s.ID, ""
@@ -76,7 +86,8 @@ func BrowseSong(it browse.Item) (Song, bool) {
 	if it.Kind != browse.ItemSong {
 		return Song{}, false
 	}
-	s := Song{Title: it.Title, ArtistName: it.Subtitle, AlbumName: it.AlbumName,
+	s := Song{Hints: catalogHints(it.AudioTraits, it.EnhancedHLS, it.ExtendedAssetURLsKnown),
+		Title: it.Title, ArtistName: it.Subtitle, AlbumName: it.AlbumName,
 		ArtworkURL: it.ImageURL, Duration: time.Duration(it.DurationMS) * time.Millisecond,
 		CatalogID: it.CatalogID, LibraryID: it.LibraryID, Uploaded: it.Uploaded}
 	if ampapi.IsLibrarySongID(it.ID) {
@@ -101,7 +112,10 @@ func (s Song) Request(quality string, policy playback.QualityPolicy) (playback.R
 		return playback.Request{}, ErrSongID
 	}
 	r := playback.Request{ID: s.CatalogID, Kind: playback.KindCatalog, Quality: quality, Policy: policy}
-	if r.ID == "" {
+	if r.ID != "" {
+		r.Hints = s.Hints
+		r.Hints.Traits = slices.Clone(s.Hints.Traits)
+	} else {
 		r.ID, r.Kind = s.LibraryID, playback.KindLibrary
 		if s.Uploaded {
 			r.Kind = playback.KindUpload

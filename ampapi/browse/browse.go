@@ -187,6 +187,8 @@ type Item struct {
 	InFavorites  bool
 	IsLive       bool
 	Uploaded     bool
+
+	ExtendedAssetURLsKnown bool // an extendedAssetUrls object was present
 }
 
 // Section represents one shelf or block on a browse or detail page.
@@ -394,16 +396,18 @@ func mapItem(doc *ampapi.Document, raw *ampapi.Resource) (Item, bool) {
 		if ampapi.IsCatalogID(it.ID) {
 			it.CatalogID = it.ID
 		}
-		if a.ExtendedAssetURLs != nil && a.ExtendedAssetURLs.EnhancedHLS != "" {
+		if a.ExtendedAssetURLs != nil {
+			it.ExtendedAssetURLsKnown = true
 			it.EnhancedHLS = a.ExtendedAssetURLs.EnhancedHLS
 		}
 		if r.Type == "library-songs" {
 			if cats := doc.All(r.Related("catalog").Data); len(cats) > 0 {
 				ca := cats[0].Attrs()
-				if len(it.AudioTraits) == 0 && len(ca.AudioTraits) > 0 {
+				if len(it.AudioTraits) == 0 && ca.AudioTraits != nil {
 					it.AudioTraits = ca.AudioTraits
 				}
-				if it.EnhancedHLS == "" && ca.ExtendedAssetURLs != nil && ca.ExtendedAssetURLs.EnhancedHLS != "" {
+				if it.EnhancedHLS == "" && ca.ExtendedAssetURLs != nil {
+					it.ExtendedAssetURLsKnown = true
 					it.EnhancedHLS = ca.ExtendedAssetURLs.EnhancedHLS
 				}
 			}

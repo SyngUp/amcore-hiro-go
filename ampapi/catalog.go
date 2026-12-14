@@ -57,6 +57,7 @@ type Song struct {
 	AlbumArtworkColors        ArtworkColors
 	EnhancedHLS               string
 	ExtendedAssetURLsResolved bool
+	ExtendedAssetURLsKnown    bool // response included an extendedAssetUrls object, even if empty
 	AlbumID                   string
 	AlbumArtist               string
 	AlbumArtists              []string
@@ -330,7 +331,7 @@ type rawSong struct {
 			CatalogID   FlexString `json:"catalogId"`
 			ReportingID string     `json:"reportingId"`
 		} `json:"playParams"`
-		ExtendedAssetUrls struct {
+		ExtendedAssetUrls *struct {
 			EnhancedHLS string `json:"enhancedHls"`
 		} `json:"extendedAssetUrls"`
 		AudioTraits []string `json:"audioTraits"`
@@ -504,10 +505,13 @@ func mapSong(raw rawSong) Song {
 		AppleDigitalMaster: a.IsAppleDigitalMaster,
 		ArtworkURL:         a.Artwork.URL,
 		ArtworkColors:      a.Artwork.colors(),
-		EnhancedHLS:        a.ExtendedAssetUrls.EnhancedHLS,
 		HiResLossless:      slices.Contains(a.AudioTraits, "hi-res-lossless"),
 		AudioTraits:        a.AudioTraits,
 		URL:                a.URL,
+	}
+	if a.ExtendedAssetUrls != nil {
+		s.ExtendedAssetURLsKnown = true
+		s.EnhancedHLS = a.ExtendedAssetUrls.EnhancedHLS
 	}
 	if len(raw.Relationships.Albums.Data) > 0 {
 		al := raw.Relationships.Albums.Data[0]

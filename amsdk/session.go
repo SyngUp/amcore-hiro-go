@@ -91,11 +91,20 @@ func NewSession(cfg SessionConfig) (*Session, error) {
 	s.http = &hc
 	p.HTTPClient = s.http
 	p.HelperBase = func(context.Context) (string, error) { return host.Base(), s.check() }
+	s.services = services{owner: s, hints: p.Hints, identity: scope, token: p.MediaUserToken, region: p.Storefront}
+	if p.Hints != nil && scope.Storefront == "" {
+		p.Storefront = func(ctx context.Context) (string, error) {
+			if sf := s.knownStorefront(); sf != "" || s.region == nil {
+				return sf, nil
+			}
+			return s.region(ctx)
+		}
+	}
 	s.resolver, err = playback.New(p)
 	if err != nil {
 		return nil, errors.Join(err, s.Close())
 	}
-	s.services = services{api: s.resolver.AMPClient(), owner: s, identity: scope, token: p.MediaUserToken, region: p.Storefront}
+	s.api = s.resolver.AMPClient()
 	return s, nil
 }
 
@@ -156,6 +165,13 @@ func (s *Session) Warm(ctx context.Context, req playback.Request) error {
 // PreparedOrPreparing reports whether this identity already has a plan.
 func (s *Session) PreparedOrPreparing(req playback.Request) bool {
 	return s.check() == nil && s.resolver.PreparedOrPreparing(req)
+}
+
+// NoteHints merges catalog observations into this session's resolver.
+func (s *Session) NoteHints(id string, hints playback.AudioHints) {
+	if s.check() == nil {
+		s.resolver.NoteHints(id, hints)
+	}
 }
 
 // NoteAudio records traits learned while browsing the same storefront.
