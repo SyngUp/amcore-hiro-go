@@ -18,6 +18,7 @@ type StreamInfo struct {
 	Type             string                  `json:"type"` // m4a: ALAC or AAC in an MP4
 	Quality          string                  `json:"quality,omitempty"`
 	NoAtmos          bool                    `json:"noAtmos,omitempty"`
+	NoHiRes          bool                    `json:"noHiRes,omitempty"`
 	BitRate          int                     `json:"bitRate,omitempty"`
 	SampleRate       int                     `json:"sampleRate,omitempty"`
 	BitDepth         int                     `json:"bitDepth,omitempty"`

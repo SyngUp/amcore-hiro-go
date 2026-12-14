@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/SyngUp/amcore-hiro-go/playback"
 )
 
 // The cache gives back what it kept, at the quality asked for or a better
@@ -215,3 +217,91 @@ func TestCacheManagementLeavesUnrelatedFilesAndActiveParts(t *testing.T) {
 		t.Fatalf("left %v: %v", left, err)
 	}
 }
+
+func TestCacheNoHiResServesHiResAndBackfillsLegacyEntry(t *testing.T) {
+	dir := t.TempDir()
+	c := NewCache(dir, 10<<20)
+
+	keep := func(id, ask string, st StreamInfo) {
+		st.Type = "m4a"
+		f := c.part(&st)
+		_, _ = f.Write(make([]byte, 128))
+		_ = f.Close()
+		c.keep(id, ask, &st, f.Name(), 128)
+	}
+
+	// Song kept from a Hi-Res ask with FallbackUnavailable sets NoHiRes and hits future Hi-Res lookups.
+	keep("no-hires", "hires", StreamInfo{Quality: "lossless", FallbackReason: playback.FallbackUnavailable})
+	dl, st, ok := c.Lookup("no-hires", "hires")
+	if !ok || st.Quality != "lossless" || !st.NoHiRes || st.RequestedQuality != "hires" || st.FallbackReason != playback.FallbackUnavailable {
+		t.Fatalf("NoHiRes lookup = (%v, %+v)", ok, st)
+	}
+	dl.Close()
+
+	// FallbackLimit (e.g. DAC cap) must NOT mark NoHiRes.
+	keep("limited", "hires", StreamInfo{Quality: "lossless", FallbackReason: playback.FallbackLimit})
+	if c.Has("limited", "hires") {
+		t.Fatal("FallbackLimit lossless entry must not serve an uncapped hires ask")
+	}
+
+	// Atmos ask with NoAtmos=false must still miss a NoHiRes lossless entry so Atmos can be checked.
+	if c.Has("no-hires", Ask("hires", AtmosHeadphones)) {
+		t.Fatal("NoHiRes without NoAtmos must not serve Atmos ask")
+	}
+
+	// Legacy v1.3.0/v1.3.1 lossless entry (NoHiRes=false) misses initial probe, then
+	// OpenTrack after Resolve reuses the disk file without downloading and backfills NoHiRes.
+	var httpHits int
+	eng := NewEngine(Events{}, WithCache(c))
+	defer eng.Close()
+	eng.SetHTTPClient(&http.Client{Transport: testRoundTripFunc(func(*http.Request) (*http.Response, error) {
+		httpHits++
+		return nil, io.ErrUnexpectedEOF
+	})})
+	legacyBytes, err := os.ReadFile("testdata/seek-aac-frag.m4a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyInfo := &StreamInfo{Quality: "lossless", Type: "m4a", Size: int64(len(legacyBytes))}
+	part := c.part(legacyInfo)
+	_, _ = part.Write(legacyBytes)
+	_ = part.Close()
+	c.keep("legacy", "lossless", legacyInfo, part.Name(), int64(len(legacyBytes)))
+
+	// Call 1: cache-only probe misses because legacy JSON lacks NoHiRes.
+	if _, err := eng.OpenTrack(context.Background(), TrackRequest{Key: "k1", TrackID: "legacy", Quality: "hires"}); err != ErrCacheMiss {
+		t.Fatalf("expected ErrCacheMiss on legacy entry, got %v", err)
+	}
+
+	// Call 2: after Resolve returns Quality="lossless" + FallbackUnavailable, OpenTrack
+	// hits the on-disk lossless file directly (0 HTTP downloads) and backfills NoHiRes.
+	h, err := eng.OpenTrack(context.Background(), TrackRequest{
+		Key:     "k2",
+		TrackID: "legacy",
+		Quality: "hires",
+		URL:     "http://example.invalid/should-not-download.m4a",
+		Info: &StreamInfo{
+			URL:              "http://example.invalid/should-not-download.m4a",
+			Type:             "m4a",
+			Quality:          "lossless",
+			RequestedQuality: "hires",
+			FallbackReason:   playback.FallbackUnavailable,
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenTrack legacy fallback hit failed: %v", err)
+	}
+	h.Close()
+	if httpHits != 0 {
+		t.Fatalf("OpenTrack downloaded %d times instead of reusing legacy cache", httpHits)
+	}
+
+	// Call 3: next cache-only probe for "hires" now hits disk immediately!
+	if !c.Has("legacy", "hires") {
+		t.Fatal("legacy entry was not backfilled with NoHiRes")
+	}
+}
+
+type testRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f testRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

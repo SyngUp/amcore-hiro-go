@@ -691,7 +691,16 @@ func (e *Engine) OpenTrack(ctx context.Context, req TrackRequest) (*TrackHandle,
 		}
 		dl = startLiveDownload(ctx, st.URL, opts)
 	} else if cache != nil && req.Quality != "" {
-		if kept, keptInfo, ok := cache.Lookup(cacheID, req.Quality); ok {
+		kept, keptInfo, ok := cache.Lookup(cacheID, req.Quality)
+		if !ok && (req.URL != "" || st.URL != "") && st.Quality != "" && st.Quality != req.Quality && !IsAtmos(st.Quality) {
+			if alt, altInfo, altOK := cache.Lookup(cacheID, st.Quality); altOK {
+				kept, keptInfo, ok = alt, altInfo, true
+				if disk, isDisk := cache.(*Cache); isDisk {
+					disk.noteResolved(cacheID, req.Quality, keptInfo, st)
+				}
+			}
+		}
+		if ok {
 			if kept == nil || keptInfo == nil {
 				if kept != nil {
 					kept.Close()
@@ -701,6 +710,11 @@ func (e *Engine) OpenTrack(ctx context.Context, req TrackRequest) (*TrackHandle,
 			if st.RequestedQuality != "" {
 				keptInfo.RequestedQuality = st.RequestedQuality
 				if st.Quality == keptInfo.Quality {
+					keptInfo.FallbackReason = st.FallbackReason
+				}
+			} else if keptInfo.RequestedQuality != req.Quality {
+				keptInfo.RequestedQuality = req.Quality
+				if st.Quality == keptInfo.Quality && st.FallbackReason != "" {
 					keptInfo.FallbackReason = st.FallbackReason
 				}
 			}

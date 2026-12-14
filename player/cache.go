@@ -86,7 +86,10 @@ func (c *Cache) Lookup(id, ask string) (*Download, *StreamInfo, bool) {
 	// Metadata belongs to the stored rendition. A previous request's
 	// reason for falling back need not apply to this play.
 	st.RequestedQuality, st.FallbackReason = ask, ""
-	if _, spatial := SplitAsk(ask); spatial != AtmosOff && !IsAtmos(st.Quality) {
+	level, spatial := SplitAsk(ask)
+	if spatial != AtmosOff && !IsAtmos(st.Quality) {
+		st.FallbackReason = playback.FallbackUnavailable
+	} else if level == "hires" && st.Quality == "lossless" {
 		st.FallbackReason = playback.FallbackUnavailable
 	}
 	// Played now: the last to go.
@@ -126,6 +129,16 @@ func (c *Cache) find(id, ask string) (*os.File, *StreamInfo, bool) {
 			continue
 		}
 		return f, st, true
+	}
+	// A lossless entry kept after a Hi-Res ask proved the song has no Hi-Res
+	// rendition (NoHiRes) can serve subsequent Hi-Res asks directly from disk.
+	if level == "hires" {
+		if f, st, ok := c.open(id, "lossless"); ok {
+			if st.NoHiRes && (atmos == AtmosOff || st.NoAtmos) {
+				return f, st, true
+			}
+			f.Close()
+		}
 	}
 	return nil, nil, false
 }
@@ -216,23 +229,72 @@ func (c *Cache) keep(id, ask string, st *StreamInfo, part string, n int64) (stri
 	kept.Size = n
 	// The URL is of no use once it's here, and a source may sign it.
 	kept.URL, kept.RequestedQuality, kept.FallbackReason = "", "", ""
-	quality, _ := SplitAsk(ask)
+	askLevel, _ := SplitAsk(ask)
+	quality := askLevel
 	if keepable(kept.Quality, kept.Type) {
 		quality = kept.Quality
 	}
 	if !keepable(quality, kept.Type) {
 		return part, false
 	}
+	if askLevel == "hires" && quality == "lossless" && st.FallbackReason == playback.FallbackUnavailable {
+		kept.NoHiRes = true
+	}
 	kept.Quality = quality
 	key := cacheKey(id, quality)
-	meta, _ := json.Marshal(kept)
 	path := filepath.Join(c.dir, key+"."+kept.Type)
 	if os.Rename(part, path) != nil {
 		return part, false
 	}
-	os.WriteFile(filepath.Join(c.dir, key+".json"), meta, 0o600)
+	c.writeMeta(key, kept)
 	c.prune(path)
 	return path, true
+}
+
+func (c *Cache) writeMeta(key string, st StreamInfo) {
+	meta, err := json.Marshal(st)
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(c.dir, ".meta-*.part")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(meta); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath)
+		return
+	}
+	if os.Rename(tmpPath, filepath.Join(c.dir, key+".json")) != nil {
+		os.Remove(tmpPath)
+	}
+}
+
+// noteResolved backfills negative capability flags learned from a fresh
+// stream resolution onto an already-kept entry so future plays hit on the
+// initial cache probe without another network round-trip.
+func (c *Cache) noteResolved(id, ask string, kept *StreamInfo, resolved *StreamInfo) {
+	if c == nil || kept == nil || resolved == nil || kept.Quality != resolved.Quality || !keepable(kept.Quality, kept.Type) {
+		return
+	}
+	askLevel, _ := SplitAsk(ask)
+	wantNoHiRes := kept.NoHiRes || (askLevel == "hires" && kept.Quality == "lossless" && resolved.FallbackReason == playback.FallbackUnavailable)
+	wantNoAtmos := kept.NoAtmos || resolved.NoAtmos
+	if wantNoHiRes == kept.NoHiRes && wantNoAtmos == kept.NoAtmos {
+		return
+	}
+	updated := *kept
+	updated.URL, updated.RequestedQuality, updated.FallbackReason = "", "", ""
+	updated.NoHiRes = wantNoHiRes
+	updated.NoAtmos = wantNoAtmos
+	c.writeMeta(cacheKey(id, kept.Quality), updated)
+	kept.NoHiRes = wantNoHiRes
+	kept.NoAtmos = wantNoAtmos
 }
 
 // Size returns how many bytes the songs kept take.
