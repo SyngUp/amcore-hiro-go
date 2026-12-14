@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/Eyevinn/mp4ff v0.64.0
-	github.com/SyngUp/amcore-hiro-go v1.4.0
+	github.com/SyngUp/amcore-hiro-go v1.5.3
 	github.com/ebitengine/purego v0.11.1
 	github.com/egoist/mygo v1.0.0-beta.9
 	github.com/tetratelabs/wazero v1.12.0
