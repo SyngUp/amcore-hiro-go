@@ -49,6 +49,18 @@ type PlaybackRouteEvent struct {
 	Failover      bool // true when an earlier candidate failed before success
 }
 
+// PlaybackCacheEvent reports a playback manifest or FairPlay key served from
+// Manager or PlaybackAccount cache before account-pool dispatch.
+// For [PrefetchKeyURI] key hits, AdamID is normalized to [PrefetchAdamID] to
+// match [PlaybackRouteEvent]. No URLs, key material, cookies, or tokens are
+// ever included in this event.
+type PlaybackCacheEvent struct {
+	Op     string // "m3u8", "webplayback", or "key"
+	AdamID string
+	Tier   string // "memory" or "disk"
+	Bound  bool   // true when served on a bound PlaybackAccount rather than pooled Manager
+}
+
 // CrossRegionRefusalEvent describes a peer-storefront regional refusal
 // (3076/3077/3046/-1002) observed during pooled playback dispatch, allowing
 // callers (such as EAFP batch downloaders) to trigger on-demand eligibility
@@ -186,6 +198,12 @@ type ManagerOptions struct {
 	// OnCrossRegionRefusal is an optional callback invoked when a peer-region
 	// account returns [ErrRegionalUnavailable] during pooled playback dispatch.
 	OnCrossRegionRefusal func(ctx context.Context, ev CrossRegionRefusalEvent)
+	// OnPlaybackCacheHit is an optional callback invoked when a playback
+	// manifest (M3U8, WebPlaybackVariants) or FairPlay key (Key, PrepareKeys,
+	// PrefetchKeys) is served directly from Manager or PlaybackAccount cache
+	// before account-pool dispatch. When nil, cache lookups incur zero extra
+	// allocations or lock contention.
+	OnPlaybackCacheHit func(ctx context.Context, ev PlaybackCacheEvent)
 }
 
 type managedAccount struct {
@@ -326,6 +344,7 @@ type Manager struct {
 	onAccountOutcome     func(accountID string, err error)
 	onPlaybackRoute      func(ctx context.Context, ev PlaybackRouteEvent)
 	onCrossRegionRefusal func(ctx context.Context, ev CrossRegionRefusalEvent)
+	onPlaybackCacheHit   func(ctx context.Context, ev PlaybackCacheEvent)
 
 	mu                 sync.RWMutex
 	bindingsClosed     bool
@@ -415,6 +434,7 @@ func Open(stateDir string, opts ManagerOptions) (*Manager, error) {
 		onAccountOutcome:     opts.OnAccountOutcome,
 		onPlaybackRoute:      opts.OnPlaybackRoute,
 		onCrossRegionRefusal: opts.OnCrossRegionRefusal,
+		onPlaybackCacheHit:   opts.OnPlaybackCacheHit,
 		logins:               map[string]*pendingLogin{},
 		flights:              map[string]*keyFlight{},
 		m3u8Flights:          map[string]*m3u8Flight{},
@@ -1090,7 +1110,7 @@ func (m *Manager) regionScopeLocked(region string) string {
 }
 
 func (a *managedAccount) playbackPool() playbackPool {
-	return playbackPool{primary: []*managedAccount{a}, scope: a.playbackScope(), explicit: true}
+	return playbackPool{primary: []*managedAccount{a}, scope: a.playbackScope(), explicit: true, bound: true}
 }
 
 type playbackPool struct {
@@ -1100,6 +1120,7 @@ type playbackPool struct {
 	region   string
 	asset    playbackAsset
 	explicit bool
+	bound    bool
 }
 
 func (m *Manager) crossRegionAsset(asset playbackAsset) playbackAsset {
@@ -1180,6 +1201,7 @@ func (m *Manager) pickPlaybackPoolWithMode(ctx context.Context, selector string,
 		if !regionOnly {
 			if i := m.accountIndexLocked(sel); i >= 0 {
 				p := m.accounts[i].playbackPool()
+				p.bound = false
 				p.asset = asset
 				return p, nil
 			}
@@ -1473,6 +1495,18 @@ func (m *Manager) notifyCrossRegionRefusal(ctx context.Context, op, adamID strin
 		AccountID:     a.id,
 		AccountName:   a.name,
 		AccountRegion: a.regionCode(),
+	})
+}
+
+func (m *Manager) notifyPlaybackCacheHit(ctx context.Context, op, adamID, tier string, bound bool) {
+	if m == nil || m.onPlaybackCacheHit == nil || op == "" || tier == "" {
+		return
+	}
+	m.onPlaybackCacheHit(ctx, PlaybackCacheEvent{
+		Op:     op,
+		AdamID: adamID,
+		Tier:   tier,
+		Bound:  bound,
 	})
 }
 
@@ -2400,12 +2434,13 @@ func (m *Manager) key(ctx context.Context, adamID, keyURI string, keys *KeyStore
 	if keyURI == "" {
 		return nil, errors.New("amcore: empty keyURI")
 	}
-	if k, ok := keys.Get(keyURI); ok {
-		return k, nil
-	}
 	reqAdam := strings.TrimSpace(adamID)
 	if keyURI == PrefetchKeyURI {
 		reqAdam = PrefetchAdamID
+	}
+	if k, tier, ok := keys.getWithTier(keyURI); ok {
+		m.notifyPlaybackCacheHit(ctx, "key", reqAdam, tier, bound != nil)
+		return k, nil
 	}
 	asset := assetHLS
 	if IsWebPlaybackKeyURI(keyURI) {
@@ -2580,9 +2615,23 @@ func (m *Manager) PrefetchKeys(ctx context.Context, selector string, adamID stri
 		return
 	}
 	var uncached []string
+	var hitCtx context.Context
 	for _, uri := range uniq {
 		if m.keys != nil {
-			if _, ok := m.keys.Get(uri); ok {
+			if _, tier, ok := m.keys.getWithTier(uri); ok {
+				if m.onPlaybackCacheHit != nil {
+					if hitCtx == nil {
+						hitCtx = ampapi.WithPriority(ctx, ampapi.BackgroundPriority)
+						if sel := strings.TrimSpace(selector); sel != "" {
+							hitCtx = WithAccount(hitCtx, sel)
+						}
+					}
+					reqAdam := strings.TrimSpace(adamID)
+					if uri == PrefetchKeyURI {
+						reqAdam = PrefetchAdamID
+					}
+					m.notifyPlaybackCacheHit(hitCtx, "key", reqAdam, tier, false)
+				}
 				continue
 			}
 		}
@@ -2591,9 +2640,12 @@ func (m *Manager) PrefetchKeys(ctx context.Context, selector string, adamID stri
 	if len(uncached) == 0 {
 		return
 	}
-	bgCtx := ampapi.WithPriority(ctx, ampapi.BackgroundPriority)
-	if sel := strings.TrimSpace(selector); sel != "" {
-		bgCtx = WithAccount(bgCtx, sel)
+	bgCtx := hitCtx
+	if bgCtx == nil {
+		bgCtx = ampapi.WithPriority(ctx, ampapi.BackgroundPriority)
+		if sel := strings.TrimSpace(selector); sel != "" {
+			bgCtx = WithAccount(bgCtx, sel)
+		}
 	}
 	for _, uri := range uncached {
 		go func(keyURI string) {

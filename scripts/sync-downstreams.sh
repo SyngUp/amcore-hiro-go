@@ -8,7 +8,36 @@
 set -euo pipefail
 
 MODE="check"
-PROJECTS_ROOT=$(cd "$(dirname "$0")/.." && dirname "$(pwd)")
+PROJECTS_ROOT=""
+REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
+
+detect_projects_root() {
+  local parent grand common_dir common_repo common_parent common_grand
+  parent=$(dirname "$REPO_ROOT")
+  if [ -f "$parent/apple-music-downloader/go.mod" ]; then
+    printf '%s\n' "$parent"
+    return
+  fi
+  grand=$(dirname "$parent")
+  if [ -f "$grand/apple-music-downloader/go.mod" ]; then
+    printf '%s\n' "$grand"
+    return
+  fi
+  if common_dir=$(git -C "$REPO_ROOT" rev-parse --git-common-dir 2>/dev/null); then
+    common_repo=$(cd "$REPO_ROOT" && cd "$common_dir/.." && pwd)
+    common_parent=$(dirname "$common_repo")
+    if [ -f "$common_parent/apple-music-downloader/go.mod" ]; then
+      printf '%s\n' "$common_parent"
+      return
+    fi
+    common_grand=$(dirname "$common_parent")
+    if [ -f "$common_grand/apple-music-downloader/go.mod" ]; then
+      printf '%s\n' "$common_grand"
+      return
+    fi
+  fi
+  printf '%s\n' "$parent"
+}
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -16,6 +45,10 @@ while [ "$#" -gt 0 ]; do
     --apply) MODE="apply" ;;
     --root)
       shift
+      if [ "$#" -eq 0 ] || [ -z "$1" ]; then
+        echo "--root requires a directory argument" >&2
+        exit 2
+      fi
       PROJECTS_ROOT="$1"
       ;;
     -h|--help)
@@ -30,7 +63,10 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
-REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
+if [ -z "$PROJECTS_ROOT" ]; then
+  PROJECTS_ROOT=$(detect_projects_root)
+fi
+
 git -C "$REPO_ROOT" fetch --tags origin --quiet 2>/dev/null || true
 
 latest_tag() {
@@ -87,5 +123,6 @@ check_or_bump_mod() {
 
 echo ""
 echo "=== Checking downstream modules under $PROJECTS_ROOT ==="
-check_or_bump_mod "amdl-hiro-port" "$PROJECTS_ROOT/amdl-hiro-port"
-check_or_bump_mod "ringo-hiro-port" "$PROJECTS_ROOT/ringo-hiro-port"
+check_or_bump_mod "apple-music-downloader" "$PROJECTS_ROOT/apple-music-downloader"
+check_or_bump_mod "ringo" "$PROJECTS_ROOT/ringo"
+check_or_bump_mod "mygo-music-apple-music/helper" "$PROJECTS_ROOT/mygo-music-apple-music/helper"

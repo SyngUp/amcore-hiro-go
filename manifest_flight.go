@@ -27,6 +27,7 @@ func resolveManifest[T any](ctx context.Context, m *Manager, flights map[string]
 	m.manifestMu.Lock()
 	if v, err, hit := lookup(); hit {
 		m.manifestMu.Unlock()
+		m.notifyPlaybackCacheHit(ctx, op, id, "memory", pool.bound)
 		return v, err
 	}
 	f := flights[key]

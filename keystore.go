@@ -70,36 +70,41 @@ func keyFilename(uri string) string {
 
 // Get retrieves a cached *fairplay.Key by keyURI from memory or disk.
 func (s *KeyStore) Get(uri string) (*fairplay.Key, bool) {
+	k, _, ok := s.getWithTier(uri)
+	return k, ok
+}
+
+func (s *KeyStore) getWithTier(uri string) (*fairplay.Key, string, bool) {
 	if s == nil || uri == "" {
-		return nil, false
+		return nil, "", false
 	}
 	s.mu.Lock()
 	if el, ok := s.items[uri]; ok {
 		s.ll.MoveToFront(el)
 		k := el.Value.(*keyCacheItem).key
 		s.mu.Unlock()
-		return k, true
+		return k, "memory", true
 	}
 	diskDir := s.diskDir
 	s.mu.Unlock()
 
 	if diskDir == "" {
-		return nil, false
+		return nil, "", false
 	}
 	path := filepath.Join(diskDir, keyFilename(uri))
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, false
+		return nil, "", false
 	}
 	k, err := fairplay.UnmarshalKey(raw)
 	if err != nil {
 		_ = os.Remove(path)
-		return nil, false
+		return nil, "", false
 	}
 	now := time.Now()
 	_ = os.Chtimes(path, now, now)
 	s.putMemory(uri, k)
-	return k, true
+	return k, "disk", true
 }
 
 // Put stores k in memory and (if configured) persists its 32-byte binary form
