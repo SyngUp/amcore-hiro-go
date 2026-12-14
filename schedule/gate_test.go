@@ -448,3 +448,40 @@ func TestRequestGateWritePenalizesWithoutReplay(t *testing.T) {
 		}
 	})
 }
+
+func TestRequestGateZeroRetriesKeeps429CooldownAndBody(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := WithMaxRetries(t.Context(), 0)
+		gate := NewRequestGate(1, 1, 1)
+		calls := 0
+		client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			calls++
+			return &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Header:     http.Header{"Retry-After": {"7"}},
+				Body:       io.NopCloser(strings.NewReader("slow down")),
+			}, nil
+		})}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://example.test/", strings.NewReader("data"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.GetBody = func() (io.ReadCloser, error) {
+			t.Error("rewound request with retries disabled")
+			return http.NoBody, nil
+		}
+		start := time.Now()
+		resp, err := gate.DoWith429Retry(ctx, client, req, true, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil || string(body) != "slow down" || resp.StatusCode != 429 || calls != 1 || time.Since(start) != 0 {
+			t.Fatalf("calls=%d status=%d body=%q err=%v elapsed=%v", calls, resp.StatusCode, body, err, time.Since(start))
+		}
+		if got := gate.CooldownRemaining("example.test"); got != 7*time.Second || gate.CooldownRemaining("") > 0 {
+			t.Fatalf("host cooldown = %v, want 7s for example.test only", got)
+		}
+	})
+}

@@ -583,3 +583,41 @@ func TestCheckpointStreamYieldsPermitOnCatchUp(t *testing.T) {
 		t.Fatalf("Offset = %d, want %d", reader.Offset(), len(part1)+len(part2))
 	}
 }
+
+func TestSegmentRetryCap(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Retry-After", "7")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+	for _, tc := range []struct {
+		ctx  context.Context
+		want int
+	}{
+		{t.Context(), 3},
+		{schedule.WithMaxRetries(t.Context(), 0), 0},
+		{schedule.WithMaxRetries(t.Context(), 1), 1},
+	} {
+		calls.Store(0)
+		backoffs := 0
+		tr := rangeTransfer{uri: srv.URL, client: srv.Client(), dl: &SegmentedDownloader{
+			retryBackoff: func(attempt int, delay time.Duration) time.Duration {
+				if attempt != backoffs || delay != 7*time.Second {
+					t.Errorf("backoff attempt=%d delay=%v", attempt, delay)
+				}
+				backoffs++
+				return 0
+			},
+		}}
+		env := &segmentHedgeEnv{policy: HedgePolicy{Disabled: true}, stats: newSegmentTransferStats(), suppress: new(atomic.Bool)}
+		_, _, err := tr.fetchSegmentWithRetry(tc.ctx, 0, 0, 9, 10, env, nil)
+		if err == nil || !strings.Contains(err.Error(), "429") || !env.suppress.Load() {
+			t.Fatalf("backpressure=%t err=%v", env.suppress.Load(), err)
+		}
+		if int(calls.Load()) != tc.want+1 || backoffs != tc.want || env.stats.chunkRetries != tc.want {
+			t.Fatalf("want %d retries: calls=%d backoffs=%d retries=%d", tc.want, calls.Load(), backoffs, env.stats.chunkRetries)
+		}
+	}
+}

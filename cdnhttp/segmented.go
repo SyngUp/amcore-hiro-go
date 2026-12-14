@@ -1894,7 +1894,8 @@ func (t *rangeTransfer) fetchSegmentWithRetry(
 	onChunkProgress func(int64),
 ) ([]byte, bool, error) {
 	var lastErr error
-	for attempt := 0; attempt <= segmentMaxRetries; attempt++ {
+	maxRetries := schedule.EffectiveMaxRetries(ctx, segmentMaxRetries)
+	for attempt := 0; attempt <= maxRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
 		}
@@ -1906,7 +1907,7 @@ func (t *rangeTransfer) fetchSegmentWithRetry(
 			return data, hedgedWin, nil
 		}
 		lastErr = err
-		if !retryable || attempt == segmentMaxRetries || ctx.Err() != nil {
+		if !retryable || attempt == maxRetries || ctx.Err() != nil {
 			return nil, false, err
 		}
 		backoff := segmentRetryBackoff

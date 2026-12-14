@@ -26,6 +26,7 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/cdnhttp"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/internal/plist"
+	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
 
 const (
@@ -608,6 +609,7 @@ func (c *Client) doStoreRequest(
 	c.storeInFlight.Add(1)
 	defer c.storeInFlight.Add(-1)
 
+	maxRetries := schedule.EffectiveMaxRetries(ctx, storeMaxRetries)
 	backoffFn := c.retryBackoff
 	if backoffFn == nil {
 		backoffFn = defaultStoreRetryBackoff
@@ -638,7 +640,7 @@ func (c *Client) doStoreRequest(
 			release()
 		}
 		if err != nil {
-			if attempt >= storeMaxRetries || (!reqTimedOut && !isRetryableStoreError(ctx, err)) {
+			if attempt >= maxRetries || (!reqTimedOut && !isRetryableStoreError(ctx, err)) {
 				return 0, nil, nil, err
 			}
 			if waitErr := waitWithContext(ctx, backoffFn(attempt)); waitErr != nil {
@@ -654,7 +656,7 @@ func (c *Client) doStoreRequest(
 			if c.storeGate != nil {
 				c.storeGate.Penalize(delay)
 			}
-			if attempt >= storeMaxRetries {
+			if attempt >= maxRetries {
 				return status, respHdr, respBody, nil
 			}
 			if c.storeGate == nil {
@@ -664,7 +666,7 @@ func (c *Client) doStoreRequest(
 			}
 			continue
 		}
-		if isRetryableStoreStatus(status) && attempt < storeMaxRetries {
+		if isRetryableStoreStatus(status) && attempt < maxRetries {
 			if waitErr := waitWithContext(ctx, backoffFn(attempt)); waitErr != nil {
 				return 0, nil, nil, waitErr
 			}
