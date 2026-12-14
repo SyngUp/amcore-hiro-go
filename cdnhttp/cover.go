@@ -354,11 +354,16 @@ func fetchCoverURL(
 	launch := func(kind CoverEventKind, primary coverSample) {
 		ctx := raceCtx
 		a := &coverAttempt{base: base, suppress: &suppress, hedge: kind == CoverEventHedge, fresh: kind == CoverEventRetry}
-		a.state.route = primary.route
+		if kind == CoverEventRetry && pooled && primary.route != nil && edge.allHardBadCoverRoute(primary.route) {
+			// Re-resolve route so DNS fallback can rescue all-dead pinned IPs.
+			a.state.route = nil
+		} else {
+			a.state.route = primary.route
+		}
 		if kind != "" {
 			ctx = WithHedgeDial(ctx, primary.peer)
-			if primary.route != nil {
-				a.index = len(attempts) % len(primary.route.ips)
+			if a.state.route != nil {
+				a.index = len(attempts) % len(a.state.route.ips)
 			}
 			emitCoverEvent(callerCtx, CoverEvent{Kind: kind, URL: rawURL, Size: opts.Size, Err: err})
 		}
@@ -500,8 +505,9 @@ func fetchCoverAttempt(
 	attemptCtx, cancelAttempt := context.WithCancelCause(ctx)
 	defer cancelAttempt(nil)
 
+	var attemptTimer *time.Timer
 	if opts.AttemptTimeout > 0 {
-		attemptTimer := time.AfterFunc(opts.AttemptTimeout, func() {
+		attemptTimer = time.AfterFunc(opts.AttemptTimeout, func() {
 			cancelAttempt(errCoverAttemptTimeout)
 		})
 		defer attemptTimer.Stop()
@@ -554,12 +560,14 @@ func fetchCoverAttempt(
 	if resp.StatusCode == http.StatusOK {
 		a.startBody(resp.ContentLength)
 	}
-	data, err := readCoverBodyWithStall(attemptCtx, cancelAttempt, resp.Body, opts.MaxBytes, opts.StallTimeout, opts.AttemptTimeout, a)
+	data, err := readCoverBodyWithStall(attemptCtx, cancelAttempt, resp.Body, opts.MaxBytes, opts.StallTimeout, opts.AttemptTimeout, attemptTimer, a)
 	if err != nil {
 		return nil, "", err
 	}
 	return data, resp.Header.Get("Content-Type"), nil
 }
+
+const coverProgressExtendBytes = 64 << 10
 
 func readCoverBodyWithStall(
 	attemptCtx context.Context,
@@ -567,6 +575,7 @@ func readCoverBodyWithStall(
 	body io.Reader,
 	limit int64,
 	stall, attemptTimeout time.Duration,
+	attemptTimer *time.Timer,
 	a *coverAttempt,
 ) ([]byte, error) {
 	var stallTimer *time.Timer
@@ -582,6 +591,7 @@ func readCoverBodyWithStall(
 	}
 
 	var buf bytes.Buffer
+	var sinceExtend int64
 	chunk := make([]byte, coverReadBufferBytes)
 	for {
 		n, err := body.Read(chunk)
@@ -591,6 +601,14 @@ func readCoverBodyWithStall(
 			}
 			buf.Write(chunk[:n])
 			a.progress(n)
+			sinceExtend += int64(n)
+			if attemptTimer != nil && attemptTimeout > 0 && sinceExtend >= coverProgressExtendBytes {
+				// Do not cut off a large 5000x5000 PNG mid-stream while real
+				// chunks keep arriving; StallTimeout and TotalBudget still bound
+				// hangs and overall caller wait.
+				attemptTimer.Reset(attemptTimeout)
+				sinceExtend = 0
+			}
 			if stallTimer != nil {
 				if now := time.Now(); resetInterval <= 0 || now.Sub(lastReset) >= resetInterval {
 					stallTimer.Reset(stall)

@@ -115,29 +115,66 @@ func closeCoverPools(retired []*http.Transport) {
 
 var errCoverRouteChanged = errors.New("cdnhttp: cover routing changed")
 
+func (et *EdgeTransport) allHardBadCoverRoute(route *coverRoute) bool {
+	if et == nil || route == nil || len(route.ips) == 0 {
+		return false
+	}
+	now := et.now()
+	et.mu.Lock()
+	defer et.mu.Unlock()
+	for _, ip := range route.ips {
+		if !now.Before(et.badIPs[badIPKey(route.host, ip)]) {
+			return false
+		}
+	}
+	return true
+}
+
 func (et *EdgeTransport) coverRoute(ctx context.Context, origin coverOrigin) (*coverRoute, error) {
 	et.mu.Lock()
 	pinned := et.lastPinnedIPs
+	now := et.now()
+	pinnedAllBad := len(pinned) > 0
+	for _, addr := range pinned {
+		if !now.Before(et.badIPs[badIPKey(origin.host, addr.String())]) {
+			pinnedAllBad = false
+			break
+		}
+	}
 	et.mu.Unlock()
 	var ips []netip.Addr
 	if ip, err := netip.ParseAddr(origin.host); err == nil {
 		ips = []netip.Addr{ip.Unmap()}
-	} else if len(pinned) > 0 && et.isPinnedHost(origin.host) {
+	} else if len(pinned) > 0 && et.isPinnedHost(origin.host) && !pinnedAllBad {
 		ips = pinned
 	} else {
 		addrs, err := et.lookupIPAddr(ctx, origin.host)
 		if err != nil {
-			return nil, err
-		}
-		seen := make(map[netip.Addr]bool, len(addrs))
-		for _, a := range addrs {
-			ip, ok := netip.AddrFromSlice(a.IP)
-			ip = ip.Unmap()
-			if !ok || a.Zone != "" || ip.IsUnspecified() || seen[ip] {
-				continue
+			if len(pinned) > 0 && et.isPinnedHost(origin.host) {
+				ips = pinned
+			} else {
+				return nil, err
 			}
-			seen[ip] = true
-			ips = append(ips, ip)
+		} else {
+			seen := make(map[netip.Addr]bool, len(addrs)+len(pinned))
+			for _, a := range addrs {
+				ip, ok := netip.AddrFromSlice(a.IP)
+				ip = ip.Unmap()
+				if !ok || a.Zone != "" || ip.IsUnspecified() || seen[ip] {
+					continue
+				}
+				seen[ip] = true
+				ips = append(ips, ip)
+			}
+			if len(pinned) > 0 && et.isPinnedHost(origin.host) {
+				for _, p := range pinned {
+					p = p.Unmap()
+					if !seen[p] {
+						seen[p] = true
+						ips = append(ips, p)
+					}
+				}
+			}
 		}
 	}
 	et.mu.Lock()
@@ -150,7 +187,7 @@ func (et *EdgeTransport) coverRoute(ctx context.Context, origin coverOrigin) (*c
 		delete(p.preferred, origin.host)
 		return nil, &net.DNSError{Err: "no usable address", Name: origin.host, IsNotFound: true}
 	}
-	now := et.now()
+	now = et.now()
 	winner := p.preferred[origin.host]
 	var healthy, soft, hard []string
 	var preferred string

@@ -17,7 +17,7 @@ type CoverPolicy struct {
 	StagedHedging     bool
 	ConnectHedgeDelay time.Duration // default 1.5s from dial start
 	HeaderHedgeDelay  time.Duration // default 5.5s after writing the request
-	BodyHedgeDelay    time.Duration // default 1.5s from 200 OK
+	BodyHedgeDelay    time.Duration // default 2.5s from 200 OK
 	MaxHedges         int           // staged default 1, maximum 2
 	HedgeBudget       *CoverHedgeBudget
 	// OnFetchStats runs once per attempted candidate URL, including failures.
@@ -75,7 +75,7 @@ func (p CoverPolicy) resolved() CoverPolicy {
 		p.HeaderHedgeDelay = 5500 * time.Millisecond
 	}
 	if p.BodyHedgeDelay <= 0 {
-		p.BodyHedgeDelay = 1500 * time.Millisecond
+		p.BodyHedgeDelay = 2500 * time.Millisecond
 	}
 	p.MaxHedges = min(2, max(1, p.MaxHedges))
 	if !p.StagedHedging {
@@ -156,6 +156,23 @@ func (a *coverAttempt) waitingHeaders() bool {
 	return !s.wrote.IsZero() && s.first.IsZero()
 }
 
+// activelyStreaming reports whether the attempt has transferred substantial
+// body bytes and received fresh data within window, indicating a live transfer
+// constrained by link bandwidth/size rather than a dead or stalled edge IP.
+func (a *coverAttempt) activelyStreaming(now time.Time, window time.Duration) bool {
+	if a == nil {
+		return false
+	}
+	s := a.snapshot()
+	if s.body.IsZero() || s.bytes < 64<<10 || s.lastRead.IsZero() {
+		return false
+	}
+	if window <= 0 {
+		window = 2 * time.Second
+	}
+	return now.Sub(s.lastRead) < window
+}
+
 func (a *coverAttempt) trace() *httptrace.ClientTrace {
 	return &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
@@ -220,7 +237,10 @@ func (a *coverAttempt) progress(n int) {
 	a.mu.Unlock()
 }
 
-const slowCoverRate = 1.5 * (1 << 20)
+// Covers cannot resume via HTTP Range; every hedge re-downloads from byte 0.
+// Keep the body rate floor conservative (~192 KiB/s) so 4-12 Mbps mobile/hotel
+// links and busy multi-track downloads do not self-cannibalize bandwidth.
+const slowCoverRate = 192 << 10
 
 func (s coverSample) rate(now time.Time) float64 {
 	if s.body.IsZero() || !now.After(s.body) {
@@ -249,6 +269,11 @@ func (s coverSample) needsHedge(now time.Time, p CoverPolicy, allowHeader bool) 
 	}
 	if now.Sub(s.lastRead) >= p.BodyHedgeDelay {
 		return true
+	}
+	// Once at least half of a known-length cover has arrived and bytes are
+	// still flowing without a stall, restarting from byte 0 wastes bandwidth.
+	if s.length > 0 && s.bytes*2 >= s.length {
+		return false
 	}
 	rate := s.rate(now)
 	if rate >= slowCoverRate {

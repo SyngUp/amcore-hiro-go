@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -542,7 +543,9 @@ func (b *WatchingBody) PeerIP() string {
 func (b *WatchingBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if err != nil && err != io.EOF && !b.reported.Load() {
-		if !isCallerCanceled(b.reqCtx) && b.reported.CompareAndSwap(false, true) {
+		activeTimeout := errors.Is(context.Cause(b.reqCtx), errCoverAttemptTimeout) &&
+			coverAttemptFrom(b.reqCtx).activelyStreaming(b.et.now(), 2*time.Second)
+		if !activeTimeout && !isCallerCanceled(b.reqCtx) && b.reported.CompareAndSwap(false, true) {
 			b.et.markBadIP(b.host, b.peerIP, b.route)
 		}
 	}
@@ -692,8 +695,25 @@ func (et *EdgeTransport) dialContext(ctx context.Context, network, addr string) 
 		if len(ordered) == 0 {
 			return nil, fmt.Errorf("cdnhttp: pinned edge IPs have no address matching network %s", network)
 		}
-		// Dial the pinned edge IP directly; Go's http.Transport keeps the
-		// original hostname from req.URL for both HTTP Host and TLS SNI.
+		if !et.allBadIPs(canonHost, ordered) {
+			// Dial the pinned edge IP directly; Go's http.Transport keeps the
+			// original hostname from req.URL for both HTTP Host and TLS SNI.
+			conn, dialErr := et.dialOrderedIPs(ctx, network, canonHost, port, ordered)
+			if dialErr == nil || isCallerCanceled(ctx) {
+				return conn, dialErr
+			}
+			slog.Warn("cdnhttp: all pinned edge IPs unreachable; falling back to DNS",
+				"host", canonHost, "pinned_count", len(ordered), "err", dialErr)
+		}
+		// Escape hatch while all pinned IPs are marked bad: try DNS first so
+		// stale static CDN entries do not brick transfers, falling back to
+		// re-probing the pinned addresses only if DNS cannot resolve.
+		dnsAddrs, dnsErr := et.lookupIPAddr(ctx, host)
+		if dnsErr == nil && len(dnsAddrs) > 0 {
+			if dnsOrdered := et.orderIPs(canonHost, network, dnsAddrs, hint.avoidIP, isHedge); len(dnsOrdered) > 0 {
+				return et.dialOrderedIPs(ctx, network, canonHost, port, dnsOrdered)
+			}
+		}
 		return et.dialOrderedIPs(ctx, network, canonHost, port, ordered)
 	}
 
@@ -735,6 +755,21 @@ func (et *EdgeTransport) dialOrderedIPs(ctx context.Context, network, canonHost,
 		lastErr = dialErr
 	}
 	return nil, lastErr
+}
+
+func (et *EdgeTransport) allBadIPs(host string, addrs []net.IPAddr) bool {
+	if len(addrs) == 0 {
+		return false
+	}
+	now := et.now()
+	et.mu.Lock()
+	defer et.mu.Unlock()
+	for _, a := range addrs {
+		if !now.Before(et.badIPs[badIPKey(host, a.IP.String())]) {
+			return false
+		}
+	}
+	return true
 }
 
 func (et *EdgeTransport) hasBadIPForHost(host string) bool {

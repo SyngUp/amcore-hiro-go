@@ -52,7 +52,7 @@ func TestCoverStagedBodyRace(t *testing.T) {
 			w.Header().Set("Content-Length", "12000000")
 			w.WriteHeader(200)
 			w.(http.Flusher).Flush()
-			chunk := make([]byte, 25000)
+			chunk := make([]byte, 4096)
 			tick := time.NewTicker(50 * time.Millisecond)
 			defer tick.Stop()
 			for {
@@ -75,12 +75,12 @@ func TestCoverStagedBodyRace(t *testing.T) {
 	var stats CoverFetchStats
 	budget := NewCoverHedgeBudget(2)
 	p := CoverPolicy{StagedHedging: true, MaxHedges: 2, HedgeBudget: budget, OnFetchStats: func(s CoverFetchStats) { stats = s }}
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	_, _, err := FetchCoverWithPolicy(ctx, edge, []string{artURL}, CoverFetchOptions{}, p)
 	first := time.Duration(started[1].Load() - started[0].Load())
 	second := time.Duration(started[2].Load() - started[1].Load())
-	if err != nil || first < 1500*time.Millisecond || first > 2300*time.Millisecond || second < 2450*time.Millisecond || second > 3300*time.Millisecond ||
+	if err != nil || first < 2450*time.Millisecond || first > 3400*time.Millisecond || second < 2450*time.Millisecond || second > 3400*time.Millisecond ||
 		stats.WinnerIP != ipC || stats.Attempts != 3 || stats.Hedges != 2 || !slices.Equal(stats.HedgeIPs, []string{ipB, ipC}) ||
 		!slices.Equal(stats.SoftDemotedIPs, []string{ipA, ipB}) || edge.IsBadIP(artHost, ipA) || edge.IsBadIP(artHost, ipB) || len(budget.permits) != 0 {
 		t.Fatalf("delays=%v,%v stats=%+v err=%v", first, second, stats, err)
@@ -331,20 +331,74 @@ func TestCoverBodyEvidence(t *testing.T) {
 	t.Parallel()
 	p := CoverPolicy{}.resolved()
 	now := time.Now()
-	s := coverSample{route: &coverRoute{}, body: now.Add(-2 * time.Second), lastRead: now, bytes: 1 << 20, length: 1100000}
+	s := coverSample{route: &coverRoute{}, body: now.Add(-3 * time.Second), lastRead: now, bytes: 1 << 20, length: 4 << 20}
 	if s.needsHedge(now, p, true) {
-		t.Fatal("almost complete response hedged")
+		t.Fatal("steady ~341 KiB/s weak-network response must not trigger byte-0 hedge")
 	}
 	if s.demotable(now, p, 800000) {
-		t.Fatal("similar speeds penalized")
+		t.Fatal("moderate weak-network speed above trickle floor must not be soft-demoted")
 	}
-	s.body = now.Add(-time.Second)
-	if s.demotable(now, p, 10000000) {
+	// Trickle (< 192 KiB/s), past 50% and still receiving bytes: no late byte-0 restart.
+	halfTrickle := coverSample{route: &coverRoute{}, body: now.Add(-3 * time.Second), lastRead: now, bytes: 180 << 10, length: 300 << 10}
+	if halfTrickle.needsHedge(now, p, false) {
+		t.Fatal("post-50% active transfer should not restart from byte 0")
+	}
+	// Trickle past 50% that genuinely stalled (>= BodyHedgeDelay without bytes) must still hedge.
+	halfTrickle.lastRead = now.Add(-p.BodyHedgeDelay)
+	if !halfTrickle.needsHedge(now, p, false) {
+		t.Fatal("stalled post-50% transfer must still hedge")
+	}
+	trickle := coverSample{route: &coverRoute{}, body: now.Add(-time.Second), lastRead: now, bytes: 64 << 10, length: 4 << 20}
+	if trickle.demotable(now, p, 10000000) {
 		t.Fatal("short sample penalized")
 	}
-	s.body = now.Add(-3 * time.Second)
-	s.length = -1
-	if !s.needsHedge(now, p, false) {
-		t.Fatal("sustained slow chunked response ignored")
+	trickle.body = now.Add(-5 * time.Second)
+	trickle.length = -1
+	if !trickle.needsHedge(now, p, false) {
+		t.Fatal("sustained trickle chunked response ignored")
+	}
+}
+
+func TestCoverWeakNetworkSteadyTransferNoHedgeOrAttemptKill(t *testing.T) {
+	t.Parallel()
+	const totalBytes = 768 << 10 // 768 KiB at ~512 KiB/s -> ~1.5s transfer (> 450ms AttemptTimeout)
+	var hits atomic.Int32
+	srv := artServer(t, func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Length", fmt.Sprint(totalBytes))
+		w.Header().Set("Content-Type", "image/png")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		chunk := make([]byte, 32<<10)
+		for sent := 0; sent < totalBytes; sent += len(chunk) {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(60 * time.Millisecond):
+				if _, err := w.Write(chunk); err != nil {
+					return
+				}
+				w.(http.Flusher).Flush()
+			}
+		}
+	})
+	edge := artEdge(t, map[string]*httptest.Server{ipA: srv, ipB: srv, ipC: srv}, ipA, ipB, ipC)
+	var stats CoverFetchStats
+	data, ct, err := FetchCoverWithPolicy(t.Context(), edge, []string{artURL}, CoverFetchOptions{
+		TotalBudget:    6 * time.Second,
+		AttemptTimeout: 450 * time.Millisecond,
+		StallTimeout:   350 * time.Millisecond,
+		Size:           "5000x5000",
+	}, CoverPolicy{
+		StagedHedging:  true,
+		BodyHedgeDelay: 350 * time.Millisecond,
+		MaxHedges:      2,
+		OnFetchStats:   func(s CoverFetchStats) { stats = s },
+	})
+	if err != nil || len(data) != totalBytes || ct != "image/png" {
+		t.Fatalf("FetchCoverWithPolicy = (%d bytes, %q, %v), want (%d, image/png, nil)", len(data), ct, err, totalBytes)
+	}
+	if stats.Attempts != 1 || stats.Hedges != 0 || hits.Load() != 1 || edge.IsBadIP(artHost, ipA) {
+		t.Fatalf("expected 1 unhedged attempt and healthy IP, got hits=%d stats=%+v bad=%v", hits.Load(), stats, edge.IsBadIP(artHost, ipA))
 	}
 }

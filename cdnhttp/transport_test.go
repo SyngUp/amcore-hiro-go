@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -243,6 +244,95 @@ func TestEdgeTransportPinnedIPsRoundRobinAndHotSwap(t *testing.T) {
 	mu.Unlock()
 	if lastDial != "198.51.100.99:80" {
 		t.Fatalf("last dialed = %q, want 198.51.100.99:80", lastDial)
+	}
+}
+
+func TestEdgeTransportPinnedIPsAllUnreachableFallsBackToDNS(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("dns-fallback-ok"))
+	}))
+	defer srv.Close()
+
+	var mu sync.Mutex
+	var dialed []string
+	now := time.Now()
+
+	et := NewEdgeTransport(EdgeTransportOptions{
+		BadIPTTL: 2 * time.Minute,
+		PinnedIPs: func() []netip.Addr {
+			return []netip.Addr{
+				netip.MustParseAddr("198.51.100.201"),
+				netip.MustParseAddr("198.51.100.202"),
+			}
+		},
+		LookupIPAddr: func(ctx context.Context, host string) ([]net.IPAddr, error) {
+			return []net.IPAddr{{IP: net.ParseIP("203.0.113.77")}}, nil
+		},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			mu.Lock()
+			dialed = append(dialed, addr)
+			mu.Unlock()
+			if addr == "203.0.113.77:80" {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+			}
+			return nil, errors.New("stale pinned node offline")
+		},
+	})
+	et.now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	defer et.CloseIdleConnections()
+
+	// Request 1 tries both dead pinned IPs, marks them bad, and succeeds via DNS.
+	req1, _ := http.NewRequestWithContext(WithHedgeDial(t.Context(), ""), http.MethodGet, "http://aod.itunes.apple.com/seg1.m4s", nil)
+	resp1, err := et.Client().Do(req1)
+	if err != nil {
+		t.Fatalf("Do fallback 1: %v", err)
+	}
+	body1, _ := io.ReadAll(resp1.Body)
+	resp1.Body.Close()
+	if string(body1) != "dns-fallback-ok" {
+		t.Fatalf("body1 = %q, want dns-fallback-ok", body1)
+	}
+
+	// Request 2 while both pinned IPs remain in badIPs skips re-dialing dead pins.
+	mu.Lock()
+	dialed = nil
+	mu.Unlock()
+	req2, _ := http.NewRequestWithContext(WithHedgeDial(t.Context(), ""), http.MethodGet, "http://aod.itunes.apple.com/seg2.m4s", nil)
+	resp2, err := et.Client().Do(req2)
+	if err != nil {
+		t.Fatalf("Do fallback 2: %v", err)
+	}
+	_, _ = io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	mu.Lock()
+	got2 := append([]string(nil), dialed...)
+	now = now.Add(3 * time.Minute)
+	dialed = nil
+	mu.Unlock()
+	if !slices.Equal(got2, []string{"203.0.113.77:80"}) {
+		t.Fatalf("expected direct DNS dial while all pins are bad, got %v", got2)
+	}
+
+	// After BadIPTTL expires, pinned IPs are probed first again.
+	req3, _ := http.NewRequestWithContext(WithHedgeDial(t.Context(), ""), http.MethodGet, "http://aod.itunes.apple.com/seg3.m4s", nil)
+	resp3, err := et.Client().Do(req3)
+	if err != nil {
+		t.Fatalf("Do fallback 3: %v", err)
+	}
+	_, _ = io.ReadAll(resp3.Body)
+	resp3.Body.Close()
+	mu.Lock()
+	got3 := append([]string(nil), dialed...)
+	mu.Unlock()
+	if len(got3) != 3 || got3[2] != "203.0.113.77:80" {
+		t.Fatalf("expected pinned re-probe after TTL expiry followed by DNS rescue, got %v", got3)
 	}
 }
 
