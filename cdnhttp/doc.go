@@ -11,6 +11,9 @@
 //   - [FetchCover]: bounded-budget artwork retrieval with speculative alternate-
 //     edge hedging, body stall detection, and no silent resolution downgrades on
 //     transient 5xx/timeout/stall errors.
+//   - [NewCoverEdgeTransport] and [FetchCoverWithPolicy]: optional artwork
+//     IP pools, staged hedging with a shared [CoverHedgeBudget], winner
+//     affinity and per-candidate [CoverFetchStats].
 //   - [SegmentedDownloader]: adaptive single-stream / multi-segment Range
 //     downloader with dual-channel non-destructive tail hedging, strong
 //     If-Range/Content-Range validation, global concurrency & [ByteBudget]
