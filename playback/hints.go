@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
@@ -29,7 +30,30 @@ type hintKey struct {
 type hintEntry struct {
 	key hintKey
 	AudioHints
+	traitsAt, masterAt       int64
 	traitsUntil, masterUntil time.Time
+}
+
+var lastAudioStamp atomic.Int64
+
+func nextAudioStamp() int64 {
+	now := time.Now().UnixMilli()
+	for {
+		prev := lastAudioStamp.Load()
+		next := max(now, prev+1)
+		if lastAudioStamp.CompareAndSwap(prev, next) {
+			return next
+		}
+	}
+}
+
+func observeAudioStamp(at int64) {
+	for {
+		prev := lastAudioStamp.Load()
+		if at <= prev || lastAudioStamp.CompareAndSwap(prev, at) {
+			return
+		}
+	}
 }
 
 // HintStore shares public catalog facts between browsing and playback. It
@@ -76,38 +100,45 @@ func (s *HintStore) Note(storefront, id string, h AudioHints) {
 	}
 	e := el.Value.(*hintEntry)
 	until := time.Now().Add(audioCacheFor)
+	stamp := nextAudioStamp()
 	if h.TraitsKnown {
-		e.TraitsKnown, e.Traits, e.traitsUntil = true, slices.Clone(h.Traits), until
+		e.TraitsKnown, e.Traits, e.traitsAt, e.traitsUntil = true, slices.Clone(h.Traits), stamp, until
 	}
 	if h.MasterKnown {
-		e.MasterKnown, e.MasterURL, e.masterUntil = true, sanitizeMasterURL(h.MasterURL), until
+		e.MasterKnown, e.MasterURL, e.masterAt, e.masterUntil = true, sanitizeMasterURL(h.MasterURL), stamp, until
 	}
 }
 
 // Lookup returns a private copy if at least one field is still known.
 func (s *HintStore) Lookup(storefront, id string) (AudioHints, bool) {
+	h, _, _, ok := s.lookupTimed(storefront, id)
+	return h, ok
+}
+
+func (s *HintStore) lookupTimed(storefront, id string) (AudioHints, int64, int64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	el := s.entries[catalogKey(storefront, id)]
 	if el == nil {
-		return AudioHints{}, false
+		return AudioHints{}, 0, 0, false
 	}
 	e := el.Value.(*hintEntry)
 	now := time.Now()
 	h := e.AudioHints
+	traitsAt, masterAt := e.traitsAt, e.masterAt
 	if !now.Before(e.traitsUntil) {
-		h.TraitsKnown, h.Traits = false, nil
+		h.TraitsKnown, h.Traits, traitsAt = false, nil, 0
 	}
 	if !now.Before(e.masterUntil) {
-		h.MasterKnown, h.MasterURL = false, ""
+		h.MasterKnown, h.MasterURL, masterAt = false, "", 0
 	}
 	if !h.TraitsKnown && !h.MasterKnown {
 		s.remove(el)
-		return AudioHints{}, false
+		return AudioHints{}, 0, 0, false
 	}
 	s.order.MoveToFront(el)
 	h.Traits = slices.Clone(h.Traits)
-	return h, true
+	return h, traitsAt, masterAt, true
 }
 
 func (s *HintStore) remove(el *list.Element) {

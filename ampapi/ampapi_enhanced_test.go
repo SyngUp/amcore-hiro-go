@@ -19,7 +19,10 @@ import (
 
 func newTestClient(t *testing.T, baseURL string) *Client {
 	t.Helper()
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	t.Cleanup(tr.CloseIdleConnections)
 	return NewClient(Config{
+		HTTPClient:            &http.Client{Transport: tr},
 		APIBase:               baseURL,
 		WebPlaybackURL:        baseURL + "/webPlayback",
 		WebPlaybackLicenseURL: baseURL + "/acquireWebPlaybackLicense",

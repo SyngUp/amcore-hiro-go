@@ -37,6 +37,13 @@ func (r *Resolver) loadState() {
 	if st.Audio != nil {
 		for id, a := range st.Audio {
 			if a = a.active(now); a.TraitsKnown || a.MasterKnown {
+				if a.At > now {
+					a.At = now
+				}
+				if a.MasterAt > now {
+					a.MasterAt = now
+				}
+				observeAudioStamp(max(a.At, a.MasterAt))
 				r.state.Audio[id] = a
 			}
 		}
@@ -135,13 +142,18 @@ func (a audioEntry) active(now int64) audioEntry {
 
 // The bool reports traits presence only. A master may exist independently.
 func (r *Resolver) cachedAudio(id string) (audioInfo, bool) {
+	info, _, _ := r.cachedAudioTimed(id)
+	return info, info.traitsKnown
+}
+
+func (r *Resolver) cachedAudioTimed(id string) (audioInfo, int64, int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	a := r.state.Audio[id].active(time.Now().UnixMilli())
 	return audioInfo{
 		traitsKnown: a.TraitsKnown, lossless: a.Lossless || a.HiRes, hiRes: a.HiRes, atmos: a.Atmos,
 		masterKnown: a.MasterKnown, master: sanitizeMasterURL(a.Master),
-	}, a.TraitsKnown
+	}, a.At, a.MasterAt
 }
 
 func (r *Resolver) rememberAudio(id string, hints AudioHints) {
@@ -150,18 +162,46 @@ func (r *Resolver) rememberAudio(id string, hints AudioHints) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := time.Now().UnixMilli()
+	stamp := nextAudioStamp()
 	prev := r.state.Audio[id].active(now)
 	next := prev
 	// A partial refresh must not extend the other field's lifetime.
 	const refreshAfter = int64(24 * time.Hour / time.Millisecond)
-	if a.traitsKnown && (!prev.TraitsKnown || prev.Lossless != a.lossless || prev.HiRes != a.hiRes || prev.Atmos != a.atmos || now-prev.At >= refreshAfter) {
-		next.TraitsKnown, next.At = true, now
+	if a.traitsKnown && (!prev.TraitsKnown || stamp > prev.At || prev.Lossless != a.lossless || prev.HiRes != a.hiRes || prev.Atmos != a.atmos || now-prev.At >= refreshAfter) {
+		next.TraitsKnown, next.At = true, stamp
 		next.Lossless, next.HiRes, next.Atmos = a.lossless, a.hiRes, a.atmos
 	}
-	if a.masterKnown && (!prev.MasterKnown || prev.Master != a.master || now-prev.MasterAt >= refreshAfter) {
-		next.MasterKnown, next.Master, next.MasterAt = true, a.master, now
+	if a.masterKnown && (!prev.MasterKnown || stamp > prev.MasterAt || prev.Master != a.master || now-prev.MasterAt >= refreshAfter) {
+		next.MasterKnown, next.Master, next.MasterAt = true, a.master, stamp
 		if !next.TraitsKnown {
-			next.At = now
+			next.At = stamp
+		}
+	}
+	if next != prev {
+		r.state.Audio[id] = next
+		r.saveStateLocked()
+	}
+}
+
+func (r *Resolver) syncSharedAudio(id string, hints AudioHints, traitsAt, masterAt int64) {
+	if !hints.TraitsKnown && !hints.MasterKnown {
+		return
+	}
+	var a audioInfo
+	a.apply(hints)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now().UnixMilli()
+	prev := r.state.Audio[id].active(now)
+	next := prev
+	if a.traitsKnown && (!prev.TraitsKnown || traitsAt > prev.At || (traitsAt == prev.At && (prev.Lossless != a.lossless || prev.HiRes != a.hiRes || prev.Atmos != a.atmos))) {
+		next.TraitsKnown, next.At = true, traitsAt
+		next.Lossless, next.HiRes, next.Atmos = a.lossless, a.hiRes, a.atmos
+	}
+	if a.masterKnown && (!prev.MasterKnown || masterAt > prev.MasterAt || (masterAt == prev.MasterAt && prev.Master != a.master)) {
+		next.MasterKnown, next.Master, next.MasterAt = true, a.master, masterAt
+		if !next.TraitsKnown && next.At == 0 {
+			next.At = masterAt
 		}
 	}
 	if next != prev {
