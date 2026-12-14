@@ -145,7 +145,11 @@ For full scheduling control start with a standalone engine instead. Neither path
 
 Use `stream.Selection()` for requested and actual tiers, codec, rate, precision, bitrate and fallback reason. For errors, `playback.Diagnose(err)` exposes a safe category, HTTP status, region flag, retryability and `RetryAfter`. Preserve the original error for `errors.Is` or `errors.As` and honor the cooldown before retrying.
 
-To list quality choices without preparing media, use `playback.ResolveEnhancedVariants(ctx, opts)` with an empty `Codec`. It lists one selected source, not a union of incompatible URLs. A usable catalog master can still be listed if it falls below the desired ceiling and the device has no master. `playback.SelectEnhancedStream` requires a concrete codec and also validates its media playlist. Both use the same source-selection logic. Keep `DeviceManifest`, `WebPlaybackFallback` and `InvalidateDeviceManifest` on the same login. Never log the returned URLs.
+Use `playback.ResolveEnhancedVariants(ctx, opts)` with an empty `Codec` to list one source's renditions without fetching media or keys. `playback.SelectEnhancedStream` requires a concrete codec and validates its media playlist. These APIs and the playback helper share source selection. If the device has no HLS master, a usable 48 kHz catalog ALAC rendition remains eligible even when a higher tier was requested. Strict Hi-Res playback still requires more than 48 kHz.
+
+Keep `DeviceManifest`, `WebPlaybackFallback` and `InvalidateDeviceManifest` on the same login. Inventory evicts stale URLs and leaves retries to the caller. Stream selection and interactive playback can refresh a stale URL once. Never log the returned URLs.
+
+Set `Request.Ahead` for speculative preparation. Store and request-gate operations still record cooldowns and skip extra attempts. A temporary failure ends speculative preparation. Only confirmed missing codecs enter the resolver's seven-day negative cache.
 
 When providing your own fetcher, return `playback.HTTPFailure(response)` on a rejected media request and close the response body. `playback.RedactURLs` preserves error identity while masking signed URLs in the error message; it is not a general-purpose credential scrubber.
 

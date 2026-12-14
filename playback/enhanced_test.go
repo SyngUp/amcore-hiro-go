@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -685,5 +686,94 @@ func TestSelectEnhancedStreamWebPlaybackGuardsAndRefresh(t *testing.T) {
 	})
 	if !errors.Is(err, refreshErr) {
 		t.Fatalf("refresh err = %v, want %v", err, refreshErr)
+	}
+}
+
+func TestCatalogALACSurvivesMissingDeviceMaster(t *testing.T) {
+	const base = "https://cdn.example/"
+	for _, tc := range []struct {
+		name, url string
+		err       error
+	}{
+		{"no HLS", "", fairplay.ErrNoHLSPlaylist},
+		{"empty", "  ", nil},
+		{"legacy", base + "asset.M4P?sig=1", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var dispatch, media int
+			opts := EnhancedSelectOptions{
+				EnhancedHLS: base + "catalog", Codec: "alac", HiResLossless: true,
+				DeviceManifest: func(context.Context) (string, error) {
+					dispatch++
+					return tc.url, tc.err
+				},
+				FetchText: func(_ context.Context, uri string) (string, error) {
+					switch uri {
+					case base + "catalog":
+						return makeMasterPlaylist(`#EXT-X-STREAM-INF:AUDIO="audio-alac-stereo-48000-24"`, "48.m3u8"), nil
+					case base + "48.m3u8":
+						media++
+						return makeMediaPlaylist("48.mp4", "skd://test/c23"), nil
+					}
+					t.Fatalf("unexpected fetch %s", uri)
+					return "", nil
+				},
+				WebPlaybackFallback: func(context.Context) ([]hls.AudioVariant, error) {
+					t.Fatal("unnecessary WebPlayback")
+					return nil, nil
+				},
+			}
+			sel, err := SelectEnhancedStream(t.Context(), opts)
+			if err != nil || sel.Source != "catalog" || sel.Variant.SampleRate != 48000 || sel.MediaURI != base+"48.mp4" || !slices.Equal(sel.Keys, []string{hls.PrefetchKey, "skd://test/c23"}) {
+				t.Fatalf("selection=%+v err=%v", sel, err)
+			}
+			for _, codec := range []string{"alac", ""} {
+				opts.Codec = codec
+				set, err := ResolveEnhancedVariants(t.Context(), opts)
+				if err != nil || set.Source != "catalog" || set.Variants[0].SampleRate != 48000 {
+					t.Fatalf("inventory=%+v err=%v", set, err)
+				}
+			}
+			if dispatch != 3 || media != 1 {
+				t.Fatalf("dispatch=%d media=%d", dispatch, media)
+			}
+		})
+	}
+}
+
+func TestInventoryEvictsWithoutRetryAndCancellationStopsRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		cancel    bool
+		wantErr   error
+		evictions int
+	}{
+		{"expired", false, ampapi.RequestError{StatusCode: http.StatusGone}, 1},
+		{"DNS failure", false, &net.DNSError{Err: "no such host", Name: "cdn.example"}, 0},
+		{"dropped connection", false, io.ErrUnexpectedEOF, 0},
+		{"request timeout", false, context.DeadlineExceeded, 0},
+		{"outage", false, ampapi.RequestError{StatusCode: http.StatusServiceUnavailable}, 0},
+		{"canceled", true, context.Canceled, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var devices, evictions int
+			opts := EnhancedSelectOptions{
+				DeviceManifest:           func(context.Context) (string, error) { devices++; return "https://cdn.example/master", nil },
+				InvalidateDeviceManifest: func(context.Context) { evictions++ },
+				FetchText: func(context.Context, string) (string, error) {
+					if tc.cancel {
+						cancel()
+						return "", io.ErrUnexpectedEOF
+					}
+					return "", tc.wantErr
+				},
+			}
+			_, err := ResolveEnhancedVariants(ctx, opts)
+			if !errors.Is(err, tc.wantErr) || devices != 1 || evictions != tc.evictions {
+				t.Fatalf("devices=%d evictions=%d err=%v", devices, evictions, err)
+			}
+		})
 	}
 }

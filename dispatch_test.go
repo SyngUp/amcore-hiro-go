@@ -3,6 +3,7 @@ package amcore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/account"
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
+	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
 
 func TestCDNHeadersExcludeStoreCookies(t *testing.T) {
@@ -171,6 +173,37 @@ func TestDispatchFormatsNonRetryableFailureWithoutRetry(t *testing.T) {
 	for _, want := range []string{"failureType=3046", "m-allowed=false", "storefront or region"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("Dispatch error = %q, missing %q", err.Error(), want)
+		}
+	}
+}
+
+func TestManagerManifestPreservesRetryBudget(t *testing.T) {
+	for _, status := range []int{429, 503} {
+		for _, ahead := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%d/ahead=%t", status, ahead), func(t *testing.T) {
+				var hits atomic.Int32
+				cl := newDispatchTestClient(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
+					hits.Add(1)
+					return &http.Response{StatusCode: status, Header: make(http.Header), Body: http.NoBody}, nil
+				}))
+				cl.retryBackoff = func(int) time.Duration { return 0 }
+				cl.retryDelay = func(http.Header) time.Duration { return 0 }
+				mgr, err := Open(t.TempDir(), ManagerOptions{DisableDiskKeyCache: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer mgr.Close()
+				mgr.accounts = []*managedAccount{{id: "test", region: "us", client: cl}}
+				ctx := WithAccount(t.Context(), "test")
+				want := int32(storeMaxRetries + 1)
+				if ahead {
+					ctx = schedule.WithMaxRetries(ctx, 0)
+					want = 1
+				}
+				if _, err := mgr.M3U8(ctx, "123"); err == nil || hits.Load() != want {
+					t.Fatalf("hits=%d want=%d err=%v", hits.Load(), want, err)
+				}
+			})
 		}
 	}
 }

@@ -23,6 +23,7 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
+	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
 
 const (
@@ -2254,6 +2255,9 @@ func (m *Manager) RemoveAccount(selector string) error {
 
 func detachedFlightContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	base := ampapi.InheritPriority(context.Background(), parent)
+	if limit, ok := schedule.MaxRetriesFromContext(parent); ok {
+		base = schedule.WithMaxRetries(base, limit)
+	}
 	return context.WithTimeout(base, timeout)
 }
 

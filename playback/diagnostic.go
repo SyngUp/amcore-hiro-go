@@ -90,7 +90,9 @@ func Diagnose(err error) Diagnostic {
 		case "region":
 			d.Code, d.Region = "unavailable", true
 		case "noAudio", "noALAC", "audioLimit":
-			d.Code = "quality"
+			if he.status == http.StatusNotFound && he.retryAfter == 0 {
+				d.Code = "quality"
+			}
 		}
 	case errors.As(err, &ne), errors.Is(err, io.ErrUnexpectedEOF):
 		d.Code, d.Retryable = "network", true
