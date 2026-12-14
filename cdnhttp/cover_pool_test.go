@@ -327,6 +327,40 @@ func TestCoverLateGenerationResponse(t *testing.T) {
 	}
 }
 
+func TestCoverPooledSerialFallbackPastMultipleRefusedEdges(t *testing.T) {
+	t.Parallel()
+	const ipD = "192.0.2.4"
+	srv := artServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/jpeg")
+		io.WriteString(w, "fourth-ip-ok")
+	})
+	// First three resolved addresses fail TCP connect immediately; fourth succeeds.
+	edge := artEdge(t, map[string]*httptest.Server{ipD: srv}, ipA, ipB, ipC, ipD)
+	var stats CoverFetchStats
+	data, ct, err := FetchCoverWithPolicy(t.Context(), edge, []string{artURL}, CoverFetchOptions{}, CoverPolicy{
+		StagedHedging: true,
+		MaxHedges:     2,
+		OnFetchStats:  func(s CoverFetchStats) { stats = s },
+	})
+	if err != nil || string(data) != "fourth-ip-ok" || ct != "image/jpeg" {
+		t.Fatalf("FetchCoverWithPolicy = (%q, %q, %v), want (fourth-ip-ok, image/jpeg, nil)", data, ct, err)
+	}
+	if stats.WinnerIP != ipD || stats.Attempts != 4 || stats.Retries != 3 || stats.Hedges != 0 {
+		t.Fatalf("expected 4 serial attempts reaching ipD, got %+v", stats)
+	}
+	if !edge.IsBadIP(artHost, ipA) || !edge.IsBadIP(artHost, ipB) || !edge.IsBadIP(artHost, ipC) || edge.IsBadIP(artHost, ipD) {
+		t.Fatalf("expected failed dial IPs marked bad and ipD healthy")
+	}
+	// Next fetch must hit sticky winner ipD on the very first attempt.
+	data2, _, err := FetchCoverWithPolicy(t.Context(), edge, []string{artURL}, CoverFetchOptions{}, CoverPolicy{
+		StagedHedging: true,
+		OnFetchStats:  func(s CoverFetchStats) { stats = s },
+	})
+	if err != nil || string(data2) != "fourth-ip-ok" || stats.Attempts != 1 || stats.PrimaryIP != ipD {
+		t.Fatalf("sticky follow-up = (%q, %v), stats=%+v", data2, err, stats)
+	}
+}
+
 // Keep positional literals used by callers source-compatible.
 var (
 	_ = EdgeTransportOptions{0, nil, nil, nil, 0, 0, 0, 0, nil, nil, nil, nil}
