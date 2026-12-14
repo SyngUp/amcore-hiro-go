@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -386,6 +387,121 @@ func TestEnginePrefetchKeepsDownloadAliveAfterPrepare(t *testing.T) {
 	if prefetchedCtx.Err() == nil {
 		t.Fatal("closing the claimed TrackHandle did not release its prefetch context")
 	}
+}
+
+func TestEnginePrefetchWaitsForActiveDownloadWatermarkAndClaimBypasses(t *testing.T) {
+	b, err := os.ReadFile("testdata/seek-aac-frag.m4a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	totalSize := len(b) * 4
+
+	t.Run("watermark", func(t *testing.T) {
+		passHalf := make(chan struct{})
+		finish := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "audio/mp4")
+			w.Header().Set("Content-Length", strconv.Itoa(totalSize))
+			w.WriteHeader(http.StatusOK)
+			// 25% of advertised Content-Length: enough for OpenTrack to parse init + first fragment.
+			_, _ = w.Write(b)
+			w.(http.Flusher).Flush()
+			select {
+			case <-passHalf:
+			case <-r.Context().Done():
+				return
+			}
+			// Reaches 50% of Content-Length.
+			_, _ = w.Write(make([]byte, len(b)))
+			w.(http.Flusher).Flush()
+			select {
+			case <-finish:
+			case <-r.Context().Done():
+				return
+			}
+		}))
+		defer srv.Close()
+		defer close(finish)
+
+		e := NewEngine(Events{})
+		defer e.Close()
+		e.SetVolume(0)
+
+		cur, err := e.OpenTrack(t.Context(), TrackRequest{
+			Key: "cur", TrackID: "cur", URL: srv.URL + "/cur.m4a",
+			Info: &StreamInfo{Type: "m4a", Size: int64(totalSize)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Activate(cur, ActivationRequest{Paused: true}); err != nil {
+			t.Fatal(err)
+		}
+
+		var prepared atomic.Bool
+		done := e.Prefetch(t.Context(), "next", func(context.Context) (*TrackHandle, error) {
+			prepared.Store(true)
+			return &TrackHandle{TrackID: "next", done: make(chan struct{})}, nil
+		})
+		time.Sleep(60 * time.Millisecond)
+		if prepared.Load() {
+			t.Fatal("next track prefetch started while active download was at 25% (< 50%)")
+		}
+		if e.AheadKey() != "next" {
+			t.Fatalf("AheadKey = %q, want next", e.AheadKey())
+		}
+
+		close(passHalf)
+		if err := <-done; err != nil {
+			t.Fatalf("prefetch after 50%% watermark: %v", err)
+		}
+		if !prepared.Load() {
+			t.Fatal("expected prefetch to run once active download reached 50%")
+		}
+	})
+
+	t.Run("claim-bypasses-watermark", func(t *testing.T) {
+		unblock := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "audio/mp4")
+			w.Header().Set("Content-Length", strconv.Itoa(totalSize))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(b)
+			w.(http.Flusher).Flush()
+			select {
+			case <-unblock:
+			case <-r.Context().Done():
+			}
+		}))
+		defer srv.Close()
+		defer close(unblock)
+
+		e := NewEngine(Events{})
+		defer e.Close()
+		e.SetVolume(0)
+
+		cur, err := e.OpenTrack(t.Context(), TrackRequest{
+			Key: "cur", TrackID: "cur", URL: srv.URL + "/cur.m4a",
+			Info: &StreamInfo{Type: "m4a", Size: int64(totalSize)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Activate(cur, ActivationRequest{Paused: true}); err != nil {
+			t.Fatal(err)
+		}
+
+		want := &TrackHandle{TrackID: "next", done: make(chan struct{})}
+		e.Prefetch(t.Context(), "next", func(context.Context) (*TrackHandle, error) {
+			return want, nil
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if got := e.ClaimAhead(ctx, "next"); got != want {
+			t.Fatalf("ClaimAhead = %v, want %v (manual skip must bypass 50%% watermark)", got, want)
+		}
+		want.Close()
+	})
 }
 
 // Where a pause can't be heard at once, playback fades out before the output

@@ -182,6 +182,7 @@ type parallelRangeBody struct {
 	done         map[int][]byte
 	err          error
 	closed       bool
+	extraWorkers int
 
 	wg sync.WaitGroup
 }
@@ -197,7 +198,7 @@ func newParallelRangeBody(
 ) *parallelRangeBody {
 	ctx, cancel := context.WithCancel(parent)
 	first := newResumingRangeBodyWithCancel(ctx, firstCancel, client, mediaURL, id, firstRes, firstEndInclusive)
-	return newParallelRangeBodyLocked(ctx, cancel, client, mediaURL, id, firstRes.Header.Get("ETag"), first, firstEndInclusive+1, total, chunkSize, workers, window)
+	return newParallelRangeBodyLocked(ctx, cancel, client, mediaURL, id, firstRes.Header.Get("ETag"), first, firstEndInclusive+1, total, chunkSize, workers, window, true)
 }
 
 func newParallelRangeBodyWithFirst(
@@ -209,7 +210,7 @@ func newParallelRangeBodyWithFirst(
 	workers, window int,
 ) *parallelRangeBody {
 	ctx, cancel := context.WithCancel(parent)
-	return newParallelRangeBodyLocked(ctx, cancel, client, mediaURL, id, etag, first, firstEnd, total, chunkSize, workers, window)
+	return newParallelRangeBodyLocked(ctx, cancel, client, mediaURL, id, etag, first, firstEnd, total, chunkSize, workers, window, false)
 }
 
 func newParallelRangeBodyLocked(
@@ -220,6 +221,7 @@ func newParallelRangeBodyLocked(
 	first io.ReadCloser,
 	firstEnd, total, chunkSize int64,
 	workers, window int,
+	rampAfterFirst bool,
 ) *parallelRangeBody {
 	if workers < 1 {
 		workers = 1
@@ -255,11 +257,37 @@ func newParallelRangeBodyLocked(
 	})
 
 	nWorkers := min(workers, remChunks)
-	p.wg.Add(nWorkers)
-	for range nWorkers {
+	initial := nWorkers
+	if rampAfterFirst && nWorkers > 1 {
+		// While chunk 0 is still streaming over the network, run at most 1
+		// ahead Range worker so narrow 4-8 Mbps links are not split 5 ways
+		// before initial playback frames arrive.
+		initial = 1
+		p.extraWorkers = nWorkers - 1
+	}
+	p.wg.Add(initial)
+	for range initial {
 		go p.worker()
 	}
 	return p
+}
+
+func (p *parallelRangeBody) startExtraWorkers() {
+	p.mu.Lock()
+	n := p.extraWorkers
+	p.extraWorkers = 0
+	if p.closed || p.err != nil || p.ctx.Err() != nil || p.nextChunk >= p.totalChunks || n <= 0 {
+		p.mu.Unlock()
+		return
+	}
+	if rem := p.totalChunks - p.nextChunk; n > rem {
+		n = rem
+	}
+	p.wg.Add(n)
+	p.mu.Unlock()
+	for range n {
+		go p.worker()
+	}
 }
 
 func (p *parallelRangeBody) worker() {
@@ -424,6 +452,7 @@ func (p *parallelRangeBody) Read(dst []byte) (int, error) {
 		if err == io.EOF {
 			p.firstDone = true
 			_ = p.first.Close()
+			p.startExtraWorkers()
 			if n > 0 {
 				return n, nil
 			}

@@ -112,6 +112,91 @@ func TestParallelRangeBodyOutOfOrderAndConcurrency(t *testing.T) {
 	}
 }
 
+func TestParallelRangeBodyCapsAheadConcurrencyDuringFirstChunk(t *testing.T) {
+	origChunk := prefetchChunkSize
+	origWorkers := prefetchWorkers
+	origWindow := prefetchWindow
+	prefetchChunkSize = 4096
+	prefetchWorkers = 4
+	prefetchWindow = 6
+	defer func() {
+		prefetchChunkSize = origChunk
+		prefetchWorkers = origWorkers
+		prefetchWindow = origWindow
+	}()
+
+	payload := makeDeterministicPayload(4096 * 6)
+	releaseChunk0 := make(chan struct{})
+	chunk1Started := make(chan struct{})
+	var chunk1Once atomic.Bool
+	var aheadWhileChunk0, maxAheadWhileChunk0 atomic.Int32
+	var aheadAfterChunk0, maxAheadAfterChunk0 atomic.Int32
+	var chunk0Finished atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"etag-ramp"`)
+		rng := r.Header.Get("Range")
+		if rng == "bytes=0-4095" {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-4095/%d", len(payload)))
+			w.Header().Set("Content-Length", "4096")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[:1024])
+			w.(http.Flusher).Flush()
+			<-releaseChunk0
+			_, _ = w.Write(payload[1024:4096])
+			return
+		}
+		if !chunk0Finished.Load() {
+			cur := aheadWhileChunk0.Add(1)
+			for {
+				prev := maxAheadWhileChunk0.Load()
+				if cur <= prev || maxAheadWhileChunk0.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer aheadWhileChunk0.Add(-1)
+			if chunk1Once.CompareAndSwap(false, true) {
+				close(chunk1Started)
+			}
+			<-releaseChunk0
+		} else {
+			cur := aheadAfterChunk0.Add(1)
+			for {
+				prev := maxAheadAfterChunk0.Load()
+				if cur <= prev || maxAheadAfterChunk0.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer aheadAfterChunk0.Add(-1)
+			time.Sleep(35 * time.Millisecond)
+		}
+		http.ServeContent(w, r, "track.mp4", time.Time{}, bytes.NewReader(payload))
+	}))
+	defer srv.Close()
+
+	body, _, err := openSongMedia(context.Background(), srv.Client(), srv.URL+"/track.mp4", "t-ramp")
+	if err != nil {
+		t.Fatalf("openSongMedia: %v", err)
+	}
+	defer body.Close()
+
+	<-chunk1Started
+	time.Sleep(40 * time.Millisecond)
+	if got := maxAheadWhileChunk0.Load(); got != 1 {
+		t.Fatalf("ahead workers while chunk 0 still streaming = %d, want 1", got)
+	}
+	chunk0Finished.Store(true)
+	close(releaseChunk0)
+
+	got, err := io.ReadAll(body)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("ReadAll: err=%v len=%d want=%d", err, len(got), len(payload))
+	}
+	if got := maxAheadAfterChunk0.Load(); got < 2 {
+		t.Fatalf("expected ahead workers to ramp up after chunk 0 EOF, got max=%d", got)
+	}
+}
+
 func TestParallelRangeBodyRetriesTransientAndTruncation(t *testing.T) {
 	origChunk := prefetchChunkSize
 	origWaits := resumeWaits

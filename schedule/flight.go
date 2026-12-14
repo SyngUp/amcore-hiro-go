@@ -11,6 +11,8 @@ import (
 type FlightGroup[K comparable, V any] struct {
 	mu      sync.Mutex
 	entries map[K]*flightCall[V]
+	running int
+	idle    chan struct{}
 }
 
 type flightCall[V any] struct {
@@ -63,10 +65,22 @@ func (g *FlightGroup[K, V]) doLocked(ctx context.Context, key K, fn func(context
 		waiters:  1,
 	}
 	g.entries[key] = call
+	if g.running == 0 {
+		g.idle = make(chan struct{})
+	}
+	g.running++
 	g.mu.Unlock()
 
 	go func() {
 		defer cancel()
+		defer func() {
+			g.mu.Lock()
+			g.running--
+			if g.running == 0 {
+				close(g.idle)
+			}
+			g.mu.Unlock()
+		}()
 		val, err := fn(callCtx)
 		g.mu.Lock()
 		call.val = val
@@ -100,5 +114,18 @@ func (g *FlightGroup[K, V]) wait(ctx context.Context, key K, call *flightCall[V]
 		}
 		g.mu.Unlock()
 		return zero, ctx.Err()
+	}
+}
+
+// Wait blocks until all spawned flight functions have returned.
+func (g *FlightGroup[K, V]) Wait() {
+	for {
+		g.mu.Lock()
+		running, idle := g.running, g.idle
+		g.mu.Unlock()
+		if running == 0 {
+			return
+		}
+		<-idle
 	}
 }

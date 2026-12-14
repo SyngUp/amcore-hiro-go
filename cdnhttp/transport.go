@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -157,6 +158,7 @@ type EdgeTransport struct {
 	parseErr error
 
 	mu            sync.Mutex
+	cover         *coverPool
 	lastPinnedIPs []netip.Addr
 	badIPs        map[string]time.Time // "host|ip" -> expiry
 }
@@ -311,12 +313,21 @@ func (et *EdgeTransport) CloneTransport() *http.Transport {
 	return et.transport.Clone()
 }
 
-// CloseIdleConnections evicts idle connections from both the main and hedge
-// transports.
+// CloseIdleConnections evicts idle connections from all owned transports.
 func (et *EdgeTransport) CloseIdleConnections() {
 	if et == nil {
 		return
 	}
+	et.closeDefaultIdle()
+	if et.cover != nil {
+		et.mu.Lock()
+		retired := et.cover.remove("", "")
+		et.mu.Unlock()
+		closeCoverPools(retired)
+	}
+}
+
+func (et *EdgeTransport) closeDefaultIdle() {
 	if et.transport != nil {
 		et.transport.CloseIdleConnections()
 	}
@@ -328,6 +339,10 @@ func (et *EdgeTransport) CloseIdleConnections() {
 // MarkBadIP records ip as degraded for host for BadIPTTL. When newly degraded,
 // idle keep-alive connections are evicted so subsequent requests dial fresh.
 func (et *EdgeTransport) MarkBadIP(host, ip string) {
+	et.markBadIP(host, ip, nil)
+}
+
+func (et *EdgeTransport) markBadIP(host, ip string, route *coverRoute) {
 	if et == nil {
 		return
 	}
@@ -338,6 +353,10 @@ func (et *EdgeTransport) MarkBadIP(host, ip string) {
 	}
 	now := et.now()
 	et.mu.Lock()
+	if route != nil && route.generation != et.cover.generation {
+		et.mu.Unlock()
+		return
+	}
 	for k, exp := range et.badIPs {
 		if !now.Before(exp) {
 			delete(et.badIPs, k)
@@ -350,7 +369,9 @@ func (et *EdgeTransport) MarkBadIP(host, ip string) {
 	exp, existed := et.badIPs[key]
 	newlyDegraded := !existed || !now.Before(exp)
 	et.badIPs[key] = now.Add(et.badIPTTL)
+	retired := et.cover.remove(host, ip)
 	et.mu.Unlock()
+	closeCoverPools(retired)
 	if newlyDegraded && et.transport != nil {
 		et.transport.CloseIdleConnections()
 	}
@@ -363,8 +384,10 @@ func (et *EdgeTransport) ClearBadIPs() {
 	}
 	et.mu.Lock()
 	clear(et.badIPs)
+	retired := et.cover.reset()
 	et.mu.Unlock()
-	et.CloseIdleConnections()
+	closeCoverPools(retired)
+	et.closeDefaultIdle()
 }
 
 // IsBadIP reports whether ip is currently deprioritized for host.
@@ -395,7 +418,7 @@ func (et *EdgeTransport) IsBadIP(host, ip string) bool {
 // RoundTrip implements [http.RoundTripper].
 func (et *EdgeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	et.syncPinnedIPs()
-	proxy, err := et.syncProxy()
+	proxy, gen, err := et.syncProxy()
 	if err != nil {
 		return nil, err
 	}
@@ -403,6 +426,24 @@ func (et *EdgeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return roundTripBorrowed(et.borrowed, req, proxy)
 	}
 	ctx := req.Context()
+	if et.cover != nil {
+		if proxy == nil && et.baseProxy != nil {
+			proxy, err = et.baseProxy(req)
+			if err != nil {
+				return nil, err
+			}
+		}
+		a := coverAttemptFrom(ctx)
+		_, manualHedge := hedgeDialFromContext(ctx)
+		// An opaque TLS dialer owns the destination and certificate policy.
+		customTLS := req.URL.Scheme == "https" && (et.transport.DialTLSContext != nil || et.transport.DialTLS != nil)
+		if proxy == nil && !customTLS && (a != nil || !manualHedge) {
+			return et.roundTripCover(req, gen, a)
+		}
+		if a != nil {
+			a.disableRouting()
+		}
+	}
 	if proxy != nil {
 		ctx = context.WithValue(ctx, proxyContextKey{}, proxy)
 	}
@@ -486,6 +527,7 @@ type WatchingBody struct {
 	reqCtx   context.Context
 	degraded bool
 	reported atomic.Bool
+	route    *coverRoute
 }
 
 // PeerIP returns the remote IP address observed for this response's connection.
@@ -501,8 +543,10 @@ func (b *WatchingBody) PeerIP() string {
 func (b *WatchingBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if err != nil && err != io.EOF && !b.reported.Load() {
-		if !isCallerCanceled(b.reqCtx) && b.reported.CompareAndSwap(false, true) {
-			b.et.MarkBadIP(b.host, b.peerIP)
+		activeTimeout := errors.Is(context.Cause(b.reqCtx), errCoverAttemptTimeout) &&
+			coverAttemptFrom(b.reqCtx).activelyStreaming(b.et.now(), 2*time.Second)
+		if !activeTimeout && !isCallerCanceled(b.reqCtx) && b.reported.CompareAndSwap(false, true) {
+			b.et.markBadIP(b.host, b.peerIP, b.route)
 		}
 	}
 	return n, err
@@ -512,7 +556,7 @@ func (b *WatchingBody) Read(p []byte) (int, error) {
 // this response encountered a degraded status or body error/stall.
 func (b *WatchingBody) Close() error {
 	err := b.ReadCloser.Close()
-	if (b.degraded || b.reported.Load()) && b.et != nil && b.et.transport != nil {
+	if b.route == nil && (b.degraded || b.reported.Load()) && b.et != nil && b.et.transport != nil {
 		b.et.transport.CloseIdleConnections()
 	}
 	return err
@@ -522,7 +566,7 @@ func isEdgeDegradedStatus(code int) bool {
 	return code >= 500 || code == http.StatusRequestTimeout || code == http.StatusTooManyRequests
 }
 
-func (et *EdgeTransport) syncProxy() (*url.URL, error) {
+func (et *EdgeTransport) syncProxy() (*url.URL, uint64, error) {
 	var raw string
 	if et.proxyURL != nil {
 		raw = et.proxyURL()
@@ -535,11 +579,25 @@ func (et *EdgeTransport) syncProxy() (*url.URL, error) {
 		et.inited = true
 	}
 	parsed, parseErr := et.parsed, et.parseErr
-	et.proxyMu.Unlock()
-	if changed {
-		et.CloseIdleConnections()
+	// Take the generation together with the proxy decision. Later switches
+	// invalidate both pool creation and learning from this request.
+	var gen uint64
+	var retired []*http.Transport
+	if et.cover != nil {
+		et.mu.Lock()
+		if changed {
+			clear(et.badIPs)
+			retired = et.cover.reset()
+		}
+		gen = et.cover.generation
+		et.mu.Unlock()
 	}
-	return parsed, parseErr
+	et.proxyMu.Unlock()
+	closeCoverPools(retired)
+	if changed {
+		et.closeDefaultIdle()
+	}
+	return parsed, gen, parseErr
 }
 
 func (et *EdgeTransport) proxyForRequest(req *http.Request) (*url.URL, error) {
@@ -549,7 +607,7 @@ func (et *EdgeTransport) proxyForRequest(req *http.Request) (*url.URL, error) {
 		}
 	}
 	if et.proxyURL != nil {
-		proxy, err := et.syncProxy()
+		proxy, _, err := et.syncProxy()
 		if err != nil {
 			return nil, err
 		}
@@ -593,12 +651,15 @@ func (et *EdgeTransport) syncPinnedIPs() {
 	}
 	cur := et.currentPinnedIPs()
 	et.mu.Lock()
+	var retired []*http.Transport
 	changed := !slices.Equal(cur, et.lastPinnedIPs)
 	if changed {
 		et.lastPinnedIPs = cur
 		clear(et.badIPs)
+		retired = et.cover.reset()
 	}
 	et.mu.Unlock()
+	closeCoverPools(retired)
 	if changed && et.transport != nil {
 		et.transport.CloseIdleConnections()
 	}
@@ -634,8 +695,25 @@ func (et *EdgeTransport) dialContext(ctx context.Context, network, addr string) 
 		if len(ordered) == 0 {
 			return nil, fmt.Errorf("cdnhttp: pinned edge IPs have no address matching network %s", network)
 		}
-		// Dial the pinned edge IP directly; Go's http.Transport keeps the
-		// original hostname from req.URL for both HTTP Host and TLS SNI.
+		if !et.allBadIPs(canonHost, ordered) {
+			// Dial the pinned edge IP directly; Go's http.Transport keeps the
+			// original hostname from req.URL for both HTTP Host and TLS SNI.
+			conn, dialErr := et.dialOrderedIPs(ctx, network, canonHost, port, ordered)
+			if dialErr == nil || isCallerCanceled(ctx) {
+				return conn, dialErr
+			}
+			slog.Warn("cdnhttp: all pinned edge IPs unreachable; falling back to DNS",
+				"host", canonHost, "pinned_count", len(ordered), "err", dialErr)
+		}
+		// Escape hatch while all pinned IPs are marked bad: try DNS first so
+		// stale static CDN entries do not brick transfers, falling back to
+		// re-probing the pinned addresses only if DNS cannot resolve.
+		dnsAddrs, dnsErr := et.lookupIPAddr(ctx, host)
+		if dnsErr == nil && len(dnsAddrs) > 0 {
+			if dnsOrdered := et.orderIPs(canonHost, network, dnsAddrs, hint.avoidIP, isHedge); len(dnsOrdered) > 0 {
+				return et.dialOrderedIPs(ctx, network, canonHost, port, dnsOrdered)
+			}
+		}
 		return et.dialOrderedIPs(ctx, network, canonHost, port, ordered)
 	}
 
@@ -677,6 +755,21 @@ func (et *EdgeTransport) dialOrderedIPs(ctx context.Context, network, canonHost,
 		lastErr = dialErr
 	}
 	return nil, lastErr
+}
+
+func (et *EdgeTransport) allBadIPs(host string, addrs []net.IPAddr) bool {
+	if len(addrs) == 0 {
+		return false
+	}
+	now := et.now()
+	et.mu.Lock()
+	defer et.mu.Unlock()
+	for _, a := range addrs {
+		if !now.Before(et.badIPs[badIPKey(host, a.IP.String())]) {
+			return false
+		}
+	}
+	return true
 }
 
 func (et *EdgeTransport) hasBadIPForHost(host string) bool {

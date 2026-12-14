@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptrace"
+	"net/url"
 	"sync/atomic"
 	"time"
 
@@ -178,16 +179,23 @@ func WrapCoverTimeout(size string, cause error) error {
 // opts.HTTPClient / http.DefaultClient when edge is nil).
 //
 // Explicit 4xx responses (excluding 408/429) fall back to the next candidate in
-// urls only when confirmed (if a speculative hedge was launched, BOTH edges
-// must return explicit 4xx). Network timeouts, body stalls, and transient 5xx
+// urls only when all attempts for that candidate return explicit 4xx.
+// Network timeouts, body stalls, and transient 5xx
 // errors NEVER silently downgrade to later candidate URLs: instead FetchCover
 // hedges onto an alternate edge IP after HedgeDelay (default 3s), retries the
 // same URL once on a fresh edge within TotalBudget (default 25s), and returns
 // an error wrapping [ErrCoverTimeout] (or the transient error) if unsuccessful.
 func FetchCover(ctx context.Context, edge *EdgeTransport, urls []string, opts CoverFetchOptions) (data []byte, contentType string, err error) {
+	return FetchCoverWithPolicy(ctx, edge, urls, opts, CoverPolicy{})
+}
+
+// FetchCoverWithPolicy applies optional staged hedging, a shared concurrency
+// budget and per-candidate diagnostics to FetchCover.
+func FetchCoverWithPolicy(ctx context.Context, edge *EdgeTransport, urls []string, opts CoverFetchOptions, policy CoverPolicy) (data []byte, contentType string, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	policy = policy.resolved()
 	resolved := opts.resolved()
 	client := coverClient(edge, resolved)
 
@@ -210,7 +218,7 @@ func FetchCover(ctx context.Context, edge *EdgeTransport, urls []string, opts Co
 			break
 		}
 		lastURL = rawURL
-		body, ct, fetchErr := fetchCoverURL(budgetCtx, ctx, client, rawURL, resolved)
+		body, ct, fetchErr := fetchCoverURL(budgetCtx, ctx, client, rawURL, resolved, policy)
 		if fetchErr == nil && len(body) > 0 {
 			return body, ct, nil
 		}
@@ -273,158 +281,215 @@ func coverClient(edge *EdgeTransport, opts CoverFetchOptions) *http.Client {
 	}
 }
 
-func fetchCoverURL(
-	budgetCtx, callerCtx context.Context,
-	client *http.Client,
-	rawURL string,
-	opts CoverFetchOptions,
-) ([]byte, string, error) {
-	data, ct, failedIP, err := fetchCoverURLHedged(budgetCtx, callerCtx, client, rawURL, opts)
-	if err == nil && len(data) > 0 {
-		return data, ct, nil
+// Prefer timeout evidence, then any other transient failure, over explicit
+// unavailability. This reduction covers the entire candidate, including retries.
+func coverFailure(prev, next error) error {
+	if prev == nil || isCoverTransientTimeout(next) {
+		return next
 	}
-	if callerCtx.Err() != nil || budgetCtx.Err() != nil {
-		return nil, "", err
+	var status coverHTTPError
+	if errors.As(prev, &status) && status.urlUnavailable() {
+		return next
 	}
-	var httpErr coverHTTPError
-	if errors.As(err, &httpErr) && httpErr.urlUnavailable() {
-		return nil, "", err
-	}
-
-	// Primary (and any hedge) failed transiently and deprioritized their bad
-	// edge IPs. If enough budget remains, try the same URL once more on a fresh
-	// connection avoiding the failed edge before giving up.
-	minRemain := min(time.Second, opts.TotalBudget/5)
-	if deadline, ok := budgetCtx.Deadline(); !ok || time.Until(deadline) > minRemain {
-		emitCoverEvent(callerCtx, CoverEvent{
-			Kind: CoverEventRetry,
-			URL:  rawURL,
-			Size: opts.Size,
-			Err:  err,
-		})
-		retryCtx := WithHedgeDial(budgetCtx, failedIP)
-		data2, ct2, err2 := fetchCoverAttempt(retryCtx, client, rawURL, opts, nil)
-		if err2 == nil && len(data2) > 0 {
-			return data2, ct2, nil
-		}
-		if err2 != nil {
-			return nil, "", err2
-		}
-	}
-	return nil, "", err
+	return prev
 }
 
-func fetchCoverURLHedged(
-	budgetCtx, callerCtx context.Context,
-	client *http.Client,
-	rawURL string,
-	opts CoverFetchOptions,
-) ([]byte, string, string, error) {
-	type attemptResult struct {
-		data        []byte
-		contentType string
-		err         error
+type coverResult struct {
+	attempt *coverAttempt
+	data    []byte
+	ct      string
+	err     error
+}
+
+func (a *coverAttempt) run(ctx context.Context, client *http.Client, rawURL string, opts CoverFetchOptions) coverResult {
+	cp := *client
+	cp.Transport = a
+	data, ct, err := fetchCoverAttempt(ctx, &cp, rawURL, opts, a)
+	if err == nil && len(data) == 0 {
+		err = errors.New("cdnhttp: empty cover response")
+	}
+	a.mu.Lock()
+	a.state.end = time.Now()
+	if err != nil {
+		err = coverFailure(a.state.throttled, err)
+	}
+	a.mu.Unlock()
+	return coverResult{a, data, ct, err}
+}
+
+func hedgeGateBusy(gate *schedule.RequestGate, host string) bool {
+	return gate != nil && (gate.Saturated() || gate.CooldownRemaining(host) > 0)
+}
+
+func fetchCoverURL(
+	budgetCtx, callerCtx context.Context, client *http.Client,
+	rawURL string, opts CoverFetchOptions, p CoverPolicy,
+) (data []byte, ct string, err error) {
+	started := time.Now()
+	stats := CoverFetchStats{Size: opts.Size}
+	if u, e := url.Parse(rawURL); e == nil {
+		stats.Host = canonicalHost(u.Hostname())
+	}
+	if p.OnFetchStats != nil {
+		defer func() {
+			stats.Total = time.Since(started)
+			stats.Bytes = len(data)
+			stats.TimedOut = isCoverTransientTimeout(err) || errors.Is(budgetCtx.Err(), context.DeadlineExceeded)
+			p.OnFetchStats(stats)
+		}()
 	}
 
+	edge, _ := client.Transport.(*EdgeTransport)
+	pooled := edge != nil && edge.cover != nil
 	raceCtx, cancelRace := context.WithCancelCause(budgetCtx)
 	defer cancelRace(errCoverHedgeLost)
-
-	var primaryPeer atomic.Pointer[string]
-	primaryCh := make(chan attemptResult, 1)
-	go func() {
-		data, ct, err := fetchCoverAttempt(raceCtx, client, rawURL, opts, &primaryPeer)
-		primaryCh <- attemptResult{data: data, contentType: ct, err: err}
-	}()
-
-	var hedgeTimer *time.Timer
-	var hedgeFire <-chan time.Time
-	if opts.HedgeDelay > 0 && opts.HedgeDelay < opts.AttemptTimeout {
-		hedgeTimer = time.NewTimer(opts.HedgeDelay)
-		defer hedgeTimer.Stop()
-		hedgeFire = hedgeTimer.C
+	var suppress atomic.Bool
+	results := make(chan coverResult, 3)
+	var attempts []*coverAttempt
+	active := 0
+	base := client.Transport
+	if base == nil {
+		base = http.DefaultTransport
 	}
-
-	select {
-	case res := <-primaryCh:
-		return res.data, res.contentType, loadAtomicString(&primaryPeer), res.err
-	case <-hedgeFire:
-		emitCoverEvent(callerCtx, CoverEvent{
-			Kind: CoverEventHedge,
-			URL:  rawURL,
-			Size: opts.Size,
-		})
-		hedgeCtx := WithHedgeDial(raceCtx, loadAtomicString(&primaryPeer))
-		var hedgePeer atomic.Pointer[string]
-		hedgeCh := make(chan attemptResult, 1)
+	launch := func(kind CoverEventKind, primary coverSample) {
+		ctx := raceCtx
+		a := &coverAttempt{base: base, suppress: &suppress, hedge: kind == CoverEventHedge, fresh: kind == CoverEventRetry}
+		if kind == CoverEventRetry && pooled && primary.route != nil && edge.allHardBadCoverRoute(primary.route) {
+			// Re-resolve route so DNS fallback can rescue all-dead pinned IPs.
+			a.state.route = nil
+		} else {
+			a.state.route = primary.route
+		}
+		if kind != "" {
+			ctx = WithHedgeDial(ctx, primary.peer)
+			if a.state.route != nil {
+				a.index = len(attempts) % len(a.state.route.ips)
+			}
+			emitCoverEvent(callerCtx, CoverEvent{Kind: kind, URL: rawURL, Size: opts.Size, Err: err})
+		}
+		attempts = append(attempts, a)
+		active++
+		stats.Attempts++
+		if a.hedge {
+			stats.Hedges++
+		}
+		if a.fresh {
+			stats.Retries++
+		}
 		go func() {
-			data, ct, err := fetchCoverAttempt(hedgeCtx, client, rawURL, opts, &hedgePeer)
-			hedgeCh <- attemptResult{data: data, contentType: ct, err: err}
+			res := a.run(ctx, client, rawURL, opts)
+			if a.hedge {
+				p.HedgeBudget.Release()
+			}
+			results <- res
 		}()
-
-		var (
-			transientErr     error
-			unavailableErr   error
-			unavailableCount int
-		)
-		recordFailure := func(err error) {
-			if err == nil {
-				err = errors.New("cdnhttp: empty cover response")
-			}
-			var httpErr coverHTTPError
-			if errors.As(err, &httpErr) && httpErr.urlUnavailable() {
-				unavailableCount++
-				if unavailableErr == nil {
-					unavailableErr = err
-				}
-				return
-			}
-			if transientErr == nil {
-				transientErr = err
-			}
-		}
-
-		remaining := 2
-		for remaining > 0 {
-			select {
-			case res := <-primaryCh:
-				primaryCh = nil
-				remaining--
-				if res.err == nil && len(res.data) > 0 {
-					cancelRace(errCoverHedgeLost)
-					if remaining > 0 {
-						<-hedgeCh
-					}
-					return res.data, res.contentType, "", nil
-				}
-				recordFailure(res.err)
-			case res := <-hedgeCh:
-				hedgeCh = nil
-				remaining--
-				if res.err == nil && len(res.data) > 0 {
-					cancelRace(errCoverHedgeLost)
-					if remaining > 0 {
-						<-primaryCh
-					}
-					return res.data, res.contentType, "", nil
-				}
-				recordFailure(res.err)
-			}
-		}
-		failedIP := loadAtomicString(&primaryPeer)
-		if failedIP == "" {
-			failedIP = loadAtomicString(&hedgePeer)
-		}
-		// Only report url-unavailable (allowing fallback to the next candidate
-		// URL) when BOTH edges rejected the URL with explicit 4xx; a single
-		// edge's 403/404 must not override a peer that transiently failed.
-		if unavailableCount == 2 && unavailableErr != nil {
-			return nil, "", failedIP, unavailableErr
-		}
-		if transientErr != nil {
-			return nil, "", failedIP, transientErr
-		}
-		return nil, "", failedIP, unavailableErr
 	}
+	launch("", coverSample{})
+
+	// The legacy path keeps its single fixed timer. Staged sampling starts no
+	// clocks until the pool reports a dial, a write, or a successful response.
+	var timer <-chan time.Time
+	if p.StagedHedging && pooled {
+		interval := max(time.Millisecond, min(50*time.Millisecond, p.ConnectHedgeDelay/10, p.HeaderHedgeDelay/10, p.BodyHedgeDelay/10))
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		timer = ticker.C
+	} else if !p.StagedHedging && opts.HedgeDelay < opts.AttemptTimeout {
+		t := time.NewTimer(opts.HedgeDelay)
+		defer t.Stop()
+		timer = t.C
+	}
+	var winner *coverAttempt
+	var slow []string
+	for active > 0 {
+		select {
+		case <-timer:
+			now := time.Now()
+			primary := attempts[0].snapshot()
+			if p.StagedHedging {
+				if !primary.needsHedge(now, p, len(attempts) == 1) {
+					continue
+				}
+				if len(attempts) == 2 && !attempts[1].snapshot().allowsThird(now, p) {
+					continue
+				}
+			}
+			// Each opportunity is consumed once, including when the shared budget
+			// or request gate is full. Never wait for another task to release a slot.
+			exhausted := pooled && (primary.route == nil || len(attempts) >= len(primary.route.ips))
+			if exhausted || !primary.end.IsZero() || raceCtx.Err() != nil || suppress.Load() ||
+				hedgeGateBusy(opts.Gate, stats.Host) || !p.HedgeBudget.TryAcquire() {
+				timer = nil
+				continue
+			}
+			launch(CoverEventHedge, primary)
+			if stats.Hedges >= p.MaxHedges || primary.route == nil || len(attempts) >= len(primary.route.ips) {
+				timer = nil
+			}
+		case res := <-results:
+			active--
+			sample := res.attempt.snapshot()
+			stats.Retries += sample.replays
+			stats.Attempts += sample.replays
+			if winner != nil {
+				continue
+			}
+			stats.TTFB = 0
+			if !sample.wrote.IsZero() && sample.first.After(sample.wrote) {
+				stats.TTFB = sample.first.Sub(sample.wrote)
+			}
+			if res.err == nil {
+				winner = res.attempt
+				data, ct, err = res.data, res.ct, nil
+				timer = nil
+				if p.StagedHedging && sample.route != nil {
+					for _, other := range attempts {
+						if other == winner {
+							continue
+						}
+						loser := other.snapshot()
+						if loser.route == sample.route && loser.demotable(sample.end, p, sample.rate(sample.end)) {
+							slow = append(slow, loser.ip)
+						}
+					}
+				}
+				cancelRace(errCoverHedgeLost)
+				continue
+			}
+			if !errors.Is(res.err, errCoverHedgeLost) {
+				err = coverFailure(err, res.err)
+			}
+			// An actual failure isn't evidence of two concurrently stalled routes.
+			timer = nil
+			if active > 0 || res.attempt.fresh || budgetCtx.Err() != nil {
+				continue
+			}
+			var status coverHTTPError
+			if errors.As(err, &status) && status.urlUnavailable() {
+				continue
+			}
+			if deadline, ok := budgetCtx.Deadline(); ok && time.Until(deadline) <= min(time.Second, opts.TotalBudget/5) {
+				continue
+			}
+			launch(CoverEventRetry, attempts[0].snapshot())
+		}
+	}
+	stats.PrimaryIP = attempts[0].snapshot().ip
+	for _, a := range attempts {
+		if a.hedge {
+			if ip := a.snapshot().ip; ip != "" {
+				stats.HedgeIPs = append(stats.HedgeIPs, ip)
+			}
+		}
+	}
+	if winner != nil {
+		s := winner.snapshot()
+		if pooled && s.route != nil && budgetCtx.Err() == nil {
+			stats.WinnerIP = s.ip
+			stats.SoftDemotedIPs = edge.learnCover(s.route, s.ip, slow)
+		}
+	}
+	return data, ct, err
 }
 
 func fetchCoverAttempt(
@@ -432,7 +497,7 @@ func fetchCoverAttempt(
 	client *http.Client,
 	rawURL string,
 	opts CoverFetchOptions,
-	peerOut *atomic.Pointer[string],
+	a *coverAttempt,
 ) ([]byte, string, error) {
 	if rawURL == "" {
 		return nil, "", errors.New("cdnhttp: empty cover url")
@@ -440,26 +505,16 @@ func fetchCoverAttempt(
 	attemptCtx, cancelAttempt := context.WithCancelCause(ctx)
 	defer cancelAttempt(nil)
 
+	var attemptTimer *time.Timer
 	if opts.AttemptTimeout > 0 {
-		attemptTimer := time.AfterFunc(opts.AttemptTimeout, func() {
+		attemptTimer = time.AfterFunc(opts.AttemptTimeout, func() {
 			cancelAttempt(errCoverAttemptTimeout)
 		})
 		defer attemptTimer.Stop()
 	}
 
-	reqCtx := attemptCtx
-	if peerOut != nil {
-		reqCtx = httptrace.WithClientTrace(reqCtx, &httptrace.ClientTrace{
-			GotConn: func(info httptrace.GotConnInfo) {
-				if info.Conn != nil && info.Conn.RemoteAddr() != nil {
-					if ip := remoteAddrIP(info.Conn.RemoteAddr().String()); ip != "" {
-						peerOut.Store(&ip)
-					}
-				}
-			},
-		})
-	}
-
+	reqCtx := context.WithValue(attemptCtx, coverAttemptKey{}, a)
+	reqCtx = httptrace.WithClientTrace(reqCtx, a.trace())
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, "", err
@@ -478,9 +533,13 @@ func fetchCoverAttempt(
 		req.Header.Set("Referer", "https://music.apple.com/")
 	}
 
+	// Recheck after the launch hook and before entering shared admission.
+	if a.hedge && (reqCtx.Err() != nil || a.suppress.Load() || hedgeGateBusy(opts.Gate, req.URL.Hostname())) {
+		return nil, "", errCoverHedgeLost
+	}
 	var resp *http.Response
 	if opts.Gate != nil {
-		resp, err = opts.Gate.DoWith429Retry(reqCtx, client, req, false, opts.RetryDelay)
+		resp, err = opts.Gate.DoWithCooldown(reqCtx, client, req, false, opts.RetryDelay, !a.hedge)
 	} else {
 		resp, err = client.Do(req)
 	}
@@ -498,12 +557,17 @@ func fetchCoverAttempt(
 		}
 		return nil, "", coverHTTPError{statusCode: resp.StatusCode, status: resp.Status}
 	}
-	data, err := readCoverBodyWithStall(attemptCtx, cancelAttempt, resp.Body, opts.MaxBytes, opts.StallTimeout, opts.AttemptTimeout)
+	if resp.StatusCode == http.StatusOK {
+		a.startBody(resp.ContentLength)
+	}
+	data, err := readCoverBodyWithStall(attemptCtx, cancelAttempt, resp.Body, opts.MaxBytes, opts.StallTimeout, opts.AttemptTimeout, attemptTimer, a)
 	if err != nil {
 		return nil, "", err
 	}
 	return data, resp.Header.Get("Content-Type"), nil
 }
+
+const coverProgressExtendBytes = 64 << 10
 
 func readCoverBodyWithStall(
 	attemptCtx context.Context,
@@ -511,6 +575,8 @@ func readCoverBodyWithStall(
 	body io.Reader,
 	limit int64,
 	stall, attemptTimeout time.Duration,
+	attemptTimer *time.Timer,
+	a *coverAttempt,
 ) ([]byte, error) {
 	var stallTimer *time.Timer
 	var resetInterval time.Duration
@@ -525,6 +591,7 @@ func readCoverBodyWithStall(
 	}
 
 	var buf bytes.Buffer
+	var sinceExtend int64
 	chunk := make([]byte, coverReadBufferBytes)
 	for {
 		n, err := body.Read(chunk)
@@ -533,6 +600,15 @@ func readCoverBodyWithStall(
 				return nil, fmt.Errorf("cdnhttp: cover response exceeded limit of %d bytes", limit)
 			}
 			buf.Write(chunk[:n])
+			a.progress(n)
+			sinceExtend += int64(n)
+			if attemptTimer != nil && attemptTimeout > 0 && sinceExtend >= coverProgressExtendBytes {
+				// Do not cut off a large 5000x5000 PNG mid-stream while real
+				// chunks keep arriving; StallTimeout and TotalBudget still bound
+				// hangs and overall caller wait.
+				attemptTimer.Reset(attemptTimeout)
+				sinceExtend = 0
+			}
 			if stallTimer != nil {
 				if now := time.Now(); resetInterval <= 0 || now.Sub(lastReset) >= resetInterval {
 					stallTimer.Reset(stall)
