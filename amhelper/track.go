@@ -65,9 +65,6 @@ type Timings struct {
 	Source string `json:"source,omitempty"`
 }
 
-var errNoAudio = errors.New("the song has no such audio")
-var errAudioLimit = errors.New("audio rendition exceeds the requested limits")
-
 func normalizeKind(kind string) (string, bool) {
 	if kind == "" {
 		return hls.CodecALAC, true
@@ -102,51 +99,16 @@ type mediaPrefix struct {
 	at    time.Time
 }
 
-// resolveTrack downloads the selected media playlist via
-// amcore-go/hls and probes the MP4 header for ISO 14496-12 loudness (tlou+alou)
-// via amcore-go/mp4. When onKeys is non-nil it is called as soon as the media
-// playlist is parsed so key acquisition overlaps with the loudness probe. When
-// onPrefix is non-nil the probe reads up to mediaPrefixBytes and delivers the
-// byte-0 prefix for immediate stream startup.
+// resolveTrack probes the selected rendition for loudness and a reusable
+// byte-0 prefix. Key acquisition overlaps with the probe.
 func resolveTrack(
 	ctx context.Context,
 	client *http.Client,
-	variants []hls.AudioVariant, hlsCodec string,
-	opts hls.SelectOptions,
+	best hls.AudioVariant, media hls.MediaPlaylist, hlsCodec string,
 	tm *Timings,
 	onKeys func([]string, bool),
 	onPrefix func(mediaURL string, p mediaPrefix),
 ) (Track, error) {
-	best, err := hls.SelectAudioVariant(variants, hlsCodec, opts)
-	if err != nil {
-		if errors.Is(err, hls.ErrCodecNotFound) {
-			if _, unlimitedErr := hls.SelectAudioVariant(variants, hlsCodec, hls.SelectOptions{}); unlimitedErr == nil {
-				return Track{}, errAudioLimit
-			}
-			return Track{}, errNoAudio
-		}
-		return Track{}, err
-	}
-
-	start := time.Now()
-	mediaBody, err := getText(ctx, client, best.URI)
-	tm.Media = time.Since(start).Milliseconds()
-	if err != nil {
-		return Track{}, err
-	}
-	media, err := hls.ParseMediaPlaylist(mediaBody, best.URI)
-	if err != nil {
-		return Track{}, err
-	}
-	if legacyAsset(media.MediaURI) {
-		return Track{}, errNoAudio
-	}
-	if tm.Source == "webplayback" {
-		media.Keys = hls.WebPlaybackKeys(media.Keys, hlsCodec)
-		if len(media.Keys) == 0 {
-			return Track{}, errors.New("webPlayback media playlist missing FairPlay content key")
-		}
-	}
 	prefetchFirst := len(media.Segments) > 0 && media.Segments[0].KeyURI == hls.PrefetchKey
 
 	if onKeys != nil && len(media.Keys) > 0 {
@@ -169,7 +131,8 @@ func resolveTrack(
 	}
 
 	// Best-effort loudness header probe: never fail playback if header read fails.
-	start = time.Now()
+	start := time.Now()
+	var err error
 	var prefix *mediaPrefix
 	tr.Loudness, prefix, err = fetchLoudness(ctx, client, media.MediaURI, media.HeadLen, onPrefix != nil)
 	tm.Head = time.Since(start).Milliseconds()

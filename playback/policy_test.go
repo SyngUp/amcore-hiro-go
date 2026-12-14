@@ -54,15 +54,16 @@ func TestStrictAndCappedRequestsNeverReuseAlternativePlans(t *testing.T) {
 func TestMissingOrTransientQualityUsesDifferentDiagnostics(t *testing.T) {
 	for _, tc := range []struct {
 		code   string
+		status int
 		reason FallbackReason
-	}{{"noAudio", FallbackUnavailable}, {"failed", FallbackTemporary}} {
+	}{{"noAudio", 404, FallbackUnavailable}, {"noAudio", 502, FallbackTemporary}, {"failed", 502, FallbackTemporary}} {
 		t.Run(tc.code, func(t *testing.T) {
 			r, ts := testResolver(t, func(w http.ResponseWriter, req *http.Request) {
 				if req.URL.Query().Get("kind") == "aac" {
 					fmt.Fprint(w, `{"bitRate":256000}`)
 					return
 				}
-				w.WriteHeader(502)
+				w.WriteHeader(tc.status)
 				fmt.Fprintf(w, `{"code":"%s"}`, tc.code)
 			}, nil)
 			defer ts.Close()

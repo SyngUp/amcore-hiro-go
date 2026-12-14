@@ -23,8 +23,10 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/hls"
 	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
+	"github.com/SyngUp/amcore-hiro-go/internal/hlssource"
 	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 	ammp4 "github.com/SyngUp/amcore-hiro-go/mp4"
+	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
 
 // FairPlayEngine is the in-process native Apple Music engine interface
@@ -265,13 +267,14 @@ type keyCooldown struct {
 }
 
 type resolveCall struct {
-	done     chan struct{}
-	promoter *ampapi.PriorityPromoter
-	cancel   context.CancelFunc
-	waiters  int
-	t        Track
-	tm       Timings
-	err      error
+	done      chan struct{}
+	promoter  *ampapi.PriorityPromoter
+	cancel    context.CancelFunc
+	waiters   int
+	t         Track
+	tm        Timings
+	aheadKeys *keyWarm
+	err       error
 }
 
 type cachedTrack struct {
@@ -371,7 +374,7 @@ func parseTrackRequest(r *http.Request, id string) (trackRequest, error) {
 	q := r.URL.Query()
 	hlsCodec, ok := normalizeKind(q.Get("kind"))
 	master := strings.TrimSpace(q.Get("master"))
-	if master != "" && (!appleURL(master) || legacyAsset(master)) {
+	if master != "" && (!appleURL(master) || hlssource.LegacyAsset(master)) {
 		master = ""
 	}
 	req := trackRequest{
@@ -396,7 +399,7 @@ func parseTrackRequest(r *http.Request, id string) (trackRequest, error) {
 func requestContext(r *http.Request, req trackRequest) context.Context {
 	ctx := r.Context()
 	if req.ahead {
-		return ampapi.WithPriority(ctx, ampapi.BackgroundPriority)
+		return schedule.WithMaxRetries(ampapi.WithPriority(ctx, ampapi.BackgroundPriority), 0)
 	}
 	return ctx
 }
@@ -508,15 +511,35 @@ func (s *server) activeKeyCooldown(id string) error {
 	return ampapi.RequestError{StatusCode: cd.statusCode, RetryAfter: rem}
 }
 
-func (s *server) warmKeysAsync(parent context.Context, eng FairPlayEngine, req trackRequest, uris []string, deferred bool) {
+// A speculative prepare can finish its key request while probing the
+// header. Share that result with ahead waiters, never with the track cache.
+type keyWarm struct {
+	done chan struct{}
+	keys []*fairplay.Key
+	err  error
+}
+
+func (w *keyWarm) get(ctx context.Context, eng FairPlayEngine, id string, uris []string) ([]*fairplay.Key, error) {
+	if w == nil {
+		return fetchKeys(ctx, eng, id, uris)
+	}
+	select {
+	case <-w.done:
+		return append([]*fairplay.Key(nil), w.keys...), w.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *server) warmKeysAsync(parent context.Context, eng FairPlayEngine, req trackRequest, uris []string, deferred bool) *keyWarm {
 	if len(uris) == 0 || s.activeKeyCooldown(req.id) != nil {
-		return
+		return nil
 	}
 	copied := append([]string(nil), uris...)
 	var base context.Context
 	switch {
 	case req.ahead:
-		base = ampapi.InheritPriority(s.base(), parent)
+		base = schedule.WithMaxRetries(ampapi.InheritPriority(s.base(), parent), 0)
 		if _, ok := ampapi.PriorityFromContext(base); !ok {
 			base = ampapi.WithPriority(base, ampapi.BackgroundPriority)
 		}
@@ -527,16 +550,20 @@ func (s *server) warmKeysAsync(parent context.Context, eng FairPlayEngine, req t
 	default:
 		base = ampapi.InheritPriority(s.base(), parent)
 	}
+	w := &keyWarm{done: make(chan struct{})}
 	go func() {
+		defer close(w.done)
 		c, cancel := context.WithTimeout(base, warmKeysTimeout)
 		defer cancel()
-		if _, err := fetchKeys(c, eng, req.id, copied); err != nil && c.Err() == nil && s.base().Err() == nil {
-			s.recordKeyCooldown(req.id, err)
+		w.keys, w.err = fetchKeys(c, eng, req.id, copied)
+		if w.err != nil && c.Err() == nil && s.base().Err() == nil {
+			s.recordKeyCooldown(req.id, w.err)
 			if deferred {
 				s.markNeedsFullKeys(req.id)
 			}
 		}
 	}()
+	return w
 }
 
 func (r trackRequest) cacheKey() string {
@@ -554,9 +581,9 @@ func (r trackRequest) requiresVerified() bool {
 	return r.master == "" || r.device
 }
 
-func (s *server) resolve(ctx context.Context, eng FairPlayEngine, req trackRequest, tm *Timings, warm bool) (Track, error) {
+func (s *server) resolve(ctx context.Context, eng FairPlayEngine, req trackRequest, tm *Timings, warm bool) (Track, *keyWarm, error) {
 	if err := ctx.Err(); err != nil {
-		return Track{}, err
+		return Track{}, nil, err
 	}
 	cacheKey := req.cacheKey()
 	needsVerified := req.requiresVerified()
@@ -568,7 +595,7 @@ func (s *server) resolve(ctx context.Context, eng FairPlayEngine, req trackReque
 	if c, ok := s.tracks.get(cacheKey); ok && time.Since(c.at) < trackTTL && (!needsVerified || c.verified) {
 		s.mu.Unlock()
 		tm.Source = "cache"
-		return c.t, nil
+		return c.t, nil, nil
 	}
 	var call *resolveCall
 	var ok bool
@@ -589,6 +616,9 @@ func (s *server) resolve(ctx context.Context, eng FairPlayEngine, req trackReque
 		call.promoter.PromoteFromContext(ctx)
 	} else {
 		workBase := ampapi.InheritPriority(s.base(), ctx)
+		if req.ahead {
+			workBase = schedule.WithMaxRetries(workBase, 0)
+		}
 		workCtx, timeoutCancel := context.WithTimeout(workBase, time.Minute)
 		workCtx, callCancel := context.WithCancel(workCtx)
 		promoter, workCtx := ampapi.NewPriorityPromoter(workCtx)
@@ -603,7 +633,7 @@ func (s *server) resolve(ctx context.Context, eng FairPlayEngine, req trackReque
 		go func() {
 			defer timeoutCancel()
 			defer callCancel()
-			t, err := s.find(workCtx, eng, req, &call.tm, warm)
+			t, err := s.find(workCtx, eng, req, call, warm)
 			s.mu.Lock()
 			call.t, call.err = t, err
 			if s.resolving[flightKey] == call {
@@ -624,7 +654,10 @@ func (s *server) resolve(ctx context.Context, eng FairPlayEngine, req trackReque
 	select {
 	case <-call.done:
 		*tm = call.tm
-		return call.t, call.err
+		if req.ahead {
+			return call.t, call.aheadKeys, call.err
+		}
+		return call.t, nil, call.err
 	case <-ctx.Done():
 		s.mu.Lock()
 		call.waiters--
@@ -635,7 +668,7 @@ func (s *server) resolve(ctx context.Context, eng FairPlayEngine, req trackReque
 			call.cancel()
 		}
 		s.mu.Unlock()
-		return Track{}, ctx.Err()
+		return Track{}, nil, ctx.Err()
 	}
 }
 
@@ -655,17 +688,8 @@ func (s *server) forgetTrack(req trackRequest) {
 	s.trackStore.save(s.allTracks)
 }
 
-func filterPlayableVariants(variants []hls.AudioVariant) []hls.AudioVariant {
-	out := make([]hls.AudioVariant, 0, len(variants))
-	for _, v := range variants {
-		if v.URI != "" && !legacyAsset(v.URI) {
-			out = append(out, v)
-		}
-	}
-	return out
-}
-
-func (s *server) find(ctx context.Context, eng FairPlayEngine, req trackRequest, tm *Timings, warm bool) (Track, error) {
+func (s *server) find(ctx context.Context, eng FairPlayEngine, req trackRequest, call *resolveCall, warm bool) (Track, error) {
+	tm := &call.tm
 	selectOpts := hls.SelectOptions{
 		MaxSampleRate: req.maxRate,
 		MaxBitDepth:   req.maxBits,
@@ -680,7 +704,7 @@ func (s *server) find(ctx context.Context, eng FairPlayEngine, req trackRequest,
 				s.warmKeysAsync(ctx, eng, req, uris[1:], true)
 				return
 			}
-			s.warmKeysAsync(ctx, eng, req, uris, false)
+			call.aheadKeys = s.warmKeysAsync(ctx, eng, req, uris, false)
 		}
 		onPrefix = func(mediaURL string, p mediaPrefix) {
 			s.mu.Lock()
@@ -689,86 +713,50 @@ func (s *server) find(ctx context.Context, eng FairPlayEngine, req trackRequest,
 		}
 	}
 
-	// Try the catalog enhancedHls master playlist first when supplied, skipping
-	// subPlaybackDispatch whenever it already satisfies the requested rendition.
-	var catVariants []hls.AudioVariant
-	var catErr error
-	if req.master != "" {
-		start := time.Now()
-		body, err := getText(ctx, s.cdn, req.master)
-		tm.Master = time.Since(start).Milliseconds()
-		if err != nil {
-			catErr = err
-			if _, blocked := mediahttp.Cooldown(err); blocked || ctx.Err() != nil {
-				return Track{}, err
-			}
-		} else {
-			catVariants = filterPlayableVariants(hls.ParseAudioMaster(body, req.master))
-			needsDevice := false
-			if req.device && req.hlsCodec == hls.CodecALAC && (req.maxRate <= 0 || req.maxRate > 48000) {
-				best, selErr := hls.SelectAudioVariant(catVariants, hls.CodecALAC, selectOpts)
-				needsDevice = selErr != nil || !hls.MasterSatisfiesALAC([]hls.AudioVariant{best}, req.maxRate, req.maxBits)
-			}
-			if !needsDevice && len(catVariants) > 0 {
-				catTM := *tm
-				catTM.Source = "catalog"
-				tr, err := resolveTrack(ctx, s.cdn, catVariants, req.hlsCodec, selectOpts, &catTM, onKeys, onPrefix)
-				if err == nil {
-					*tm = catTM
-					return tr, nil
-				}
-				catErr = err
-				if _, blocked := mediahttp.Cooldown(err); blocked || ctx.Err() != nil {
-					return Track{}, err
-				}
-			}
+	fetch := func(elapsed *int64) func(context.Context, string) (string, error) {
+		return func(ctx context.Context, uri string) (string, error) {
+			start := time.Now()
+			body, err := mediahttp.Playlist(ctx, s.cdn, uri, nil, 1<<20)
+			*elapsed += time.Since(start).Milliseconds()
+			return body, err
 		}
 	}
-
-	start := time.Now()
-	master, err := eng.M3U8(ctx, req.id)
-	tm.M3U8 = time.Since(start).Milliseconds()
-	tm.Source = "native"
-	var variants []hls.AudioVariant
-	if errors.Is(err, amcore.ErrNoHLSPlaylist) {
-		if len(catVariants) > 0 && catErr == nil && req.hlsCodec == hls.CodecALAC {
-			tm.Source = "catalog"
-			return resolveTrack(ctx, s.cdn, catVariants, req.hlsCodec, selectOpts, tm, onKeys, onPrefix)
-		}
-		fallback, ok := eng.(interface {
-			WebPlaybackVariants(context.Context, string) ([]hls.AudioVariant, error)
-		})
-		if !ok || req.hlsCodec != hls.CodecAAC && req.hlsCodec != hls.CodecHE {
-			return Track{}, errNoAudio
-		}
-		tm.Source = "webplayback"
-		variants, err = fallback.WebPlaybackVariants(ctx, req.id)
-		if err == nil {
-			variants = filterPlayableVariants(variants)
-		}
-	} else if err == nil {
-		if req.master != "" && master == req.master && len(catVariants) > 0 {
-			if errors.Is(catErr, errNoAudio) || errors.Is(catErr, errAudioLimit) {
-				return Track{}, catErr
-			}
-			if catErr == nil {
-				variants = catVariants
-			}
-		}
-		if len(variants) == 0 {
-			start = time.Now()
-			var body string
-			body, err = getText(ctx, s.cdn, master)
-			tm.Master = time.Since(start).Milliseconds()
-			if err == nil {
-				variants = filterPlayableVariants(hls.ParseAudioMaster(body, master))
-			}
+	var track Track
+	opts := hlssource.Options{
+		Catalog: req.master, Codec: req.hlsCodec, HiRes: req.device, Limits: selectOpts,
+		FetchMaster: fetch(&tm.Master), FetchMedia: fetch(&tm.Media), ConfirmMissing: true,
+		Device: func(ctx context.Context) (string, error) {
+			start := time.Now()
+			uri, err := eng.M3U8(ctx, req.id)
+			tm.M3U8 += time.Since(start).Milliseconds()
+			return uri, err
+		},
+		Consume: func(ctx context.Context, stream hlssource.Stream) error {
+			stream.Media.Keys = stream.Keys
+			var err error
+			track, err = resolveTrack(ctx, s.cdn, stream.Variant, stream.Media, req.hlsCodec, tm, onKeys, onPrefix)
+			return err
+		},
+	}
+	if inv, ok := eng.(interface{ InvalidateM3U8(context.Context, string) }); ok {
+		opts.Invalidate = func(ctx context.Context) { inv.InvalidateM3U8(ctx, req.id) }
+	}
+	if fallback, ok := eng.(interface {
+		WebPlaybackVariants(context.Context, string) ([]hls.AudioVariant, error)
+	}); ok {
+		opts.WebPlayback = func(ctx context.Context) ([]hls.AudioVariant, error) {
+			return fallback.WebPlaybackVariants(ctx, req.id)
 		}
 	}
+	set, err := hlssource.Resolve(ctx, opts)
 	if err != nil {
 		return Track{}, err
 	}
-	return resolveTrack(ctx, s.cdn, variants, req.hlsCodec, selectOpts, tm, onKeys, onPrefix)
+	tm.Source = set.Source
+	if tm.Source == "device" {
+		tm.Source = "native"
+	}
+	return track, nil
 }
 
 func (s *server) findOnly(eng FairPlayEngine, w http.ResponseWriter, r *http.Request) {
@@ -778,7 +766,7 @@ func (s *server) findOnly(eng FairPlayEngine, w http.ResponseWriter, r *http.Req
 		return
 	}
 	var tm Timings
-	t, err := s.resolve(requestContext(r, req), eng, req, &tm, false)
+	t, _, err := s.resolve(requestContext(r, req), eng, req, &tm, false)
 	if err != nil {
 		fail(w, err)
 		return
@@ -797,7 +785,7 @@ func (s *server) prepare(eng FairPlayEngine, w http.ResponseWriter, r *http.Requ
 	}
 	ctx := requestContext(r, req)
 	var tm Timings
-	t, err := s.resolve(ctx, eng, req, &tm, true)
+	t, aheadKeys, err := s.resolve(ctx, eng, req, &tm, true)
 	if err != nil {
 		fail(w, err)
 		return
@@ -815,7 +803,7 @@ func (s *server) prepare(eng FairPlayEngine, w http.ResponseWriter, r *http.Requ
 			return
 		}
 	} else {
-		if _, err := fetchKeys(ctx, eng, req.id, t.Keys); err != nil {
+		if _, err := aheadKeys.get(ctx, eng, req.id, t.Keys); err != nil {
 			s.recordKeyCooldown(req.id, err)
 			fail(w, err)
 			return
@@ -837,7 +825,10 @@ func fetchKey(ctx context.Context, eng FairPlayEngine, adamID, keyURI string) (*
 		reqAdam = amcore.PrefetchAdamID
 	}
 	k, err := eng.Key(ctx, reqAdam, keyURI)
-	if err != nil && reqAdam == amcore.PrefetchAdamID {
+	if err == nil || reqAdam != amcore.PrefetchAdamID || ctx.Err() != nil {
+		return k, err
+	}
+	if _, cooldown := mediahttp.Cooldown(err); !cooldown && schedule.EffectiveMaxRetries(ctx, 1) > 0 {
 		k, err = eng.Key(ctx, adamID, keyURI)
 	}
 	return k, err
@@ -876,7 +867,8 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 	var origRate, origBits int
 	for attempt := 0; ; attempt++ {
 		var tm Timings
-		t, err = s.resolve(ctx, eng, req, &tm, true)
+		var aheadKeys *keyWarm
+		t, aheadKeys, err = s.resolve(ctx, eng, req, &tm, true)
 		if err != nil {
 			fail(w, err)
 			return
@@ -905,7 +897,7 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 			keys = make([]*fairplay.Key, len(t.Keys))
 			keys[0] = prefKeys[0]
 		} else {
-			keys, err = fetchKeys(ctx, eng, id, t.Keys)
+			keys, err = aheadKeys.get(ctx, eng, id, t.Keys)
 			if err != nil {
 				s.recordKeyCooldown(id, err)
 				fail(w, err)
@@ -1029,11 +1021,6 @@ func appleURL(raw string) bool {
 	return host == "apple.com" || strings.HasSuffix(host, ".apple.com")
 }
 
-func legacyAsset(raw string) bool {
-	u, err := url.Parse(raw)
-	return err == nil && strings.HasSuffix(strings.ToLower(u.Path), ".m4p")
-}
-
 func checkAppleCDNRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return errors.New("stopped after 10 redirects")
@@ -1042,7 +1029,7 @@ func checkAppleCDNRedirect(req *http.Request, via []*http.Request) error {
 		return errors.New("amhelper: empty redirect target")
 	}
 	raw := req.URL.String()
-	if legacyAsset(raw) {
+	if hlssource.LegacyAsset(raw) {
 		return errors.New("amhelper: redirect to legacy .m4p asset rejected")
 	}
 	if len(via) > 0 && via[0].URL != nil && appleURL(via[0].URL.String()) && !appleURL(raw) {
@@ -1154,9 +1141,9 @@ func fail(w http.ResponseWriter, err error) {
 		reply(w, http.StatusForbidden, errorBody{"setup", "account setup required"})
 	case errors.Is(err, amcore.ErrRegionalUnavailable):
 		reply(w, http.StatusNotFound, errorBody{"region", "unavailable in this storefront"})
-	case errors.Is(err, errAudioLimit):
+	case err == hlssource.ErrLimit:
 		reply(w, http.StatusNotFound, errorBody{"audioLimit", err.Error()})
-	case errors.Is(err, errNoAudio), errors.Is(err, hls.ErrCodecNotFound):
+	case err == hlssource.ErrMissing:
 		reply(w, http.StatusNotFound, errorBody{"noAudio", err.Error()})
 	default:
 		reply(w, http.StatusBadGateway, errorBody{"failed", err.Error()})

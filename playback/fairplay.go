@@ -166,10 +166,16 @@ func (r *Resolver) prepareFairPlay(ctx context.Context, req Request, audio audio
 	}
 	err = r.helperJSON(ctx, http.MethodGet, prepareURL, nil, &out)
 	if err != nil {
-		if helperErrorCode(err) == "audioLimit" {
-			return nil, unavailableQuality()
+		// Only the helper's explicit 404 is evidence of a missing rendition.
+		// A proxy or older helper may return the same body on a transient failure.
+		var he *helperHTTPError
+		if !errors.As(err, &he) || he.status != http.StatusNotFound || he.retryAfter > 0 || ctx.Err() != nil {
+			return nil, err
 		}
-		if helperErrorCode(err) == "noAudio" || helperErrorCode(err) == "noALAC" {
+		switch he.code {
+		case "audioLimit":
+			return nil, unavailableQuality()
+		case "noAudio", "noALAC":
 			if req.Policy.Mode != Strict {
 				r.rememberNoAudio(req.ID, missKey)
 			}
@@ -291,6 +297,10 @@ func (r *Resolver) executePrepare(ctx context.Context, req Request, audio audioI
 			return nil, errorf("fairplay", "signIn", err, "")
 		}
 		if CodeOf(err) == "setup" || CodeOf(err) == "signIn" || CodeOf(err) == "unsupported" || InRegionError(err) {
+			return nil, wrapError("fairplay", err)
+		}
+		if req.Ahead {
+			// A second quality would repeat the failed Store operation.
 			return nil, wrapError("fairplay", err)
 		}
 		lastErr = err

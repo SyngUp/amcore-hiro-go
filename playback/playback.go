@@ -16,6 +16,7 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/amhelper"
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
+	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
 
 const maxCachedPlans = 512
@@ -350,15 +351,23 @@ func (r *Resolver) PreparedOrPreparing(req Request) bool {
 	return r.cachedPlanLocked(key) != nil || r.calls[key] != nil
 }
 
+func (req Request) context(ctx context.Context) context.Context {
+	if req.Ahead {
+		return schedule.WithMaxRetries(ctx, 0)
+	}
+	return ctx
+}
+
 // Warm resolves and prepares a song's native FairPlay playlist and keys ahead
 // of playback. It is the right primitive for browse-ahead warming.
 func (r *Resolver) Warm(ctx context.Context, req Request) error {
-	_, err := r.prepare(ctx, req)
+	_, err := r.prepare(req.context(ctx), req)
 	return errtext.Media(err)
 }
 
 // Resolve resolves req and returns the local amhelper stream a player opens.
 func (r *Resolver) Resolve(ctx context.Context, req Request) (*Stream, error) {
+	ctx = req.context(ctx)
 	plan, err := r.prepare(ctx, req)
 	if err != nil {
 		return nil, errtext.Media(err)
