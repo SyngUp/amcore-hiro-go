@@ -230,3 +230,76 @@ func TestMasterRefreshDoesNotExtendNegativeTraits(t *testing.T) {
 		t.Fatalf("unexpected fields after traits expired: %+v", a)
 	}
 }
+
+func TestFreshSharedHintsSupersedeOlderDiskTraitsFieldByField(t *testing.T) {
+	dir := t.TempDir()
+	scope := Scope{Storefront: "jp"}
+	scopedDir := scope.Dir(dir)
+	if err := os.MkdirAll(scopedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().Add(-time.Hour).UnixMilli()
+	seed := `{"audio":{"1":{"traitsKnown":true,"lossless":true,"masterKnown":true,"master":"` + hintMaster + `","at":` + strconv.FormatInt(at, 10) + `,"masterAt":` + strconv.FormatInt(at, 10) + `}}}`
+	if err := os.WriteFile(filepath.Join(scopedDir, stateFileName), []byte(seed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopening an album where Apple added Atmos notes fresh traits (without
+	// touching the older disk master URL) into the shared HintStore.
+	store := NewHintStore()
+	store.Note("jp", "1", AudioHints{TraitsKnown: true, Traits: []string{"lossless", "atmos"}})
+
+	var gotKind, gotMaster string
+	r, srv := testResolver(t, func(w http.ResponseWriter, req *http.Request) {
+		gotKind = req.URL.Query().Get("kind")
+		gotMaster = req.URL.Query().Get("master")
+		if gotKind == "binaural" {
+			io.WriteString(w, `{"codec":"aac-binaural","bitRate":256000}`)
+			return
+		}
+		io.WriteString(w, `{"sampleRate":48000,"bitDepth":24}`)
+	}, func(cfg *Config) {
+		cfg.CacheDir = dir
+		cfg.Scope.Storefront = "jp"
+		cfg.Hints = store
+	})
+	defer srv.Close()
+	req := Request{ID: "1", Quality: "hires+headphones"}
+	st, err := r.Resolve(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotKind != "binaural" || st.Quality != "atmos-binaural" {
+		t.Fatalf("expected fresh Atmos hint to win, got kind=%q stream=%+v", gotKind, st)
+	}
+	if _, err := r.Resolve(t.Context(), Request{ID: "1", Quality: "lossless"}); err != nil || gotMaster != hintMaster {
+		t.Fatalf("expected disk master preserved on stereo resolve, got master=%q err=%v", gotMaster, err)
+	}
+	r.Close()
+
+	// The refreshed Atmos trait must also be persisted to playback.json so a
+	// subsequent restart with an empty HintStore still attempts Atmos while
+	// keeping the preserved disk master URL.
+	gotKind, gotMaster = "", ""
+	r2, srv2 := testResolver(t, func(w http.ResponseWriter, req *http.Request) {
+		gotKind = req.URL.Query().Get("kind")
+		gotMaster = req.URL.Query().Get("master")
+		if gotKind == "binaural" {
+			io.WriteString(w, `{"codec":"aac-binaural","bitRate":256000}`)
+			return
+		}
+		io.WriteString(w, `{"sampleRate":48000,"bitDepth":24}`)
+	}, func(cfg *Config) {
+		cfg.CacheDir = dir
+		cfg.Scope.Storefront = "jp"
+		cfg.Hints = NewHintStore()
+	})
+	defer srv2.Close()
+	defer r2.Close()
+	if _, err := r2.Resolve(t.Context(), req); err != nil || gotKind != "binaural" {
+		t.Fatalf("after restart with empty HintStore: kind=%q err=%v, want binaural", gotKind, err)
+	}
+	if _, err := r2.Resolve(t.Context(), Request{ID: "1", Quality: "lossless"}); err != nil || gotMaster != hintMaster {
+		t.Fatalf("after restart stereo master=%q err=%v, want %q", gotMaster, err, hintMaster)
+	}
+}

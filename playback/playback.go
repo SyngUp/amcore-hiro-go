@@ -317,25 +317,29 @@ func New(cfg Config) (*Resolver, error) {
 // AMPClient returns the shared API client, including the resolver's request gate.
 func (r *Resolver) AMPClient() *ampapi.Client { return r.api }
 
+func (r *Resolver) hintStorefront() string {
+	sf := r.scope.Storefront
+	if region := r.hintRegion.Load(); region != nil {
+		sf = *region
+	}
+	return sf
+}
+
 func (r *Resolver) requestKey(req Request) planKey {
 	key := planKey{kind: req.Kind, id: req.ID, quality: req.Quality, policy: req.Policy}
 	if req.Policy.Mode == Strict || req.Kind == KindUpload || req.Kind == KindRadio ||
 		strings.HasPrefix(req.ID, "ra.") || strings.HasPrefix(req.ID, "i.") {
 		return key
 	}
-	audio, _ := r.cachedAudio(req.ID)
-	audio.apply(req.Hints)
-	if r.hints != nil && (!audio.traitsKnown || !audio.masterKnown) {
-		sf := r.scope.Storefront
-		if region := r.hintRegion.Load(); region != nil {
-			sf = *region
-		}
-		if h, ok := r.hints.Lookup(sf, req.ID); ok {
-			h.TraitsKnown = h.TraitsKnown && !audio.traitsKnown
-			h.MasterKnown = h.MasterKnown && !audio.masterKnown
+	audio, traitsAt, masterAt := r.cachedAudioTimed(req.ID)
+	if r.hints != nil {
+		if h, hTraitsAt, hMasterAt, ok := r.hints.lookupTimed(r.hintStorefront(), req.ID); ok {
+			h.TraitsKnown = h.TraitsKnown && (!audio.traitsKnown || hTraitsAt >= traitsAt)
+			h.MasterKnown = h.MasterKnown && (!audio.masterKnown || hMasterAt >= masterAt)
 			audio.apply(h)
 		}
 	}
+	audio.apply(req.Hints)
 	key.audio = audio
 	return key
 }
@@ -418,10 +422,14 @@ func (r *Resolver) prepare(ctx context.Context, req Request) (*streamPlan, error
 	// A callback may already know this immutable identity's storefront.
 	// Never ask AMP or the token provider to populate optional hints.
 	if r.hints != nil && req.Policy.Mode != Strict && ampapi.IsCatalogID(req.ID) &&
-		(req.Kind == KindCatalog || req.Kind == KindLibrary) && r.scope.Storefront == "" &&
-		r.hintRegion.Load() == nil && r.storefront != nil {
-		if sf, err := r.storefront(ctx); err == nil && strings.TrimSpace(sf) != "" {
-			r.hintRegion.CompareAndSwap(nil, &sf)
+		(req.Kind == KindCatalog || req.Kind == KindLibrary) {
+		if r.scope.Storefront == "" && r.hintRegion.Load() == nil && r.storefront != nil {
+			if sf, err := r.storefront(ctx); err == nil && strings.TrimSpace(sf) != "" {
+				r.hintRegion.CompareAndSwap(nil, &sf)
+			}
+		}
+		if h, hTraitsAt, hMasterAt, ok := r.hints.lookupTimed(r.hintStorefront(), req.ID); ok {
+			r.syncSharedAudio(req.ID, h, hTraitsAt, hMasterAt)
 		}
 	}
 	key := r.requestKey(req)
