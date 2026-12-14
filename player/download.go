@@ -232,6 +232,62 @@ func (d *Download) Progress() float64 {
 	return float64(d.n) / float64(d.size)
 }
 
+// waitForWatermark blocks until at least share (0..1) of a known-size download
+// (or 2 MiB of an unknown-size download) has arrived, the download ends/closes,
+// ctx ends, or urgent is closed.
+func (d *Download) waitForWatermark(ctx context.Context, urgent <-chan struct{}, share float64) {
+	if d == nil || share <= 0 {
+		return
+	}
+	const minUnknownBytes int64 = 2 << 20
+	ready := func() bool {
+		if d.done || d.closed || d.live != nil {
+			return true
+		}
+		if d.size > 0 {
+			return float64(d.n) >= float64(d.size)*share
+		}
+		return d.n >= minUnknownBytes
+	}
+	d.mu.Lock()
+	if ready() {
+		d.mu.Unlock()
+		return
+	}
+	stopCtx := context.AfterFunc(ctx, func() {
+		d.mu.Lock()
+		d.cond.Broadcast()
+		d.mu.Unlock()
+	})
+	defer stopCtx()
+	var stopUrgent chan struct{}
+	if urgent != nil {
+		stopUrgent = make(chan struct{})
+		defer close(stopUrgent)
+		go func() {
+			select {
+			case <-urgent:
+				d.mu.Lock()
+				d.cond.Broadcast()
+				d.mu.Unlock()
+			case <-stopUrgent:
+			}
+		}()
+	}
+	for !ready() && ctx.Err() == nil {
+		if urgent != nil {
+			select {
+			case <-urgent:
+				d.mu.Unlock()
+				return
+			default:
+			}
+		}
+		d.cond.Wait()
+	}
+	d.mu.Unlock()
+}
+
 // waitFor waits until n bytes are in, or the download ended, and returns how
 // many there are.
 func (d *Download) waitFor(n int64) int64 {

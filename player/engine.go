@@ -220,12 +220,20 @@ func WithSpectrum() EngineOption {
 }
 
 type aheadSlot struct {
-	key      string
-	done     chan struct{}
-	cancel   context.CancelFunc
-	handle   *TrackHandle
-	complete bool
-	next     *queuedTransition
+	key        string
+	done       chan struct{}
+	urgent     chan struct{}
+	urgentOnce sync.Once
+	cancel     context.CancelFunc
+	handle     *TrackHandle
+	complete   bool
+	next       *queuedTransition
+}
+
+func (s *aheadSlot) urge() {
+	if s != nil && s.urgent != nil {
+		s.urgentOnce.Do(func() { close(s.urgent) })
+	}
 }
 
 // Engine owns active playback, one track of prefetch-ahead, the disk cache,
@@ -527,6 +535,11 @@ func (e *Engine) AheadKey() string {
 	return e.ahead.key
 }
 
+// activePrefetchWatermark defers next-track audio downloads until the currently
+// playing download reaches 50% (or finishes/is claimed early), protecting
+// initial playback buffering on narrow 4-8 Mbps links.
+const activePrefetchWatermark = 0.5
+
 // Prefetch prepares one track ahead under key and stores it when ready. The
 // returned channel receives its error, or nil; it is buffered, so the caller
 // may ignore it. A later prefetch, or ClearAhead, cancels the one before.
@@ -536,9 +549,27 @@ func (e *Engine) Prefetch(parent context.Context, key string, prepare func(conte
 		parent = context.Background()
 	}
 	ctx, cancel := context.WithCancel(parent)
-	slot := &aheadSlot{key: key, done: make(chan struct{}), cancel: cancel}
+	slot := &aheadSlot{key: key, done: make(chan struct{}), urgent: make(chan struct{}), cancel: cancel}
+	e.mu.Lock()
+	var curDL *Download
+	if e.cur != nil {
+		curDL = e.cur.Download
+	}
+	e.mu.Unlock()
 	dropAheadSlot(e.replaceAhead(slot))
 	go func() {
+		curDL.waitForWatermark(ctx, slot.urgent, activePrefetchWatermark)
+		if err := ctx.Err(); err != nil {
+			e.mu.Lock()
+			if e.ahead == slot && !slot.complete {
+				e.ahead = nil
+				finishAheadLocked(slot)
+			}
+			e.mu.Unlock()
+			cancel()
+			done <- err
+			return
+		}
 		h, err := prepare(ctx)
 		if err == nil && h == nil {
 			err = errors.New("player: prefetch prepared no track")
@@ -614,6 +645,7 @@ func (e *Engine) ClaimAhead(ctx context.Context, key string) *TrackHandle {
 		}
 		done := slot.done
 		e.mu.Unlock()
+		slot.urge()
 		select {
 		case <-done:
 		case <-ctx.Done():
