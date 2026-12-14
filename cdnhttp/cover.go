@@ -321,6 +321,25 @@ func hedgeGateBusy(gate *schedule.RequestGate, host string) bool {
 	return gate != nil && (gate.Saturated() || gate.CooldownRemaining(host) > 0)
 }
 
+func nextUntriedCoverIndex(route *coverRoute, attempts []*coverAttempt) (int, bool) {
+	if route == nil || len(route.ips) == 0 {
+		return 0, false
+	}
+	tried := make(map[string]struct{}, len(attempts))
+	for _, prev := range attempts {
+		s := prev.snapshot()
+		if s.route == route && s.ip != "" {
+			tried[s.ip] = struct{}{}
+		}
+	}
+	for i, ip := range route.ips {
+		if _, seen := tried[ip]; !seen {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
 func fetchCoverURL(
 	budgetCtx, callerCtx context.Context, client *http.Client,
 	rawURL string, opts CoverFetchOptions, p CoverPolicy,
@@ -347,15 +366,22 @@ func fetchCoverURL(
 	results := make(chan coverResult, 3)
 	var attempts []*coverAttempt
 	active := 0
+	dnsRescued := false
 	base := client.Transport
 	if base == nil {
 		base = http.DefaultTransport
 	}
+	canRescuePinnedDNS := func(r *coverRoute) bool {
+		return pooled && r != nil && !dnsRescued &&
+			len(edge.currentPinnedIPs()) > 0 && edge.isPinnedHost(r.host) &&
+			edge.allHardBadCoverRoute(r)
+	}
 	launch := func(kind CoverEventKind, primary coverSample) {
 		ctx := raceCtx
 		a := &coverAttempt{base: base, suppress: &suppress, hedge: kind == CoverEventHedge, fresh: kind == CoverEventRetry}
-		if kind == CoverEventRetry && pooled && primary.route != nil && edge.allHardBadCoverRoute(primary.route) {
-			// Re-resolve route so DNS fallback can rescue all-dead pinned IPs.
+		if kind == CoverEventRetry && canRescuePinnedDNS(primary.route) {
+			// Re-resolve route once so DNS fallback can rescue all-dead pinned IPs.
+			dnsRescued = true
 			a.state.route = nil
 		} else {
 			a.state.route = primary.route
@@ -363,7 +389,11 @@ func fetchCoverURL(
 		if kind != "" {
 			ctx = WithHedgeDial(ctx, primary.peer)
 			if a.state.route != nil {
-				a.index = len(attempts) % len(a.state.route.ips)
+				if idx, ok := nextUntriedCoverIndex(a.state.route, attempts); ok {
+					a.index = idx
+				} else {
+					a.index = len(attempts) % len(a.state.route.ips)
+				}
 			}
 			emitCoverEvent(callerCtx, CoverEvent{Kind: kind, URL: rawURL, Size: opts.Size, Err: err})
 		}
@@ -461,7 +491,7 @@ func fetchCoverURL(
 			}
 			// An actual failure isn't evidence of two concurrently stalled routes.
 			timer = nil
-			if active > 0 || res.attempt.fresh || budgetCtx.Err() != nil {
+			if active > 0 || budgetCtx.Err() != nil {
 				continue
 			}
 			var status coverHTTPError
@@ -471,7 +501,29 @@ func fetchCoverURL(
 			if deadline, ok := budgetCtx.Deadline(); ok && time.Until(deadline) <= min(time.Second, opts.TotalBudget/5) {
 				continue
 			}
-			launch(CoverEventRetry, attempts[0].snapshot())
+			retryBase := sample
+			if retryBase.route == nil {
+				retryBase = attempts[0].snapshot()
+			}
+			canRetry := false
+			if !pooled || retryBase.route == nil {
+				canRetry = stats.Retries < 1
+			} else {
+				_, hasUntried := nextUntriedCoverIndex(retryBase.route, attempts)
+				rescue := canRescuePinnedDNS(retryBase.route)
+				if sample.first.IsZero() && !suppress.Load() {
+					// Pre-response failures (e.g. TCP ECONNREFUSED, unreachable
+					// AAAA, or TLS handshake error) walk remaining resolved IPs
+					// serially within TotalBudget without adding concurrency.
+					canRetry = hasUntried || rescue
+				} else {
+					canRetry = stats.Retries < 1 && (hasUntried || rescue)
+				}
+			}
+			if !canRetry {
+				continue
+			}
+			launch(CoverEventRetry, retryBase)
 		}
 	}
 	stats.PrimaryIP = attempts[0].snapshot().ip
