@@ -29,8 +29,9 @@ type Cache struct {
 	Client    *http.Client
 	UserAgent string
 
-	mu    sync.Mutex
-	limit int64 // in bytes; 0 keeps nothing
+	mu     sync.Mutex
+	metaMu sync.Mutex // guards sidecar .json read-merge-write and audio/sidecar rename/remove; lock after mu
+	limit  int64      // in bytes; 0 keeps nothing
 }
 
 // NewCache returns a cache in dir of limit bytes.
@@ -243,10 +244,13 @@ func (c *Cache) keep(id, ask string, st *StreamInfo, part string, n int64) (stri
 	kept.Quality = quality
 	key := cacheKey(id, quality)
 	path := filepath.Join(c.dir, key+"."+kept.Type)
+	c.metaMu.Lock()
 	if os.Rename(part, path) != nil {
+		c.metaMu.Unlock()
 		return part, false
 	}
 	c.writeMeta(key, kept)
+	c.metaMu.Unlock()
 	c.prune(path)
 	return path, true
 }
@@ -283,16 +287,38 @@ func (c *Cache) noteResolved(id, ask string, kept *StreamInfo, resolved *StreamI
 		return
 	}
 	askLevel, _ := SplitAsk(ask)
-	wantNoHiRes := kept.NoHiRes || (askLevel == "hires" && kept.Quality == "lossless" && resolved.FallbackReason == playback.FallbackUnavailable)
-	wantNoAtmos := kept.NoAtmos || resolved.NoAtmos
-	if wantNoHiRes == kept.NoHiRes && wantNoAtmos == kept.NoAtmos {
+	addNoHiRes := askLevel == "hires" && kept.Quality == "lossless" && resolved.FallbackReason == playback.FallbackUnavailable
+	addNoAtmos := resolved.NoAtmos
+	if !addNoHiRes && !addNoAtmos {
 		return
 	}
-	updated := *kept
-	updated.URL, updated.RequestedQuality, updated.FallbackReason = "", "", ""
-	updated.NoHiRes = wantNoHiRes
-	updated.NoAtmos = wantNoAtmos
-	c.writeMeta(cacheKey(id, kept.Quality), updated)
+	key := cacheKey(id, kept.Quality)
+	c.metaMu.Lock()
+	defer c.metaMu.Unlock()
+	raw, err := os.ReadFile(filepath.Join(c.dir, key+".json"))
+	if err != nil {
+		return
+	}
+	var cur StreamInfo
+	if json.Unmarshal(raw, &cur) != nil || !keepable(kept.Quality, cur.Type) || (cur.Quality != "" && cur.Quality != kept.Quality) {
+		return
+	}
+	// Verify the on-disk audio file still matches the sidecar size before writing.
+	info, err := os.Stat(filepath.Join(c.dir, key+"."+cur.Type))
+	if err != nil || info.Size() != cur.Size {
+		return
+	}
+	wantNoHiRes := cur.NoHiRes || addNoHiRes
+	wantNoAtmos := cur.NoAtmos || addNoAtmos
+	if wantNoHiRes == cur.NoHiRes && wantNoAtmos == cur.NoAtmos {
+		kept.NoHiRes, kept.NoAtmos = cur.NoHiRes, cur.NoAtmos
+		return
+	}
+	cur.URL, cur.RequestedQuality, cur.FallbackReason = "", "", ""
+	cur.Quality = kept.Quality
+	cur.NoHiRes = wantNoHiRes
+	cur.NoAtmos = wantNoAtmos
+	c.writeMeta(key, cur)
 	kept.NoHiRes = wantNoHiRes
 	kept.NoAtmos = wantNoAtmos
 }
@@ -335,8 +361,10 @@ func (c *Cache) songs() []cachedSong {
 }
 
 func (c *Cache) remove(path string) {
+	c.metaMu.Lock()
 	os.Remove(path)
 	os.Remove(strings.TrimSuffix(path, filepath.Ext(path)) + ".json")
+	c.metaMu.Unlock()
 }
 
 // prune drops the songs played longest ago until the rest fit the limit, but

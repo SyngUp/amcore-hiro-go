@@ -556,7 +556,7 @@ func (s *server) radio(eng FairPlayEngine, w http.ResponseWriter, r *http.Reques
 		Storefront: sf,
 		Event:      strings.TrimSpace(q.Get("event")),
 		Duration:   maxDur,
-		HTTPClient: s.cdn,
+		HTTPClient: &http.Client{Transport: s.cdn.Transport},
 		OnFlush:    dw.Flush,
 	})
 	if err != nil {

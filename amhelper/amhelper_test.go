@@ -1300,12 +1300,15 @@ alac44.m3u8
 #EXT-X-TARGETDURATION:15
 #EXT-X-KEY:METHOD=SAMPLE-AES,URI="%s",KEYFORMAT="com.apple.streamingkeydelivery"
 #EXT-X-MAP:URI="song.mp4",BYTERANGE="%d@0"
+#EXTINF:1.1,
+#EXT-X-BYTERANGE:%d@%d
+song.mp4
 #EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://itunes.apple.com/1001/c23",KEYFORMAT="com.apple.streamingkeydelivery"
-#EXTINF:2.2,
+#EXTINF:1.1,
 #EXT-X-BYTERANGE:%d@%d
 song.mp4
 #EXT-X-ENDLIST
-`, hls.PrefetchKey, headLen, len(mp4Data)-headLen, headLen)
+`, hls.PrefetchKey, headLen, (len(mp4Data)-headLen)/2, headLen, len(mp4Data)-headLen-(len(mp4Data)-headLen)/2, headLen+(len(mp4Data)-headLen)/2)
 
 	mockCDN := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -1612,5 +1615,244 @@ song.mp4
 	defer mu.Unlock()
 	if len(order) != 2 || order[0] != "promoted-resolve" {
 		t.Fatalf("semaphore grant order = %v, want promoted-resolve before prio-1", order)
+	}
+}
+
+func TestAmhelperReviewRegressions(t *testing.T) {
+	fpKey, ct, _ := loadFairPlayGolden(t)
+	mp4Data, headLen := buildEncryptedFairPlayMP4(t, ct, 4)
+
+	masterCat48 := `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-48000-24",NAME="ALAC48",SAMPLE-RATE=48000,BIT-DEPTH=24
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1000000,BANDWIDTH=1100000,AUDIO="audio-alac-stereo-48000-24"
+alac48.m3u8
+`
+	masterCat192And48 := `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-48000-24",NAME="ALAC48",SAMPLE-RATE=48000,BIT-DEPTH=24
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-192000-24",NAME="ALAC192",SAMPLE-RATE=192000,BIT-DEPTH=24
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1000000,BANDWIDTH=1100000,AUDIO="audio-alac-stereo-48000-24"
+alac48.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=6000000,BANDWIDTH=6200000,AUDIO="audio-alac-stereo-192000-24"
+alac192.m3u8
+`
+	masterDev96 := `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-96000-24",NAME="ALAC96",SAMPLE-RATE=96000,BIT-DEPTH=24
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=2500000,BANDWIDTH=2600000,AUDIO="audio-alac-stereo-96000-24"
+alac96.m3u8
+`
+	mediaPrefetchFirst := fmt.Sprintf(`#EXTM3U
+#EXT-X-TARGETDURATION:15
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="%s",KEYFORMAT="com.apple.streamingkeydelivery"
+#EXT-X-MAP:URI="song.mp4",BYTERANGE="%d@0"
+#EXTINF:1.0,
+#EXT-X-BYTERANGE:%d@%d
+song.mp4
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://itunes.apple.com/5000/c23",KEYFORMAT="com.apple.streamingkeydelivery"
+#EXTINF:1.0,
+#EXT-X-BYTERANGE:%d@%d
+song.mp4
+#EXT-X-ENDLIST
+`, hls.PrefetchKey, headLen, (len(mp4Data)-headLen)/2, headLen, len(mp4Data)-headLen-(len(mp4Data)-headLen)/2, headLen+(len(mp4Data)-headLen)/2)
+
+	mediaDirectTrackKey := fmt.Sprintf(`#EXTM3U
+#EXT-X-TARGETDURATION:15
+#EXT-X-MAP:URI="song.mp4",BYTERANGE="%d@0"
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://itunes.apple.com/5001/c23",KEYFORMAT="com.apple.streamingkeydelivery"
+#EXTINF:1.0,
+#EXT-X-BYTERANGE:%d@%d
+song.mp4
+#EXT-X-ENDLIST
+`, headLen, len(mp4Data)-headLen, headLen)
+
+	mediaExpiring := fmt.Sprintf(`#EXTM3U
+#EXT-X-TARGETDURATION:15
+#EXT-X-MAP:URI="expiring.mp4",BYTERANGE="%d@0"
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://itunes.apple.com/5002/c23",KEYFORMAT="com.apple.streamingkeydelivery"
+#EXTINF:1.0,
+#EXT-X-BYTERANGE:%d@%d
+expiring.mp4
+#EXT-X-ENDLIST
+`, headLen, len(mp4Data)-headLen, headLen)
+
+	evilServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(masterCat48))
+	}))
+	defer evilServer.Close()
+
+	var expiring404 atomic.Bool
+	mockCDN := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cat48.m3u8":
+			_, _ = w.Write([]byte(masterCat48))
+		case "/cat192_48.m3u8":
+			_, _ = w.Write([]byte(masterCat192And48))
+		case "/dev96.m3u8":
+			_, _ = w.Write([]byte(masterDev96))
+		case "/alac48.m3u8", "/alac96.m3u8", "/alac192.m3u8":
+			_, _ = w.Write([]byte(mediaPrefetchFirst))
+		case "/direct_key.m3u8":
+			_, _ = w.Write([]byte(mediaDirectTrackKey))
+		case "/cat_direct.m3u8":
+			_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-alac-stereo-48000-24\",NAME=\"ALAC48\",SAMPLE-RATE=48000,BIT-DEPTH=24\n#EXT-X-STREAM-INF:BANDWIDTH=1100000,AUDIO=\"audio-alac-stereo-48000-24\"\ndirect_key.m3u8\n"))
+		case "/cat_expiring.m3u8":
+			_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-alac-stereo-48000-24\",NAME=\"ALAC48\",SAMPLE-RATE=48000,BIT-DEPTH=24\n#EXT-X-STREAM-INF:BANDWIDTH=1100000,AUDIO=\"audio-alac-stereo-48000-24\"\nexpiring.m3u8\n"))
+		case "/expiring.m3u8":
+			_, _ = w.Write([]byte(mediaExpiring))
+		case "/redir_evil.m3u8":
+			http.Redirect(w, r, evilServer.URL+"/evil.m3u8", http.StatusFound)
+		case "/redir_m4p.m3u8":
+			http.Redirect(w, r, "https://aod.itunes.apple.com/legacy.m4p", http.StatusFound)
+		case "/song.mp4":
+			http.ServeContent(w, r, "song.mp4", time.Time{}, bytes.NewReader(mp4Data))
+		case "/expiring.mp4":
+			if expiring404.Load() {
+				http.NotFound(w, r)
+				return
+			}
+			http.ServeContent(w, r, "expiring.mp4", time.Time{}, bytes.NewReader(mp4Data))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockCDN.Close()
+
+	var keyCalls atomic.Int32
+	keyMode := atomic.Int32{} // 0=ok, 1=region error for non-prefetch, 2=429 cooldown for non-prefetch
+	cooldownRecorded := make(chan struct{}, 1)
+	eng := &hookEngine{
+		fakeEngine: fakeEngine{
+			ready:   true,
+			regions: []string{"us"},
+			m3u8URL: "https://aod.itunes.apple.com/dev96.m3u8",
+			fpKey:   fpKey,
+		},
+		keyFn: func(ctx context.Context, id, uri string) (*fairplay.Key, error) {
+			if uri == hls.PrefetchKey {
+				return fpKey, nil
+			}
+			keyCalls.Add(1)
+			switch keyMode.Load() {
+			case 1:
+				return nil, amcore.ErrRegionalUnavailable
+			case 2:
+				select {
+				case cooldownRecorded <- struct{}{}:
+				default:
+				}
+				return nil, ampapi.RequestError{StatusCode: http.StatusTooManyRequests, RetryAfter: time.Minute}
+			default:
+				return fpKey, nil
+			}
+		},
+	}
+
+	srv, err := StartInProcess(Config{Engine: eng, Apple: mockCDN.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	client := &http.Client{Transport: srv.RoundTripper()}
+
+	// Finding 1: Catalog 48kHz entry must NOT poison Strict (no master) or device=1.
+	res, err := client.Get(srv.BaseURL() + "/prepare/5101?maxRate=192000&maxBits=24&master=" + url.QueryEscape("https://aod.itunes.apple.com/cat48.m3u8"))
+	if err != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("catalog prepare = (%v, %v)", res, err)
+	}
+	var p1 Track
+	_ = json.NewDecoder(res.Body).Decode(&p1)
+	res.Body.Close()
+	if p1.SampleRate != 48000 || eng.m3u8Hits.Load() != 0 {
+		t.Fatalf("catalog prepare got rate=%d m3u8=%d", p1.SampleRate, eng.m3u8Hits.Load())
+	}
+	res, err = client.Get(srv.BaseURL() + "/prepare/5101?maxRate=192000&maxBits=24")
+	if err != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("strict prepare = (%v, %v)", res, err)
+	}
+	var pStrict Track
+	_ = json.NewDecoder(res.Body).Decode(&pStrict)
+	res.Body.Close()
+	if pStrict.SampleRate != 96000 || eng.m3u8Hits.Load() != 1 {
+		t.Fatalf("strict prepare poisoned by catalog cache: rate=%d m3u8=%d", pStrict.SampleRate, eng.m3u8Hits.Load())
+	}
+
+	// Finding 6: device=1 with MaxBitRate must not treat an out-of-budget 192kHz catalog entry as satisfying ALAC ceiling.
+	res, err = client.Get(srv.BaseURL() + "/prepare/5102?maxRate=192000&maxBits=24&maxBitRate=3000000&device=1&master=" + url.QueryEscape("https://aod.itunes.apple.com/cat192_48.m3u8"))
+	if err != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("maxBitRate prepare = (%v, %v)", res, err)
+	}
+	var pBps Track
+	_ = json.NewDecoder(res.Body).Decode(&pBps)
+	res.Body.Close()
+	if pBps.SampleRate != 96000 {
+		t.Fatalf("maxBitRate device fallback picked %d Hz, want 96000 Hz", pBps.SampleRate)
+	}
+
+	// Finding 3: Expired cached catalog URL on /song must NOT silently upgrade 48kHz -> 96kHz.
+	res, err = client.Get(srv.BaseURL() + "/prepare/5103?maxRate=192000&maxBits=24&master=" + url.QueryEscape("https://aod.itunes.apple.com/cat_expiring.m3u8"))
+	if err != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("expiring prepare = (%v, %v)", res, err)
+	}
+	res.Body.Close()
+	// Drop cached byte-0 prefix so /song hits /expiring.mp4 directly and receives 404.
+	srv.inner.mu.Lock()
+	srv.inner.prefixes = newLRU[mediaPrefix](prefixesKept)
+	srv.inner.mu.Unlock()
+	expiring404.Store(true)
+	res, err = client.Get(srv.BaseURL() + "/song/5103.m4a?maxRate=192000&maxBits=24&master=" + url.QueryEscape("https://aod.itunes.apple.com/cat_expiring.m3u8"))
+	if err != nil {
+		t.Fatalf("expiring /song err = %v", err)
+	}
+	res.Body.Close()
+	if res.StatusCode == http.StatusOK {
+		t.Fatalf("expired /song silently switched rendition from 48kHz to 96kHz with HTTP 200")
+	}
+	expiring404.Store(false)
+
+	// Finding 5: Segment 0 using TrackKey directly (PrefetchFirst=false) must fail synchronously in /prepare.
+	keyMode.Store(1)
+	res, err = client.Get(srv.BaseURL() + "/prepare/5104?master=" + url.QueryEscape("https://aod.itunes.apple.com/cat_direct.m3u8"))
+	if err != nil {
+		t.Fatalf("direct-key prepare err = %v", err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusNotFound {
+		t.Fatalf("direct-key /prepare status = %d, want 404 region", res.StatusCode)
+	}
+
+	// Finding 4: Async TrackKey 429 Retry-After must block subsequent /song without re-calling eng.Key.
+	keyMode.Store(2)
+	keyCalls.Store(0)
+	res, err = client.Get(srv.BaseURL() + "/prepare/5105?master=" + url.QueryEscape("https://aod.itunes.apple.com/cat48.m3u8"))
+	if err != nil {
+		t.Fatalf("cooldown prepare err = %v", err)
+	}
+	res.Body.Close()
+	select {
+	case <-cooldownRecorded:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async warmKeysAsync 429")
+	}
+	// Give warmKeysAsync goroutine a brief moment to store the cooldown after returning from keyFn.
+	deadline := time.Now().Add(2 * time.Second)
+	for srv.inner.activeKeyCooldown("5105") == nil && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	beforeSong := keyCalls.Load()
+	res, err = client.Get(srv.BaseURL() + "/song/5105.m4a?master=" + url.QueryEscape("https://aod.itunes.apple.com/cat48.m3u8"))
+	if err != nil {
+		t.Fatalf("cooldown /song err = %v", err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusTooManyRequests || res.Header.Get("Retry-After") == "" || keyCalls.Load() != beforeSong {
+		t.Fatalf("cooldown /song = status %d retry-after=%q keyCalls=%d (before=%d)", res.StatusCode, res.Header.Get("Retry-After"), keyCalls.Load(), beforeSong)
+	}
+	keyMode.Store(0)
+
+	// Finding 8: Redirects off Apple CDN or to .m4p must be rejected by CheckRedirect.
+	if _, err := getText(context.Background(), srv.inner.cdn, "https://aod.itunes.apple.com/redir_evil.m3u8"); err == nil {
+		t.Fatal("redirect off Apple CDN was unexpectedly followed")
+	}
+	if _, err := getText(context.Background(), srv.inner.cdn, "https://aod.itunes.apple.com/redir_m4p.m3u8"); err == nil {
+		t.Fatal("redirect to .m4p was unexpectedly followed")
 	}
 }

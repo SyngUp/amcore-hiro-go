@@ -33,15 +33,16 @@ type Loudness = ammp4.Loudness
 
 // Track describes a resolved HLS audio rendition ready for decryption.
 type Track struct {
-	MediaURL   string    `json:"-"`
-	Keys       []string  `json:"-"`
-	Codec      string    `json:"codec"`
-	SampleRate int       `json:"sampleRate"`
-	BitDepth   int       `json:"bitDepth"`
-	Bandwidth  int       `json:"bandwidth"`
-	BitRate    int       `json:"bitRate,omitempty"`
-	Seconds    float64   `json:"seconds,omitempty"`
-	Loudness   *Loudness `json:"loudness,omitempty"`
+	MediaURL      string    `json:"-"`
+	Keys          []string  `json:"-"`
+	PrefetchFirst bool      `json:"-"`
+	Codec         string    `json:"codec"`
+	SampleRate    int       `json:"sampleRate"`
+	BitDepth      int       `json:"bitDepth"`
+	Bandwidth     int       `json:"bandwidth"`
+	BitRate       int       `json:"bitRate,omitempty"`
+	Seconds       float64   `json:"seconds,omitempty"`
+	Loudness      *Loudness `json:"loudness,omitempty"`
 }
 
 func (t Track) describe() string {
@@ -113,7 +114,7 @@ func resolveTrack(
 	variants []hls.AudioVariant, hlsCodec string,
 	opts hls.SelectOptions,
 	tm *Timings,
-	onKeys func([]string),
+	onKeys func([]string, bool),
 	onPrefix func(mediaURL string, p mediaPrefix),
 ) (Track, error) {
 	best, err := hls.SelectAudioVariant(variants, hlsCodec, opts)
@@ -137,24 +138,29 @@ func resolveTrack(
 	if err != nil {
 		return Track{}, err
 	}
+	if legacyAsset(media.MediaURI) {
+		return Track{}, errNoAudio
+	}
 	if tm.Source == "webplayback" {
 		media.Keys = hls.WebPlaybackKeys(media.Keys, hlsCodec)
 		if len(media.Keys) == 0 {
 			return Track{}, errors.New("webPlayback media playlist missing FairPlay content key")
 		}
 	}
+	prefetchFirst := len(media.Segments) > 0 && media.Segments[0].KeyURI == hls.PrefetchKey
 
 	if onKeys != nil && len(media.Keys) > 0 {
-		onKeys(media.Keys)
+		onKeys(media.Keys, prefetchFirst)
 	}
 
 	codecLabel := trackCodecLabel(hlsCodec)
 	tr := Track{
-		MediaURL:  media.MediaURI,
-		Keys:      media.Keys,
-		Codec:     codecLabel,
-		Bandwidth: best.Bandwidth,
-		Seconds:   media.Duration,
+		MediaURL:      media.MediaURI,
+		Keys:          media.Keys,
+		PrefetchFirst: prefetchFirst,
+		Codec:         codecLabel,
+		Bandwidth:     best.Bandwidth,
+		Seconds:       media.Duration,
 	}
 	if hlsCodec == hls.CodecALAC {
 		tr.SampleRate, tr.BitDepth = best.SampleRate, best.BitDepth
@@ -265,16 +271,18 @@ type trackStore struct {
 }
 
 type keptTrack struct {
-	MediaURL   string    `json:"media"`
-	Keys       []string  `json:"keys"`
-	Codec      string    `json:"codec,omitempty"`
-	BitRate    int       `json:"bitRate,omitempty"`
-	SampleRate int       `json:"rate"`
-	BitDepth   int       `json:"bits"`
-	Bandwidth  int       `json:"bandwidth"`
-	Seconds    float64   `json:"seconds,omitempty"`
-	Loudness   *Loudness `json:"loudness,omitempty"`
-	At         time.Time `json:"at"`
+	MediaURL      string    `json:"media"`
+	Keys          []string  `json:"keys"`
+	PrefetchFirst bool      `json:"prefetchFirst,omitempty"`
+	Verified      bool      `json:"verified,omitempty"`
+	Codec         string    `json:"codec,omitempty"`
+	BitRate       int       `json:"bitRate,omitempty"`
+	SampleRate    int       `json:"rate"`
+	BitDepth      int       `json:"bits"`
+	Bandwidth     int       `json:"bandwidth"`
+	Seconds       float64   `json:"seconds,omitempty"`
+	Loudness      *Loudness `json:"loudness,omitempty"`
+	At            time.Time `json:"at"`
 }
 
 func (s *trackStore) load() map[string]cachedTrack {
@@ -298,17 +306,19 @@ func (s *trackStore) load() map[string]cachedTrack {
 			}
 			out[k] = cachedTrack{
 				t: Track{
-					MediaURL:   t.MediaURL,
-					Keys:       t.Keys,
-					Codec:      codec,
-					BitRate:    t.BitRate,
-					SampleRate: t.SampleRate,
-					BitDepth:   t.BitDepth,
-					Bandwidth:  t.Bandwidth,
-					Seconds:    t.Seconds,
-					Loudness:   t.Loudness,
+					MediaURL:      t.MediaURL,
+					Keys:          t.Keys,
+					PrefetchFirst: t.PrefetchFirst,
+					Codec:         codec,
+					BitRate:       t.BitRate,
+					SampleRate:    t.SampleRate,
+					BitDepth:      t.BitDepth,
+					Bandwidth:     t.Bandwidth,
+					Seconds:       t.Seconds,
+					Loudness:      t.Loudness,
 				},
-				at: t.At,
+				at:       t.At,
+				verified: t.Verified,
 			}
 		}
 	}
@@ -337,16 +347,18 @@ func (s *trackStore) save(all func() map[string]cachedTrack) {
 		kept := map[string]keptTrack{}
 		for k, c := range all() {
 			kept[k] = keptTrack{
-				MediaURL:   c.t.MediaURL,
-				Keys:       c.t.Keys,
-				Codec:      c.t.Codec,
-				BitRate:    c.t.BitRate,
-				SampleRate: c.t.SampleRate,
-				BitDepth:   c.t.BitDepth,
-				Bandwidth:  c.t.Bandwidth,
-				Seconds:    c.t.Seconds,
-				Loudness:   c.t.Loudness,
-				At:         c.at,
+				MediaURL:      c.t.MediaURL,
+				Keys:          c.t.Keys,
+				PrefetchFirst: c.t.PrefetchFirst,
+				Verified:      c.verified,
+				Codec:         c.t.Codec,
+				BitRate:       c.t.BitRate,
+				SampleRate:    c.t.SampleRate,
+				BitDepth:      c.t.BitDepth,
+				Bandwidth:     c.t.Bandwidth,
+				Seconds:       c.t.Seconds,
+				Loudness:      c.t.Loudness,
+				At:            c.at,
 			}
 		}
 		raw, err := json.Marshal(kept)

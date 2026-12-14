@@ -1,6 +1,7 @@
 package player
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -300,6 +301,74 @@ func TestCacheNoHiResServesHiResAndBackfillsLegacyEntry(t *testing.T) {
 	if !c.Has("legacy", "hires") {
 		t.Fatal("legacy entry was not backfilled with NoHiRes")
 	}
+
+	// Finding 2: Existing lossless entry with NoHiRes=true, NoAtmos=false MUST NOT
+	// satisfy a resolved Hi-Res stream when asking hires+headphones!
+	keep("hi-reappear", "hires", StreamInfo{Quality: "lossless", FallbackReason: playback.FallbackUnavailable})
+	var downloadedHiRes int
+	engHi := NewEngine(Events{}, WithCache(c))
+	defer engHi.Close()
+	engHi.SetHTTPClient(&http.Client{Transport: testRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		downloadedHiRes++
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Status:        "200 OK",
+			Header:        make(http.Header),
+			Body:          io.NopCloser(bytes.NewReader(legacyBytes)),
+			ContentLength: int64(len(legacyBytes)),
+			Request:       r,
+		}, nil
+	})})
+	hHi, err := engHi.OpenTrack(context.Background(), TrackRequest{
+		Key:     "k-hi",
+		TrackID: "hi-reappear",
+		Quality: Ask("hires", AtmosHeadphones),
+		URL:     "http://example.invalid/real-hires.m4a",
+		Info: &StreamInfo{
+			URL:              "http://example.invalid/real-hires.m4a",
+			Type:             "m4a",
+			Quality:          "hires",
+			RequestedQuality: Ask("hires", AtmosHeadphones),
+			NoAtmos:          true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenTrack resolved hires failed: %v", err)
+	}
+	if hHi.Info.Quality != "hires" || downloadedHiRes != 1 {
+		hHi.Close()
+		t.Fatalf("second lookup downgraded resolved hires to %q (downloads=%d)", hHi.Info.Quality, downloadedHiRes)
+	}
+	hHi.Close()
+
+	// Finding 7: Separate noteResolved updates merge both NoHiRes and NoAtmos, and a
+	// stale snapshot never overwrites a replaced audio file's Size.
+	keep("merge", "lossless", StreamInfo{Quality: "lossless"})
+	_, snap1, ok1 := c.Lookup("merge", "lossless")
+	_, snap2, ok2 := c.Lookup("merge", "lossless")
+	if !ok1 || !ok2 {
+		t.Fatal("merge setup lookup failed")
+	}
+	c.noteResolved("merge", "hires", snap1, &StreamInfo{Quality: "lossless", FallbackReason: playback.FallbackUnavailable})
+	c.noteResolved("merge", Ask("lossless", AtmosHeadphones), snap2, &StreamInfo{Quality: "lossless", NoAtmos: true})
+	dlMerged, stMerged, okMerged := c.Lookup("merge", Ask("hires", AtmosHeadphones))
+	if !okMerged || !stMerged.NoHiRes || !stMerged.NoAtmos {
+		t.Fatalf("merged flags lost: ok=%v st=%+v", okMerged, stMerged)
+	}
+	dlMerged.Close()
+
+	// Replace audio with different size; stale snap1 must not clobber the new Size.
+	newPart := c.part(&StreamInfo{Quality: "lossless", Type: "m4a"})
+	_, _ = newPart.Write(make([]byte, 256))
+	_ = newPart.Close()
+	c.keep("merge", "lossless", &StreamInfo{Quality: "lossless", Type: "m4a"}, newPart.Name(), 256)
+	snap1.NoHiRes = false
+	c.noteResolved("merge", "hires", snap1, &StreamInfo{Quality: "lossless", FallbackReason: playback.FallbackUnavailable})
+	dlNew, stNew, okNew := c.Lookup("merge", "hires")
+	if !okNew || stNew.Size != 256 || !stNew.NoHiRes {
+		t.Fatalf("stale noteResolved corrupted replaced entry: ok=%v st=%+v", okNew, stNew)
+	}
+	dlNew.Close()
 }
 
 type testRoundTripFunc func(*http.Request) (*http.Response, error)

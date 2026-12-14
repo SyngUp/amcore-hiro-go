@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -694,9 +695,18 @@ func (e *Engine) OpenTrack(ctx context.Context, req TrackRequest) (*TrackHandle,
 		kept, keptInfo, ok := cache.Lookup(cacheID, req.Quality)
 		if !ok && (req.URL != "" || st.URL != "") && st.Quality != "" && st.Quality != req.Quality && !IsAtmos(st.Quality) {
 			if alt, altInfo, altOK := cache.Lookup(cacheID, st.Quality); altOK {
-				kept, keptInfo, ok = alt, altInfo, true
-				if disk, isDisk := cache.(*Cache); isDisk {
-					disk.noteResolved(cacheID, req.Quality, keptInfo, st)
+				wantRank := slices.Index(Qualities, st.Quality)
+				gotRank := -1
+				if altInfo != nil {
+					gotRank = slices.Index(Qualities, altInfo.Quality)
+				}
+				if alt != nil && altInfo != nil && (altInfo.Quality == st.Quality || (wantRank >= 0 && gotRank >= wantRank)) {
+					kept, keptInfo, ok = alt, altInfo, true
+					if disk, isDisk := cache.(*Cache); isDisk {
+						disk.noteResolved(cacheID, req.Quality, keptInfo, st)
+					}
+				} else if alt != nil {
+					alt.Close()
 				}
 			}
 		}
