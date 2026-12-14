@@ -204,6 +204,29 @@ func TestHTTPClientForGSA(t *testing.T) {
 		}
 	})
 
+	t.Run("transportCloner wrapper gets Apple roots while preserving proxy", func(t *testing.T) {
+		t.Parallel()
+		proxyCalled := false
+		inner := &http.Transport{
+			Proxy: func(*http.Request) (*url.URL, error) {
+				proxyCalled = true
+				return nil, nil
+			},
+		}
+		wrapper := testClonableTransport{inner: inner}
+		got, cleanup := httpClientForGSA(&http.Client{Transport: wrapper})
+		defer cleanup()
+		clonedTr, ok := got.Transport.(*http.Transport)
+		if !ok || clonedTr.TLSClientConfig == nil || clonedTr.TLSClientConfig.RootCAs != SystemAndAppleRootCAs() {
+			t.Fatalf("expected cloned *http.Transport with SystemAndAppleRootCAs, got %T", got.Transport)
+		}
+		req, _ := http.NewRequest(http.MethodGet, "https://gsa.apple.com/", nil)
+		_, _ = clonedTr.Proxy(req)
+		if !proxyCalled {
+			t.Fatal("expected wrapped transport Proxy to be preserved")
+		}
+	})
+
 	t.Run("redirect guard blocks non-GSA and non-HTTPS targets", func(t *testing.T) {
 		t.Parallel()
 		cl, cleanup := httpClientForGSA(nil)
@@ -249,4 +272,14 @@ func TestAnnotateGSATLSError(t *testing.T) {
 	if got := annotateGSATLSError(other); got != other {
 		t.Fatalf("non-authority error was unexpectedly rewritten: %v", got)
 	}
+}
+
+type testClonableTransport struct{ inner *http.Transport }
+
+func (w testClonableTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return w.inner.RoundTrip(r)
+}
+
+func (w testClonableTransport) CloneTransport() *http.Transport {
+	return w.inner.Clone()
 }

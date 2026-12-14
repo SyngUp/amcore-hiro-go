@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -311,5 +312,96 @@ func TestEdgeTransportErrorsUnwrap(t *testing.T) {
 	t.Parallel()
 	if !errors.Is(ErrTransferStalled, ErrTransferStalled) {
 		t.Fatal("unexpected")
+	}
+}
+
+func TestEdgeTransportMarksBadIPOnTLSHandshakeTimeout(t *testing.T) {
+	t.Parallel()
+
+	// Blackhole listener accepts TCP connections and never answers TLS ClientHello.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { _ = c.Close() })
+		}
+	}()
+
+	var mu sync.Mutex
+	var dialed []string
+	et := NewEdgeTransport(EdgeTransportOptions{
+		TLSHandshakeTimeout: 80 * time.Millisecond,
+		LookupIPAddr: func(ctx context.Context, host string) ([]net.IPAddr, error) {
+			return []net.IPAddr{
+				{IP: net.ParseIP("198.51.100.10")},
+				{IP: net.ParseIP("198.51.100.11")},
+			}, nil
+		},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			mu.Lock()
+			dialed = append(dialed, addr)
+			mu.Unlock()
+			return (&net.Dialer{}).DialContext(ctx, "tcp", ln.Addr().String())
+		},
+	})
+	if et.CloneTransport() == nil {
+		t.Fatal("expected non-nil CloneTransport on standalone EdgeTransport")
+	}
+
+	// First request marks an unrelated IP bad so dialContext exercises dialOrderedIPs
+	// with 198.51.100.10 first, then verify TLS handshake timeout marks 198.51.100.10 bad
+	// and the next request switches to 198.51.100.11.
+	et.MarkBadIP("tls.example", "198.51.100.99")
+	req1, _ := http.NewRequest(http.MethodGet, "https://tls.example/a", nil)
+	if _, err := et.Client().Do(req1); err == nil {
+		t.Fatal("expected TLS handshake timeout on first request")
+	}
+	if !et.IsBadIP("tls.example", "198.51.100.10") {
+		t.Fatal("expected 198.51.100.10 to be marked bad after TLS handshake timeout")
+	}
+
+	req2, _ := http.NewRequest(http.MethodGet, "https://tls.example/b", nil)
+	if _, err := et.Client().Do(req2); err == nil {
+		t.Fatal("expected TLS handshake timeout on second request")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(dialed) < 2 || dialed[0] != "198.51.100.10:443" || dialed[1] != "198.51.100.11:443" {
+		t.Fatalf("dialed sequence = %v, want [198.51.100.10:443 198.51.100.11:443]", dialed)
+	}
+}
+
+func TestEdgeTransportPreservesBaseProxyAndCloneEvaluatesDynamicProxy(t *testing.T) {
+	t.Parallel()
+
+	denied := errors.New("proxy denied by host")
+	base := &http.Transport{
+		Proxy: func(*http.Request) (*url.URL, error) {
+			return nil, denied
+		},
+	}
+	etDenied := NewEdgeTransport(EdgeTransportOptions{BaseTransport: base})
+	req, _ := http.NewRequest(http.MethodGet, "https://example.invalid/a", nil)
+	if _, err := etDenied.RoundTrip(req); !errors.Is(err, denied) {
+		t.Fatalf("expected host BaseTransport.Proxy error, got %v", err)
+	}
+	if _, err := etDenied.CloneTransport().Proxy(req); !errors.Is(err, denied) {
+		t.Fatalf("expected CloneTransport to preserve BaseTransport.Proxy, got %v", err)
+	}
+
+	etDyn := NewEdgeTransport(EdgeTransportOptions{
+		ProxyURL: func() string { return "http://127.0.0.1:8888" },
+	})
+	cloned := etDyn.CloneTransport()
+	gotProxy, err := cloned.Proxy(req)
+	if err != nil || gotProxy == nil || gotProxy.String() != "http://127.0.0.1:8888" {
+		t.Fatalf("CloneTransport Proxy = (%v, %v), want http://127.0.0.1:8888", gotProxy, err)
 	}
 }

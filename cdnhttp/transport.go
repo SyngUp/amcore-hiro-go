@@ -59,8 +59,20 @@ func DefaultMediaCDNHosts() []string {
 
 type hedgeDialContextKey struct{}
 
+type peerIPContextKey struct{}
+
 type hedgeDialHint struct {
 	avoidIP string
+}
+
+func recordDialedIP(ctx context.Context, ip string) {
+	ip = normalizeIPString(ip)
+	if ip == "" || ctx == nil {
+		return
+	}
+	if p, ok := ctx.Value(peerIPContextKey{}).(*atomic.Pointer[string]); ok && p != nil {
+		p.Store(&ip)
+	}
 }
 
 // WithHedgeDial marks ctx as a speculative hedge dial. [EdgeTransport] routes
@@ -128,6 +140,7 @@ type EdgeTransport struct {
 	transport      *http.Transport
 	hedgeTransport *http.Transport
 	borrowed       http.RoundTripper
+	baseProxy      func(*http.Request) (*url.URL, error)
 	baseDial       func(ctx context.Context, network, addr string) (net.Conn, error)
 	lookupIPAddr   func(ctx context.Context, host string) ([]net.IPAddr, error)
 	proxyURL       func() string
@@ -247,6 +260,7 @@ func NewEdgeTransport(opts EdgeTransportOptions) *EdgeTransport {
 
 	et := &EdgeTransport{
 		transport:    transport,
+		baseProxy:    transport.Proxy,
 		baseDial:     baseDial,
 		lookupIPAddr: lookup,
 		proxyURL:     opts.ProxyURL,
@@ -285,6 +299,16 @@ func (et *EdgeTransport) HedgeTransport() *http.Transport {
 		return nil
 	}
 	return et.hedgeTransport
+}
+
+// CloneTransport returns a cloned *http.Transport derived from et's primary
+// transport (preserving proxy, dialer, and timeouts), or nil when et is
+// borrowing an opaque host RoundTripper.
+func (et *EdgeTransport) CloneTransport() *http.Transport {
+	if et == nil || et.transport == nil {
+		return nil
+	}
+	return et.transport.Clone()
 }
 
 // CloseIdleConnections evicts idle connections from both the main and hedge
@@ -384,8 +408,19 @@ func (et *EdgeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	host := canonicalHost(req.URL.Hostname())
 	var peerIP atomic.Pointer[string]
+	var logicalIP atomic.Pointer[string]
+	var gotConn atomic.Bool
+	ctx = context.WithValue(ctx, peerIPContextKey{}, &logicalIP)
 	trace := &httptrace.ClientTrace{
+		ConnectDone: func(_, addr string, _ error) {
+			if !gotConn.Load() {
+				if ip := remoteAddrIP(addr); ip != "" {
+					peerIP.Store(&ip)
+				}
+			}
+		},
 		GotConn: func(info httptrace.GotConnInfo) {
+			gotConn.Store(true)
 			if info.Conn != nil && info.Conn.RemoteAddr() != nil {
 				if ip := remoteAddrIP(info.Conn.RemoteAddr().String()); ip != "" {
 					peerIP.Store(&ip)
@@ -401,7 +436,15 @@ func (et *EdgeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := tr.RoundTrip(tracedReq)
 	if err != nil {
 		if proxy == nil && !isCallerCanceled(ctx) {
-			ip := loadAtomicString(&peerIP)
+			var ip string
+			if gotConn.Load() {
+				ip = loadAtomicString(&peerIP)
+			} else {
+				ip = loadAtomicString(&logicalIP)
+				if ip == "" {
+					ip = loadAtomicString(&peerIP)
+				}
+			}
 			if ip == "" {
 				ip = failedDialIP(err)
 			}
@@ -410,6 +453,9 @@ func (et *EdgeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, sanitizeProxyErrorWithURL(err, proxy)
 	}
 	peer := loadAtomicString(&peerIP)
+	if !gotConn.Load() && peer == "" {
+		peer = loadAtomicString(&logicalIP)
+	}
 	degraded := proxy == nil && isEdgeDegradedStatus(resp.StatusCode)
 	if degraded {
 		et.MarkBadIP(host, peer)
@@ -439,7 +485,7 @@ type WatchingBody struct {
 	peerIP   string
 	reqCtx   context.Context
 	degraded bool
-	reported bool
+	reported atomic.Bool
 }
 
 // PeerIP returns the remote IP address observed for this response's connection.
@@ -454,9 +500,8 @@ func (b *WatchingBody) PeerIP() string {
 // errors that were not caused by caller cancellation.
 func (b *WatchingBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
-	if err != nil && err != io.EOF && !b.reported {
-		if !isCallerCanceled(b.reqCtx) {
-			b.reported = true
+	if err != nil && err != io.EOF && !b.reported.Load() {
+		if !isCallerCanceled(b.reqCtx) && b.reported.CompareAndSwap(false, true) {
 			b.et.MarkBadIP(b.host, b.peerIP)
 		}
 	}
@@ -467,7 +512,7 @@ func (b *WatchingBody) Read(p []byte) (int, error) {
 // this response encountered a degraded status or body error/stall.
 func (b *WatchingBody) Close() error {
 	err := b.ReadCloser.Close()
-	if (b.degraded || b.reported) && b.et != nil && b.et.transport != nil {
+	if (b.degraded || b.reported.Load()) && b.et != nil && b.et.transport != nil {
 		b.et.transport.CloseIdleConnections()
 	}
 	return err
@@ -503,7 +548,19 @@ func (et *EdgeTransport) proxyForRequest(req *http.Request) (*url.URL, error) {
 			return proxy, nil
 		}
 	}
-	return http.ProxyFromEnvironment(req)
+	if et.proxyURL != nil {
+		proxy, err := et.syncProxy()
+		if err != nil {
+			return nil, err
+		}
+		if proxy != nil {
+			return proxy, nil
+		}
+	}
+	if et.baseProxy != nil {
+		return et.baseProxy(req)
+	}
+	return nil, nil
 }
 
 func (et *EdgeTransport) currentPinnedIPs() []netip.Addr {
@@ -583,7 +640,13 @@ func (et *EdgeTransport) dialContext(ctx context.Context, network, addr string) 
 	}
 
 	if !isHedge && hint.avoidIP == "" && !et.hasBadIPForHost(canonHost) {
-		return et.baseDial(ctx, network, addr)
+		conn, dialErr := et.baseDial(ctx, network, addr)
+		if dialErr == nil && conn != nil && conn.RemoteAddr() != nil {
+			if p, ok := ctx.Value(peerIPContextKey{}).(*atomic.Pointer[string]); ok && p != nil && p.Load() == nil {
+				recordDialedIP(ctx, remoteAddrIP(conn.RemoteAddr().String()))
+			}
+		}
+		return conn, dialErr
 	}
 	addrs, err := et.lookupIPAddr(ctx, host)
 	if err != nil || len(addrs) == 0 {
@@ -603,6 +666,7 @@ func (et *EdgeTransport) dialOrderedIPs(ctx context.Context, network, canonHost,
 			return nil, ctx.Err()
 		}
 		target := net.JoinHostPort(ipAddr.String(), port)
+		recordDialedIP(ctx, ipAddr.IP.String())
 		conn, dialErr := et.baseDial(ctx, network, target)
 		if dialErr == nil {
 			return conn, nil

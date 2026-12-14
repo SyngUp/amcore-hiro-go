@@ -306,12 +306,43 @@ func TestDefaultStoreHTTPClientUsesSystemRootsOnly(t *testing.T) {
 	t.Parallel()
 
 	cl := defaultStoreHTTPClient()
-	tr, ok := cl.Transport.(*http.Transport)
-	if !ok || tr.TLSClientConfig == nil {
-		t.Fatalf("expected *http.Transport with TLSClientConfig")
+	cloner, ok := cl.Transport.(interface{ CloneTransport() *http.Transport })
+	if !ok {
+		t.Fatalf("expected EdgeTransport with CloneTransport, got %T", cl.Transport)
+	}
+	tr := cloner.CloneTransport()
+	if tr == nil || tr.TLSClientConfig == nil {
+		t.Fatalf("expected cloned *http.Transport with TLSClientConfig")
 	}
 	if tr.TLSClientConfig.RootCAs != nil {
 		t.Fatalf("defaultStoreHTTPClient should use system roots only, got non-nil RootCAs")
+	}
+}
+
+type testDeadlineNetErr struct{}
+
+func (testDeadlineNetErr) Error() string   { return "net/http: timeout awaiting response headers" }
+func (testDeadlineNetErr) Timeout() bool   { return true }
+func (testDeadlineNetErr) Temporary() bool { return true }
+func (testDeadlineNetErr) Unwrap() error   { return context.DeadlineExceeded }
+
+func TestIsRetryableStoreErrorDistinguishesTransportAndCallerDeadlines(t *testing.T) {
+	t.Parallel()
+
+	// Transport timeout (e.g. ResponseHeaderTimeout) wraps context.DeadlineExceeded
+	// as a net.Error while the caller context is still active: must retry.
+	if !isRetryableStoreError(context.Background(), testDeadlineNetErr{}) {
+		t.Fatal("expected transport net.Error deadline timeout to be retryable when caller ctx is active")
+	}
+	// Without a caller context to prove the deadline was internal, do not retry.
+	if isRetryableStoreError(nil, context.DeadlineExceeded) {
+		t.Fatal("expected context.DeadlineExceeded with nil caller ctx not to retry")
+	}
+	// Expired caller context must never retry even on net.Error.
+	expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	if isRetryableStoreError(expiredCtx, testDeadlineNetErr{}) || isRetryableStoreError(expiredCtx, context.DeadlineExceeded) {
+		t.Fatal("expected expired caller context not to retry")
 	}
 }
 

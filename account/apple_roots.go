@@ -226,6 +226,11 @@ func httpClientForGSA(base *http.Client) (*http.Client, func()) {
 
 	tr, ok := cl.Transport.(*http.Transport)
 	if !ok {
+		if cloner, ok := cl.Transport.(interface{ CloneTransport() *http.Transport }); ok {
+			tr = cloner.CloneTransport()
+		}
+	}
+	if tr == nil {
 		return &cl, noop
 	}
 	// Clone before inspecting TLS settings. net/http may still be initializing

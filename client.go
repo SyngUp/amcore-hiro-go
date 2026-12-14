@@ -23,6 +23,7 @@ import (
 
 	"github.com/SyngUp/amcore-hiro-go/account"
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/cdnhttp"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/internal/plist"
 )
@@ -48,7 +49,7 @@ const (
 
 	defaultStoreAdaptiveMinRPS = 2
 	defaultStoreAdaptiveMaxRPS = 6
-	storeSingleRequestTimeout  = 30 * time.Second
+	storeSingleRequestTimeout  = 15 * time.Second
 
 	storeMaxRetries = 2
 )
@@ -148,17 +149,22 @@ func defaultStoreHTTPClient() *http.Client {
 		// The host owns the transport and its network policy.
 		return &http.Client{Transport: http.DefaultTransport, Timeout: 30 * time.Second}
 	}
-	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
 	tr := base.Clone()
-	tr.DialContext = dialer.DialContext
-	tr.TLSHandshakeTimeout = 15 * time.Second
-	tr.ResponseHeaderTimeout = 30 * time.Second
+	tr.DialContext = nil
 	tr.MaxIdleConns = 64
 	tr.MaxIdleConnsPerHost = 16
 	tr.IdleConnTimeout = 90 * time.Second
 	tr.ForceAttemptHTTP2 = true
 	tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-	return &http.Client{Transport: tr, Timeout: 30 * time.Second}
+	disableH2 := false
+	edge := cdnhttp.NewEdgeTransport(cdnhttp.EdgeTransportOptions{
+		BaseTransport:         tr,
+		DialTimeout:           10 * time.Second,
+		TLSHandshakeTimeout:   8 * time.Second,
+		ResponseHeaderTimeout: 12 * time.Second,
+		DisableHTTP2:          &disableH2,
+	})
+	return &http.Client{Transport: edge, Timeout: 30 * time.Second}
 }
 
 // NewClient creates a Client from an in-memory Store DeviceProfile and StoreSession.
@@ -465,7 +471,10 @@ func isRetryableStoreError(ctx context.Context, err error) bool {
 	if err == nil || (ctx != nil && ctx.Err() != nil) {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if ctx == nil && errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	var (
@@ -480,7 +489,10 @@ func isRetryableStoreError(ctx context.Context, err error) bool {
 		return true
 	}
 	var netErr net.Error
-	return errors.As(err, &netErr)
+	if errors.As(err, &netErr) {
+		return true
+	}
+	return false
 }
 
 type storeStatusError struct {
@@ -616,16 +628,17 @@ func (c *Client) doStoreRequest(
 		// Apply the single-request network timeout AFTER leaving StoreGate so
 		// low-priority queued prefetches on large albums do not time out while
 		// legitimately waiting in the local queue.
-		reqCtx, reqCancel := context.WithTimeout(ctx, storeSingleRequestTimeout)
+		reqCtx, reqCancel := context.WithTimeoutCause(ctx, storeSingleRequestTimeout, cdnhttp.ErrTransferStalled)
 		reqStart := time.Now()
 		status, respHdr, respBody, err := c.store.RequestWithOptions(reqCtx, c.session, method, rawURL, extraHeaders, body, opts)
 		reqRTT := time.Since(reqStart)
+		reqTimedOut := errors.Is(context.Cause(reqCtx), cdnhttp.ErrTransferStalled) && ctx.Err() == nil
 		reqCancel()
 		if release != nil {
 			release()
 		}
 		if err != nil {
-			if attempt >= storeMaxRetries || !isRetryableStoreError(ctx, err) {
+			if attempt >= storeMaxRetries || (!reqTimedOut && !isRetryableStoreError(ctx, err)) {
 				return 0, nil, nil, err
 			}
 			if waitErr := waitWithContext(ctx, backoffFn(attempt)); waitErr != nil {

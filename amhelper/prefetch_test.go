@@ -355,3 +355,88 @@ func TestOpenSongMediaWithPrefix(t *testing.T) {
 		t.Fatalf("expected 0 HTTP requests for whole-file prefix, got %d", wholeReqs.Load())
 	}
 }
+
+func TestParallelRangeBodyRecoversFromStalledChunk(t *testing.T) {
+	origChunk := prefetchChunkSize
+	origWorkers := prefetchWorkers
+	origWindow := prefetchWindow
+	origStall := prefetchReadStallTimeout
+	origWaits := resumeWaits
+	prefetchChunkSize = 4096
+	prefetchWorkers = 2
+	prefetchWindow = 4
+	prefetchReadStallTimeout = 80 * time.Millisecond
+	resumeWaits = []time.Duration{0, 10 * time.Millisecond, 10 * time.Millisecond}
+	defer func() {
+		prefetchChunkSize = origChunk
+		prefetchWorkers = origWorkers
+		prefetchWindow = origWindow
+		prefetchReadStallTimeout = origStall
+		resumeWaits = origWaits
+	}()
+
+	payload := makeDeterministicPayload(4096*3 + 512)
+	var chunk1Calls atomic.Int32
+	unblock := make(chan struct{})
+	defer close(unblock)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"stall-v1"`)
+		if r.Header.Get("Range") == "bytes=4096-8191" && chunk1Calls.Add(1) == 1 {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 4096-8191/%d", len(payload)))
+			w.Header().Set("Content-Length", "4096")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[4096 : 4096+512])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			select {
+			case <-unblock:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		http.ServeContent(w, r, "track.mp4", time.Time{}, bytes.NewReader(payload))
+	}))
+	defer srv.Close()
+
+	client, err := cdnClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, status, err := openSongMedia(context.Background(), client, srv.URL+"/track.mp4", "t-stall")
+	if err != nil {
+		t.Fatalf("openSongMedia: %v (status %d)", err, status)
+	}
+	got, err := io.ReadAll(body)
+	_ = body.Close()
+	if err != nil {
+		t.Fatalf("ReadAll after stall recovery: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("payload mismatch after stall recovery: got %d bytes, want %d bytes", len(got), len(payload))
+	}
+	if chunk1Calls.Load() < 1 {
+		t.Fatalf("expected stalled chunk 1 to be retried, got %d initial calls", chunk1Calls.Load())
+	}
+}
+
+type countCloseBody struct {
+	io.Reader
+	closes atomic.Int32
+}
+
+func (c *countCloseBody) Close() error {
+	c.closes.Add(1)
+	return nil
+}
+
+func TestOnceReadCloserClosesOnlyOnce(t *testing.T) {
+	inner := &countCloseBody{Reader: strings.NewReader("abc")}
+	wrapped := wrapOnceClose(inner)
+	_ = wrapped.Close()
+	_ = wrapped.Close()
+	if inner.closes.Load() != 1 {
+		t.Fatalf("expected underlying Close once, got %d", inner.closes.Load())
+	}
+}

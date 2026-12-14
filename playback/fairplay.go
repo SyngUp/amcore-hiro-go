@@ -119,51 +119,6 @@ func candidatesFor(ask qualityAsk, audio audioInfo, known bool) []candidate {
 	return out
 }
 
-func (r *Resolver) audioOf(ctx context.Context, id string) (audioInfo, bool) {
-	if a, ok := r.cachedAudio(id); ok {
-		return a, true
-	}
-	sf := ""
-	if r.storefront != nil {
-		var err error
-		sf, err = r.storefront(ctx)
-		if err != nil {
-			return audioInfo{}, false
-		}
-	}
-	sf = strings.ToLower(strings.TrimSpace(sf))
-	if sf == "" {
-		token, err := r.userToken(ctx, false)
-		if err != nil {
-			return audioInfo{}, false
-		}
-		sf, err = r.api.AccountStorefront(ctx, token)
-		if err != nil {
-			return audioInfo{}, false
-		}
-	}
-	song, err := r.api.SongMetadata(ctx, sf, id)
-	if err != nil {
-		// Catalog metadata is an optimization and a negative hint, never a reason
-		// to keep a playable song from being tried.
-		return audioInfo{}, false
-	}
-	a := audioInfo{}
-	for _, trait := range song.AudioTraits {
-		switch trait {
-		case "lossless":
-			a.lossless = true
-		case "hi-res-lossless":
-			a.hiRes = true
-			a.lossless = true
-		case "atmos":
-			a.atmos = true
-		}
-	}
-	r.rememberAudio(id, a)
-	return a, true
-}
-
 func (r *Resolver) prepareFairPlay(ctx context.Context, req Request, c candidate, ahead, noAtmos bool) (*streamPlan, error) {
 	missKey := c.quality + req.Policy.key()
 	if req.Policy.Mode != Strict && r.noAudioKnown(req.ID, missKey) {
@@ -290,9 +245,12 @@ func (r *Resolver) executePrepare(ctx context.Context, req Request) (*streamPlan
 	ask := splitQuality(req.Quality)
 	var audio audioInfo
 	known := false
-	// Catalog data is only a hint. Strict requests go directly to the manifest.
+	// Use already-noted catalog traits as a zero-RTT hint, but never block
+	// playback start on an extra amp-api metadata round-trip when traits were
+	// not preloaded: /prepare fetches the authoritative HLS master playlist and
+	// reuses the engine's cached master URL across candidate fallbacks.
 	if req.Policy.Mode != Strict && (ask.atmos != "" || IsLossless(ask.level)) {
-		audio, known = r.audioOf(ctx, req.ID)
+		audio, known = r.cachedAudio(req.ID)
 	}
 	noAtmos := ask.atmos != "" && known && !audio.atmos
 	cs, wanted := req.Policy.candidates(ask, audio, known)

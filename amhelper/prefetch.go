@@ -11,8 +11,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/SyngUp/amcore-hiro-go/cdnhttp"
 	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
 	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 )
@@ -23,9 +25,10 @@ import (
 // chunks concurrently over separate HTTP/1.1 connections keeps throughput well
 // above real-time while bounding per-stream RAM to prefetchWindow * chunkSize.
 var (
-	prefetchChunkSize int64 = 1 << 20 // 1 MiB per Range chunk
-	prefetchWorkers         = 4       // concurrent chunk fetchers
-	prefetchWindow          = 6       // max in-flight + buffered chunks ahead of Read
+	prefetchChunkSize        int64 = 1 << 20 // 1 MiB per Range chunk
+	prefetchWorkers                = 4       // concurrent chunk fetchers
+	prefetchWindow                 = 6       // max in-flight + buffered chunks ahead of Read
+	prefetchReadStallTimeout       = 15 * time.Second
 )
 
 // openSongMediaWithPrefix reuses an already-fetched byte-0 prefix (e.g. from
@@ -61,57 +64,67 @@ func openSongMedia(ctx context.Context, client *http.Client, mediaURL, id string
 		chunkSize = 1 << 20
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, mediaURL, nil)
+	reqCtx, cancelReq := context.WithCancelCause(ctx)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, mediaURL, nil)
 	if err != nil {
+		cancelReq(nil)
 		return nil, 0, err
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", chunkSize-1))
 	res, err := client.Do(req)
 	if err != nil {
+		cancelReq(nil)
 		return nil, 0, err
 	}
 
 	switch res.StatusCode {
 	case http.StatusOK:
-		return newResumingBody(ctx, client, mediaURL, id, res), res.StatusCode, nil
+		return newResumingBodyWithCancel(ctx, cancelReq, client, mediaURL, id, res), res.StatusCode, nil
 
 	case http.StatusPartialContent:
 		start, end, total, ok := parseContentRange(res.Header.Get("Content-Range"))
 		if !ok || start != 0 {
 			_ = res.Body.Close()
+			cancelReq(nil)
 			return openPlainMedia(ctx, client, mediaURL, id)
 		}
 		if end+1 >= total {
-			return newResumingRangeBody(ctx, client, mediaURL, id, res, total-1), res.StatusCode, nil
+			return newResumingRangeBodyWithCancel(ctx, cancelReq, client, mediaURL, id, res, total-1), res.StatusCode, nil
 		}
-		return newParallelRangeBody(ctx, client, mediaURL, id, res, end, total, chunkSize, prefetchWorkers, prefetchWindow), res.StatusCode, nil
+		return newParallelRangeBody(ctx, cancelReq, client, mediaURL, id, res, end, total, chunkSize, prefetchWorkers, prefetchWindow), res.StatusCode, nil
 
 	case http.StatusRequestedRangeNotSatisfiable:
 		_ = res.Body.Close()
+		cancelReq(nil)
 		return openPlainMedia(ctx, client, mediaURL, id)
 
 	default:
 		status := res.StatusCode
 		_ = res.Body.Close()
+		cancelReq(nil)
 		return nil, status, mediahttp.Failure(res)
 	}
 }
 
 func openPlainMedia(ctx context.Context, client *http.Client, mediaURL, id string) (io.ReadCloser, int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, mediaURL, nil)
+	reqCtx, cancelReq := context.WithCancelCause(ctx)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, mediaURL, nil)
 	if err != nil {
+		cancelReq(nil)
 		return nil, 0, err
 	}
 	res, err := client.Do(req)
 	if err != nil {
+		cancelReq(nil)
 		return nil, 0, err
 	}
 	if res.StatusCode != http.StatusOK {
 		status := res.StatusCode
 		_ = res.Body.Close()
+		cancelReq(nil)
 		return nil, status, mediahttp.Failure(res)
 	}
-	return newResumingBody(ctx, client, mediaURL, id, res), res.StatusCode, nil
+	return newResumingBodyWithCancel(ctx, cancelReq, client, mediaURL, id, res), res.StatusCode, nil
 }
 
 // parseContentRange parses an HTTP Content-Range header of the form
@@ -175,6 +188,7 @@ type parallelRangeBody struct {
 
 func newParallelRangeBody(
 	parent context.Context,
+	firstCancel context.CancelCauseFunc,
 	client *http.Client,
 	mediaURL, id string,
 	firstRes *http.Response,
@@ -182,7 +196,7 @@ func newParallelRangeBody(
 	workers, window int,
 ) *parallelRangeBody {
 	ctx, cancel := context.WithCancel(parent)
-	first := newResumingRangeBody(ctx, client, mediaURL, id, firstRes, firstEndInclusive)
+	first := newResumingRangeBodyWithCancel(ctx, firstCancel, client, mediaURL, id, firstRes, firstEndInclusive)
 	return newParallelRangeBodyLocked(ctx, cancel, client, mediaURL, id, firstRes.Header.Get("ETag"), first, firstEndInclusive+1, total, chunkSize, workers, window)
 }
 
@@ -332,7 +346,10 @@ func (p *parallelRangeBody) fetchChunk(start, end int64) ([]byte, error) {
 }
 
 func (p *parallelRangeBody) fetchRangeOnce(start, end int64, dst []byte) (int, error) {
-	req, err := http.NewRequestWithContext(p.ctx, http.MethodGet, p.url, nil)
+	reqCtx, cancelReq := context.WithCancelCause(p.ctx)
+	defer cancelReq(nil)
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, p.url, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -344,7 +361,11 @@ func (p *parallelRangeBody) fetchRangeOnce(start, end int64, dst []byte) (int, e
 	if err != nil {
 		return 0, err
 	}
-	defer res.Body.Close()
+	var closeOnce sync.Once
+	closeBody := func() {
+		closeOnce.Do(func() { _ = res.Body.Close() })
+	}
+	defer closeBody()
 
 	if res.StatusCode != http.StatusPartialContent {
 		if res.StatusCode == http.StatusOK {
@@ -356,11 +377,45 @@ func (p *parallelRangeBody) fetchRangeOnce(start, end int64, dst []byte) (int, e
 		return 0, errFileChanged{res.StatusCode}
 	}
 
-	n, err := io.ReadFull(res.Body, dst)
-	if err == io.ErrUnexpectedEOF {
-		return n, io.ErrUnexpectedEOF
+	return readFullWithStallTimeout(res.Body, dst, prefetchReadStallTimeout, func() {
+		cancelReq(cdnhttp.ErrTransferStalled)
+		closeBody()
+	})
+}
+
+func readFullWithStallTimeout(r io.Reader, dst []byte, timeout time.Duration, onStall func()) (int, error) {
+	if timeout <= 0 {
+		return io.ReadFull(r, dst)
 	}
-	return n, err
+	var stalled atomic.Bool
+	timer := time.AfterFunc(timeout, func() {
+		stalled.Store(true)
+		if onStall != nil {
+			onStall()
+		}
+	})
+	defer timer.Stop()
+
+	var total int
+	for total < len(dst) {
+		timer.Reset(timeout)
+		n, err := r.Read(dst[total:])
+		timer.Stop()
+		total += n
+		if err != nil {
+			if stalled.Load() {
+				return total, cdnhttp.ErrTransferStalled
+			}
+			if err == io.EOF {
+				if total == len(dst) {
+					return total, nil
+				}
+				return total, io.ErrUnexpectedEOF
+			}
+			return total, err
+		}
+	}
+	return total, nil
 }
 
 func (p *parallelRangeBody) Read(dst []byte) (int, error) {
