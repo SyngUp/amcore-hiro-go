@@ -955,6 +955,11 @@ func (c *StoreClient) EnsureSAP(ctx context.Context) (*SAPSession, error) {
 	})
 }
 
+// WaitSAP blocks until any in-flight SAP handshake goroutine has exited.
+func (c *StoreClient) WaitSAP() {
+	c.sapFlight.Wait()
+}
+
 func (c *StoreClient) openSAP(ctx context.Context) (*SAPSession, error) {
 	bag, err := c.LoadBag(ctx)
 	if err != nil {

@@ -70,6 +70,9 @@ func (m *Manager) discoverStorefronts() {
 				if f != nil {
 					<-f.done
 				}
+				if a.client.store != nil {
+					a.client.store.WaitSAP()
+				}
 			}
 		})
 	}
