@@ -89,6 +89,83 @@ func testRequestGateRateLimitIsContextAware(t *testing.T) {
 	release()
 }
 
+func TestRequestGateObservesOnlyUpstreamHeaderLatency(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gate := NewRequestGate(1, 10, 1)
+		gate.EnableAdaptiveRate(1, 10)
+		req, _ := http.NewRequest(http.MethodGet, "https://api.example/", nil)
+		do := func(status int, latency time.Duration, limited bool) {
+			t.Helper()
+			client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				time.Sleep(latency)
+				return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+			})}
+			resp, err := gate.Do(t.Context(), client, req, limited)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+		}
+
+		// Neither waiting for concurrency and cooldown nor the next token is RTT.
+		release, err := gate.Acquire(t.Context(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gate.PenalizeHost("api.example", 2*time.Second)
+		time.AfterFunc(3*time.Second, release)
+		const fast = 20 * time.Millisecond
+		do(200, fast, true)
+		do(200, fast, true)
+		do(429, fast, true)
+		do(500, fast, true)
+		do(200, fast, false)
+		if gate.ewmaRTT != fast || gate.okStreak != 2 || gate.CurrentRate() != 5 {
+			t.Fatalf("RTT=%v streak=%d rate=%v, want 20ms/2/5", gate.ewmaRTT, gate.okStreak, gate.CurrentRate())
+		}
+		for range 3 {
+			do(200, 2*time.Second, true)
+		}
+		if got := gate.CurrentRate(); got != 3.75 {
+			t.Fatalf("after slow headers: rate=%v, want 3.75", got)
+		}
+		for range 13 * 8 {
+			do(200, fast, true)
+		}
+		if got := gate.CurrentRate(); got != 10 {
+			t.Fatalf("after recovery: rate=%v, want 10", got)
+		}
+	})
+}
+
+func TestRequestGateCDN429DoesNotThrottleCatalog(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gate := NewRequestGate(1, 10, 1)
+		gate.EnableAdaptiveRate(1, 10)
+		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Host == "cdn.example" {
+				return &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"3"}}}, nil
+			}
+			return &http.Response{StatusCode: 200}, nil
+		})}
+		start := time.Now()
+		for _, host := range []string{"cdn.example", "amp-api.music.apple.com"} {
+			req, _ := http.NewRequest(http.MethodGet, "https://"+host+"/", nil)
+			resp, err := gate.DoWithCooldown(t.Context(), client, req, host != "cdn.example", nil, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+		}
+		if elapsed := time.Since(start); elapsed != 0 || gate.CurrentRate() != 10 {
+			t.Fatalf("catalog waited %v at %v RPS, want 0s at 10 RPS", elapsed, gate.CurrentRate())
+		}
+		if got := gate.CooldownRemaining("cdn.example"); got != 3*time.Second {
+			t.Fatalf("CDN cooldown=%v, want 3s", got)
+		}
+	})
+}
+
 func TestRequestGateSharedCooldownAndCancellation(t *testing.T) {
 	synctest.Test(t, testRequestGateSharedCooldownAndCancellation)
 }

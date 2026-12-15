@@ -281,15 +281,23 @@ func requestHost(req *http.Request) string {
 }
 
 // Do executes req through client while holding a gate permit until resp.Body is closed.
+// Rate-limited requests automatically report header latency to [RequestGate.ObserveSuccess],
+// excluding local admission waits and response body reads.
 func (g *RequestGate) Do(ctx context.Context, client *http.Client, req *http.Request, rateLimited bool) (*http.Response, error) {
 	release, err := g.acquireHost(ctx, requestHost(req), rateLimited)
 	if err != nil {
 		return nil, err
 	}
+	start := time.Now()
 	resp, err := client.Do(req)
-	if err != nil {
+	rtt := time.Since(start)
+	if err != nil || resp == nil {
 		release()
 		return nil, err
+	}
+	// A fast catalog miss (404) is still a healthy upstream response.
+	if rateLimited && resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500 {
+		g.ObserveSuccess(max(rtt, time.Nanosecond))
 	}
 	if resp.Body == nil {
 		release()
@@ -312,8 +320,9 @@ func (g *RequestGate) DoWith429Retry(
 	return g.DoWithCooldown(ctx, client, req, rateLimited, retryDelay, true)
 }
 
-// DoWithCooldown penalizes the upstream host on HTTP 429. Set retry only
-// for requests safe to replay; a non-rewindable body is never retried.
+// DoWithCooldown cools down the upstream host on HTTP 429. Only rate-limited
+// requests also back off the shared adaptive rate. Set retry only for
+// requests safe to replay; a non-rewindable body is never retried.
 func (g *RequestGate) DoWithCooldown(ctx context.Context, client *http.Client, req *http.Request, rateLimited bool, retryDelay func(http.Header) time.Duration, retry bool) (*http.Response, error) {
 	if retryDelay == nil {
 		retryDelay = DefaultRetryDelay
@@ -330,7 +339,7 @@ func (g *RequestGate) DoWithCooldown(ctx context.Context, client *http.Client, r
 		if resp.StatusCode != http.StatusTooManyRequests {
 			return resp, nil
 		}
-		g.PenalizeHost(requestHost(req), retryDelay(resp.Header))
+		g.penalizeHost(requestHost(req), retryDelay(resp.Header), rateLimited)
 		if attempt >= maxRetries {
 			return resp, nil
 		}
@@ -381,10 +390,16 @@ func DefaultRetryDelay(header http.Header) time.Duration {
 
 // Penalize extends the shared cooldown by delay, clamped to MaxCooldown.
 func (g *RequestGate) Penalize(delay time.Duration) {
+	g.penalize(delay, true)
+}
+
+func (g *RequestGate) penalize(delay time.Duration, rateLimited bool) {
 	if delay <= 0 {
 		return
 	}
-	g.backoffOn429()
+	if rateLimited {
+		g.backoffOn429()
+	}
 	if delay > MaxCooldown {
 		slog.Default().Warn("upstream retry delay exceeds cooldown cap; clamping",
 			"component", "schedule", "requested", delay, "applied", MaxCooldown)
@@ -402,15 +417,21 @@ func (g *RequestGate) Penalize(delay time.Duration) {
 // so a 429 from one Apple upstream (e.g. amp-api) does not stall unrelated
 // hosts (e.g. artwork CDN or play.*). An empty host falls back to Penalize.
 func (g *RequestGate) PenalizeHost(host string, delay time.Duration) {
+	g.penalizeHost(host, delay, true)
+}
+
+func (g *RequestGate) penalizeHost(host string, delay time.Duration, rateLimited bool) {
 	host = strings.ToLower(strings.TrimSpace(host))
 	if host == "" {
-		g.Penalize(delay)
+		g.penalize(delay, rateLimited)
 		return
 	}
 	if delay <= 0 {
 		return
 	}
-	g.backoffOn429()
+	if rateLimited {
+		g.backoffOn429()
+	}
 	if delay > MaxCooldown {
 		slog.Default().Warn("upstream retry delay exceeds cooldown cap; clamping",
 			"component", "schedule", "host", host, "requested", delay, "applied", MaxCooldown)

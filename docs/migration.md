@@ -51,7 +51,11 @@ COMPAT_PLAYERS="v1.2.0 v1.3.0-rc.3" \
     "$RINGO" "$MYGO/helper" "$AMDL"
 ```
 
-The script stages **committed HEADs only**. It uses an isolated local file proxy and module cache, pins temporary copies, disables workspaces, and builds a fresh consumer and the supplied modules with `-mod=readonly`. `COMPAT_PLAYERS` optionally tests older player versions already in your download cache against the staged root. No tag, registry write, checkout edit or local SDK replacement is involved. A successful rehearsal does not prove the published tags exist or verify their checksums.
+The script stages **committed files only**. It always uses the SDK's `HEAD`. Consumers default to `HEAD`, which must include `origin/main` when available. Pass `--origin-main` before the versions to archive each consumer's local `origin/main` directly, regardless of the checked-out branch. Fetch those refs first; the script does not fetch them.
+
+Use `--test` to run offline consumer contracts as well as builds. CI checks Ringo and AMDL on `main`, including AMDL's pure-Go media selection, routing, retry, recovery and ALAC fixtures. For an intentional breaking migration, put `[breaking-downstream]` in the PR title, description or head commit message, or set the repository variable `SKIP_DOWNSTREAM_CONTRACTS=1`. The job logs a warning when skipped.
+
+The script uses an isolated local file proxy and module cache, pins temporary copies, disables workspaces, and builds a fresh consumer and the supplied modules with `-mod=readonly`. `COMPAT_PLAYERS` optionally tests older player versions already in your download cache against the staged root. No tag, registry write, checkout edit or local SDK replacement is involved. A successful rehearsal does not prove the published tags exist or verify their checksums.
 
 ### Release order
 

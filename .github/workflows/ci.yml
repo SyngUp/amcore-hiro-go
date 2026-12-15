@@ -86,6 +86,56 @@ jobs:
       - name: Run format, vet, tags & cross-platform build checks
         run: bash scripts/ci-check.sh --job lint-build
 
+  downstream-contracts:
+    name: Downstream contracts (Ringo & AMDL)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check for an intentional downstream break
+        id: contracts
+        env:
+          SKIP_DOWNSTREAM_CONTRACTS: ${{ vars.SKIP_DOWNSTREAM_CONTRACTS }}
+          PR_MARKED: ${{ contains(github.event.pull_request.title, '[breaking-downstream]') || contains(github.event.pull_request.body, '[breaking-downstream]') }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          # On pull requests inspect the contributor's commit, not the synthetic merge.
+          message=$(git show -s --format=%B "$HEAD_SHA")
+          if [[ "$SKIP_DOWNSTREAM_CONTRACTS" == 1 ]]; then
+            echo "::warning::Skipping downstream contracts: SKIP_DOWNSTREAM_CONTRACTS=1"
+          elif [[ "$PR_MARKED" == true || "${message,,}" == *'[breaking-downstream]'* ]]; then
+            echo "::warning::Skipping downstream contracts: [breaking-downstream] on PR or head commit"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: ./.github/actions/go
+        if: steps.contracts.outputs.run == 'true'
+        with:
+          scope: contracts
+          save: false
+      - name: Test candidate modules against downstream main branches
+        if: steps.contracts.outputs.run == 'true'
+        env:
+          GOWORK: 'off'
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          git clone --depth=1 --branch main https://github.com/LYJW131/ringo.git "$tmp/ringo"
+          git clone --depth=1 --branch main https://github.com/AMDL-Web/apple-music-downloader.git "$tmp/amdl"
+          # The rehearsal uses only file proxies. Prime all four modules on cold runners.
+          for dir in . player "$tmp/ringo" "$tmp/amdl"; do
+            go -C "$dir" mod download
+          done
+          bash scripts/check-candidate.sh --test v1.99.0-ci v1.99.0-ci "$tmp/ringo" "$tmp/amdl"
+
   race:
     name: Test (race)
     needs: changes
