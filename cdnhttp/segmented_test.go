@@ -198,6 +198,32 @@ func TestSegmentedDownloaderSmallSingleStream(t *testing.T) {
 	}
 }
 
+// The primary GET can stream every unclaimed chunk on its own. For tests that
+// need a Range worker, flush the headers but hold the body until one arrives.
+// Range requests pass through to the test's own handler.
+func primaryAfterRange(t *testing.T, payload []byte) func(http.ResponseWriter, *http.Request) bool {
+	started := make(chan struct{})
+	signal := sync.OnceFunc(func() { close(started) })
+	return func(w http.ResponseWriter, r *http.Request) bool {
+		w.Header().Set("Accept-Ranges", "bytes")
+		if r.Header.Get("Range") != "" {
+			signal()
+			return false
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		select {
+		case <-started:
+			_, _ = w.Write(payload)
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+			t.Error("timed out waiting for a Range worker")
+		}
+		return true
+	}
+}
+
 func TestSegmentedDownloaderMultiSegmentAndAdaptiveChunkSize(t *testing.T) {
 	t.Parallel()
 
@@ -212,20 +238,16 @@ func TestSegmentedDownloaderMultiSegmentAndAdaptiveChunkSize(t *testing.T) {
 
 	payload := deterministicPayload(256 << 10) // 256 KiB split into 4 x 64 KiB chunks
 	var rangeReqs atomic.Int32
+	servePrimary := primaryAfterRange(t, payload)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Accept-Encoding") != "identity" {
 			t.Errorf("missing Accept-Encoding: identity")
 		}
-		w.Header().Set("Accept-Ranges", "bytes")
 		w.Header().Set("ETag", `"seg-v1"`)
-
-		rng := r.Header.Get("Range")
-		if rng == "" {
-			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(payload)
+		if servePrimary(w, r) {
 			return
 		}
+		rng := r.Header.Get("Range")
 		rangeReqs.Add(1)
 		if r.Header.Get("If-Range") != `"seg-v1"` {
 			t.Errorf("expected strong If-Range=\"seg-v1\", got %q", r.Header.Get("If-Range"))
@@ -284,17 +306,14 @@ func TestSegmentedDownloaderTailHedgeWinsAnd429Suppresses(t *testing.T) {
 
 	payload := deterministicPayload(256 << 10) // 4 chunks of 64 KiB
 	var tailChunkHits atomic.Int32
+	servePrimary := primaryAfterRange(t, payload)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Accept-Ranges", "bytes")
 		w.Header().Set("ETag", `"hedge-v1"`)
-		rng := r.Header.Get("Range")
-		if rng == "" {
-			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(payload)
+		if servePrimary(w, r) {
 			return
 		}
+		rng := r.Header.Get("Range")
 		var start, end int
 		_, _ = fmt.Sscanf(rng, "bytes=%d-%d", &start, &end)
 		slice := payload[start : end+1]
@@ -625,10 +644,15 @@ func TestSegmentRetryCap(t *testing.T) {
 func TestSegmentedDownloaderPreservesChunkRetriesOnExhaustedError(t *testing.T) {
 	t.Parallel()
 	payload := deterministicPayload(2 << 20)
+	servePrimary := primaryAfterRange(t, payload)
+	modTime := time.Unix(1700000000, 0).UTC()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rng := r.Header.Get("Range")
-		if rng == "" || strings.HasPrefix(rng, "bytes=0-") {
-			http.ServeContent(w, r, "track.mp4", time.Unix(1700000000, 0), bytes.NewReader(payload))
+		w.Header().Set("Last-Modified", modTime.Format(http.TimeFormat))
+		if servePrimary(w, r) {
+			return
+		}
+		if strings.HasPrefix(r.Header.Get("Range"), "bytes=0-") {
+			http.ServeContent(w, r, "track.mp4", modTime, bytes.NewReader(payload))
 			return
 		}
 		w.WriteHeader(http.StatusServiceUnavailable)
