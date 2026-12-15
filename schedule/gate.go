@@ -390,10 +390,16 @@ func DefaultRetryDelay(header http.Header) time.Duration {
 
 // Penalize extends the shared cooldown by delay, clamped to MaxCooldown.
 func (g *RequestGate) Penalize(delay time.Duration) {
+	g.penalize(delay, true)
+}
+
+func (g *RequestGate) penalize(delay time.Duration, rateLimited bool) {
 	if delay <= 0 {
 		return
 	}
-	g.backoffOn429()
+	if rateLimited {
+		g.backoffOn429()
+	}
 	if delay > MaxCooldown {
 		slog.Default().Warn("upstream retry delay exceeds cooldown cap; clamping",
 			"component", "schedule", "requested", delay, "applied", MaxCooldown)
@@ -417,9 +423,7 @@ func (g *RequestGate) PenalizeHost(host string, delay time.Duration) {
 func (g *RequestGate) penalizeHost(host string, delay time.Duration, rateLimited bool) {
 	host = strings.ToLower(strings.TrimSpace(host))
 	if host == "" {
-		if rateLimited {
-			g.Penalize(delay)
-		}
+		g.penalize(delay, rateLimited)
 		return
 	}
 	if delay <= 0 {

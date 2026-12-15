@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read
@@ -101,7 +100,7 @@ jobs:
       - name: Check for an intentional downstream break
         id: contracts
         env:
-          SKIP_DOWNSTREAM_CONTRACTS: ${{ vars.SKIP_DOWNSTREAM_CONTRACTS || env.SKIP_DOWNSTREAM_CONTRACTS }}
+          SKIP_DOWNSTREAM_CONTRACTS: ${{ vars.SKIP_DOWNSTREAM_CONTRACTS }}
           PR_MARKED: ${{ contains(github.event.pull_request.title, '[breaking-downstream]') || contains(github.event.pull_request.body, '[breaking-downstream]') }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
@@ -110,7 +109,7 @@ jobs:
           message=$(git show -s --format=%B "$HEAD_SHA")
           if [[ "$SKIP_DOWNSTREAM_CONTRACTS" == 1 ]]; then
             echo "::warning::Skipping downstream contracts: SKIP_DOWNSTREAM_CONTRACTS=1"
-          elif [[ "$PR_MARKED" == true || "$message" == *'[breaking-downstream]'* ]]; then
+          elif [[ "$PR_MARKED" == true || "${message,,}" == *'[breaking-downstream]'* ]]; then
             echo "::warning::Skipping downstream contracts: [breaking-downstream] on PR or head commit"
           else
             echo "run=true" >> "$GITHUB_OUTPUT"
@@ -119,7 +118,7 @@ jobs:
         if: steps.contracts.outputs.run == 'true'
         with:
           scope: contracts
-          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save: false
       - name: Test candidate modules against downstream main branches
         if: steps.contracts.outputs.run == 'true'
         env:
