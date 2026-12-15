@@ -2,7 +2,13 @@
 # Rehearse two unpublished module versions using committed files only.
 # Nothing is tagged, and the candidate sums never enter the real module cache.
 set -euo pipefail
+usage() {
+  echo "usage: bash $0 [--test] [--origin-main] <root-version> <player-version> [consumer-module-dir ...]" >&2
+  exit 2
+}
+
 run_tests=0
+consumer_ref=HEAD
 if [[ ${CHECK_CONSUMER_TESTS:-0} == 1 ]]; then
   run_tests=1
 fi
@@ -12,14 +18,17 @@ while (( $# > 0 )); do
       run_tests=1
       shift
       ;;
+    --origin-main)
+      consumer_ref=refs/remotes/origin/main
+      shift
+      ;;
     --)
       shift
       break
       ;;
     -*)
       echo "unknown option: $1" >&2
-      echo "usage: bash $0 [--test] <root-version> <player-version> [consumer-module-dir ...]" >&2
-      exit 2
+      usage
       ;;
     *)
       break
@@ -27,8 +36,7 @@ while (( $# > 0 )); do
   esac
 done
 if (( $# < 2 )); then
-  echo "usage: bash $0 [--test] <root-version> <player-version> [consumer-module-dir ...]" >&2
-  exit 2
+  usage
 fi
 root_version=$1 player_version=$2
 shift 2
@@ -48,7 +56,8 @@ export GOWORK=off CGO_ENABLED=0
 # Run the workspace tests first to populate it.
 cache=$(go env GOMODCACHE)
 export GOPROXY="file://$tmp/proxy,file://$cache/cache/download"
-export GOMODCACHE="$tmp/modules" GONOPROXY=none GONOSUMDB="$module" GOFLAGS=-modcacherw
+# Keep build-cache keys independent of the random archive and module-cache paths.
+export GOMODCACHE="$tmp/modules" GONOPROXY=none GONOSUMDB="$module" GOFLAGS="-modcacherw -trimpath"
 
 stage() {
   local suffix=$1 version=$2
@@ -103,7 +112,7 @@ check_consumer() {
     case "$mod_name" in
       ringo)
         echo "Testing $mod_name offline contract suite..."
-        go -C "$dir" test -mod=readonly ./internal/applemusic -run 'Test(E2ERingo|Playback|Source|Reset)'
+        go -C "$dir" test -count=1 -mod=readonly ./internal/applemusic -run 'Test(E2ERingo|Playback|Source|Reset)'
         ;;
       *mygo-music-apple-music*)
         echo "Testing $mod_name offline contract suite..."
@@ -111,7 +120,16 @@ check_consumer() {
         ;;
       amdl)
         echo "Testing $mod_name offline contract suite..."
-        go -C "$dir" test -mod=readonly ./internal/applemusic ./internal/wrapper
+        go -C "$dir" test -count=1 -mod=readonly ./internal/applemusic ./internal/wrapper
+        # QualityQuery exercises ResolveEnhancedVariants. Only select synthetic
+        # fMP4/ALAC fixtures: sibling decrypt and tag-editor tests need external tools.
+        local media='^Test(SelectEnhancedStream|SelectEnhancedMedia|ResolveEnhancedVariants|ResolveEnhancedHLS'
+        media+='|Enhanced|QualityQuery|QualityMasterInventory|ManifestRequestRetries429'
+        media+='|AttachCrossRegion|JobRouteTracker|SingleAccountPlaybackSummary|InProcessRequestsPickTheirRoute'
+        media+='|Retry|TrackFetch.*Retry|OutputReconciliation|ReconcileSidecars'
+        media+='|DecryptToFlatAudioFileCrossFragmentALACConcealment$'
+        media+='|AppleALAC(Header|InvisibleEscapeDamage)ReplayWithoutFFmpeg$)'
+        go -C "$dir" test -count=1 -mod=readonly ./internal/media -run "$media"
         ;;
       *)
         echo "Vetting $mod_name (unknown consumer, no contract test mapping)..."
@@ -142,9 +160,12 @@ done
 
 for consumer in "$@"; do
   dest=$(mktemp -d "$tmp/consumer.XXXXXX")
-  commit=$(git -C "$consumer" rev-parse HEAD)
   top=$(git -C "$consumer" rev-parse --show-toplevel)
-  if git -C "$top" rev-parse --verify --quiet origin/main >/dev/null; then
+  if ! commit=$(git -C "$top" rev-parse --verify --quiet "$consumer_ref^{commit}"); then
+    echo "error: cannot resolve $consumer_ref in $top" >&2
+    exit 1
+  fi
+  if [[ $consumer_ref == HEAD ]] && git -C "$top" rev-parse --verify --quiet origin/main >/dev/null; then
     if ! git -C "$top" merge-base --is-ancestor origin/main "$commit"; then
       if [[ ${ALLOW_STALE_CONSUMER:-0} != 1 ]]; then
         origin_main=$(git -C "$top" rev-parse --short origin/main)
