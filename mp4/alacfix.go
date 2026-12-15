@@ -8,6 +8,7 @@ import (
 	"io"
 	"math/bits"
 	"os"
+	"time"
 	"unsafe"
 )
 
@@ -167,6 +168,52 @@ func (s ALACPacketInspection) CleanTerminator() bool {
 	return true
 }
 
+// ALACFrameVerdict classifies why an ALAC packet was flagged during integrity
+// inspection, matching the cross-tool verdict vocabulary shared across
+// am-hook, Hiro, and AMDL.
+type ALACFrameVerdict string
+
+const (
+	// ALACVerdictNoEnd means the frame lacks a canonical TYPE_END (0b111) terminator.
+	ALACVerdictNoEnd ALACFrameVerdict = "noEnd"
+	// ALACVerdictHidden means an escape frame kept 0b111 in the TYPE_END slot
+	// while trailing pad bits were overwritten with non-zero bytes.
+	ALACVerdictHidden ALACFrameVerdict = "hidden"
+	// ALACVerdictOversize means a non-escape packet exceeded one raw PCM frame
+	// buffer and required tail normalization.
+	ALACVerdictOversize ALACFrameVerdict = "oversize"
+)
+
+// ALACDamagedFrame records one damaged or patched ALAC packet in ascending
+// stream order.
+type ALACDamagedFrame struct {
+	// Index is the 1-based packet index in the ALAC stream (subtract 1 for
+	// 0-based external tag formats).
+	Index int
+	// Verdict classifies the tail defect ("noEnd", "hidden", or "oversize").
+	Verdict ALACFrameVerdict
+}
+
+func alacRawPCMBytes(params ALACParams) int {
+	if params.MaxSamplesPerFrame == 0 || params.Channels == 0 || params.SampleSize == 0 {
+		return 0
+	}
+	return int(uint64(params.MaxSamplesPerFrame) * uint64(params.Channels) * uint64(params.SampleSize) / 8)
+}
+
+func alacPacketVerdict(pkt []byte, st ALACPacketInspection, params ALACParams) ALACFrameVerdict {
+	if st.DamagedEscape() {
+		if st.InvisibleDamagedEscape() {
+			return ALACVerdictHidden
+		}
+		return ALACVerdictNoEnd
+	}
+	if pcm := alacRawPCMBytes(params); pcm > 0 && len(pkt) > pcm {
+		return ALACVerdictOversize
+	}
+	return ALACVerdictNoEnd
+}
+
 // ALACRepairReport summarizes the ALAC packets inspected and patched by
 // [RepairALAC].
 //
@@ -191,14 +238,31 @@ type ALACRepairReport struct {
 	// whose overwritten final sample was smoothed via [ConcealALACEscapePacket]
 	// (only populated when [ALACRepairOptions.ConcealEscapeSamples] is enabled).
 	ConcealedEscapeFrames int
+	// EscapeFrames is the total number of uncompressed ALAC escape frames
+	// inspected (both undamaged and damaged).
+	EscapeFrames int
+	// OversizeFrames is the number of non-escape packets exceeding one raw PCM
+	// frame buffer that required terminator normalization.
+	OversizeFrames int
 	// DamagedFrameIndices holds the 1-based packet indices of damaged escape
 	// frames (or patched non-escape frames), in ascending order.
 	DamagedFrameIndices []int
+	// DamagedFrames holds the 1-based packet index and per-frame verdict for
+	// each damaged or patched frame, in ascending order.
+	DamagedFrames []ALACDamagedFrame
 	// TotalPackets is the total number of ALAC packets inspected.
 	TotalPackets int
 	// SamplesPerFrame is MaxSamplesPerFrame from the ALAC magic cookie
 	// (typically 4096), used with sample rate to estimate timestamps.
 	SamplesPerFrame uint32
+	// BitDepth is the ALAC sample bit depth from the magic cookie (e.g. 16 or 24).
+	BitDepth int
+	// SampleRate is the ALAC sample rate in Hz (e.g. 44100).
+	SampleRate int
+	// PackagedAt is the UTC creation timestamp from the source moov/mvhd box.
+	PackagedAt time.Time
+	// Packager is the software identifier from the source moov/udta/swre box.
+	Packager string
 }
 
 // Timestamps returns up to limit human-readable track timestamps ("m:ss.d")
@@ -368,10 +432,20 @@ func RepairALACWithOptions(song []byte, opts ALACRepairOptions) ([]byte, ALACRep
 	}
 
 	repaired := append([]byte(nil), song...)
-	var report ALACRepairReport
+	pkg := extractPackageInfoFromMP4(song)
+	report := ALACRepairReport{
+		PackagedAt: pkg.PackagedAt,
+		Packager:   pkg.Packager,
+	}
 	for _, track := range tracks {
 		if report.SamplesPerFrame == 0 {
 			report.SamplesPerFrame = track.params.MaxSamplesPerFrame
+		}
+		if report.BitDepth == 0 {
+			report.BitDepth = int(track.params.SampleSize)
+		}
+		if report.SampleRate == 0 {
+			report.SampleRate = int(track.params.SampleRate)
 		}
 		packetBase := report.TotalPackets
 		report.TotalPackets += len(track.locs)
@@ -384,6 +458,10 @@ func RepairALACWithOptions(song []byte, opts ALACRepairOptions) ([]byte, ALACRep
 			if !st.Valid() {
 				continue
 			}
+			if st.IsEscape {
+				report.EscapeFrames++
+			}
+			verdict := alacPacketVerdict(packet, st, track.params)
 			damagedEscape := st.DamagedEscape()
 			if damagedEscape {
 				report.DamagedEscapeFrames++
@@ -412,8 +490,13 @@ func RepairALACWithOptions(song []byte, opts ALACRepairOptions) ([]byte, ALACRep
 					patched = true
 				}
 			}
+			if !damagedEscape && patched && verdict == ALACVerdictOversize {
+				report.OversizeFrames++
+			}
 			if damagedEscape || patched {
-				report.DamagedFrameIndices = append(report.DamagedFrameIndices, packetBase+i+1)
+				idx := packetBase + i + 1
+				report.DamagedFrameIndices = append(report.DamagedFrameIndices, idx)
+				report.DamagedFrames = append(report.DamagedFrames, ALACDamagedFrame{Index: idx, Verdict: verdict})
 			}
 		}
 	}

@@ -30,6 +30,7 @@ type pendingALACSample struct {
 	sampleN     int
 	bodyEnd     int
 	needsRepair bool
+	verdict     ALACFrameVerdict
 }
 
 type streamALACRepairer struct {
@@ -47,11 +48,16 @@ func newStreamALACRepairer(init *mp4ff.InitSegment, trackID uint32, mode ALACRep
 	if !ok {
 		return nil
 	}
+	pkg := extractPackageInfoFromMoov(init.Moov)
 	return &streamALACRepairer{
 		mode:   mode,
 		params: params,
 		report: ALACRepairReport{
 			SamplesPerFrame: params.MaxSamplesPerFrame,
+			BitDepth:        int(params.SampleSize),
+			SampleRate:      int(params.SampleRate),
+			PackagedAt:      pkg.PackagedAt,
+			Packager:        pkg.Packager,
 		},
 	}
 }
@@ -106,6 +112,7 @@ func (r *streamALACRepairer) finishPending(nextPkt []byte) *pendingALACSample {
 		r.report.PatchedPackets++
 	}
 	r.report.DamagedFrameIndices = append(r.report.DamagedFrameIndices, pe.sampleN)
+	r.report.DamagedFrames = append(r.report.DamagedFrames, ALACDamagedFrame{Index: pe.sampleN, Verdict: pe.verdict})
 	return pe
 }
 
@@ -124,6 +131,10 @@ func (r *streamALACRepairer) processBatch(samples [][]byte, spans []sampleSpan, 
 		if !st.Valid() {
 			continue
 		}
+		if st.IsEscape {
+			r.report.EscapeFrames++
+		}
+		verdict := alacPacketVerdict(pkt, st, r.params)
 		damagedEscape := st.DamagedEscape()
 		if damagedEscape {
 			r.report.DamagedEscapeFrames++
@@ -140,6 +151,7 @@ func (r *streamALACRepairer) processBatch(samples [][]byte, spans []sampleSpan, 
 					sampleN:     sampleNum,
 					bodyEnd:     st.BodyEndBit,
 					needsRepair: st.NeedsRepair(),
+					verdict:     verdict,
 				}
 				deferLast = true
 				continue
@@ -160,8 +172,12 @@ func (r *streamALACRepairer) processBatch(samples [][]byte, spans []sampleSpan, 
 				patched = true
 			}
 		}
+		if !damagedEscape && patched && verdict == ALACVerdictOversize {
+			r.report.OversizeFrames++
+		}
 		if damagedEscape || patched {
 			r.report.DamagedFrameIndices = append(r.report.DamagedFrameIndices, sampleNum)
+			r.report.DamagedFrames = append(r.report.DamagedFrames, ALACDamagedFrame{Index: sampleNum, Verdict: verdict})
 		}
 	}
 	return deferLast

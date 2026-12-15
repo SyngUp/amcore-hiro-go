@@ -105,7 +105,10 @@ type fragmentVerifyResult struct {
 	repairedPackets        int
 	damagedEscapeFrames    int
 	invisibleDamagedFrames int
+	escapeFrames           int
+	oversizeFrames         int
 	damagedFrameIndices    []int
+	damagedFrames          []ALACDamagedFrame
 	damagedLocalIndices    []int
 	packetErrSample        int
 	packetErr              error
@@ -671,6 +674,10 @@ func (m *ProgressiveMuxer) processSampleRange(
 				}
 				continue
 			}
+			if st.IsEscape {
+				res.escapeFrames++
+			}
+			verdict := alacPacketVerdict(pkt, st, alacParams)
 			damagedEscape := st.DamagedEscape()
 			if damagedEscape {
 				res.damagedEscapeFrames++
@@ -680,6 +687,7 @@ func (m *ProgressiveMuxer) processSampleRange(
 				if repairMode == ALACRepairConceal && st.NeedsRepair() {
 					if len(res.damagedFrameIndices) < maxInlineALACDamageIndices {
 						res.damagedFrameIndices = append(res.damagedFrameIndices, sampleNum)
+						res.damagedFrames = append(res.damagedFrames, ALACDamagedFrame{Index: sampleNum, Verdict: verdict})
 					}
 					res.damagedLocalIndices = append(res.damagedLocalIndices, i)
 					continue
@@ -692,9 +700,13 @@ func (m *ProgressiveMuxer) processSampleRange(
 					patched = true
 				}
 			}
+			if !damagedEscape && patched && verdict == ALACVerdictOversize {
+				res.oversizeFrames++
+			}
 			if damagedEscape || patched {
 				if len(res.damagedFrameIndices) < maxInlineALACDamageIndices {
 					res.damagedFrameIndices = append(res.damagedFrameIndices, sampleNum)
+					res.damagedFrames = append(res.damagedFrames, ALACDamagedFrame{Index: sampleNum, Verdict: verdict})
 				}
 			}
 			if patched {
@@ -737,9 +749,15 @@ func (m *ProgressiveMuxer) mergeVerifyResult(r fragmentVerifyResult) {
 	m.repairedPackets += r.repairedPackets
 	m.damagedEscapeFrames += r.damagedEscapeFrames
 	m.invisibleDamagedFrames += r.invisibleDamagedFrames
+	m.escapeFrames += r.escapeFrames
+	m.oversizeFrames += r.oversizeFrames
 	if len(r.damagedFrameIndices) > 0 && len(m.damagedFrameIndices) < maxInlineALACDamageIndices {
 		rem := maxInlineALACDamageIndices - len(m.damagedFrameIndices)
 		m.damagedFrameIndices = append(m.damagedFrameIndices, r.damagedFrameIndices[:min(rem, len(r.damagedFrameIndices))]...)
+	}
+	if len(r.damagedFrames) > 0 && len(m.damagedFrames) < maxInlineALACDamageIndices {
+		rem := maxInlineALACDamageIndices - len(m.damagedFrames)
+		m.damagedFrames = append(m.damagedFrames, r.damagedFrames[:min(rem, len(r.damagedFrames))]...)
 	}
 	if len(r.damagedLocalIndices) > 0 {
 		m.damagedLocalIndices = append(m.damagedLocalIndices, r.damagedLocalIndices...)

@@ -30,7 +30,7 @@ const (
 	defaultHeadReserveBytes   = 64 << 10
 	maxHeadReserveBytes       = 64 << 20
 
-	maxInlineALACDamageIndices = 32
+	maxInlineALACDamageIndices = 50
 )
 
 // HeadReserveHint gives [ProgressiveMuxer] enough track metadata to size the
@@ -303,6 +303,7 @@ type ProgressiveMuxer struct {
 	aacConfig      AACAudioConfig
 	initSgpds      []*mp4ff.SgpdBox
 	loudness       *Loudness
+	packageInfo    PackageInfo
 
 	// Pure-Go progressive M4A output state.
 	sampleCount      int
@@ -331,7 +332,10 @@ type ProgressiveMuxer struct {
 	damagedEscapeFrames    int
 	invisibleDamagedFrames int
 	concealedEscapeFrames  int
+	escapeFrames           int
+	oversizeFrames         int
 	damagedFrameIndices    []int
+	damagedFrames          []ALACDamagedFrame
 	damagedLocalIndices    []int
 	pendingEscape          *pendingEscapeSample
 	packetErrSample        int
@@ -766,6 +770,7 @@ func (m *ProgressiveMuxer) Init(initSeg *mp4ff.InitSegment) error {
 	if l, ok := extractMoovLoudness(m.initMoov); ok {
 		m.loudness = l
 	}
+	m.packageInfo = extractPackageInfoFromMoov(m.initMoov)
 	if m.sampleHandler != nil {
 		if err := m.sampleHandler.OnInit(m.buildSampleStreamInfo(info)); err != nil {
 			return err
@@ -1212,14 +1217,29 @@ func (m *ProgressiveMuxer) buildInlineVerify() InlineVerifyResult {
 				if len(m.damagedFrameIndices) > 0 {
 					indices = append([]int(nil), m.damagedFrameIndices...)
 				}
+				var frames []ALACDamagedFrame
+				if len(m.damagedFrames) > 0 {
+					frames = append([]ALACDamagedFrame(nil), m.damagedFrames...)
+				}
+				sr := int(m.alacSampleRate)
+				if sr == 0 {
+					sr = int(m.alacParams.SampleRate)
+				}
 				check.ALACReport = &ALACRepairReport{
 					PatchedPackets:         m.repairedPackets,
 					DamagedEscapeFrames:    m.damagedEscapeFrames,
 					InvisibleDamagedFrames: m.invisibleDamagedFrames,
 					ConcealedEscapeFrames:  m.concealedEscapeFrames,
+					EscapeFrames:           m.escapeFrames,
+					OversizeFrames:         m.oversizeFrames,
 					DamagedFrameIndices:    indices,
+					DamagedFrames:          frames,
 					TotalPackets:           m.sampleCount,
 					SamplesPerFrame:        m.alacParams.MaxSamplesPerFrame,
+					BitDepth:               int(m.alacParams.SampleSize),
+					SampleRate:             sr,
+					PackagedAt:             m.packageInfo.PackagedAt,
+					Packager:               m.packageInfo.Packager,
 				}
 			}
 			if m.opts.VerifyInline {
