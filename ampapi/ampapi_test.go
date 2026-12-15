@@ -149,6 +149,52 @@ func TestRequestGate429CooldownAndRetry(t *testing.T) {
 	}
 }
 
+func TestCatalogGateRecoveryAfter429(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, adaptive := range []bool{false, true} {
+			gate := NewRequestGate(1, 10, 1)
+			if adaptive {
+				gate.EnableAdaptiveRate(1, 10)
+			}
+			first := true
+			status := http.StatusOK
+			transport := storefrontTransport(func(req *http.Request) (*http.Response, error) {
+				if first {
+					first = false
+					return &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"2"}}}, nil
+				}
+				return &http.Response{StatusCode: status, Request: req, Body: http.NoBody}, nil
+			})
+			c := NewClient(Config{
+				Gate:       gate,
+				HTTPClient: &http.Client{Transport: transport},
+				DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) {
+					return "dev", time.Time{}, nil
+				},
+			})
+			// The retry is the first healthy sample. Fast storefront misses
+			// still count for pacing, but must remain 404s to the caller.
+			for n := 1; n <= 80; n++ {
+				status = http.StatusOK
+				if n%2 == 0 {
+					status = http.StatusNotFound
+				}
+				_, _, err := c.DoRaw(t.Context(), RequestOptions{PathOrURL: "/v1/catalog/us/songs/1"})
+				if (status == 200 && err != nil) || (status == 404 && !IsNotFound(err)) {
+					t.Fatalf("status %d: unexpected error %v", status, err)
+				}
+				want := 10.0
+				if adaptive {
+					want = 5 + 0.5*float64(n/8)
+				}
+				if got := gate.CurrentRate(); got != want {
+					t.Fatalf("adaptive=%t after %d responses: rate=%v, want %v", adaptive, n, got, want)
+				}
+			}
+		}
+	})
+}
+
 func TestScrapeWebTokenIndexDashAndWebPlayKidAnd401Retry(t *testing.T) {
 	decoyJWT := makeTestJWT("OtherKid", time.Now().Add(2*time.Hour))
 	token1 := makeTestJWT("WebPlayKid", time.Now().Add(6*time.Hour))
