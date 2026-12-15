@@ -540,6 +540,26 @@ func (d *SegmentedDownloader) DownloadToFile(ctx context.Context, rawURL, destPa
 		_ = SaveResumeState(metaPath, buildState(transfer.meta, synced, false))
 	}
 
+	snapshotResult := func(total int64) DownloadResult {
+		res := DownloadResult{
+			Path:        destPath,
+			Written:     sink.written,
+			Total:       total,
+			ResumedFrom: offset,
+			Segmented:   transfer.usedSegments,
+		}
+		if transfer.lastStats != nil {
+			transfer.lastStats.mu.Lock()
+			res.HedgesStarted = transfer.lastStats.hedgesStarted
+			res.HedgesWon = transfer.lastStats.hedgesWon
+			res.HedgesFailed = transfer.lastStats.hedgesFailed
+			res.ChunkRetries = transfer.lastStats.chunkRetries
+			res.PeerIPs = append([]string(nil), transfer.lastStats.peerIPs...)
+			transfer.lastStats.mu.Unlock()
+		}
+		return res
+	}
+
 	// One restart handles stale or invalid Range responses cleanly.
 	for restart := 0; restart < 2; restart++ {
 		err := transfer.attempt(ctx)
@@ -563,7 +583,7 @@ func (d *SegmentedDownloader) DownloadToFile(ctx context.Context, rawURL, destPa
 			if flushErr := sink.flush(); flushErr != nil {
 				sink.abortStream(flushErr)
 				_ = sink.close()
-				return DownloadResult{Path: destPath, Written: sink.written, ResumedFrom: offset}, flushErr
+				return snapshotResult(0), flushErr
 			}
 			sink.finishStream()
 		} else {
@@ -571,38 +591,22 @@ func (d *SegmentedDownloader) DownloadToFile(ctx context.Context, rawURL, destPa
 		}
 		closeErr := sink.close()
 		if err != nil {
-			return DownloadResult{Path: destPath, Written: sink.written, ResumedFrom: offset}, unwrapBodyError(err)
+			return snapshotResult(0), unwrapBodyError(err)
 		}
 		if closeErr != nil {
-			return DownloadResult{Path: destPath, Written: sink.written, ResumedFrom: offset}, closeErr
+			return snapshotResult(0), closeErr
 		}
 		done := buildState(transfer.meta, sink.Len(), true)
 		if done.Total <= 0 {
 			done.Total = sink.Len()
 		}
 		if err := SaveResumeState(metaPath, done); err != nil {
-			return DownloadResult{Path: destPath, Written: sink.written, ResumedFrom: offset}, err
+			return snapshotResult(done.Total), err
 		}
-		res := DownloadResult{
-			Path:        destPath,
-			Written:     sink.written,
-			Total:       done.Total,
-			ResumedFrom: offset,
-			Segmented:   transfer.usedSegments,
-		}
-		if transfer.lastStats != nil {
-			transfer.lastStats.mu.Lock()
-			res.HedgesStarted = transfer.lastStats.hedgesStarted
-			res.HedgesWon = transfer.lastStats.hedgesWon
-			res.HedgesFailed = transfer.lastStats.hedgesFailed
-			res.ChunkRetries = transfer.lastStats.chunkRetries
-			res.PeerIPs = append([]string(nil), transfer.lastStats.peerIPs...)
-			transfer.lastStats.mu.Unlock()
-		}
-		return res, nil
+		return snapshotResult(done.Total), nil
 	}
 	sink.abortStream(ErrStreamReset)
-	return DownloadResult{Path: destPath, Written: sink.written, ResumedFrom: offset}, fmt.Errorf("cdnhttp: download %s returned an invalid range response", rawURL)
+	return snapshotResult(0), fmt.Errorf("cdnhttp: download %s returned an invalid range response", rawURL)
 }
 
 type rangeSink interface {

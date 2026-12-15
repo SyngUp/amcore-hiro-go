@@ -99,6 +99,20 @@ func (g *RequestGate) CurrentRate() float64 {
 	return float64(g.limiter.Limit())
 }
 
+// ResetAdaptiveBaseline clears the learned RTT baseline and streak counters so
+// a route or proxy change immediately relearns the new path's latency without
+// treating every slower healthy response as a congestion spike.
+func (g *RequestGate) ResetAdaptiveBaseline() {
+	if g == nil {
+		return
+	}
+	g.adaptMu.Lock()
+	g.ewmaRTT = 0
+	g.slowStreak = 0
+	g.okStreak = 0
+	g.adaptMu.Unlock()
+}
+
 // ObserveSuccess records a successful upstream response latency for AIMD
 // adaptive rate control. No-op when adaptive rate is not enabled.
 func (g *RequestGate) ObserveSuccess(rtt time.Duration) {
@@ -125,6 +139,10 @@ func (g *RequestGate) ObserveSuccess(rtt time.Duration) {
 				g.limiter.SetLimit(rate.Limit(g.curRPS))
 				g.slowStreak = 0
 			}
+			// Gradually drift the baseline (capped at 2x per sample) so a
+			// sustained higher-latency route re-anchors and recovers rather
+			// than pinning curRPS at minRPS forever.
+			g.ewmaRTT = (g.ewmaRTT*4 + min(rtt, g.ewmaRTT*2)) / 5
 			return
 		}
 		g.ewmaRTT = (g.ewmaRTT*4 + rtt) / 5
