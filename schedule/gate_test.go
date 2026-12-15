@@ -562,3 +562,41 @@ func TestRequestGateZeroRetriesKeeps429CooldownAndBody(t *testing.T) {
 		}
 	})
 }
+
+func TestRequestGateRelearnsSustainedSlowerBaselineAndReset(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gate := NewRequestGate(2, 10, 10)
+		gate.EnableAdaptiveRate(1, 10)
+
+		// Learn a fast 100ms direct baseline first.
+		for range 8 {
+			gate.ObserveSuccess(100 * time.Millisecond)
+		}
+		// Shift permanently to a 2s route without calling ResetAdaptiveBaseline:
+		// initial spikes back off, then ewmaRTT re-anchors and recovers to 10 RPS.
+		for range 12 {
+			gate.ObserveSuccess(2 * time.Second)
+		}
+		if r := gate.CurrentRate(); r >= 10 {
+			t.Fatalf("expected initial backoff on 2s shift, got %v", r)
+		}
+		for range 200 {
+			gate.ObserveSuccess(2 * time.Second)
+		}
+		if r := gate.CurrentRate(); r != 10 {
+			t.Fatalf("rate after sustained 2s successes = %v, want 10", r)
+		}
+
+		// ResetAdaptiveBaseline immediately clears a fast baseline so the first
+		// 2s sample on a newly configured proxy causes zero backoff.
+		gate.ResetAdaptiveBaseline()
+		gate.ObserveSuccess(100 * time.Millisecond)
+		gate.ResetAdaptiveBaseline()
+		for range 6 {
+			gate.ObserveSuccess(2 * time.Second)
+		}
+		if r := gate.CurrentRate(); r != 10 {
+			t.Fatalf("rate after ResetAdaptiveBaseline + 2s route = %v, want 10", r)
+		}
+	})
+}

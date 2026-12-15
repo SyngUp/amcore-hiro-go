@@ -621,3 +621,33 @@ func TestSegmentRetryCap(t *testing.T) {
 		}
 	}
 }
+
+func TestSegmentedDownloaderPreservesChunkRetriesOnExhaustedError(t *testing.T) {
+	t.Parallel()
+	payload := deterministicPayload(2 << 20)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rng := r.Header.Get("Range")
+		if rng == "" || strings.HasPrefix(rng, "bytes=0-") {
+			http.ServeContent(w, r, "track.mp4", time.Unix(1700000000, 0), bytes.NewReader(payload))
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	dl := NewSegmentedDownloader(SegmentedOptions{
+		Client:       srv.Client(),
+		PerTrack:     4,
+		MinBytes:     256 << 10,
+		ChunkBytes:   512 << 10,
+		Hedge:        HedgePolicy{Disabled: true},
+		RetryBackoff: func(int, time.Duration) time.Duration { return 0 },
+	})
+	res, err := dl.DownloadToFile(schedule.WithMaxRetries(t.Context(), 2), srv.URL+"/track.mp4", filepath.Join(t.TempDir(), "out.mp4"), DownloadOptions{})
+	if err == nil {
+		t.Fatal("expected exhausted 503 Range chunk to fail")
+	}
+	if res.ChunkRetries < 2 {
+		t.Fatalf("ChunkRetries on failed transfer = %d, want >= 2", res.ChunkRetries)
+	}
+}
