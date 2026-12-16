@@ -288,8 +288,8 @@ func mutateFileKeyState(initial, tables []byte) (st, out, reduced []byte, err er
 	return st, out, reduced, nil
 }
 
-// DeriveFileKeyDigest derives the 16-byte bound state-file first-stage MD5 digest.
-func DeriveFileKeyDigest(hardwareDigest, prefix []byte, bindingWord *uint32) ([]byte, error) {
+// deriveFileKeyDigest derives the 16-byte bound state-file first-stage MD5 digest.
+func deriveFileKeyDigest(hardwareDigest, prefix []byte, bindingWord *uint32) ([]byte, error) {
 	prepared, err := prepareFileKeyInput(hardwareDigest, prefix, bindingWord)
 	if err != nil {
 		return nil, err

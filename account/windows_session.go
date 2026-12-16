@@ -1570,34 +1570,45 @@ func EstablishWindowsPlaybackContext(
 	activeDoc := doc
 	if (urlErr != nil || playlistURL == "") && !opts.DisableTrackFallback {
 		dsid, derr := strconv.ParseUint(strings.TrimSpace(session.DSID), 10, 64)
-		if derr == nil {
-			if mid18, merr := fairplay.MachineID18FromGUID(effectiveGUID); merr == nil {
-				if pkt, perr := fairplay.GenerateSBSync(dsid, fairplay.SyncTypeTrack, storeProfile.State.ProfileData, mid18, nil); perr == nil {
-					body, berr := fairplay.BuildDispatchBody(effectiveGUID, adamID, pkt, nil)
-					if berr == nil {
-						trackHdrs := map[string]string{
-							"Content-Type":  "application/x-apple-plist",
-							"Cache-Control": "no-cache",
-							"Accept":        "*/*",
-						}
-						if opts.CUID != "" {
-							trackHdrs["X-Apple-Cuid"] = opts.CUID
-						}
-						dispatchURL := opts.DispatchURL
-						if dispatchURL == "" {
-							dispatchURL = defaultPlayDispatchURL
-						}
-						status, _, respBody, rerr := RequestWindowsStore(ctx, storeClient, session, windowsProfile, http.MethodPost, dispatchURL, body, trackHdrs, !opts.NoSign, opts.TZOffset, opts.AcceptLanguage, now)
-						if rerr == nil && status == http.StatusOK {
-							if trackDoc, derr := decodeWindowsPlaybackResponse(respBody); derr == nil {
-								if trackURL, terr := fairplay.DispatchPlaylistURL(trackDoc); terr == nil {
-									activeDoc = trackDoc
-									playlistURL = trackURL
-								}
-							}
-						}
-					}
-				}
+		if derr != nil {
+			return nil, fmt.Errorf("auth: invalid session dsid %q: %w", session.DSID, derr)
+		}
+		mid18, merr := fairplay.MachineID18FromGUID(effectiveGUID)
+		if merr != nil {
+			return nil, merr
+		}
+		pkt, perr := fairplay.GenerateSBSync(dsid, fairplay.SyncTypeTrack, storeProfile.State.ProfileData, mid18, nil)
+		if perr != nil {
+			return nil, perr
+		}
+		body, berr := fairplay.BuildDispatchBody(effectiveGUID, adamID, pkt, nil)
+		if berr != nil {
+			return nil, berr
+		}
+		trackHdrs := map[string]string{
+			"Content-Type":  "application/x-apple-plist",
+			"Cache-Control": "no-cache",
+			"Accept":        "*/*",
+		}
+		if opts.CUID != "" {
+			trackHdrs["X-Apple-Cuid"] = opts.CUID
+		}
+		dispatchURL := opts.DispatchURL
+		if dispatchURL == "" {
+			dispatchURL = defaultPlayDispatchURL
+		}
+		status, _, respBody, rerr := RequestWindowsStore(ctx, storeClient, session, windowsProfile, http.MethodPost, dispatchURL, body, trackHdrs, !opts.NoSign, opts.TZOffset, opts.AcceptLanguage, now)
+		if rerr != nil {
+			return nil, rerr
+		}
+		if status == http.StatusOK {
+			trackDoc, derr := decodeWindowsPlaybackResponse(respBody)
+			if derr != nil {
+				return nil, derr
+			}
+			activeDoc = trackDoc
+			if trackURL, terr := fairplay.DispatchPlaylistURL(trackDoc); terr == nil {
+				playlistURL = trackURL
 			}
 		}
 	}

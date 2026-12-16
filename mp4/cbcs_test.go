@@ -244,3 +244,52 @@ func TestCBCSSubsampleCompactScatter(t *testing.T) {
 		t.Fatalf("clear region scatter = %x err=%v want %x", got, err, want)
 	}
 }
+
+func TestWalkRawBoxesHandlesUint64OverflowAndDecryptSegmentNoDataOffset(t *testing.T) {
+	// Crafted largesize = 0xFFFFFFFFFFFFFFFF must not wrap int(sz) negative or panic.
+	bad := make([]byte, 32)
+	binary.BigEndian.PutUint32(bad[0:4], 1)
+	copy(bad[4:8], "free")
+	binary.BigEndian.PutUint64(bad[8:16], 0xFFFFFFFFFFFFFFFF)
+	calls := 0
+	walkRawBoxes(bad, 0, len(bad), func(string, int, int, int) { calls++ })
+	if calls != 0 {
+		t.Fatalf("walkRawBoxes invoked callback %d times on invalid largesize box", calls)
+	}
+
+	// DecryptSegment must succeed when trun omits the optional data-offset flag
+	// and must not leak tfhd.DefaultSampleSize across traf boxes.
+	mkBox := func(typ string, payload []byte) []byte {
+		out := make([]byte, 8+len(payload))
+		binary.BigEndian.PutUint32(out[0:4], uint32(len(out)))
+		copy(out[4:8], typ)
+		copy(out[8:], payload)
+		return out
+	}
+	key := bytes.Repeat([]byte{0x33}, 16)
+	iv := bytes.Repeat([]byte{0x44}, 16)
+	plain := bytes.Repeat([]byte{0x5A}, 16)
+	blk, _ := aes.NewCipher(key)
+	ct := bytes.Clone(plain)
+	cipher.NewCBCEncrypter(blk, iv).CryptBlocks(ct, ct)
+
+	mfhd := mkBox("mfhd", []byte{0, 0, 0, 0, 0, 0, 0, 1})
+	tfhd := mkBox("tfhd", []byte{0, 0, 0, 0x10, 0, 0, 0, 1, 0, 0, 0, 16})
+	trun := mkBox("trun", []byte{0, 0, 0, 0, 0, 0, 0, 1})
+	traf := mkBox("traf", append(tfhd, trun...))
+	moof := mkBox("moof", append(mfhd, traf...))
+	mdat := mkBox("mdat", ct)
+	seg := append(moof, mdat...)
+
+	dec, err := NewCBCSDecrypter(key, iv, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := DecryptSegment(seg, InitEncryption{Scheme: "cbcs", DefaultConstantIV: iv}, dec)
+	if err != nil {
+		t.Fatalf("DecryptSegment without trun data-offset: %v", err)
+	}
+	if !bytes.Equal(out[len(moof)+8:], plain) {
+		t.Fatalf("decrypted payload = %x, want %x", out[len(moof)+8:], plain)
+	}
+}

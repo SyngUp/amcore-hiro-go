@@ -50,11 +50,11 @@ func TestFileKeyDerivationVectors(t *testing.T) {
 	if !bytes.Equal(r2, fkHex(t, "f85400661095d26fa0391625adfb0c6b")) {
 		t.Fatalf("reduced mismatch: %x", r2)
 	}
-	digest, err := DeriveFileKeyDigest(hw, prefix, &binding)
+	digest, err := deriveFileKeyDigest(hw, prefix, &binding)
 	if err != nil || !bytes.Equal(digest, fkHex(t, "5556913f4216d0b838ee3788b0aba569")) {
 		t.Fatalf("digest mismatch: %x %v", digest, err)
 	}
-	unbound, err := DeriveFileKeyDigest(hw, prefix, nil)
+	unbound, err := deriveFileKeyDigest(hw, prefix, nil)
 	if err != nil || bytes.Equal(unbound, digest) {
 		t.Fatalf("unbound digest unexpectedly matched: %v", err)
 	}

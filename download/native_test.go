@@ -296,10 +296,14 @@ type classicReviewClient struct {
 	*nativeTestClient
 	seed          *classic.ClassicSeedContext
 	first, second *amcore.DispatchResult
+	bootstrapErr  error
 }
 
 func (c *classicReviewClient) DispatchTrack(ctx context.Context, id string, o amcore.DispatchOptions) (*amcore.DispatchResult, error) {
 	if o.Bootstrap {
+		if c.bootstrapErr != nil {
+			return nil, c.bootstrapErr
+		}
 		return c.second, nil
 	}
 	return c.first, nil
@@ -373,4 +377,47 @@ func TestClassicSelectionCodecReportsActualAudio(t *testing.T) {
 	if got := classicSelectionCodec(audio.Bytes()); got != "aac" {
 		t.Fatalf("classicSelectionCodec = %q, want aac", got)
 	}
+}
+
+func TestNativeClassicBootstrapSurfacesSessionExpiredAndCooldown(t *testing.T) {
+	seed, _ := classic.NewClassicSeedContext(classic.SeedContextOptions{})
+	asset := []classic.ClassicAsset{{Flavor: "hdmv", Sinfs: []classic.SinfEntry{{ID: 1, Sinf2: []byte{1}}}}}
+
+	t.Run("session-expired", func(t *testing.T) {
+		c := &classicReviewClient{
+			nativeTestClient: &nativeTestClient{Client: http.DefaultClient},
+			seed:             seed,
+			first:            &amcore.DispatchResult{ClassicAssets: asset},
+			bootstrapErr:     fmt.Errorf("wrapped: %w", amcore.ErrSessionExpired),
+		}
+		_, err := native(t.Context(), c, "123", "alac", File{Path: filepath.Join(t.TempDir(), "out.m4v")})
+		if !errors.Is(err, amcore.ErrSessionExpired) {
+			t.Fatalf("err = %v, want ErrSessionExpired", err)
+		}
+	})
+
+	t.Run("cooldown-429", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Retry-After", "9")
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		defer srv.Close()
+		resp, err := srv.Client().Get(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		coolErr := mediahttp.Failure(resp)
+		_ = resp.Body.Close()
+
+		c := &classicReviewClient{
+			nativeTestClient: &nativeTestClient{Client: srv.Client()},
+			seed:             seed,
+			first:            &amcore.DispatchResult{ClassicAssets: asset},
+			bootstrapErr:     coolErr,
+		}
+		_, err = native(t.Context(), c, "123", "alac", File{Path: filepath.Join(t.TempDir(), "out.m4v")})
+		if st, ok := mediahttp.Cooldown(err); !ok || st.StatusCode != http.StatusTooManyRequests || st.RetryAfter != 9*time.Second {
+			t.Fatalf("err = %v, cooldown = (%+v, %v), want 429 RetryAfter=9s", err, st, ok)
+		}
+	})
 }

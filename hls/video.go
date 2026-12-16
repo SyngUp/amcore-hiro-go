@@ -70,6 +70,22 @@ func (r MediaRendition) IsSubtitles() bool {
 	return strings.EqualFold(r.Type, "SUBTITLES")
 }
 
+// IsSpatialDownmix reports whether r is an Atmos binaural or downmix render.
+func (r MediaRendition) IsSpatialDownmix() bool {
+	for _, tok := range strings.Split(strings.ToLower(r.GroupID), "-") {
+		if tok == "downmix" || tok == "binaural" {
+			return true
+		}
+	}
+	for _, part := range strings.Split(r.Channels, "/") {
+		switch strings.ToUpper(strings.TrimSpace(part)) {
+		case "DOWNMIX", "BINAURAL":
+			return true
+		}
+	}
+	return false
+}
+
 // BitrateHint extracts a trailing numeric bitrate hint from r.GroupID, or 0.
 func (r MediaRendition) BitrateHint() int {
 	parts := strings.Split(r.GroupID, "-")
@@ -349,6 +365,12 @@ func (m *MasterPlaylist) SelectAudioFor(v VideoVariant) (MediaRendition, bool) {
 	}
 	best := all[0]
 	for _, r := range all[1:] {
+		if nonSpatialR, nonSpatialB := boolInt(!r.IsSpatialDownmix()), boolInt(!best.IsSpatialDownmix()); nonSpatialR != nonSpatialB {
+			if nonSpatialR > nonSpatialB {
+				best = r
+			}
+			continue
+		}
 		if r.BitrateHint() != best.BitrateHint() {
 			if r.BitrateHint() > best.BitrateHint() {
 				best = r
@@ -546,6 +568,16 @@ func (v VideoVariant) IsAAC() bool {
 	return strings.Contains(strings.ToLower(v.Codecs), "mp4a")
 }
 
+// IsDownmix reports whether v targets an Atmos downmix audio group.
+func (v VideoVariant) IsDownmix() bool {
+	return slices.Contains(strings.Split(strings.ToLower(v.Audio), "-"), "downmix")
+}
+
+// IsBinaural reports whether v targets a binaural audio group.
+func (v VideoVariant) IsBinaural() bool {
+	return slices.Contains(strings.Split(strings.ToLower(v.Audio), "-"), "binaural")
+}
+
 // IsAtmos reports whether v uses Dolby Atmos (EC-3 or an atmos audio group).
 func (v VideoVariant) IsAtmos() bool {
 	return strings.Contains(strings.ToLower(v.Codecs), "ec-3") || strings.Contains(strings.ToLower(v.Audio), "atmos")
@@ -710,14 +742,38 @@ func (m *MasterPlaylist) ByQuality(quality string, alacMax int) (VideoVariant, b
 		}
 		return pickMax(list, func(v VideoVariant) int { return v.Bandwidth })
 	case "aac":
-		var list []VideoVariant
+		var candidates []VideoVariant
 		for _, v := range m.Variants {
 			if v.IsAAC() {
-				list = append(list, v)
+				candidates = append(candidates, v)
 			}
 		}
-		return pickMax(list, func(v VideoVariant) int { return v.Bandwidth })
+		var standard []VideoVariant
+		for _, v := range candidates {
+			if !m.isSpatialAACVariant(v) {
+				standard = append(standard, v)
+			}
+		}
+		pool := standard
+		if len(pool) == 0 {
+			pool = candidates
+		}
+		return pickMax(pool, func(v VideoVariant) int { return v.Bandwidth })
 	default:
 		return VideoVariant{}, false
 	}
+}
+
+func (m *MasterPlaylist) isSpatialAACVariant(v VideoVariant) bool {
+	if v.IsDownmix() || v.IsBinaural() {
+		return true
+	}
+	if v.Audio != "" {
+		for _, r := range m.Media {
+			if r.IsAudio() && r.GroupID == v.Audio && r.IsSpatialDownmix() {
+				return true
+			}
+		}
+	}
+	return false
 }

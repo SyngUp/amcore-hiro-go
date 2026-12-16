@@ -132,7 +132,14 @@ high.m3u8
 }
 
 func TestValidateAudioGroupName(t *testing.T) {
-	valid := []string{"audio-alac-stereo-44100-16", "audio-HE-stereo-64", "audio-atmos-256", "audio-stereo-256"}
+	valid := []string{
+		"audio-alac-stereo-44100-16",
+		"audio-alac-mono-44100-16",
+		"audio-HE-stereo-64",
+		"audio-atmos-256",
+		"audio-stereo-256",
+		"audio-stereo-256-downmix",
+	}
 	for _, g := range valid {
 		if got, err := ValidateAudioGroupName(g); err != nil || got != g {
 			t.Errorf("ValidateAudioGroupName(%q) = %q, %v", g, got, err)
@@ -142,5 +149,52 @@ func TestValidateAudioGroupName(t *testing.T) {
 		if _, err := ValidateAudioGroupName(g); err == nil {
 			t.Errorf("ValidateAudioGroupName(%q) succeeded, want error", g)
 		}
+	}
+}
+
+func TestMonoALACGroupAndAACStandardStereoPreference(t *testing.T) {
+	if sr, bd, ok := ParseALACAudioGroup("audio-alac-mono-44100-16"); !ok || sr != 44100 || bd != 16 {
+		t.Fatalf("ParseALACAudioGroup(mono) = (%d,%d,%v), want (44100,16,true)", sr, bd, ok)
+	}
+	monoMaster := "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,CODECS=\"alac\",AUDIO=\"audio-alac-mono-44100-16\"\nmono.m3u8\n"
+	monoVars := ParseAudioMaster(monoMaster, "https://example.com/master.m3u8")
+	gotMono, err := SelectAudioVariant(monoVars, CodecALAC, SelectOptions{})
+	if err != nil || gotMono.BitRate() != 800000 {
+		t.Fatalf("mono ALAC selection = %+v, err=%v", gotMono, err)
+	}
+
+	const aacMaster = `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-256",NAME="Stereo",CHANNELS="2",URI="stereo.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-256-downmix",NAME="Downmix",CHANNELS="2/DOWNMIX",URI="downmix.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-binaural-256",NAME="Binaural",CHANNELS="2/BINAURAL",URI="binaural.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=256000,CODECS="mp4a.40.2",AUDIO="audio-stereo-256"
+stereo.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=320000,CODECS="mp4a.40.2",AUDIO="audio-stereo-256-downmix"
+downmix.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=320000,CODECS="mp4a.40.2",AUDIO="audio-binaural-256"
+binaural.m3u8
+`
+	mp, err := ParseMasterPlaylist(aacMaster, "https://example.com/master.m3u8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chosen, ok := mp.ByQuality("aac", 192000)
+	if !ok || chosen.Audio != "audio-stereo-256" {
+		t.Fatalf("ByQuality(aac) = %+v, ok=%v; want standard stereo", chosen, ok)
+	}
+
+	const videoFallbackMaster = `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-128",NAME="Stereo",CHANNELS="2",URI="stereo.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-256-downmix",NAME="Downmix",CHANNELS="2/DOWNMIX",URI="downmix.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,CODECS="avc1.640028"
+video.m3u8
+`
+	mp2, err := ParseMasterPlaylist(videoFallbackMaster, "https://example.com/master.m3u8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rend, ok := mp2.SelectAudioFor(mp2.Variants[0])
+	if !ok || rend.GroupID != "audio-stereo-128" {
+		t.Fatalf("SelectAudioFor = %+v, ok=%v; want audio-stereo-128", rend, ok)
 	}
 }

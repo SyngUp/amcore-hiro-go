@@ -236,6 +236,12 @@ func nativeClassic(ctx context.Context, c nativeClient, cc classicTrackClient, a
 			if ctx.Err() != nil {
 				return nil, disp, true, err
 			}
+			if _, cooldown := mediahttp.Cooldown(err); cooldown {
+				return nil, disp, true, err
+			}
+			if errors.Is(err, amcore.ErrSessionExpired) {
+				return nil, disp, true, err
+			}
 		} else if next != nil {
 			merged := *next
 			if merged.MasterURL == "" {

@@ -165,7 +165,7 @@ func DecryptSegment(segment []byte, encInfo InitEncryption, dec SampleDecrypter)
 		if err != nil {
 			return nil, fmt.Errorf("mp4: decode segment box header at %d: %w", offset, err)
 		}
-		if hdr.Size < uint64(hdr.Hdrlen) || offset+hdr.Size > uint64(len(out)) {
+		if hdr.Size < uint64(hdr.Hdrlen) || hdr.Size > uint64(len(out))-offset {
 			return nil, fmt.Errorf("mp4: invalid segment box %s size %d at %d", hdr.Name, hdr.Size, offset)
 		}
 		boxEnd := offset + hdr.Size
@@ -191,23 +191,21 @@ func DecryptSegment(segment []byte, encInfo InitEncryption, dec SampleDecrypter)
 				return nil, err
 			}
 			mdatPayload := out[offset+uint64(hdr.Hdrlen) : boxEnd]
-			var defaultSampleSize uint32
 			sampleBuf = sampleBuf[:0]
 			for _, traf := range moof.Trafs {
+				var defaultSampleSize uint32
 				if traf.Tfhd != nil && traf.Tfhd.HasDefaultSampleSize() {
 					defaultSampleSize = traf.Tfhd.DefaultSampleSize
 				}
 				var cursor int64
-				cursorSet := false
 				for _, trun := range traf.Truns {
-					if trun.HasDataOffset() || !cursorSet {
-						// trun.DataOffset is relative to the moof start (or mdat header follows moof).
+					if trun.HasDataOffset() {
+						// trun.DataOffset is relative to the moof start.
 						absOff := int64(moofStart) + int64(trun.DataOffset)
 						cursor = absOff - int64(offset+uint64(hdr.Hdrlen))
 						if cursor < 0 {
 							return nil, fmt.Errorf("mp4: trun data offset points before mdat payload (%d)", cursor)
 						}
-						cursorSet = true
 					}
 					for _, s := range trun.Samples {
 						sz := s.Size
@@ -215,7 +213,7 @@ func DecryptSegment(segment []byte, encInfo InitEncryption, dec SampleDecrypter)
 							sz = defaultSampleSize
 						}
 						end := cursor + int64(sz)
-						if end > int64(len(mdatPayload)) {
+						if end < cursor || end > int64(len(mdatPayload)) {
 							return nil, fmt.Errorf("mp4: sample overrun in mdat (%d > %d)", end, len(mdatPayload))
 						}
 						sampleBuf = append(sampleBuf, mdatPayload[cursor:end])
@@ -345,7 +343,7 @@ func walkRawBoxes(data []byte, start, end int, fn func(boxType string, start, pa
 		} else if sz == 0 {
 			sz = uint64(end - off)
 		}
-		if sz < uint64(hdr) || off+int(sz) > end {
+		if sz < uint64(hdr) || sz > uint64(end-off) {
 			return
 		}
 		boxType := string(data[off+4 : off+8])

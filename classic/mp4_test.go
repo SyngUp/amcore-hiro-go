@@ -258,3 +258,13 @@ func TestDecryptClassicMP4RejectsIncompleteSampleMapping(t *testing.T) {
 		t.Fatal("expected error for partially mapped sample table")
 	}
 }
+
+func TestIterRawBoxesHandlesUint64Overflow(t *testing.T) {
+	buf := make([]byte, 32)
+	binary.BigEndian.PutUint32(buf[0:4], 1)
+	copy(buf[4:8], "free")
+	binary.BigEndian.PutUint64(buf[8:16], 0xFFFFFFFFFFFFFFFF)
+	if got := iterRawBoxes(buf, 0, len(buf)); len(got) != 0 {
+		t.Fatalf("iterRawBoxes returned %d boxes on invalid largesize", len(got))
+	}
+}

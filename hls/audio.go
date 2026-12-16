@@ -29,7 +29,7 @@ type SelectOptions struct {
 	MaxBitRate    int // Maximum advertised bit rate in bits/s, zero for unlimited
 }
 
-var alacGroupPattern = regexp.MustCompile(`(?i)^audio-alac-(?:stereo-)?([0-9]+(?:[.][0-9]+)?)-(16|20|24|32)$`)
+var alacGroupPattern = regexp.MustCompile(`(?i)^audio-alac-(?:(?:stereo|mono)-)?([0-9]+(?:[.][0-9]+)?)-(16|20|24|32)$`)
 
 // ParseALACAudioGroup parses an audio-alac-* HLS group into (sampleRate, bitDepth).
 // It accepts kHz tokens (44/44.1/48/96) as well as fully spelled rates (44100).
@@ -64,7 +64,7 @@ var audioGroupKeywordTokens = map[string]bool{
 	"alac": true, "aac": true, "he": true, "he2": true, "heaac": true,
 	"atmos": true, "ac3": true, "ec3": true, "eac3": true, "mp3": true,
 	"opus": true, "flac": true, "lpcm": true, "pcm": true, "dolby": true,
-	"mono": true, "stereo": true, "binaural": true, "2ch": true, "6ch": true,
+	"mono": true, "stereo": true, "binaural": true, "downmix": true, "2ch": true, "6ch": true,
 	"8ch": true, "5.1": true, "7.1": true,
 }
 

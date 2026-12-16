@@ -63,7 +63,7 @@ func iterRawBoxes(data []byte, start, end int) []rawBox {
 		} else if sz == 0 {
 			sz = uint64(end - off)
 		}
-		if sz < uint64(hdr) || int(sz) > end-off {
+		if sz < uint64(hdr) || sz > uint64(end-off) {
 			break
 		}
 		out = append(out, rawBox{typ: string(data[off+4 : off+8]), start: off, payload: off + hdr, end: off + int(sz)})
@@ -386,7 +386,7 @@ func classicSampleEntryChildren(buf []byte, handler string, entryPayload, entryE
 			} else if bSize == 0 {
 				bSize = uint64(entryEnd - pos)
 			}
-			if bSize < uint64(hdr) || int(bSize) > entryEnd-pos {
+			if bSize < uint64(hdr) || bSize > uint64(entryEnd-pos) {
 				valid = false
 				break
 			}
