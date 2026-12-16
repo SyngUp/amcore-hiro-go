@@ -148,7 +148,7 @@ func TestWaitCountsPlayedTimeAcrossDuplicateSongs(t *testing.T) {
 	var buf bytes.Buffer
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if err := wait(ctx, p, func() error { return nil }, 2*time.Second, &buf); err != nil || buf.String() != "Playing 1/2: \"42\"\nPlaying 2/2: \"42\"\n" {
+	if err := wait(ctx, p, func() error { return nil }, 2*time.Second, &buf, nil); err != nil || buf.String() != "Playing 1/2: \"42\"\nPlaying 2/2: \"42\"\n" {
 		t.Fatalf("playback: %v, %q", err, buf.String())
 	}
 }
@@ -169,7 +169,7 @@ func TestWaitTerminates(t *testing.T) {
 	} {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		p := &scriptedPlayer{[]player.PlayerState{tc.state}, tc.changes}
-		err := wait(ctx, p, func() error { return tc.output }, time.Second, io.Discard)
+		err := wait(ctx, p, func() error { return tc.output }, time.Second, io.Discard, nil)
 		cancel()
 		if !errors.Is(err, tc.want) {
 			t.Errorf("wait = %v, want %v", err, tc.want)
@@ -177,7 +177,7 @@ func TestWaitTerminates(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	p := &scriptedPlayer{states: []player.PlayerState{{}}}
-	if err := wait(ctx, p, func() error { cancel(); return nil }, 0, io.Discard); !errors.Is(err, context.Canceled) {
+	if err := wait(ctx, p, func() error { cancel(); return nil }, 0, io.Discard, nil); !errors.Is(err, context.Canceled) {
 		t.Errorf("cancel during playback: %v", err)
 	}
 }

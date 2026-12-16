@@ -41,3 +41,21 @@ func TestLocalSpatialCLI(t *testing.T) {
 		t.Fatalf("output left on failure: %v", err)
 	}
 }
+
+func TestSpatialPlayFlags(t *testing.T) {
+	for _, l := range []string{"binaural", "5.1", "7.1", "5.1.2", "7.1.4"} {
+		o, err := parsePlay([]string{"42", "--spatial", l})
+		if err != nil || o.quality != "ec3" || o.layout != l {
+			t.Fatal(l, err)
+		}
+	}
+	o, err := parsePlay([]string{"--spatial", "5.1.2", "42", "--quality", "hires+ec3"})
+	if err != nil || o.quality != "hires+ec3" {
+		t.Fatal(err)
+	}
+	for _, args := range []string{"42 --spatial 8", "42 --spatial binaural --quality atmos-binaural", "--spatial 7.1.4 --quality lossless 42"} {
+		if _, err := parsePlay(strings.Fields(args)); !errors.Is(err, errUsage) {
+			t.Fatalf("%s: %v", args, err)
+		}
+	}
+}

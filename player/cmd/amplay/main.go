@@ -38,6 +38,7 @@ const usage = `amplay — Apple Music audio
   --state <dir>       Account state (default ~/.amcore)
   --account <id>      Account ID, email or region (default active login)
   --quality <level>   Quality (e.g. high, lossless, hires, ec3, hires+ec3)
+  --spatial <layout>  Local EC-3 rendering (binaural, 5.1, 7.1, 5.1.2 or 7.1.4)
   --device <id>       Audio output from devices (default system output)
   --volume <0..1>     Volume (default 1; 0 mutes)
   --duration <time>   Stop after playback time, e.g. 3s (default entire queue)
@@ -145,6 +146,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 type options struct {
 	config                          amsdk.Config
 	song, playlist, device, quality string
+	layout                          string
 	volume                          float64
 	duration                        time.Duration
 }
@@ -161,6 +163,7 @@ func parsePlay(args []string) (options, error) {
 	fs.StringVar(&o.config.Account, "account", "", "account selector")
 	fs.StringVar(&o.playlist, "playlist", "", "playlist ID")
 	fs.StringVar(&o.quality, "quality", "", "preferred audio quality")
+	fs.StringVar(&o.layout, "spatial", "", "local EC-3 JOC render layout")
 	fs.StringVar(&o.device, "device", "", "output ID")
 	fs.Float64Var(&o.volume, "volume", 1, "volume")
 	fs.DurationVar(&o.duration, "duration", 0, "playback time")
@@ -183,6 +186,17 @@ func parsePlay(args []string) (options, error) {
 	})
 	if err != nil {
 		return o, err
+	}
+	if o.layout != "" {
+		if spatial.Layout(o.layout).Channels() == 0 {
+			return o, errUsage
+		}
+		if o.quality == "" {
+			o.quality = playback.AtmosEC3
+		}
+		if _, mode := playback.SplitAsk(o.quality); mode != playback.AtmosEC3 {
+			return o, errUsage
+		}
 	}
 	if o.playlist != "" {
 		if o.song != "" || !playlistID.MatchString(o.playlist) {
@@ -211,6 +225,9 @@ func (o options) play(ctx context.Context, out io.Writer) (err error) {
 		return err
 	}
 	var playerOpts []player.Option
+	if o.layout != "" {
+		playerOpts = append(playerOpts, player.WithSpatial(spatial.Layout(o.layout)))
+	}
 	if o.quality != "" {
 		playerOpts = append(playerOpts, player.WithQuality(o.quality, playback.QualityPolicy{}))
 	}
@@ -231,5 +248,9 @@ func (o options) play(ctx context.Context, out io.Writer) (err error) {
 	if err := p.Play(start, songs...); err != nil {
 		return err
 	}
-	return wait(ctx, p, audio.Err, o.duration, out)
+	var path func() player.SignalPath
+	if o.layout != "" {
+		path = p.Engine().SignalPath
+	}
+	return wait(ctx, p, audio.Err, o.duration, out, path)
 }

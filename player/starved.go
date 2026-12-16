@@ -3,6 +3,8 @@ package player
 import (
 	"sync/atomic"
 	"time"
+
+	"github.com/SyngUp/amcore-hiro-go/player/audio"
 )
 
 // StarvedAfter is how long the playing stream may wait for its download before
@@ -29,6 +31,9 @@ func Watch(stream Stream, now func() time.Time, ended func()) *Watched {
 	}
 	return &Watched{Stream: stream, now: now, ended: ended}
 }
+
+// ChannelMask forwards the speaker layout to the mixer.
+func (w *Watched) ChannelMask() uint32 { return audio.ChannelMask(w.Stream) }
 
 func (w *Watched) Read(dst []float32) (int, error) {
 	defer w.begin()()

@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"os"
 
 	"github.com/SyngUp/amcore-hiro-go/eac3"
+	"github.com/SyngUp/amcore-hiro-go/player"
 	"github.com/SyngUp/amcore-hiro-go/player/spatial"
 )
 
@@ -155,4 +157,18 @@ func inspect(ctx context.Context, f io.ReadSeeker, enc *json.Encoder, positions 
 	}
 	summary.Frames = d.Len()
 	return enc.Encode(summary)
+}
+
+func writeSpatialPath(out io.Writer, path player.SignalPath) error {
+	d, device := path.Decoded, path.Output
+	if d.Spatial == "" {
+		_, err := fmt.Fprintf(out, "No local JOC render. Playing %d-channel audio.\n", d.Channels)
+		return err
+	}
+	suffix := ""
+	if device.Channels == 2 && d.Channels > 2 {
+		suffix = " (stereo fallback)"
+	}
+	_, err := fmt.Fprintf(out, "Local JOC %s, %d Hz, %d channels. Output %d channels, mask %#x%s.\n", d.Spatial, d.SampleRate, d.Channels, device.Channels, device.ChannelMask, suffix)
+	return err
 }

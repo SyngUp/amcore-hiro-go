@@ -36,7 +36,7 @@ type observer interface {
 
 // Play's context only covers startup. Changes can coalesce; poll for
 // progress and errors from the audio backend's silent fallback as well.
-func wait(ctx context.Context, p observer, outputErr func() error, limit time.Duration, out io.Writer) error {
+func wait(ctx context.Context, p observer, outputErr func() error, limit time.Duration, out io.Writer, path func() player.SignalPath) error {
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	changes, open := p.Changes(), true
@@ -69,6 +69,11 @@ func wait(ctx context.Context, p observer, outputErr func() error, limit time.Du
 				}
 				if _, err := fmt.Fprintf(out, "Playing %d/%d: %q\n", index+1, st.Length, title); err != nil {
 					return err
+				}
+				if path != nil {
+					if err := writeSpatialPath(out, path()); err != nil {
+						return err
+					}
 				}
 			}
 			elapsed += st.Position - last

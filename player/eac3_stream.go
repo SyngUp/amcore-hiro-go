@@ -8,6 +8,7 @@ import (
 
 	"github.com/SyngUp/amcore-hiro-go/eac3"
 	"github.com/SyngUp/amcore-hiro-go/player/audio"
+	"github.com/SyngUp/amcore-hiro-go/player/spatial"
 )
 
 // eac3StreamDecoder adapts eac3.MP4Decoder to player/audio.Decoder so EC-3 and
@@ -23,7 +24,7 @@ func (d *eac3StreamDecoder) Read(dst []float32) (int, error) { return d.dec.Read
 func (d *eac3StreamDecoder) SetPosition(frame int64) error   { return d.dec.SeekFrame(frame) }
 func (d *eac3StreamDecoder) Len() int64                      { return d.dec.Len() }
 
-func openMP4Decoder(r io.ReadSeeker) (audio.Decoder, error) {
+func openMP4Decoder(r io.ReadSeeker, layout spatial.Layout) (audio.Decoder, error) {
 	d, err := mygomp4.NewDecoder(r)
 	if err == nil {
 		return d, nil
@@ -39,6 +40,9 @@ func openMP4Decoder(r io.ReadSeeker) (audio.Decoder, error) {
 	md, err := eac3.OpenMP4(r, eac3.MP4Options{})
 	if err != nil {
 		return nil, err
+	}
+	if layout != "" && md.Codec() == "ec-3" {
+		return spatial.NewStream(md, layout)
 	}
 	return &eac3StreamDecoder{dec: md}, nil
 }

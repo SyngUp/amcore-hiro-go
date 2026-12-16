@@ -18,7 +18,7 @@ const toneFile = "../../eac3/testdata/tones_48k_5p1_384k.eac3.mp4"
 // Add one synthetic moving object to the repository's fragmented tone fixture.
 // Each moof uses a relative data offset and a fixed tfhd sample size. Leave
 // dec3 unmodified to test remuxed streams with missing JOC signalling.
-func toneMP4(t testing.TB, prime, padding int) []byte {
+func ToneMP4(t testing.TB, prime, padding int) []byte {
 	t.Helper()
 	src, err := os.ReadFile(toneFile)
 	if err != nil {
@@ -103,7 +103,7 @@ func TestStreamEditListSeekAndDrain(t *testing.T) {
 	const prime, padding = 2160, 812
 	for _, l := range []Layout{Binaural, Surround512, Surround714} {
 		t.Run(string(l), func(t *testing.T) {
-			raw, err := OpenMP4(bytes.NewReader(toneMP4(t, 0, 0)), l)
+			raw, err := OpenMP4(bytes.NewReader(ToneMP4(t, 0, 0)), l)
 			if err != nil || raw.Len() != -1 {
 				t.Fatalf("open with unknown length: %v", err)
 			}
@@ -124,7 +124,7 @@ func TestStreamEditListSeekAndDrain(t *testing.T) {
 				}
 			}
 
-			s, err := OpenMP4(bytes.NewReader(toneMP4(t, prime, padding)), l)
+			s, err := OpenMP4(bytes.NewReader(ToneMP4(t, prime, padding)), l)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -163,7 +163,7 @@ func TestStreamRejectsOrdinaryEAC3(t *testing.T) {
 }
 
 func TestStreamMetadataFailure(t *testing.T) {
-	b := toneMP4(t, 0, 0)
+	b := ToneMP4(t, 0, 0)
 	const packet = 1600
 	pos := bytes.Index(b, []byte("mdat")) + 4 + packet*2
 	// Corrupt the third frame's EMDF size without touching the core audio.
@@ -191,7 +191,7 @@ func TestStreamMetadataFailure(t *testing.T) {
 }
 
 func TestStreamRejectsTruncatedPacket(t *testing.T) {
-	data := toneMP4(t, 0, 0)
+	data := ToneMP4(t, 0, 0)
 	s, err := OpenMP4(bytes.NewReader(data[:len(data)-1]), Surround714)
 	if err != nil {
 		t.Fatal(err)

@@ -14,7 +14,7 @@ import (
 func TestWriteWAV(t *testing.T) {
 	for _, l := range []Layout{Surround51, Surround71, Surround512, Surround714, Binaural} {
 		t.Run(string(l), func(t *testing.T) {
-			s, err := OpenMP4(bytes.NewReader(toneMP4(t, 17, 0)), l)
+			s, err := OpenMP4(bytes.NewReader(ToneMP4(t, 17, 0)), l)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -69,7 +69,7 @@ type shortWriteSeeker struct{ io.WriteSeeker }
 func (shortWriteSeeker) Write(b []byte) (int, error) { return len(b) - 1, nil }
 
 func TestWAVErrors(t *testing.T) {
-	s, err := OpenMP4(bytes.NewReader(toneMP4(t, 0, 1)), Surround714)
+	s, err := OpenMP4(bytes.NewReader(ToneMP4(t, 0, 1)), Surround714)
 	if err != nil {
 		t.Fatal(err)
 	}

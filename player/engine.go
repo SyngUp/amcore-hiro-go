@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/player/audio"
+	"github.com/SyngUp/amcore-hiro-go/player/spatial"
 )
 
 // EndedEvent is a track's natural end, with where it ended as the engine has
@@ -210,6 +211,14 @@ func WithFades() EngineOption {
 	return func(e *Engine) { e.fades = true }
 }
 
+// WithSpatialOutput renders EC-3 JOC to the selected layout for local
+// files, downloads, cached tracks and prefetches. With no option the engine
+// keeps discrete core playback. AAC, ALAC and live sources are unaffected.
+// This option does not change track resolution or the compressed cache key.
+func WithSpatialOutput(layout spatial.Layout) EngineOption {
+	return func(e *Engine) { e.spatialLayout = layout }
+}
+
 // WithSpectrum makes the engine measure the frequency spectrum of what it
 // decodes, for visualizers. Without it that work isn't done.
 func WithSpectrum() EngineOption {
@@ -249,6 +258,7 @@ type Engine struct {
 	httpClient *http.Client
 	userAgent  string
 
+	spatialLayout  spatial.Layout // immutable after NewEngine
 	cache          AudioStore
 	fades          bool
 	spectrum       bool
@@ -791,7 +801,7 @@ func (e *Engine) decodeTrack(ctx context.Context, req TrackRequest, dl *Download
 		dl.Close()
 		return nil, err
 	}
-	dec, err := openMP4Stream(dl, measure, &e.spectrumActive)
+	dec, err := openMP4Stream(dl, measure, &e.spectrumActive, e.spatialLayout)
 	if err != nil {
 		// The decoder sees an empty/truncated file when the transfer fails
 		// before the movie header. Preserve the HTTP status and Retry-After.
@@ -819,6 +829,11 @@ func (e *Engine) decodeTrack(ctx context.Context, req TrackRequest, dl *Download
 		source.BitDepth = req.Format.BitDepth
 	}
 	format := Format{Codec: source.Codec, SampleRate: dec.SampleRate(), Channels: dec.Channels()}
+	if _, ok := dec.Decoder.(*spatial.Stream); ok {
+		format.Spatial = e.spatialLayout
+		format.ChannelMask = dec.ChannelMask()
+		format.Codec = "ec3"
+	}
 	verified := dec.headerErr == nil && dec.header.Codec != ""
 	if verified {
 		switch dec.header.Codec {

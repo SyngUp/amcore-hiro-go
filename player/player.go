@@ -10,6 +10,7 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/activity"
 	"github.com/SyngUp/amcore-hiro-go/amsdk"
 	"github.com/SyngUp/amcore-hiro-go/playback"
+	"github.com/SyngUp/amcore-hiro-go/player/spatial"
 )
 
 type options struct {
@@ -37,6 +38,18 @@ func WithQuality(quality string, policy playback.QualityPolicy) Option {
 // prefetch. The callback may run concurrently for different tracks.
 func WithQualityFor(f func(amsdk.Song) (string, playback.QualityPolicy)) Option {
 	return func(o *options) { o.qualityFor = f }
+}
+
+// WithSpatial enables local JOC rendering and defaults the requested quality
+// to EC-3. Explicit WithQuality or WithQualityFor choices take precedence.
+// A resolver fallback to AAC or ALAC still plays in its original layout.
+func WithSpatial(layout spatial.Layout) Option {
+	return func(o *options) {
+		o.engine = append(o.engine, WithSpatialOutput(layout))
+		if o.quality == "" && o.qualityFor == nil && layout != "" {
+			o.quality = AtmosEC3
+		}
+	}
 }
 
 // WithRetry sets the transfer retry budget (negative disables retries) and
@@ -125,6 +138,11 @@ func New(s Session, opts ...Option) (*Player, error) {
 	}
 	p.life, p.cancel = context.WithCancel(context.Background())
 	p.engine = NewEngine(Events{Ended: p.ended, Transitioned: p.transitioned, Error: p.failed}, p.opts.engine...)
+	if l := p.engine.spatialLayout; l != "" && l.Channels() == 0 {
+		p.cancel()
+		p.engine.Close()
+		return nil, spatial.ErrUnsupported
+	}
 	p.engine.SetHTTPClient(s.HTTPClient())
 	go func() {
 		select {

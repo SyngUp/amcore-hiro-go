@@ -5,6 +5,7 @@ import (
 
 	ammp4 "github.com/SyngUp/amcore-hiro-go/mp4"
 	"github.com/SyngUp/amcore-hiro-go/playback"
+	"github.com/SyngUp/amcore-hiro-go/player/spatial"
 )
 
 // StreamInfo describes a playable audio stream. It is the metadata the cache
@@ -31,10 +32,14 @@ type StreamInfo struct {
 
 // Format reports the decoded audio stream format.
 type Format struct {
-	Channels   int    `json:"channels,omitempty"`
-	Codec      string `json:"codec"`
-	SampleRate int    `json:"sampleRate"`
-	BitDepth   int    `json:"bitDepth"`
+	// Spatial identifies local object rendering. ChannelMask is the
+	// interleaved WAVE speaker order, zero if not explicitly specified.
+	Spatial     spatial.Layout `json:"spatial,omitempty"`
+	ChannelMask uint32         `json:"channelMask,omitempty"`
+	Channels    int            `json:"channels,omitempty"`
+	Codec       string         `json:"codec"`
+	SampleRate  int            `json:"sampleRate"`
+	BitDepth    int            `json:"bitDepth"`
 }
 
 // Qualities are Apple Music's audio levels, worst first.

@@ -12,6 +12,7 @@ import (
 
 	coremp4 "github.com/SyngUp/amcore-hiro-go/mp4"
 	"github.com/SyngUp/amcore-hiro-go/player/audio"
+	"github.com/SyngUp/amcore-hiro-go/player/spatial"
 )
 
 // Rebuffer hysteresis after starvation: once a read stalls for at least
@@ -133,7 +134,7 @@ func (f *downloadFile) Seek(off int64, whence int) (int64, error) {
 	return off, nil
 }
 
-// DecodedStream decodes a download with MyGo's MP4 decoder, and measures the
+// DecodedStream decodes a download and measures the
 // spectrum of what it decodes, for visualizers.
 type DecodedStream struct {
 	audio.Decoder
@@ -200,11 +201,16 @@ func (s *DecodedStream) setStarved(fn func() bool) {
 
 // openMP4Stream opens an .m4a as OpenMP4Stream does, measuring its spectrum
 // only where measure asks for it.
-func openMP4Stream(dl *Download, measure bool, active *atomic.Bool) (*DecodedStream, error) {
+func openMP4Stream(dl *Download, measure bool, active *atomic.Bool, layout spatial.Layout) (*DecodedStream, error) {
+	if layout != "" && layout.Channels() == 0 {
+		return nil, spatial.ErrUnsupported
+	}
 	if dl.live != nil {
 		return openLiveStream(dl, measure, active)
 	}
-	s, err := openDecoded(dl, openMP4Decoder, measure, active)
+	s, err := openDecoded(dl, func(r io.ReadSeeker) (audio.Decoder, error) {
+		return openMP4Decoder(r, layout)
+	}, measure, active)
 	if err != nil {
 		return nil, err
 	}
@@ -218,8 +224,29 @@ func openMP4Stream(dl *Download, measure bool, active *atomic.Bool) (*DecodedStr
 // spectrum of what it decodes. One cut into fragments, as a stream for DASH
 // is, plays as its fragments come, its length from its index.
 func OpenMP4Stream(dl *Download) (*DecodedStream, error) {
-	return openMP4Stream(dl, true, nil)
+	return openMP4Stream(dl, true, nil, "")
 }
+
+// OpenSpatialMP4Stream requires an EC-3 JOC stream. As with OpenMP4Stream,
+// the caller retains the download on failure and the stream owns it on success.
+func OpenSpatialMP4Stream(dl *Download, layout spatial.Layout) (*DecodedStream, error) {
+	if dl.live != nil || layout.Channels() == 0 {
+		return nil, spatial.ErrUnsupported
+	}
+	s, err := openDecoded(dl, func(r io.ReadSeeker) (audio.Decoder, error) {
+		return spatial.OpenMP4(r, layout)
+	}, true, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err = s.readPlaybackHeader(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// ChannelMask preserves speaker positions through the spectrum wrapper.
+func (s *DecodedStream) ChannelMask() uint32 { return audio.ChannelMask(s.Decoder) }
 
 func (s *DecodedStream) Read(dst []float32) (int, error) {
 	n, err := s.Decoder.Read(dst)
