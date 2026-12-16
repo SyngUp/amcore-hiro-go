@@ -373,7 +373,7 @@ func TestFetchClassicAssetPreservesCooldown(t *testing.T) {
 		w.WriteHeader(http.StatusTooManyRequests)
 	}))
 	defer srv.Close()
-	_, err := fetchClassicAsset(t.Context(), srv.Client(), srv.URL, map[string]string{"User-Agent": "test"})
+	_, err := fetchClassicAsset(t.Context(), srv.Client(), srv.URL, map[string]string{"User-Agent": "test"}, 0, nil)
 	if status, ok := mediahttp.Cooldown(err); !ok || status.StatusCode != http.StatusTooManyRequests || status.RetryAfter != 17*time.Second {
 		t.Fatalf("cooldown lost: %+v %v", status, err)
 	}

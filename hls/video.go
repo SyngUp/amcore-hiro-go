@@ -715,7 +715,7 @@ func (m *MasterPlaylist) ByQuality(quality string, alacMax int) (VideoVariant, b
 	case "alac", "hi-res":
 		var list []VideoVariant
 		for _, v := range m.Variants {
-			if !v.IsALAC() || (alacMax > 0 && v.SampleRate() > alacMax) {
+			if v.IsVideo() || !v.IsALAC() || (alacMax > 0 && v.SampleRate() > alacMax) {
 				continue
 			}
 			if q == "hi-res" && !v.IsHiRes() {
@@ -748,7 +748,7 @@ func (m *MasterPlaylist) ByQuality(quality string, alacMax int) (VideoVariant, b
 	case "atmos":
 		var list []VideoVariant
 		for _, v := range m.Variants {
-			if v.IsAtmos() {
+			if !v.IsVideo() && v.IsAtmos() {
 				list = append(list, v)
 			}
 		}
@@ -756,7 +756,7 @@ func (m *MasterPlaylist) ByQuality(quality string, alacMax int) (VideoVariant, b
 	case "ac3":
 		var list []VideoVariant
 		for _, v := range m.Variants {
-			if v.IsAC3() {
+			if !v.IsVideo() && v.IsAC3() {
 				list = append(list, v)
 			}
 		}
@@ -764,7 +764,7 @@ func (m *MasterPlaylist) ByQuality(quality string, alacMax int) (VideoVariant, b
 	case "aac":
 		var candidates []VideoVariant
 		for _, v := range m.Variants {
-			if v.IsAAC() {
+			if !v.IsVideo() && v.IsAAC() {
 				candidates = append(candidates, v)
 			}
 		}

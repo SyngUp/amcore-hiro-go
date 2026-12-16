@@ -541,7 +541,7 @@ func (c *Client) doAndroidAMPRequest(ctx context.Context, method, rawURL string,
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("amcore: radio AMP HTTP %d", resp.StatusCode)
+			return nil, newStoreStatusError("radio AMP", resp.StatusCode, resp.Header)
 		}
 		return body, nil
 	}
@@ -988,7 +988,7 @@ func (c *Client) fetchRadioCertificate(ctx context.Context, certURL string) ([]b
 		return nil, readErr
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("amcore: fetch radio FPS cert HTTP %d", resp.StatusCode)
+		return nil, newStoreStatusError("fetch radio FPS cert", resp.StatusCode, resp.Header)
 	}
 	if len(raw) == 0 || len(raw) > maxRadioCertBytes {
 		return nil, fmt.Errorf("amcore: invalid radio FPS cert size %d", len(raw))
@@ -1164,7 +1164,7 @@ func (c *Client) ResolveRadioPlaylist(ctx context.Context, hlsURL, audioCodec, v
 		return nil, readErr
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("amcore: radio playlist HTTP %d", resp.StatusCode)
+		return nil, newStoreStatusError("radio playlist", resp.StatusCode, resp.Header)
 	}
 	if len(raw) > maxRadioResponseBytes {
 		return nil, fmt.Errorf("amcore: radio playlist exceeded %d bytes", maxRadioResponseBytes)
@@ -1355,7 +1355,10 @@ func (m *Manager) radioKeyWithOptions(ctx context.Context, selector, keyURI, cer
 	if k, ok := keys.Get(keyURI); ok {
 		return k, nil
 	}
-	optsSnapshot := cloneRadioKeyOptions(opts)
+	optsSnapshot, err := snapshotRadioKeyOptions(opts)
+	if err != nil {
+		return nil, fmt.Errorf("amcore: snapshot radio key options: %w", err)
+	}
 	optsSnapshot.KeyServerURL = keyServerURL
 	regionOnly := false
 	if strings.TrimSpace(selector) == "" {
@@ -1420,36 +1423,21 @@ func (m *Manager) radioKeyWithOptions(ctx context.Context, selector, keyURI, cer
 	}
 }
 
-func cloneRadioKeyOptions(opts RadioKeyOptions) RadioKeyOptions {
+func snapshotRadioKeyOptions(opts RadioKeyOptions) (RadioKeyOptions, error) {
 	if len(opts.KeyServerQueryParameters) == 0 {
 		opts.KeyServerQueryParameters = nil
-		return opts
+		return opts, nil
 	}
-	cloned := make(map[string]any, len(opts.KeyServerQueryParameters))
-	for k, v := range opts.KeyServerQueryParameters {
-		cloned[k] = cloneRadioQueryValue(v)
+	raw, err := json.Marshal(opts.KeyServerQueryParameters)
+	if err != nil {
+		return RadioKeyOptions{}, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var cloned map[string]any
+	if err := dec.Decode(&cloned); err != nil {
+		return RadioKeyOptions{}, err
 	}
 	opts.KeyServerQueryParameters = cloned
-	return opts
-}
-
-func cloneRadioQueryValue(v any) any {
-	switch x := v.(type) {
-	case map[string]any:
-		out := make(map[string]any, len(x))
-		for k, val := range x {
-			out[k] = cloneRadioQueryValue(val)
-		}
-		return out
-	case []any:
-		out := make([]any, len(x))
-		for i, val := range x {
-			out[i] = cloneRadioQueryValue(val)
-		}
-		return out
-	case []byte:
-		return bytes.Clone(x)
-	default:
-		return v
-	}
+	return opts, nil
 }

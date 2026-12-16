@@ -164,7 +164,10 @@ func TestRebaseFragmentTimestamps(t *testing.T) {
 	moof := makeRawBox("moof", makeRawBox("traf", makeRawBox("tfdt", tfdtP[:])))
 	seg1 := append(sidx, moof...)
 
-	rebased1, base := RebaseFragmentTimestamps(seg1, nil)
+	rebased1, base, err := RebaseFragmentTimestamps(seg1, nil)
+	if err != nil {
+		t.Fatalf("RebaseFragmentTimestamps(seg1): %v", err)
+	}
 	if base == nil || *base != 100000 {
 		t.Fatalf("resolved base = %v, want 100000", base)
 	}
@@ -173,7 +176,10 @@ func TestRebaseFragmentTimestamps(t *testing.T) {
 	binary.BigEndian.PutUint64(sidxP[12:20], 148000)
 	binary.BigEndian.PutUint64(tfdtP[4:12], 148000)
 	seg2 := append(makeRawBox("sidx", sidxP[:]), makeRawBox("moof", makeRawBox("traf", makeRawBox("tfdt", tfdtP[:])))...)
-	rebased2, _ := RebaseFragmentTimestamps(seg2, base)
+	rebased2, _, err := RebaseFragmentTimestamps(seg2, base)
+	if err != nil {
+		t.Fatalf("RebaseFragmentTimestamps(seg2): %v", err)
+	}
 
 	checkSeg := func(buf []byte, want uint64) {
 		t.Helper()

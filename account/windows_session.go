@@ -404,7 +404,7 @@ type WindowsGrandSlamClient struct {
 	nowFn        func() time.Time
 	mu           sync.RWMutex
 	lookupFlight schedule.FlightGroup[struct{}, map[string]string]
-	URLs         map[string]string
+	urls         map[string]string
 }
 
 // NewWindowsGrandSlamClient creates a WindowsGrandSlamClient bound to a 208B Windows profile.
@@ -422,7 +422,7 @@ func NewWindowsGrandSlamClient(hc *http.Client, profile *DeviceProfile, urls map
 		http:    hc,
 		profile: profile,
 		nowFn:   nowFn,
-		URLs:    cloneStringMap(urls),
+		urls:    cloneStringMap(urls),
 	}, nil
 }
 
@@ -437,19 +437,19 @@ func cloneStringMap(m map[string]string) map[string]string {
 func (c *WindowsGrandSlamClient) urlFor(key string) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.URLs[key]
+	return c.urls[key]
 }
 
 func (c *WindowsGrandSlamClient) urlsSnapshot() map[string]string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return cloneStringMap(c.URLs)
+	return cloneStringMap(c.urls)
 }
 
 func (c *WindowsGrandSlamClient) hasURLs() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return len(c.URLs) > 0
+	return len(c.urls) > 0
 }
 
 // Headers returns fresh Windows GrandSlam authentication headers for the current clock instant.
@@ -502,7 +502,7 @@ func (c *WindowsGrandSlamClient) Lookup(ctx context.Context) (map[string]string,
 		if err := fetchCtx.Err(); err != nil {
 			return nil, err
 		}
-		c.URLs = cloneStringMap(fetched)
+		c.urls = cloneStringMap(fetched)
 		return fetched, nil
 	})
 	if err != nil {
@@ -1604,7 +1604,7 @@ func EstablishWindowsPlaybackContext(
 			v := off
 			lease.OfflineSlotAvailable = &v
 		}
-		lease.SubKeyBag = fairplayDispatchSubKeyBag(doc)
+		lease.SubKeyBag = fairplay.DispatchSubKeyBag(doc)
 		out.Lease = lease
 	}
 	playlistURL, urlErr := fairplay.DispatchPlaylistURL(doc)
@@ -1649,10 +1649,15 @@ func EstablishWindowsPlaybackContext(
 		if derr != nil {
 			return nil, derr
 		}
-		activeDoc = trackDoc
-		if trackURL, terr := fairplay.DispatchPlaylistURL(trackDoc); terr == nil {
-			playlistURL = trackURL
+		if cerr := classifyWindowsDispatchDoc("Windows subPlaybackDispatch track fallback", status, trackDoc); cerr != nil {
+			return nil, cerr
 		}
+		activeDoc = trackDoc
+		trackURL, terr := fairplay.DispatchPlaylistURL(trackDoc)
+		if terr != nil {
+			return nil, fmt.Errorf("auth: Windows subPlaybackDispatch track fallback: %s", fairplay.FormatDispatchFailure(trackDoc, terr.Error()))
+		}
+		playlistURL = trackURL
 	}
 	out.DispatchDocument = activeDoc
 	out.HLSPlaylistURL = playlistURL
@@ -1672,37 +1677,6 @@ func EstablishWindowsPlaybackContext(
 		out.HLSFormat, out.KeyURIs = ParseWindowsPlaylistHints(text)
 	}
 	return out, nil
-}
-
-func fairplayDispatchSubKeyBag(doc map[string]any) []byte {
-	if doc == nil {
-		return nil
-	}
-	sources := []map[string]any{doc}
-	if list, ok := doc["songList"].([]any); ok && len(list) > 0 {
-		if item, ok := list[0].(map[string]any); ok {
-			sources = append(sources, item)
-		}
-	}
-	for _, src := range sources {
-		for _, key := range []string{"subKeyBag", "sub-key-bag", "subscription-key-bag"} {
-			switch v := src[key].(type) {
-			case []byte:
-				if len(v) > 0 {
-					return append([]byte(nil), v...)
-				}
-			case string:
-				s := strings.TrimSpace(v)
-				if s == "" {
-					continue
-				}
-				if dec, err := base64.StdEncoding.DecodeString(s); err == nil && len(dec) > 0 {
-					return dec
-				}
-			}
-		}
-	}
-	return nil
 }
 
 // FetchWindowsHLSPlaylist fetches an HLS master playlist URL with AMPLibraryAgent
@@ -1740,7 +1714,7 @@ func FetchWindowsHLSPlaylist(ctx context.Context, storeClient *StoreClient, sess
 		session.Cookies.UpdateFromHeaders(playlistURL, respHdr)
 	}
 	if status != http.StatusOK {
-		return "", "", fmt.Errorf("auth: Windows HLS playlist HTTP %d", status)
+		return "", "", windowsHTTPStatusError("Windows HLS playlist", status, respHdr, body)
 	}
 	return string(body), sid, nil
 }
@@ -1856,7 +1830,32 @@ func RequestWindowsSubPlaybackDispatch(
 	if status != http.StatusOK {
 		return nil, windowsHTTPStatusError("Windows subPlaybackDispatch", status, respHdr, respBody)
 	}
-	return decodePlistOrJSON(respBody)
+	doc, err := decodePlistOrJSON(respBody)
+	if err != nil {
+		return nil, err
+	}
+	if cerr := classifyWindowsDispatchDoc("Windows subPlaybackDispatch", status, doc); cerr != nil {
+		return nil, cerr
+	}
+	return doc, nil
+}
+
+func classifyWindowsDispatchDoc(op string, status int, doc map[string]any) error {
+	if doc == nil {
+		return nil
+	}
+	if sf := ClassifySessionFailure(status, doc); sf != nil {
+		return fmt.Errorf("%w: %s %s", ErrSessionExpired, op, fairplay.FormatDispatchFailure(doc, sf.Reason))
+	}
+	if IsDeviceLimitDoc(doc) {
+		return fmt.Errorf("auth: %s device limit reached: %s", op, fairplay.FormatDispatchFailure(doc, "3058"))
+	}
+	if fairplay.DiagnoseDispatchDocument(doc) != nil {
+		if urlStr, err := fairplay.DispatchPlaylistURL(doc); err != nil || urlStr == "" {
+			return fmt.Errorf("auth: %s rejected: %s", op, fairplay.FormatDispatchFailure(doc, "rejected"))
+		}
+	}
+	return nil
 }
 
 type windowsStatusError struct {

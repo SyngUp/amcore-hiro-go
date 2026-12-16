@@ -136,31 +136,29 @@ func extractTrackSamples(data []byte, stbl rawBox) ([]SampleSpan, error) {
 	if stsz.payload+12 > stsz.end || stsc.payload+8 > stsc.end {
 		return nil, errors.New("classic: truncated stsz/stsc box")
 	}
-	fixedSize := binary.BigEndian.Uint32(data[stsz.payload+4 : stsz.payload+8])
-	sampleCount := int(binary.BigEndian.Uint32(data[stsz.payload+8 : stsz.payload+12]))
-	sizes := make([]int64, sampleCount)
-	if fixedSize != 0 {
-		for i := range sampleCount {
-			sizes[i] = int64(fixedSize)
-		}
-	} else {
-		if stsz.payload+12+sampleCount*4 > stsz.end {
+	fixedSize := uint64(binary.BigEndian.Uint32(data[stsz.payload+4 : stsz.payload+8]))
+	sampleCountU64 := uint64(binary.BigEndian.Uint32(data[stsz.payload+8 : stsz.payload+12]))
+	if sampleCountU64 == 0 {
+		return nil, nil
+	}
+	if fixedSize == 0 {
+		if sampleCountU64 > uint64(stsz.end-stsz.payload-12)/4 {
 			return nil, errors.New("classic: truncated stsz table")
 		}
-		for i := range sampleCount {
-			off := stsz.payload + 12 + i*4
-			sizes[i] = int64(binary.BigEndian.Uint32(data[off : off+4]))
-		}
+	} else if sampleCountU64 > uint64(len(data))/fixedSize {
+		return nil, fmt.Errorf("classic: stsz fixed sample count %d exceeds container size %d", sampleCountU64, len(data))
 	}
+
 	var chunks []int64
 	if hasStco {
 		if stco.payload+8 > stco.end {
 			return nil, errors.New("classic: truncated stco box")
 		}
-		chunkCount := int(binary.BigEndian.Uint32(data[stco.payload+4 : stco.payload+8]))
-		if stco.payload+8+chunkCount*4 > stco.end {
+		chunkCountU64 := uint64(binary.BigEndian.Uint32(data[stco.payload+4 : stco.payload+8]))
+		if chunkCountU64 > uint64(stco.end-stco.payload-8)/4 {
 			return nil, errors.New("classic: truncated stco table")
 		}
+		chunkCount := int(chunkCountU64)
 		chunks = make([]int64, chunkCount)
 		for i := range chunkCount {
 			off := stco.payload + 8 + i*4
@@ -170,39 +168,78 @@ func extractTrackSamples(data []byte, stbl rawBox) ([]SampleSpan, error) {
 		if co64.payload+8 > co64.end {
 			return nil, errors.New("classic: truncated co64 box")
 		}
-		chunkCount := int(binary.BigEndian.Uint32(data[co64.payload+4 : co64.payload+8]))
-		if co64.payload+8+chunkCount*8 > co64.end {
+		chunkCountU64 := uint64(binary.BigEndian.Uint32(data[co64.payload+4 : co64.payload+8]))
+		if chunkCountU64 > uint64(co64.end-co64.payload-8)/8 {
 			return nil, errors.New("classic: truncated co64 table")
 		}
+		chunkCount := int(chunkCountU64)
 		chunks = make([]int64, chunkCount)
 		for i := range chunkCount {
 			off := co64.payload + 8 + i*8
-			chunks[i] = int64(binary.BigEndian.Uint64(data[off : off+8]))
+			val := binary.BigEndian.Uint64(data[off : off+8])
+			if val > uint64(len(data)) {
+				return nil, fmt.Errorf("classic: co64 chunk offset %d exceeds container size %d", val, len(data))
+			}
+			chunks[i] = int64(val)
 		}
 	}
-	stscCount := int(binary.BigEndian.Uint32(data[stsc.payload+4 : stsc.payload+8]))
-	if stscCount <= 0 {
-		if sampleCount > 0 {
-			return nil, errors.New("classic: empty stsc table for non-empty track")
-		}
-		return nil, nil
+	stscCountU64 := uint64(binary.BigEndian.Uint32(data[stsc.payload+4 : stsc.payload+8]))
+	if stscCountU64 == 0 {
+		return nil, errors.New("classic: empty stsc table for non-empty track")
 	}
-	if stsc.payload+8+stscCount*12 > stsc.end {
+	if stscCountU64 > uint64(stsc.end-stsc.payload-8)/12 {
 		return nil, errors.New("classic: truncated stsc table")
 	}
-	type stscEntry struct{ firstChunk, samplesPerChunk int }
+	stscCount := int(stscCountU64)
+	type stscEntry struct{ firstChunk, samplesPerChunk uint64 }
 	entries := make([]stscEntry, stscCount)
 	for i := range stscCount {
 		off := stsc.payload + 8 + i*12
 		entries[i] = stscEntry{
-			firstChunk:      int(binary.BigEndian.Uint32(data[off : off+4])),
-			samplesPerChunk: int(binary.BigEndian.Uint32(data[off+4 : off+8])),
+			firstChunk:      uint64(binary.BigEndian.Uint32(data[off : off+4])),
+			samplesPerChunk: uint64(binary.BigEndian.Uint32(data[off+4 : off+8])),
+		}
+	}
+	// Pre-check that stsc + chunk table actually map sampleCountU64 samples before
+	// allocating sample tables, guarding against OOM from crafted stsz headers.
+	var mapped uint64
+	entIdx := 0
+	for chunkIdx := range chunks {
+		chunkNum := uint64(chunkIdx + 1)
+		for entIdx+1 < len(entries) && chunkNum >= entries[entIdx+1].firstChunk {
+			entIdx++
+		}
+		spc := entries[entIdx].samplesPerChunk
+		rem := sampleCountU64 - mapped
+		if spc > rem {
+			spc = rem
+		}
+		mapped += spc
+		if mapped >= sampleCountU64 {
+			break
+		}
+	}
+	if mapped != sampleCountU64 {
+		return nil, fmt.Errorf("classic: sample table maps %d of %d samples", mapped, sampleCountU64)
+	}
+
+	sampleCount := int(sampleCountU64)
+	sizes := make([]int64, sampleCount)
+	if fixedSize != 0 {
+		for i := range sampleCount {
+			sizes[i] = int64(fixedSize)
+		}
+	} else {
+		for i := range sampleCount {
+			off := stsz.payload + 12 + i*4
+			sizes[i] = int64(binary.BigEndian.Uint32(data[off : off+4]))
 		}
 	}
 	samples := make([]SampleSpan, 0, sampleCount)
-	sampleIdx, entIdx := 0, 0
+	sampleIdx := 0
+	entIdx = 0
 	for chunkIdx, chunkOff := range chunks {
-		chunkNum := chunkIdx + 1
+		chunkNum := uint64(chunkIdx + 1)
 		for entIdx+1 < len(entries) && chunkNum >= entries[entIdx+1].firstChunk {
 			entIdx++
 		}

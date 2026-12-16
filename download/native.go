@@ -1,6 +1,7 @@
 package download
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/classic"
@@ -131,6 +133,9 @@ func native(ctx context.Context, c nativeClient, adamID, quality string, dst Fil
 	}
 	keySource, err := nativeKeySource(ctx, c, adamID, sel)
 	if err != nil {
+		if classicFallbackErr != nil {
+			return nil, fmt.Errorf("download: classic path failed (%w); fallback %w", classicFallbackErr, err)
+		}
 		return nil, err
 	}
 	n, err := dst.save(ctx, func(out *os.File) error {
@@ -144,6 +149,9 @@ func native(ctx context.Context, c nativeClient, adamID, quality string, dst Fil
 		})
 	})
 	if err != nil {
+		if classicFallbackErr != nil {
+			return nil, fmt.Errorf("download: classic path failed (%w); fallback transfer: %w", classicFallbackErr, err)
+		}
 		return nil, err
 	}
 	variant := sel.Variant
@@ -235,6 +243,7 @@ func shouldUseClassicDispatch(disp *amcore.DispatchResult) bool {
 func nativeClassic(ctx context.Context, c nativeClient, cc classicTrackClient, adamID, quality string, dst File, disp *amcore.DispatchResult, hc *http.Client, headers map[string]string) (*Result, *amcore.DispatchResult, bool, error) {
 	seedCtx := cc.ClassicSeedContext()
 	needBootstrap := seedCtx != nil && !seedCtx.HasAccountMaterial() && seedCtx.FallbackSeed() == nil
+	var bootstrapErr error
 	if needBootstrap {
 		next, err := cc.DispatchTrack(ctx, adamID, amcore.DispatchOptions{Bootstrap: true})
 		if err != nil {
@@ -244,9 +253,10 @@ func nativeClassic(ctx context.Context, c nativeClient, cc classicTrackClient, a
 			if _, cooldown := mediahttp.Cooldown(err); cooldown {
 				return nil, disp, true, err
 			}
-			if errors.Is(err, amcore.ErrSessionExpired) {
+			if errors.Is(err, amcore.ErrSessionExpired) || errors.Is(err, amcore.ErrDeviceLimitReached) {
 				return nil, disp, true, err
 			}
+			bootstrapErr = err
 		} else if next != nil {
 			merged := *next
 			if merged.MasterURL == "" {
@@ -273,12 +283,7 @@ func nativeClassic(ctx context.Context, c nativeClient, cc classicTrackClient, a
 	if err != nil {
 		return nil, disp, false, err
 	}
-	assetHC := hc
-	if hc != nil && hc.Timeout > 0 {
-		clone := *hc
-		clone.Timeout = 0
-		assetHC = &clone
-	}
+	assetHC := classicHTTPClient(hc)
 	var lastErr error
 	for _, asset := range ordered {
 		if err := ctx.Err(); err != nil {
@@ -286,10 +291,14 @@ func nativeClassic(ctx context.Context, c nativeClient, cc classicTrackClient, a
 		}
 		keys, err := classic.DeriveAssetKeysWithContext(asset.Sinfs, asset.IsVideo(), true, seedCtx)
 		if err != nil {
-			lastErr = err
+			if bootstrapErr != nil {
+				lastErr = fmt.Errorf("download: classic seed bootstrap (%w): %w", bootstrapErr, err)
+			} else {
+				lastErr = err
+			}
 			continue
 		}
-		data, err := fetchClassicAsset(ctx, assetHC, asset.URL, headers)
+		data, err := fetchClassicAsset(ctx, assetHC, asset.URL, headers, asset.FileSize, dst.Progress)
 		if err != nil {
 			lastErr = err
 			if ctx.Err() != nil {
@@ -338,7 +347,11 @@ func nativeClassic(ctx context.Context, c nativeClient, cc classicTrackClient, a
 		}, disp, true, nil
 	}
 	if lastErr == nil {
-		lastErr = errors.New("download: classic assets failed")
+		if bootstrapErr != nil {
+			lastErr = bootstrapErr
+		} else {
+			lastErr = errors.New("download: classic assets failed")
+		}
 	}
 	return nil, disp, false, lastErr
 }
@@ -372,10 +385,67 @@ func classicSelectionCodec(plain []byte) string {
 	return "classic"
 }
 
-func fetchClassicAsset(ctx context.Context, hc *http.Client, rawURL string, headers map[string]string) ([]byte, error) {
+const (
+	maxClassicAssetBytes  int64 = 2 << 30
+	classicDownloadTrials       = 3
+)
+
+func classicHTTPClient(hc *http.Client) *http.Client {
+	if hc == nil {
+		return &http.Client{
+			Transport: &http.Transport{ResponseHeaderTimeout: 30 * time.Second},
+		}
+	}
+	clone := *hc
+	// Clear the whole-request API timeout so large Classic MV bodies are not
+	// cut off mid-transfer, while preserving header timeout on cloned transports.
+	clone.Timeout = 0
+	if tr, ok := hc.Transport.(*http.Transport); ok && tr != nil && tr.ResponseHeaderTimeout == 0 {
+		trClone := tr.Clone()
+		trClone.ResponseHeaderTimeout = 30 * time.Second
+		clone.Transport = trClone
+	}
+	return &clone
+}
+
+func fetchClassicAsset(ctx context.Context, hc *http.Client, rawURL string, headers map[string]string, expectedSize int64, progress func(written, total int64)) ([]byte, error) {
+	if expectedSize > maxClassicAssetBytes {
+		return nil, fmt.Errorf("download: classic asset size %d exceeds limit %d", expectedSize, maxClassicAssetBytes)
+	}
+	limit := expectedSize
+	if limit <= 0 {
+		limit = maxClassicAssetBytes
+	}
+	var lastErr error
+	for attempt := 0; attempt < classicDownloadTrials; attempt++ {
+		if attempt > 0 {
+			timer := time.NewTimer(time.Duration(attempt) * 200 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			}
+		}
+		data, retryable, err := fetchClassicAssetOnce(ctx, hc, rawURL, headers, expectedSize, limit, progress)
+		if err == nil {
+			return data, nil
+		}
+		lastErr = err
+		if !retryable || ctx.Err() != nil {
+			return nil, err
+		}
+		if _, cooldown := mediahttp.Cooldown(err); cooldown {
+			return nil, err
+		}
+	}
+	return nil, lastErr
+}
+
+func fetchClassicAssetOnce(ctx context.Context, hc *http.Client, rawURL string, headers map[string]string, expectedSize, limit int64, progress func(written, total int64)) ([]byte, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
@@ -383,13 +453,56 @@ func fetchClassicAsset(ctx context.Context, hc *http.Client, rawURL string, head
 	req.Header.Set("Accept-Encoding", "identity")
 	res, err := hc.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, ctx.Err() == nil, err
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return nil, mediahttp.Failure(res)
+		retryable := res.StatusCode >= 500 || res.StatusCode == http.StatusRequestTimeout
+		return nil, retryable, mediahttp.Failure(res)
 	}
-	return io.ReadAll(res.Body)
+	if res.ContentLength > limit {
+		return nil, false, fmt.Errorf("download: classic asset Content-Length %d exceeds limit %d", res.ContentLength, limit)
+	}
+	total := expectedSize
+	if total <= 0 && res.ContentLength > 0 {
+		total = res.ContentLength
+	}
+	var buf bytes.Buffer
+	if total > 0 && total <= 64<<20 {
+		buf.Grow(int(total))
+	}
+	var dstWriter io.Writer = &buf
+	if progress != nil {
+		var written int64
+		dstWriter = &classicProgressWriter{w: &buf, total: total, written: &written, progress: progress}
+	}
+	n, err := io.Copy(dstWriter, io.LimitReader(res.Body, limit+1))
+	if err != nil {
+		return nil, ctx.Err() == nil, err
+	}
+	if n > limit {
+		return nil, false, fmt.Errorf("download: classic asset body exceeded limit %d bytes", limit)
+	}
+	if expectedSize > 0 && n != expectedSize {
+		return nil, true, fmt.Errorf("download: classic asset truncated (%d of %d bytes): %w", n, expectedSize, io.ErrUnexpectedEOF)
+	}
+	return buf.Bytes(), false, nil
+}
+
+type classicProgressWriter struct {
+	w        io.Writer
+	total    int64
+	written  *int64
+	progress func(written, total int64)
+}
+
+func (p *classicProgressWriter) Write(b []byte) (int, error) {
+	n, err := p.w.Write(b)
+	if n > 0 {
+		*p.written += int64(n)
+		p.progress(*p.written, p.total)
+	}
+	return n, err
 }
 
 func resolveQuality(quality string) (string, hls.SelectOptions) {

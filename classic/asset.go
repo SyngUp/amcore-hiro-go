@@ -252,8 +252,8 @@ func ExtractClassicAssets(doc map[string]any) []ClassicAsset {
 			if sm == nil {
 				continue
 			}
-			payload := anyToBytes(sm["sinf2"])
-			if len(payload) == 0 {
+			payload, ok := sm["sinf2"].([]byte)
+			if !ok || len(payload) == 0 {
 				continue
 			}
 			sinfs = append(sinfs, SinfEntry{
@@ -271,7 +271,7 @@ func ExtractClassicAssets(doc map[string]any) []ClassicAsset {
 		}
 		var chunks *ChunksInfo
 		if cm, ok := item["chunks"].(map[string]any); ok {
-			cs := int(anyToInt64(cm["chunkSize"]))
+			cs := int(anyToStrictInt64(cm["chunkSize"]))
 			var hashes []string
 			if rawH, ok := cm["hashes"].([]any); ok {
 				for _, h := range rawH {
@@ -414,6 +414,14 @@ func VerifyClassicChunks(data []byte, chunks *ChunksInfo, expectedMD5 string, ex
 				}
 				report.ChunksChecked++
 			}
+			covered := int64(len(chunks.Hashes)) * int64(chunks.ChunkSize)
+			if covered > 0 && int64(len(data)) > covered {
+				msg := fmt.Sprintf("chunks metadata covers %d of %d bytes (%d trailing bytes unverified by chunk hashes)", covered, len(data), int64(len(data))-covered)
+				report.Warnings = append(report.Warnings, msg)
+				if cleanMD5 == "" && expectedSize <= 0 {
+					report.Errors = append(report.Errors, msg)
+				}
+			}
 		} else {
 			report.Warnings = append(report.Warnings, "chunks metadata incomplete; skipped chunk hash check")
 		}
@@ -464,14 +472,22 @@ func DescribeClassicAsset(asset ClassicAsset) AssetDescription {
 	}
 }
 
-func anyToBytes(v any) []byte {
+func anyToStrictInt64(v any) int64 {
 	switch x := v.(type) {
-	case []byte:
+	case int:
+		return int64(x)
+	case int32:
+		return int64(x)
+	case int64:
 		return x
-	case string:
-		return []byte(x)
+	case uint:
+		return int64(x)
+	case uint32:
+		return int64(x)
+	case uint64:
+		return int64(x)
 	}
-	return nil
+	return 0
 }
 
 func anyToInt64(v any) int64 {

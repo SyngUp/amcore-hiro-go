@@ -190,7 +190,7 @@ func DecryptSegment(segment []byte, encInfo InitEncryption, dec SampleDecrypter)
 				continue
 			}
 			fragCount++
-			if err := parseMoofSenc(moof, encInfo); err != nil {
+			if err := parseCBCSMoofSenc(moof, encInfo); err != nil {
 				return nil, err
 			}
 			mdatPayloadStart := int64(offset + uint64(hdr.Hdrlen))
@@ -199,18 +199,24 @@ func DecryptSegment(segment []byte, encInfo InitEncryption, dec SampleDecrypter)
 			var prevTrafEnd int64
 			for trafIdx, traf := range moof.Trafs {
 				var defaultSampleSize uint32
+				hasDefaultSampleSize := false
 				hasBaseDataOffset := false
 				defaultBaseIsMoof := false
 				var baseDataOffset uint64
 				if traf.Tfhd != nil {
 					if traf.Tfhd.HasDefaultSampleSize() {
 						defaultSampleSize = traf.Tfhd.DefaultSampleSize
+						hasDefaultSampleSize = true
 					}
 					hasBaseDataOffset = traf.Tfhd.HasBaseDataOffset()
 					if hasBaseDataOffset {
 						baseDataOffset = traf.Tfhd.BaseDataOffset
 					}
 					defaultBaseIsMoof = traf.Tfhd.Flags&0x020000 != 0
+				}
+				if !hasDefaultSampleSize && encInfo.DefaultSampleSize > 0 {
+					defaultSampleSize = encInfo.DefaultSampleSize
+					hasDefaultSampleSize = true
 				}
 				var baseAbs int64
 				var cursor int64
@@ -239,9 +245,15 @@ func DecryptSegment(segment []byte, encInfo InitEncryption, dec SampleDecrypter)
 					if cursor < 0 || cursor > int64(len(mdatPayload)) {
 						return nil, fmt.Errorf("mp4: trun data offset outside mdat payload (%d)", cursor)
 					}
+					hasSampleSize := trun.HasSampleSize()
+					if !hasSampleSize && !hasDefaultSampleSize && len(trun.Samples) > 0 {
+						return nil, errors.New("mp4: trun missing sample size with no tfhd or trex default sample size")
+					}
 					for _, s := range trun.Samples {
-						sz := s.Size
-						if sz == 0 {
+						var sz uint32
+						if hasSampleSize {
+							sz = s.Size
+						} else {
 							sz = defaultSampleSize
 						}
 						end := cursor + int64(sz)
@@ -254,7 +266,7 @@ func DecryptSegment(segment []byte, encInfo InitEncryption, dec SampleDecrypter)
 				}
 				prevTrafEnd = cursor
 			}
-			encs, encrypted, err := extractFragmentEncryption(moof, len(sampleBuf), encInfo, encsBuf)
+			encs, encrypted, err := extractCBCSFragmentEncryption(moof, len(sampleBuf), encInfo, encsBuf)
 			if err != nil {
 				return nil, err
 			}
@@ -283,12 +295,100 @@ func DecryptSegment(segment []byte, encInfo InitEncryption, dec SampleDecrypter)
 	return out, nil
 }
 
+// parseCBCSMoofSenc parses unread senc boxes for CBCS video/segment decryption,
+// including constant-IV CBCS tracks whose senc carries per-sample subsamples
+// with ivSize == 0.
+func parseCBCSMoofSenc(moof *mp4ff.MoofBox, encInfo InitEncryption) error {
+	if moof == nil {
+		return nil
+	}
+	for _, traf := range moof.Trafs {
+		if ok, parsed := traf.ContainsSencBox(); ok && !parsed {
+			if err := traf.ParseReadSenc(encInfo.DefaultPerSampleIVSize, moof.StartPos); err != nil {
+				return fmt.Errorf("mp4: parse senc: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+func extractCBCSFragmentEncryption(moof *mp4ff.MoofBox, sampleCount int, encInfo InitEncryption, dst []SampleEncryption) ([]SampleEncryption, bool, error) {
+	if moof == nil || sampleCount == 0 {
+		return nil, false, nil
+	}
+	encs := dst[:0]
+	sawSenc := false
+	for _, traf := range moof.Trafs {
+		if traf.Senc == nil {
+			continue
+		}
+		n := len(traf.Senc.IVs)
+		if len(traf.Senc.SubSamples) > n {
+			n = len(traf.Senc.SubSamples)
+		}
+		if n == 0 && encInfo.Scheme != "cenc" {
+			continue
+		}
+		sawSenc = true
+		for i := 0; i < n; i++ {
+			var e SampleEncryption
+			if i < len(traf.Senc.IVs) {
+				e.IV = traf.Senc.IVs[i]
+			}
+			if len(e.IV) == 0 && len(encInfo.DefaultConstantIV) > 0 {
+				e.IV = encInfo.DefaultConstantIV
+			}
+			if i < len(traf.Senc.SubSamples) {
+				e.SubSamples = traf.Senc.SubSamples[i]
+			}
+			encs = append(encs, e)
+		}
+	}
+	if sawSenc {
+		if len(encs) != sampleCount {
+			return nil, false, fmt.Errorf("senc has %d entries for %d samples", len(encs), sampleCount)
+		}
+		return encs, true, nil
+	}
+	if encInfo.Scheme == "cenc" {
+		if len(encInfo.DefaultConstantIV) > 0 {
+			for range sampleCount {
+				encs = append(encs, SampleEncryption{IV: encInfo.DefaultConstantIV})
+			}
+			return encs, true, nil
+		}
+		return nil, false, nil
+	}
+	return nil, true, nil
+}
+
 // RebaseFragmentTimestamps subtracts baseDecodeTime from all moof/traf/tfdt
 // baseMediaDecodeTime values and top-level sidx earliestPresentationTime values
-// inside segment (clamping at 0). When baseDecodeTime is nil, the first tfdt
-// timestamp encountered becomes the resolved base and is returned.
-func RebaseFragmentTimestamps(segment []byte, baseDecodeTime *uint64) ([]byte, *uint64) {
+// inside a single-track segment (clamping at 0). When baseDecodeTime is nil,
+// the first tfdt timestamp encountered becomes the resolved base and is returned.
+// Segments carrying multiple distinct track IDs are rejected because tracks may
+// use different timescales.
+func RebaseFragmentTimestamps(segment []byte, baseDecodeTime *uint64) ([]byte, *uint64, error) {
 	buf := bytes.Clone(segment)
+	trackIDs := make(map[uint32]struct{})
+	walkRawBoxes(buf, 0, len(buf), func(boxType string, _, payload, end int) {
+		if boxType != "moof" {
+			return
+		}
+		walkRawBoxes(buf, payload, end, func(childType string, _, cPayload, cEnd int) {
+			if childType != "traf" {
+				return
+			}
+			walkRawBoxes(buf, cPayload, cEnd, func(tType string, _, tPayload, tEnd int) {
+				if tType == "tfhd" && tEnd-tPayload >= 8 {
+					trackIDs[binary.BigEndian.Uint32(buf[tPayload+4:tPayload+8])] = struct{}{}
+				}
+			})
+		})
+	})
+	if len(trackIDs) > 1 {
+		return nil, nil, fmt.Errorf("mp4: RebaseFragmentTimestamps requires single-track fragments (found %d tracks)", len(trackIDs))
+	}
 	var resolved *uint64
 	if baseDecodeTime != nil {
 		v := *baseDecodeTime
@@ -362,7 +462,7 @@ func RebaseFragmentTimestamps(segment []byte, baseDecodeTime *uint64) ([]byte, *
 		})
 	}
 
-	return buf, resolved
+	return buf, resolved, nil
 }
 
 func walkRawBoxes(data []byte, start, end int, fn func(boxType string, start, payload, end int)) {

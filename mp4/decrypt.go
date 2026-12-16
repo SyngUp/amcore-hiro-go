@@ -573,6 +573,9 @@ func decryptStreamPassthrough(
 		payload := hdr.Size - uint64(hdr.Hdrlen)
 		switch hdr.Name {
 		case "moof":
+			if moof != nil {
+				return fmt.Errorf("mp4: moof at %d missing matching mdat before next moof at %d", moofOffset, offset)
+			}
 			box, err := decodeSmallBox(br, hdr, offset, &boxScratch)
 			if err != nil {
 				return fmt.Errorf("mp4: read fragment: %w", err)
@@ -708,6 +711,9 @@ func decryptStreamPassthrough(
 			offset += hdr.Size
 		}
 	}
+	if moof != nil {
+		return fmt.Errorf("mp4: trailing moof at %d missing matching mdat", moofOffset)
+	}
 	if fragCount == 0 {
 		return errors.New("mp4: no fragments extracted from media")
 	}
@@ -824,6 +830,7 @@ func decryptStreamRefragment(
 
 	var (
 		moof       *mp4ff.MoofBox
+		moofOffset uint64
 		moofSize   uint64
 		boxScratch []byte
 	)
@@ -833,6 +840,9 @@ func decryptStreamRefragment(
 		}
 		hdr, err := mp4ff.DecodeHeader(br)
 		if errors.Is(err, io.EOF) {
+			if moof != nil {
+				return fmt.Errorf("mp4: trailing moof at %d missing matching mdat", moofOffset)
+			}
 			if err := out.finish(); err != nil {
 				return err
 			}
@@ -853,6 +863,9 @@ func decryptStreamRefragment(
 		payload := hdr.Size - uint64(hdr.Hdrlen)
 		switch hdr.Name {
 		case "moof":
+			if moof != nil {
+				return fmt.Errorf("mp4: moof at %d missing matching mdat before next moof at %d", moofOffset, offset)
+			}
 			box, err := decodeSmallBox(br, hdr, offset, &boxScratch)
 			if err != nil {
 				return fmt.Errorf("mp4: decode moof: %w", err)
@@ -861,7 +874,7 @@ func decryptStreamRefragment(
 			if !ok {
 				return fmt.Errorf("mp4: expected moof, got %T", box)
 			}
-			moof, moofSize = m, hdr.Size
+			moof, moofOffset, moofSize = m, offset, hdr.Size
 			if err := parseMoofSenc(moof, encInfo); err != nil {
 				return err
 			}
@@ -1312,10 +1325,9 @@ func DecryptSamples(dec SampleDecrypter, samples [][]byte, encs []SampleEncrypti
 }
 
 // parseMoofSenc parses unread senc boxes in moof using encInfo's default
-// per-sample IV size (including CBCS video tracks whose senc carries
-// per-sample subsamples with ivSize == 0).
+// per-sample IV size.
 func parseMoofSenc(moof *mp4ff.MoofBox, encInfo InitEncryption) error {
-	if moof == nil {
+	if moof == nil || (encInfo.Scheme != "cenc" && encInfo.DefaultPerSampleIVSize == 0) {
 		return nil
 	}
 	for _, traf := range moof.Trafs {
@@ -1341,23 +1353,16 @@ func extractFragmentEncryption(moof *mp4ff.MoofBox, sampleCount int, encInfo Ini
 		if traf.Senc == nil {
 			continue
 		}
-		n := len(traf.Senc.IVs)
-		if len(traf.Senc.SubSamples) > n {
-			n = len(traf.Senc.SubSamples)
-		}
-		if n == 0 && encInfo.Scheme != "cenc" {
+		if len(traf.Senc.IVs) == 0 && encInfo.Scheme != "cenc" {
 			continue
 		}
 		sawSenc = true
-		for i := 0; i < n; i++ {
-			var e SampleEncryption
-			if i < len(traf.Senc.IVs) {
-				e.IV = traf.Senc.IVs[i]
-			}
+		for i, iv := range traf.Senc.IVs {
+			e := SampleEncryption{IV: iv}
 			if len(e.IV) == 0 && len(encInfo.DefaultConstantIV) > 0 {
 				e.IV = encInfo.DefaultConstantIV
 			}
-			if i < len(traf.Senc.SubSamples) {
+			if len(traf.Senc.SubSamples) > i {
 				e.SubSamples = traf.Senc.SubSamples[i]
 			}
 			encs = append(encs, e)

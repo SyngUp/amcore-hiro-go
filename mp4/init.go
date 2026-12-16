@@ -28,6 +28,7 @@ type InitEncryption struct {
 	DefaultCryptByteBlock  byte
 	DefaultSkipByteBlock   byte
 	DefaultSampleDescIndex int
+	DefaultSampleSize      uint32
 }
 
 // InitOptions configures optional header patching performed by [PrepareInit].
@@ -107,8 +108,11 @@ func InspectInitEncryption(init *mp4ff.InitSegment) InitEncryption {
 	if trak.Mdia != nil && trak.Mdia.Mdhd != nil {
 		info.Timescale = trak.Mdia.Mdhd.Timescale
 	}
-	if trex := trackTrex(init.Moov, info.TrackID); trex != nil && trex.DefaultSampleDescriptionIndex > 0 {
-		info.DefaultSampleDescIndex = int(trex.DefaultSampleDescriptionIndex)
+	if trex := trackTrex(init.Moov, info.TrackID); trex != nil {
+		if trex.DefaultSampleDescriptionIndex > 0 {
+			info.DefaultSampleDescIndex = int(trex.DefaultSampleDescriptionIndex)
+		}
+		info.DefaultSampleSize = trex.DefaultSampleSize
 	}
 	if sinf := init.Moov.GetSinf(info.TrackID); sinf != nil {
 		if sinf.Frma != nil {

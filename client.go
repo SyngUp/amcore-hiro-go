@@ -815,42 +815,25 @@ func (c *Client) DispatchTrack(ctx context.Context, adamID string, opts Dispatch
 	subKeyBag := fairplay.DispatchSubKeyBag(doc)
 	masterURL, urlErr := fairplay.DispatchPlaylistURL(doc)
 
-	if account.IsDeviceLimitDoc(doc) {
-		msg := "device limit reached"
-		if urlErr != nil {
-			msg = urlErr.Error()
-		}
-		return nil, fmt.Errorf("%w: subPlaybackDispatch %s", ErrDeviceLimitReached, msg)
-	}
-	if sf := account.ClassifySessionFailure(status, doc); sf != nil {
-		return nil, fmt.Errorf("%w: %s", ErrSessionExpired, fairplay.FormatDispatchFailure(doc, sf.Reason))
-	}
-	if isRegionalRefusalDoc(doc) {
-		base := "subPlaybackDispatch refused"
-		if urlErr != nil {
-			base = urlErr.Error()
-		}
-		msg := fmt.Sprintf("amcore: %s", fairplay.FormatDispatchFailure(doc, base))
-		return nil, &regionalUnavailableError{msg: msg}
-	}
-	if fairplay.DiagnoseDispatchDocument(doc) != nil {
-		base := "subPlaybackDispatch rejected"
-		if urlErr != nil {
-			base = urlErr.Error()
-		}
-		return nil, errors.New(fmt.Sprintf("amcore: %s", fairplay.FormatDispatchFailure(doc, base)))
-	}
-
 	if subKeyBag != nil && pkt != nil && c.classicSeed != nil && !c.classicSeed.HasAccountMaterial() {
 		c.bindClassicSeedFromSubKeyBag(subKeyBag, pkt)
 	}
 	if urlErr != nil {
+		if account.IsDeviceLimitDoc(doc) {
+			return nil, fmt.Errorf("%w: subPlaybackDispatch %v", ErrDeviceLimitReached, urlErr)
+		}
+		if sf := account.ClassifySessionFailure(status, doc); sf != nil {
+			return nil, fmt.Errorf("%w: %s", ErrSessionExpired, fairplay.FormatDispatchFailure(doc, sf.Reason))
+		}
+		if isRegionalRefusalDoc(doc) {
+			msg := fmt.Sprintf("amcore: %s", fairplay.FormatDispatchFailure(doc, urlErr.Error()))
+			return nil, &regionalUnavailableError{msg: msg}
+		}
 		if len(assets) == 0 {
 			if errors.Is(urlErr, fairplay.ErrNoHLSPlaylist) && fairplay.DiagnoseDispatchDocument(doc) == nil {
 				return nil, fmt.Errorf("amcore: %w", urlErr)
 			}
-			msg := fmt.Sprintf("amcore: %s", fairplay.FormatDispatchFailure(doc, urlErr.Error()))
-			return nil, errors.New(msg)
+			return nil, fmt.Errorf("amcore: %s", fairplay.FormatDispatchFailure(doc, urlErr.Error()))
 		}
 		masterURL = ""
 	}
