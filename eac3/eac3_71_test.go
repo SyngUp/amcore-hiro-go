@@ -69,3 +69,18 @@ func TestNormal51IsNot71(t *testing.T) {
 		t.Errorf("AccessUnitSize = %d, want %d: no dependent substream should have been consumed", got, want)
 	}
 }
+
+func TestAuxDataFollowsMergedSubstream(t *testing.T) {
+	d := NewDecoder()
+	d.dep = NewDecoder()
+	d.auxData = []byte{1}
+	d.dep.auxData = []byte{2}
+	d.output71 = true
+	if got := d.AuxData(); len(got) != 1 || got[0] != 2 {
+		t.Fatalf("7.1 metadata %x", got)
+	}
+	d.output71 = false
+	if got := d.AuxData(); len(got) != 1 || got[0] != 1 {
+		t.Fatalf("stale dependent metadata %x", got)
+	}
+}

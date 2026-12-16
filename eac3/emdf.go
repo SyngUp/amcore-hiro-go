@@ -14,10 +14,14 @@ package eac3
 // EMDF container (0x5838).
 const EMDFSyncWord uint16 = 0x5838
 
-// AuxData returns the concatenated skip-field and trailing auxdata payload
-// captured from the syncframe most recently decoded by d. The returned slice
-// aliases d's internal buffer and remains valid until the next DecodeFrame call.
+// AuxData returns the concatenated skip-field and trailing auxiliary data of
+// the last decoded substream in the access unit. For a merged 7.1 programme
+// this is the dependent substream (ETSI TS 103 420 clause 8.2). The bytes
+// remain valid until the next DecodeFrame call.
 func (d *Decoder) AuxData() []byte {
+	if d.output71 {
+		return d.dep.auxData
+	}
 	return d.auxData
 }
 
