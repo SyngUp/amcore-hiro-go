@@ -82,6 +82,8 @@ func (d *Decoder) decodeDependent71(full []byte) error {
 		d.dep = NewDecoder()
 	}
 	d.dep.SetDither(d.mant.dither)
+	d.dep.SetDRCScale(d.drcScale)
+	d.dep.SetTargetLevel(d.targetLevel)
 	if err := d.dep.DecodeFrame(rest[:dh.Sync.FrameSize]); err != nil {
 		return err
 	}

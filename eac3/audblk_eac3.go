@@ -128,9 +128,11 @@ func (d *Decoder) decodeEAC3Block(blk int) error {
 		return err
 	}
 
-	// Dummy data, present only if the frame said any block might carry some.
+	// Skip field data (ETSI TS 102 366 E.1.3.3.2): Dolby Atmos E-AC-3 JOC
+	// encoders transport EMDF (0x5838) object metadata here as well as in
+	// trailing auxdata, so capture these bytes into d.auxData.
 	if f.skipSyntax && r.Bool() { // skiple
-		r.Skip(int(r.Uint32(9)) * 8)
+		d.captureSkipField(r, int(r.Uint32(9)))
 	}
 	if r.Err() != nil {
 		return wrap(ErrShortFrame)

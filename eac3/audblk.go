@@ -132,8 +132,9 @@ type Decoder struct {
 	dbaCh  [MaxFBWChannels]dba
 	dbaCpl dba
 
-	gainrng [MaxFBWChannels]uint8
-	dynrng  [2]uint8
+	gainrng  [MaxFBWChannels]uint8
+	dynrng   [2]uint8
+	drcScale float32
 
 	// Dialogue normalization. targetLevel is what the caller asked for, zero
 	// when it asked for nothing; levelGains holds the resulting gain per
@@ -205,6 +206,7 @@ type Decoder struct {
 	lfeCh   int // index of the LFE in exp, bap and Block.Coeffs, or -1
 
 	blockEndBit int
+	auxData     []byte // concatenated skipfld + trailing auxbits (carries EMDF/JOC/OAMD)
 
 	// Dependent substream state. An E-AC-3 7.1 programme is an independent
 	// substream carrying 5.1 followed by a dependent substream carrying the
@@ -243,8 +245,9 @@ type Decoder struct {
 // NewDecoder returns a Decoder ready to decode a stream.
 func NewDecoder() *Decoder {
 	d := &Decoder{
-		long:  newIMDCT(longMants),
-		short: newIMDCT(shortMants),
+		long:     newIMDCT(longMants),
+		short:    newIMDCT(shortMants),
+		drcScale: 1,
 	}
 	d.mant.dither = true
 	d.nsamp = SamplesPerFrame
@@ -269,6 +272,9 @@ func (d *Decoder) Reset() {
 	// the frame a few fields later.
 	d.cplBandStruct = [maxCplSubbands]bool{}
 	d.spxBandStruct = [spxMaxBands]bool{}
+	if d.dep != nil {
+		d.dep.Reset()
+	}
 }
 
 // Samples returns the finished PCM of channel ch of the frame last decoded:
@@ -403,6 +409,7 @@ func (d *Decoder) decodeFrame(frame []byte) (failure, error) {
 	if avail := len(frame)*8 - blockTrailerBits; d.blockEndBit > avail {
 		return failOverrun, frameOverrun(d.blockEndBit, avail)
 	}
+	d.captureTrailingAux(frame)
 
 	// The samples are all there now, which is what the downmix needs: it mixes
 	// finished samples rather than coefficients, so it runs once per frame
@@ -426,6 +433,7 @@ func (d *Decoder) decodeFrame(frame []byte) (failure, error) {
 // reset clears the state the blocks of a frame inherit from each other, so
 // that a frame never sees anything of the frame before it.
 func (d *Decoder) reset() {
+	d.auxData = d.auxData[:0]
 	d.nfchans = d.h.FullBandwidthChannels()
 	d.lfeCh = -1
 	if d.h.Lfeon {
@@ -499,7 +507,7 @@ func (d *Decoder) decodeBlock(blk int) error {
 		return err
 	}
 	if r.Bool() { // skiple
-		r.Skip(int(r.Uint32(9)) * 8)
+		d.captureSkipField(r, int(r.Uint32(9)))
 	}
 	if err := r.Err(); err != nil {
 		return wrap(ErrShortFrame)
