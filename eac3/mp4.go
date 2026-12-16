@@ -6,11 +6,17 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"sort"
 )
 
 // ErrNoDolbyTrack reports an MP4/fMP4 container with no ec-3 or ac-3 audio track.
 var ErrNoDolbyTrack = errors.New("eac3: no ec-3 or ac-3 audio track in MP4")
+
+// A fixed-size run can name many samples without any per-sample bytes.
+// Bound each table expansion by the moov memory budget, allowing for three
+// 64-bit index entries (offset, size, end) per packet.
+const maxPacketTableEntries = (128 << 20) / 24
 
 // MP4Options configures an MP4Decoder opened by OpenMP4.
 // Zero values choose uncompressed Hi-Fi discrete multichannel decoding:
@@ -390,8 +396,8 @@ func (m *MP4Decoder) scanNextFragment() error {
 		if sz < hlen || sz > m.size-boxOff {
 			return io.ErrUnexpectedEOF
 		}
-		m.nextBoxOff = boxOff + sz
 		if typ != "moof" {
+			m.nextBoxOff = boxOff + sz
 			continue
 		}
 		if sz > 32<<20 {
@@ -403,13 +409,16 @@ func (m *MP4Decoder) scanNextFragment() error {
 		}
 		before := len(m.offs)
 		if err := m.parseMoof(moof, boxOff); err != nil {
-			m.nextBoxOff = boxOff
 			m.offs, m.sizes, m.ends = m.offs[:before], m.sizes[:before], m.ends[:before]
 			return err
 		}
+		m.nextBoxOff = boxOff + sz
 		if len(m.offs) > before {
 			return nil
 		}
+	}
+	if m.nextBoxOff != m.size {
+		return io.ErrUnexpectedEOF
 	}
 	m.finishFragments()
 	return nil
@@ -438,19 +447,25 @@ func (m *MP4Decoder) parseMoof(moof []byte, moofOff int64) error {
 		}
 		tfhd := findChildBox(body, "tfhd")
 		if len(tfhd) < 8 {
-			return true
+			parseErr = io.ErrUnexpectedEOF
+			return false
 		}
 		flags := uint32(tfhd[1])<<16 | uint32(tfhd[2])<<8 | uint32(tfhd[3])
 		tid := binary.BigEndian.Uint32(tfhd[4:8])
 		if m.trackID != 0 && tid != m.trackID {
 			return true
 		}
+		headerBytes := 8 + 4*bits.OnesCount32(flags&0x3a)
+		if flags&1 != 0 {
+			headerBytes += 8
+		}
+		if headerBytes > len(tfhd) {
+			parseErr = io.ErrUnexpectedEOF
+			return false
+		}
 		p := 8
 		baseOff := moofOff
 		if flags&0x000001 != 0 { // base-data-offset-present
-			if p+8 > len(tfhd) {
-				return true
-			}
 			baseOff = int64(binary.BigEndian.Uint64(tfhd[p : p+8]))
 			p += 8
 		}
@@ -459,34 +474,40 @@ func (m *MP4Decoder) parseMoof(moof []byte, moofOff int64) error {
 		}
 		defDur := m.defaultDur
 		if flags&0x000008 != 0 { // default-sample-duration-present
-			if p+4 > len(tfhd) {
-				return true
-			}
 			defDur = binary.BigEndian.Uint32(tfhd[p : p+4])
 			p += 4
 		}
 		defSize := m.defaultSize
 		if flags&0x000010 != 0 { // default-sample-size-present
-			if p+4 > len(tfhd) {
-				return true
-			}
 			defSize = binary.BigEndian.Uint32(tfhd[p : p+4])
-			p += 4
 		}
 
 		dataOff := baseOff
 		forEachBox(body, func(t2 string, trun []byte) bool {
-			if t2 != "trun" || len(trun) < 8 {
+			if t2 != "trun" {
 				return true
+			}
+			if len(trun) < 8 {
+				parseErr = io.ErrUnexpectedEOF
+				return false
 			}
 			tf := uint32(trun[1])<<16 | uint32(trun[2])<<8 | uint32(trun[3])
 			count := int(binary.BigEndian.Uint32(trun[4:8]))
+			// Check all optional fields before appending the first packet.
+			// A short table must not look like an earlier end of programme.
+			head := 8 + 4*bits.OnesCount32(tf&0x5)
+			stride := 4 * bits.OnesCount32(tf&0xf00)
+			if count < 0 || count > maxPacketTableEntries {
+				parseErr = errors.New("eac3: invalid trun sample count")
+				return false
+			}
+			if head > len(trun) || stride > 0 && count > (len(trun)-head)/stride {
+				parseErr = io.ErrUnexpectedEOF
+				return false
+			}
 			q := 8
 			runOff := dataOff
 			if tf&0x000001 != 0 { // data-offset-present
-				if q+4 > len(trun) {
-					return true
-				}
 				runOff = baseOff + int64(int32(binary.BigEndian.Uint32(trun[q:q+4])))
 				q += 4
 			}
@@ -496,17 +517,11 @@ func (m *MP4Decoder) parseMoof(moof []byte, moofOff int64) error {
 			for range count {
 				dur := defDur
 				if tf&0x000100 != 0 {
-					if q+4 > len(trun) {
-						break
-					}
 					dur = binary.BigEndian.Uint32(trun[q : q+4])
 					q += 4
 				}
 				sz := defSize
 				if tf&0x000200 != 0 {
-					if q+4 > len(trun) {
-						break
-					}
 					sz = binary.BigEndian.Uint32(trun[q : q+4])
 					q += 4
 				}
@@ -559,7 +574,10 @@ type mp4DolbyTrack struct {
 
 func parseMP4DolbyTrack(r io.ReaderAt, size int64) (*mp4DolbyTrack, error) {
 	var hdr [16]byte
-	for off := int64(0); off+8 <= size; {
+	if size < 8 {
+		return nil, ErrNoDolbyTrack
+	}
+	for off := int64(0); off <= size-8; {
 		if _, err := r.ReadAt(hdr[:8], off); err != nil {
 			return nil, ErrNoDolbyTrack
 		}
@@ -569,7 +587,7 @@ func parseMP4DolbyTrack(r io.ReaderAt, size int64) (*mp4DolbyTrack, error) {
 		case 0:
 			sz = size - off
 		case 1:
-			if off+16 > size {
+			if off > size-16 {
 				return nil, ErrNoDolbyTrack
 			}
 			if _, err := r.ReadAt(hdr[8:16], off+8); err != nil {
@@ -577,7 +595,7 @@ func parseMP4DolbyTrack(r io.ReaderAt, size int64) (*mp4DolbyTrack, error) {
 			}
 			sz, hlen = int64(binary.BigEndian.Uint64(hdr[8:16])), 16
 		}
-		if sz < hlen || off+sz > size {
+		if sz < hlen || sz > size-off {
 			return nil, errors.New("eac3: malformed MP4 top-level box")
 		}
 		if typ == "moov" {
@@ -784,15 +802,15 @@ func parseProgressiveTables(stbl []byte, tr *mp4DolbyTrack) error {
 	if count <= 0 {
 		return errors.New("eac3: empty stsz table")
 	}
+	if count > maxPacketTableEntries || fixedSize == 0 && count > (len(stsz)-12)/4 {
+		return errors.New("eac3: invalid stsz sample count")
+	}
 	sizes := make([]int, count)
 	if fixedSize != 0 {
 		for i := range sizes {
 			sizes[i] = int(fixedSize)
 		}
 	} else {
-		if len(stsz) < 12+count*4 {
-			return errors.New("eac3: truncated stsz table")
-		}
 		for i := range sizes {
 			sizes[i] = int(binary.BigEndian.Uint32(stsz[12+i*4 : 16+i*4]))
 		}
@@ -802,7 +820,7 @@ func parseProgressiveTables(stbl []byte, tr *mp4DolbyTrack) error {
 	var chunkOffs []int64
 	if stco := findChildBox(stbl, "stco"); len(stco) >= 8 {
 		n := int(binary.BigEndian.Uint32(stco[4:8]))
-		if len(stco) < 8+n*4 {
+		if n < 0 || n > count || n > (len(stco)-8)/4 {
 			return errors.New("eac3: truncated stco table")
 		}
 		chunkOffs = make([]int64, n)
@@ -811,7 +829,7 @@ func parseProgressiveTables(stbl []byte, tr *mp4DolbyTrack) error {
 		}
 	} else if co64 := findChildBox(stbl, "co64"); len(co64) >= 8 {
 		n := int(binary.BigEndian.Uint32(co64[4:8]))
-		if len(co64) < 8+n*8 {
+		if n < 0 || n > count || n > (len(co64)-8)/8 {
 			return errors.New("eac3: truncated co64 table")
 		}
 		chunkOffs = make([]int64, n)
@@ -828,7 +846,7 @@ func parseProgressiveTables(stbl []byte, tr *mp4DolbyTrack) error {
 		return errors.New("eac3: missing stsc box")
 	}
 	stscN := int(binary.BigEndian.Uint32(stsc[4:8]))
-	if stscN == 0 || len(stsc) < 8+stscN*12 {
+	if stscN <= 0 || stscN > len(chunkOffs) || stscN > (len(stsc)-8)/12 {
 		return errors.New("eac3: truncated stsc table")
 	}
 	type stscEntry struct {
@@ -874,17 +892,18 @@ func parseProgressiveTables(stbl []byte, tr *mp4DolbyTrack) error {
 	var cur int64
 	if stts := findChildBox(stbl, "stts"); len(stts) >= 8 {
 		n := int(binary.BigEndian.Uint32(stts[4:8]))
-		if len(stts) >= 8+n*8 {
-			for i := range n {
-				sc := int(binary.BigEndian.Uint32(stts[8+i*8 : 12+i*8]))
-				sd := int64(binary.BigEndian.Uint32(stts[12+i*8 : 16+i*8]))
-				for range sc {
-					if len(ends) >= count {
-						break
-					}
-					cur += sd
-					ends = append(ends, cur)
+		if n < 0 || n > (len(stts)-8)/8 {
+			return io.ErrUnexpectedEOF
+		}
+		for i := range n {
+			sc := int(binary.BigEndian.Uint32(stts[8+i*8 : 12+i*8]))
+			sd := int64(binary.BigEndian.Uint32(stts[12+i*8 : 16+i*8]))
+			for range sc {
+				if len(ends) >= count {
+					break
 				}
+				cur += sd
+				ends = append(ends, cur)
 			}
 		}
 	}

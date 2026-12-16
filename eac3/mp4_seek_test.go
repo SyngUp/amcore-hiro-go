@@ -61,3 +61,36 @@ func TestSeekAccessUnit(t *testing.T) {
 		t.Fatalf("priming: skip %d, err %v", skip, err)
 	}
 }
+
+func TestFragmentTableFailureIsAtomic(t *testing.T) {
+	// Use one complete run followed by a malformed one in the same box.
+	// Retrying the read must never expose a prefix as a full fragment.
+	tfhd := makeBox("tfhd", []byte{0, 0, 0, 0, 0, 0, 0, 1})
+	run := makeBox("trun", []byte{0, 0, 0, 0, 0, 0, 0, 1})
+	for _, bad := range [][]byte{
+		{0, 0, 0, 0, 0, 0, 0},
+		{0, 0, 0, 1, 0, 0, 0, 1},
+		{0, 0, 0, 4, 0, 0, 0, 1},
+		{0, 0, 1, 0, 0, 0, 0, 2, 0, 0, 6, 0},
+		{0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 32},
+		{0, 0, 12, 0, 0, 0, 0, 1, 0, 0, 0, 0},
+		{0, 0, 0, 0, 255, 255, 255, 255},
+	} {
+		src := makeBox("moof", makeBox("traf", tfhd, run, makeBox("trun", bad)))
+		d := &MP4Decoder{r: bytes.NewReader(src), size: math.MaxInt64, defaultDur: 1536, defaultSize: 32}
+		for range 2 {
+			if err := d.scanNextFragment(); err == nil || len(d.offs)+len(d.sizes)+len(d.ends) != 0 || d.nextBoxOff != 0 || d.allFound {
+				t.Fatalf("partial trun %x: offset=%d entries=%d error=%v", bad, d.nextBoxOff, len(d.offs), err)
+			}
+		}
+	}
+}
+
+func TestTruncatedProgressiveSizes(t *testing.T) {
+	for _, sz := range []byte{0, 64} {
+		b := makeBox("stsz", []byte{0, 0, 0, 0, 0, 0, 0, sz, 0xff, 0xff, 0xff, 0xff})
+		if err := parseProgressiveTables(b, new(mp4DolbyTrack)); err == nil {
+			t.Fatalf("accepted incomplete sample table of size %d", sz)
+		}
+	}
+}
