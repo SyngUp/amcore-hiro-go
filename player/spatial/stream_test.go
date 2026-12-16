@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -145,6 +146,45 @@ func TestStreamRejectsOrdinaryEAC3(t *testing.T) {
 	defer f.Close()
 	if _, err = OpenMP4(f, Binaural); !errors.Is(err, ErrNoJOC) {
 		t.Fatalf("ordinary EC-3: %v", err)
+	}
+}
+
+func TestStreamConcurrentPoseAndSeek(t *testing.T) {
+	s, err := OpenMP4(bytes.NewReader(ToneMP4(t, 0, 0)), Binaural)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			default:
+			}
+			if err := s.SetOrientation(Orientation{Yaw: float64(i%360 - 180)}); err != nil {
+				done <- err
+				return
+			}
+			_ = s.Len()
+			runtime.Gosched()
+		}
+	}()
+	defer func() {
+		close(stop)
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	for _, at := range []int64{0, 7849, 2487} {
+		if err := s.SetPosition(at); err != nil {
+			t.Fatal(err)
+		}
+		if n := int64(len(readAll(t, s)) / 2); n != 32*Samples-at {
+			t.Fatalf("got %d frames after seek to %d", n, at)
+		}
 	}
 }
 
