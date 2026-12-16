@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 )
 
@@ -281,50 +282,64 @@ func (m *MP4Decoder) ReadInterleaved(dst []float32) (int, error) {
 // SeekFrame seeks to frame (in samples per channel from start of audio),
 // resetting filter-bank state and prerolling 1 packet for IMDCT overlap-add.
 func (m *MP4Decoder) SeekFrame(frame int64) error {
-	if frame < 0 {
-		frame = 0
+	_, err := m.SeekAccessUnit(frame, 1)
+	return err
+}
+
+// SeekAccessUnit positions NextAccessUnit at most preroll packets before the
+// packet containing frame. The target is in presentation samples per channel,
+// after priming. It returns the number of raw samples per channel to discard
+// from the subsequent access units, including any priming and preroll. This
+// lets a renderer warm its filters before trimming the reconstructed output.
+// ReadInterleaved applies the same skip itself. Use one read mode per seek.
+func (m *MP4Decoder) SeekAccessUnit(frame int64, preroll int) (skip int64, err error) {
+	if preroll < 0 {
+		return 0, errors.New("eac3: negative preroll")
 	}
-	if m.frames >= 0 && frame > m.frames {
-		frame = m.frames
+	frame = max(0, min(frame, math.MaxInt64-m.prime))
+	if m.frames >= 0 {
+		frame = min(frame, m.frames)
 	}
 	at := frame + m.prime
 	for !m.allFound && (len(m.ends) == 0 || m.ends[len(m.ends)-1] <= at) {
 		if err := m.scanNextFragment(); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	i := sort.Search(len(m.ends), func(k int) bool { return m.ends[k] > at })
-	if i >= len(m.offs) {
-		m.dec.Reset()
-		m.nextPkt = len(m.offs)
-		m.pos = frame
-		m.skip = 0
-		m.pend = nil
-		return nil
-	}
-	// Preroll 1 packet so the IMDCT overlap-add delay buffer is warm at packet i.
-	start := max(0, i-1)
-	var startFrame int64
-	if start > 0 {
-		startFrame = m.ends[start-1]
-	}
 	m.dec.Reset()
-	m.nextPkt = start
-	m.pos = frame
-	m.skip = max(at-startFrame, 0)
 	m.pend = nil
-	return nil
+	if m.frames >= 0 && frame >= m.frames || i >= len(m.offs) {
+		m.nextPkt = len(m.offs)
+		m.pos = m.frames
+		m.skip = 0
+		return 0, nil
+	}
+	m.nextPkt = max(0, i-preroll)
+	m.pos = frame
+	m.skip = at
+	if m.nextPkt > 0 {
+		m.skip -= m.ends[m.nextPkt-1]
+	}
+	return m.skip, nil
 }
 
 func (m *MP4Decoder) readPacketBytes(idx int) error {
 	sz := m.sizes[idx]
+	// One packet can carry multiple short enhanced syncframes.
+	if sz <= 0 || sz > MaxAnyFrameSize*maxAccessUnitFrames*BlocksPerFrame {
+		return errors.New("eac3: invalid MP4 packet size")
+	}
+	if m.offs[idx] < 0 || m.offs[idx] > m.size-int64(sz) {
+		return io.ErrUnexpectedEOF
+	}
 	if cap(m.pktBuf) < sz {
 		m.pktBuf = make([]byte, sz)
 	}
 	m.pktBuf = m.pktBuf[:sz]
-	if _, err := m.r.ReadAt(m.pktBuf, m.offs[idx]); err != nil {
-		if errors.Is(err, io.ErrUnexpectedEOF) {
-			return io.EOF
+	if n, err := m.r.ReadAt(m.pktBuf, m.offs[idx]); n != sz {
+		if err == nil || errors.Is(err, io.EOF) {
+			return io.ErrUnexpectedEOF
 		}
 		return err
 	}
@@ -342,12 +357,16 @@ func (m *MP4Decoder) ensurePacket(idx int) error {
 
 func (m *MP4Decoder) scanNextFragment() error {
 	var hdr [16]byte
-	for m.nextBoxOff+8 <= m.size {
+	for m.nextBoxOff <= m.size-8 {
 		boxOff := m.nextBoxOff
-		if _, err := m.r.ReadAt(hdr[:8], boxOff); err != nil {
+		if n, err := m.r.ReadAt(hdr[:8], boxOff); err != nil {
+			// Streaming readers use MaxInt64 until the download completes.
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				m.finishFragments()
-				return nil
+				if n == 0 && m.size == math.MaxInt64 {
+					m.finishFragments()
+					return nil
+				}
+				return io.ErrUnexpectedEOF
 			}
 			return err
 		}
@@ -357,19 +376,19 @@ func (m *MP4Decoder) scanNextFragment() error {
 		case 0:
 			sz = m.size - boxOff
 		case 1:
-			if boxOff+16 > m.size {
-				m.finishFragments()
-				return nil
+			if boxOff > m.size-16 {
+				return io.ErrUnexpectedEOF
 			}
 			if _, err := m.r.ReadAt(hdr[8:16], boxOff+8); err != nil {
-				m.finishFragments()
-				return nil
+				if errors.Is(err, io.EOF) {
+					return io.ErrUnexpectedEOF
+				}
+				return err
 			}
 			sz, hlen = int64(binary.BigEndian.Uint64(hdr[8:16])), 16
 		}
-		if sz < hlen || boxOff+sz > m.size {
-			m.finishFragments()
-			return nil
+		if sz < hlen || sz > m.size-boxOff {
+			return io.ErrUnexpectedEOF
 		}
 		m.nextBoxOff = boxOff + sz
 		if typ != "moof" {
@@ -383,7 +402,11 @@ func (m *MP4Decoder) scanNextFragment() error {
 			return err
 		}
 		before := len(m.offs)
-		m.parseMoof(moof, boxOff)
+		if err := m.parseMoof(moof, boxOff); err != nil {
+			m.nextBoxOff = boxOff
+			m.offs, m.sizes, m.ends = m.offs[:before], m.sizes[:before], m.ends[:before]
+			return err
+		}
 		if len(m.offs) > before {
 			return nil
 		}
@@ -403,7 +426,8 @@ func (m *MP4Decoder) finishFragments() {
 	}
 }
 
-func (m *MP4Decoder) parseMoof(moof []byte, moofOff int64) {
+func (m *MP4Decoder) parseMoof(moof []byte, moofOff int64) error {
+	var parseErr error
 	var curEnd int64
 	if len(m.ends) > 0 {
 		curEnd = m.ends[len(m.ends)-1]
@@ -492,8 +516,9 @@ func (m *MP4Decoder) parseMoof(moof []byte, moofOff int64) {
 				if tf&0x000800 != 0 {
 					q += 4 // sample-composition-time-offset
 				}
-				if sz == 0 || runOff < 0 || runOff+int64(sz) > m.size {
-					break
+				if sz == 0 || runOff < 0 || runOff > m.size-int64(sz) {
+					parseErr = io.ErrUnexpectedEOF
+					return false
 				}
 				m.offs = append(m.offs, runOff)
 				m.sizes = append(m.sizes, int(sz))
@@ -511,8 +536,9 @@ func (m *MP4Decoder) parseMoof(moof []byte, moofOff int64) {
 			dataOff = runOff
 			return true
 		})
-		return true
+		return parseErr == nil
 	})
+	return parseErr
 }
 
 type mp4DolbyTrack struct {

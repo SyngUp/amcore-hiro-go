@@ -1,0 +1,208 @@
+package spatial
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"io"
+	"math"
+	"os"
+	"slices"
+	"testing"
+
+	"github.com/SyngUp/amcore-hiro-go/eac3"
+)
+
+const toneFile = "../../eac3/testdata/tones_48k_5p1_384k.eac3.mp4"
+
+// Add one synthetic moving object to the repository's fragmented tone fixture.
+// Each moof uses a relative data offset and a fixed tfhd sample size. Leave
+// dec3 unmodified to test remuxed streams with missing JOC signalling.
+func toneMP4(t testing.TB, prime, padding int) []byte {
+	t.Helper()
+	src, err := os.ReadFile(toneFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const size = 1536 + 64
+	be := binary.BigEndian
+	var out []byte
+	var seq int
+	for len(src) > 0 {
+		n := int(be.Uint32(src))
+		box := src[:n]
+		src = src[n:]
+		switch string(box[4:8]) {
+		case "moov":
+			be.PutUint32(box[bytes.Index(box, []byte("elst"))+16:], uint32(prime))
+			if padding > 0 {
+				be.PutUint32(box[bytes.Index(box, []byte("mdhd"))+20:], uint32(32*Samples-padding))
+			}
+		case "moof":
+			be.PutUint32(box[bytes.Index(box, []byte("tfhd"))+16:], size)
+		case "mdat":
+			out = be.AppendUint32(out, 8+4*size)
+			out = append(out, "mdat"...)
+			for pos := 8; pos < n; pos += 1536 {
+				packet := make([]byte, size)
+				copy(packet, box[pos:pos+1536])
+				be.PutUint16(packet[2:], size/2-1)
+				aux := testAux(objectPayload((seq*11)%62, (seq*7)%62, seq%16), jocPayload(3, seq, seq%5))
+				copy(packet[size-4-len(aux):], aux)
+				be.PutUint16(packet[size-4:], uint16(len(aux)<<5|2))
+				var crc uint16
+				for _, v := range packet[2 : size-2] {
+					crc ^= uint16(v) << 8
+					for range 8 {
+						if crc&0x8000 != 0 {
+							crc = crc<<1 ^ 0x8005
+						} else {
+							crc <<= 1
+						}
+					}
+				}
+				be.PutUint16(packet[size-2:], crc)
+				if err := eac3.CheckCRC(packet); err != nil {
+					t.Fatal(err)
+				}
+				seq++
+				out = append(out, packet...)
+			}
+			continue
+		case "mfra":
+			continue // no longer addresses the re-sized fragments
+		}
+		out = append(out, box...)
+	}
+	if seq != 32 {
+		t.Fatal("unexpected fixture length", seq)
+	}
+	return out
+}
+
+func readAll(t testing.TB, s *Stream) []float32 {
+	t.Helper()
+	b := make([]float32, 719*s.Channels()+1)
+	var out []float32
+	for {
+		n, err := s.Read(b)
+		if n%s.Channels() != 0 || n == 0 && err == nil {
+			t.Fatal("invalid read", n, err)
+		}
+		out = append(out, b[:n]...)
+		if err == io.EOF {
+			return out
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestStreamEditListSeekAndDrain(t *testing.T) {
+	const prime, padding = 2160, 812
+	for _, l := range []Layout{Binaural, Surround512, Surround714} {
+		t.Run(string(l), func(t *testing.T) {
+			raw, err := OpenMP4(bytes.NewReader(toneMP4(t, 0, 0)), l)
+			if err != nil || raw.Len() != -1 {
+				t.Fatalf("open with unknown length: %v", err)
+			}
+			all := readAll(t, raw)
+			ch := l.Channels()
+			if len(all) != 32*Samples*ch || raw.Len() != 32*Samples || raw.ChannelMask() != l.ChannelMask() {
+				t.Fatal("raw format or length", len(all), raw.Len(), raw.ChannelMask())
+			}
+			if !slices.ContainsFunc(all, func(x float32) bool { return abs(x) > .01 }) {
+				t.Fatal("silent output")
+			}
+			for _, at := range []int64{raw.Len() - 1, raw.Len() - earDelay, raw.Len() - Samples - 13, raw.Len()} {
+				if err := raw.SetPosition(at); err != nil {
+					t.Fatal(err)
+				}
+				if !slices.Equal(readAll(t, raw), all[int(at)*ch:]) {
+					t.Fatalf("drain after seek to %d", at)
+				}
+			}
+
+			s, err := OpenMP4(bytes.NewReader(toneMP4(t, prime, padding)), l)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := all[prime*ch : len(all)-padding*ch]
+			if s.Len() != int64(len(want)/ch) || s.SampleRate() != 48000 {
+				t.Fatalf("length or rate %d %d", s.Len(), s.SampleRate())
+			}
+			if n, err := s.Read(make([]float32, ch-1)); n != 0 || err != io.ErrShortBuffer {
+				t.Fatalf("short read: %d %v", n, err)
+			}
+			if !slices.Equal(readAll(t, s), want) {
+				t.Fatal("incorrect trim")
+			}
+			for _, at := range []int64{0, 1, 12289, 25664, s.Len() - 1, s.Len(), math.MaxInt64, -3} {
+				if err := s.SetPosition(at); err != nil {
+					t.Fatal(err)
+				}
+				off := int(min(max(at, 0), s.Len())) * ch
+				if !slices.Equal(readAll(t, s), want[off:]) {
+					t.Fatalf("mismatch after seek to %d", at)
+				}
+			}
+		})
+	}
+}
+
+func TestStreamRejectsOrdinaryEAC3(t *testing.T) {
+	f, err := os.Open(toneFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err = OpenMP4(f, Binaural); !errors.Is(err, ErrNoJOC) {
+		t.Fatalf("ordinary EC-3: %v", err)
+	}
+}
+
+func TestStreamMetadataFailure(t *testing.T) {
+	b := toneMP4(t, 0, 0)
+	const packet = 1600
+	pos := bytes.Index(b, []byte("mdat")) + 4 + packet*2
+	// Corrupt the third frame's EMDF size without touching the core audio.
+	start := bytes.Index(b[pos:pos+packet], []byte{0x58, 0x38})
+	b[pos+start+2] = 255
+	s, err := OpenMP4(bytes.NewReader(b), Surround714)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]float32, Samples*12)
+	if _, err := s.Read(buf); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if n, err := s.Read(buf); n != 0 || !errors.Is(err, ErrInvalid) {
+			t.Fatalf("metadata error lost: %d %v", n, err)
+		}
+	}
+	if err := s.SetPosition(0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Read(buf); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStreamRejectsTruncatedPacket(t *testing.T) {
+	data := toneMP4(t, 0, 0)
+	s, err := OpenMP4(bytes.NewReader(data[:len(data)-1]), Surround714)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := make([]float32, Samples*12)
+	for {
+		if _, err := s.Read(dst); err != nil {
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("truncated AU: %v", err)
+			}
+			break
+		}
+	}
+}
