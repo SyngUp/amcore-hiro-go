@@ -2,6 +2,7 @@ package eac3
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"io"
 	"math"
@@ -59,6 +60,32 @@ func TestSeekAccessUnit(t *testing.T) {
 	}
 	if skip, err := d.SeekAccessUnit(60, 1); err != nil || skip != SamplesPerFrame+97 {
 		t.Fatalf("priming: skip %d, err %v", skip, err)
+	}
+}
+
+func TestOutOfBoundsFragmentBox(t *testing.T) {
+	for _, tag := range []string{"trun", "traf"} {
+		t.Run(tag, func(t *testing.T) {
+			data := bytes.Clone(readFixture(t, "tones_48k_5p1_384k.eac3.mp4"))
+			pos := bytes.LastIndex(data, []byte(tag)) - 4
+			binary.BigEndian.PutUint32(data[pos:], binary.BigEndian.Uint32(data[pos:])+1)
+			d, err := OpenMP4(bytes.NewReader(data), MP4Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 32 {
+				_, _, err = d.NextAccessUnit()
+				if err != nil {
+					break
+				}
+			}
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("oversized %s reported %v, length %d", tag, err, d.Len())
+			}
+			if _, _, err = d.NextAccessUnit(); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("retry after invalid %s: %v", tag, err)
+			}
+		})
 	}
 }
 

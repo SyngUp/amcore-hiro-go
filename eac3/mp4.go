@@ -441,7 +441,7 @@ func (m *MP4Decoder) parseMoof(moof []byte, moofOff int64) error {
 	if len(m.ends) > 0 {
 		curEnd = m.ends[len(m.ends)-1]
 	}
-	forEachBox(moof, func(typ string, body []byte) bool {
+	err := forEachBox(moof, func(typ string, body []byte) bool {
 		if typ != "traf" {
 			return true
 		}
@@ -483,7 +483,7 @@ func (m *MP4Decoder) parseMoof(moof []byte, moofOff int64) error {
 		}
 
 		dataOff := baseOff
-		forEachBox(body, func(t2 string, trun []byte) bool {
+		err := forEachBox(body, func(t2 string, trun []byte) bool {
 			if t2 != "trun" {
 				return true
 			}
@@ -551,8 +551,14 @@ func (m *MP4Decoder) parseMoof(moof []byte, moofOff int64) error {
 			dataOff = runOff
 			return true
 		})
+		if err != nil {
+			parseErr = err
+		}
 		return parseErr == nil
 	})
+	if err != nil {
+		return err
+	}
 	return parseErr
 }
 
@@ -622,7 +628,7 @@ func parseMoovDolby(moov []byte) (*mp4DolbyTrack, error) {
 	mvex := findChildBox(moov, "mvex")
 	var found *mp4DolbyTrack
 	var parseErr error
-	forEachBox(moov, func(typ string, trak []byte) bool {
+	err := forEachBox(moov, func(typ string, trak []byte) bool {
 		if typ != "trak" {
 			return true
 		}
@@ -642,6 +648,9 @@ func parseMoovDolby(moov []byte) (*mp4DolbyTrack, error) {
 		found = tr
 		return false
 	})
+	if err != nil {
+		return nil, err
+	}
 	if parseErr != nil {
 		return nil, parseErr
 	}
@@ -714,14 +723,14 @@ func parseTrakDolby(trak, mdia, mvex []byte) (*mp4DolbyTrack, error) {
 	hasStszSamples := len(stsz) >= 12 && binary.BigEndian.Uint32(stsz[8:12]) > 0
 	if mvex != nil && !hasStszSamples {
 		tr.fragmented = true
-		forEachBox(mvex, func(typ string, body []byte) bool {
+		err := forEachBox(mvex, func(typ string, body []byte) bool {
 			if typ == "trex" && len(body) >= 24 && binary.BigEndian.Uint32(body[4:8]) == tr.trackID {
 				tr.defaultDur = binary.BigEndian.Uint32(body[12:16])
 				tr.defaultSize = binary.BigEndian.Uint32(body[16:20])
 			}
 			return true
 		})
-		return tr, nil
+		return tr, err
 	}
 	if err := parseProgressiveTables(stbl, tr); err != nil {
 		return nil, err
@@ -918,7 +927,9 @@ func parseProgressiveTables(stbl []byte, tr *mp4DolbyTrack) error {
 	return nil
 }
 
-func forEachBox(b []byte, fn func(typ string, body []byte) bool) {
+// A search can stop at the requested child. Indexing walks every child and
+// must distinguish a malformed extent from the end of a complete sequence.
+func forEachBox(b []byte, fn func(typ string, body []byte) bool) error {
 	for len(b) >= 8 {
 		sz := uint64(binary.BigEndian.Uint32(b[0:4]))
 		hlen := uint64(8)
@@ -928,19 +939,23 @@ func forEachBox(b []byte, fn func(typ string, body []byte) bool) {
 			sz = uint64(len(b))
 		case 1:
 			if len(b) < 16 {
-				return
+				return io.ErrUnexpectedEOF
 			}
 			sz = binary.BigEndian.Uint64(b[8:16])
 			hlen = 16
 		}
 		if sz < hlen || sz > uint64(len(b)) {
-			return
+			return io.ErrUnexpectedEOF
 		}
 		if !fn(typ, b[hlen:sz]) {
-			return
+			return nil
 		}
 		b = b[sz:]
 	}
+	if len(b) != 0 {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
 }
 
 func findChildBox(b []byte, path ...string) []byte {
