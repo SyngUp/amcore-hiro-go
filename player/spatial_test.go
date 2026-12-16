@@ -1,6 +1,7 @@
 package player
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -92,5 +93,35 @@ func TestSpatialRequiresMetadata(t *testing.T) {
 	defer core.Close()
 	if core.Channels() != 6 {
 		t.Fatal(core.Channels())
+	}
+}
+
+func TestProbeDolbyFilesMatchesPlayback(t *testing.T) {
+	for _, tc := range []struct{ file, codec string }{
+		{"tone_48k_5p1_448k.ac3.mp4", "ac3"},
+		{"tones_48k_5p1_384k.eac3.mp4", "ec3"},
+	} {
+		t.Run(tc.codec, func(t *testing.T) {
+			path := filepath.Join("..", "eac3", "testdata", tc.file)
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, err := ProbeFile(bytes.NewReader(data), int64(len(data)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := NewEngine(Events{})
+			defer e.Close()
+			h, err := e.OpenFile(t.Context(), FileRequest{Path: path})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Close()
+			if info.Type != "m4a" || info.Codec != tc.codec || info.SampleRate != 48000 ||
+				h.Format.Codec != info.Codec || h.Format.SampleRate != info.SampleRate || h.Format.Channels != 6 {
+				t.Fatalf("probe %+v, opened %+v", info, h.Format)
+			}
+		})
 	}
 }

@@ -17,7 +17,7 @@ type FileRequest struct {
 	Key     string
 }
 
-// OpenFile prepares local M4A (ALAC/AAC) or FLAC audio, including files saved
+// OpenFile prepares local MP4 or FLAC audio, including files saved
 // by the download package. It shares the streaming decoder, trim, seek, DSP
 // and transition path, without an HTTP server or a duplicate cache entry. Use
 // only trusted paths chosen by the application. OpenTrack never treats URLs as

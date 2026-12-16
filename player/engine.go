@@ -702,10 +702,9 @@ func (e *Engine) PrepareTrack(ctx, lifetime context.Context, req TrackRequest) (
 	return h, nil
 }
 
-// OpenTrack opens a track's audio as soon as its MP4 init headers arrive.
-// ALAC, AAC-LC and HE-AAC decode through the same path. With a cache and a
-// quality, a song already kept plays without using its URL; a URL-less
-// request is a cache probe and returns ErrCacheMiss when it isn't kept.
+// OpenTrack starts decoding once the stream headers arrive. With a cache
+// and a quality, a cached song plays without using its URL. A URL-less
+// request probes the cache and returns ErrCacheMiss on a miss.
 func (e *Engine) OpenTrack(ctx context.Context, req TrackRequest) (*TrackHandle, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -855,14 +854,11 @@ func (e *Engine) decodeTrack(ctx context.Context, req TrackRequest, dl *Download
 		case "alac", "flac":
 			format.Codec, format.BitDepth = dec.header.Codec, dec.header.BitDepth
 			verified = dec.header.SampleRate == format.SampleRate && dec.header.Channels == format.Channels
-		case "mp4a":
-			format.Codec = "aac"
-		case "ec-3":
-			format.Codec = "ec3"
-		case "ac-3":
-			format.Codec = "ac3"
 		default:
-			format.Codec = dec.header.Codec
+			format.Codec = mp4CodecName(dec.header.Codec)
+			if format.Codec == "" {
+				format.Codec = dec.header.Codec
+			}
 		}
 		if source.Codec == "" {
 			source.Codec = format.Codec

@@ -199,6 +199,22 @@ func (s *DecodedStream) setStarved(fn func() bool) {
 	}
 }
 
+// mp4CodecName maps a recognized audio sample entry to a player codec.
+// An EC-3 header alone cannot establish that the stream carries JOC.
+func mp4CodecName(entry string) string {
+	switch entry {
+	case "alac":
+		return "alac"
+	case "mp4a":
+		return "aac"
+	case "ec-3":
+		return "ec3"
+	case "ac-3":
+		return "ac3"
+	}
+	return ""
+}
+
 // openAudioStream dispatches dl to the live, FLAC, or MP4 decoder based on
 // stream metadata and container magic.
 func openAudioStream(dl *Download, st *StreamInfo, measure bool, active *atomic.Bool, layout spatial.Layout) (*DecodedStream, error) {
@@ -232,9 +248,8 @@ func openMP4Stream(dl *Download, measure bool, active *atomic.Bool, layout spati
 	return s, nil
 }
 
-// OpenMP4Stream opens an .m4a, of ALAC or AAC, HE-AAC among it, measuring the
-// spectrum of what it decodes. One cut into fragments, as a stream for DASH
-// is, plays as its fragments come, its length from its index.
+// OpenMP4Stream opens ALAC, AAC, AC-3 or EC-3 in MP4 and measures its
+// decoded spectrum. Fragmented tracks can play as their fragments arrive.
 func OpenMP4Stream(dl *Download) (*DecodedStream, error) {
 	return openMP4Stream(dl, true, nil, "")
 }
