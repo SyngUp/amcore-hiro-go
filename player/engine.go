@@ -871,7 +871,14 @@ func (e *Engine) decodeTrack(ctx context.Context, req TrackRequest, dl *Download
 		}
 		source.Channels = dec.header.Channels
 	}
-	p := audio.NewPlayer(stream)
+	prebuffer := 0
+	if format.Spatial != "" {
+		// A fresh playback device can consume its entire 250 ms queue
+		// immediately. Keep two more 40 ms writes ready so the first
+		// few spatial packets never play in isolation during startup.
+		prebuffer = format.SampleRate / 3
+	}
+	p := audio.NewPlayerWithPrebuffer(stream, prebuffer)
 	dur := req.ExpectedDuration
 	if d := p.Duration(); d > 0 {
 		dur = d

@@ -267,11 +267,19 @@ func (d closingDecoder) ChannelMask() uint32 { return ChannelMask(d.Decoder) }
 // ahead. d is used by one goroutine at a time. Closing the player closes d
 // if d is an io.Closer.
 func NewPlayer(d Decoder) *Player {
+	return NewPlayerWithPrebuffer(d, 0)
+}
+
+// NewPlayerWithPrebuffer is like NewPlayer, but holds the first samples after
+// opening or seeking until the decoder queues the requested number of source
+// frames or reaches its end. The mixer never blocks on the decoder.
+// The target is capped to fit the ring. Nonpositive values disable the hold.
+func NewPlayerWithPrebuffer(d Decoder, frames int) *Player {
 	// A fragmented decoder can revise Len while reading the final fragment.
 	// Snapshot all metadata before the decode goroutine owns the decoder.
 	rate, ch, length := d.SampleRate(), min(max(d.Channels(), 1), MaxChannels), d.Len()
 	layout := layoutFor(ch, ChannelMask(d))
-	s := newStream(d)
+	s := newStream(d, frames)
 	p := newPlayer(s, rate, ch, length)
 	p.v.layout = layout
 	// A player dropped while paused would leave its decoder waiting; one

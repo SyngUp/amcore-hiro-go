@@ -46,6 +46,8 @@ if err := p.Play(ctx, song); err != nil {
 
 `WithSpatial` defaults to EC-3. `WithQuality` and `WithQualityFor` take precedence. For a standalone engine, pass `player.WithSpatialOutput(layout)` to `player.NewEngine` and select the rendition separately. Output options apply to local files, fresh transfers, cached tracks and prefetches. The compressed cache key stays independent of the layout. AAC, ALAC, FLAC and plain AC-3 retain their own format. `player.ProbeFile` reports `ec3` for EC-3 regardless of object metadata. EC-3 with local rendering enabled must have usable JOC and OAMD. Open ordinary EC-3 without the option. Invalid or unsupported spatial metadata raises an error, including mid-track.
 
+At startup and after seeks, the engine collects one third of a second of decoded spatial audio before the mixer consumes it. A short or failed stream releases its remaining samples immediately at the end of decoding. This prevents a fast device queue fill from overtaking the first few packets. Under load it may take longer to hear the first sound. Direct reads from `spatial.Stream` do not have this extra threshold.
+
 Check the following fields of `Engine.SignalPath()` after activation.
 
 | Field | Meaning |
