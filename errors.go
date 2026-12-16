@@ -49,6 +49,7 @@ var (
 	ErrReauthRequired        = account.ErrReauthRequired
 	ErrRegionalUnavailable   = errors.New("amcore: track unavailable in storefront")
 	ErrNoHLSPlaylist         = fairplay.ErrNoHLSPlaylist
+	ErrNoClassicAssets       = errors.New("amcore: subPlaybackDispatch returned no Classic assets")
 )
 
 // ErrorCategory classifies err into a UI-agnostic semantic category:

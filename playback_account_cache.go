@@ -42,6 +42,15 @@ func (b *PlaybackAccount) CacheStats(ctx context.Context) (cache.Report, error) 
 		}
 		w.mu.Unlock()
 	}
+	if cl := b.manager.classicCache; cl != nil {
+		cl.mu.Lock()
+		for _, el := range cl.items {
+			if el.Value.(*classicCacheItem).accountID == b.account.playbackScope() {
+				manifests.Entries++
+			}
+		}
+		cl.mu.Unlock()
+	}
 	return cache.Report{cache.Keys: keys, cache.Manifests: manifests}, err
 }
 

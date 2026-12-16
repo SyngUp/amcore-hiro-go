@@ -52,6 +52,7 @@ type playbackAsset uint8
 const (
 	assetHLS playbackAsset = iota
 	assetWebPlayback
+	assetClassic
 )
 
 const (
@@ -656,8 +657,10 @@ func (m *Manager) NoteTargetCatalog(targetRegion string, targetSongs []ampapi.So
 		case isConfirmedPlaceholderCatalog(s):
 			m.crossRegion.markTargetUnavailableCatalog(now, target, id, assetHLS)
 			m.crossRegion.markTargetUnavailableCatalog(now, target, id, assetWebPlayback)
+			m.crossRegion.markTargetUnavailableCatalog(now, target, id, assetClassic)
 			m.evictTargetManifestCache(target, id, assetHLS)
 			m.evictTargetManifestCache(target, id, assetWebPlayback)
+			m.evictTargetManifestCache(target, id, assetClassic)
 		case s.ExtendedAssetURLsResolved:
 			// Extended asset URLs were resolved and no EnhancedHLS was present:
 			// revoke HLS attestation and evict M3U8 cache only, while leaving
@@ -1053,9 +1056,10 @@ func (m *Manager) warmCrossRegionEAFP(ctx context.Context, target string, peerRe
 			switch {
 			case !found || isConfirmedPlaceholderCatalog(s):
 				// Missing (404 / substitute-only ID) or confirmed placeholder:
-				// deny both HLS and WebPlayback for this peer.
+				// deny HLS, WebPlayback, and Classic for this peer.
 				m.crossRegion.set(recordNow, target, peer, id, assetHLS, false, targetEvidenceCatalog)
 				m.crossRegion.set(recordNow, target, peer, id, assetWebPlayback, false, targetEvidenceCatalog)
+				m.crossRegion.set(recordNow, target, peer, id, assetClassic, false, targetEvidenceCatalog)
 			case hasPlayableHLSCatalog(s):
 				// Exact song adamID carries a playable HLS asset in peer (respects
 				// any active Store-level real refusal via targetEvidenceCatalog).

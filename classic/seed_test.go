@@ -39,7 +39,7 @@ func TestParseSinf2MetadataAndSeedContext(t *testing.T) {
 	x16 := rampBytes(16)
 	c384 := rampBytes(384)
 	mid := rampBytes(60)
-	ctxA, err := NewClassicSeedContext(SeedContextOptions{accountFields: &SeedAccountFields{X16: x16, Context384: c384, Mid60: mid}})
+	ctxA, err := NewClassicSeedContext(SeedContextOptions{AccountFields: &SeedAccountFields{X16: x16, Context384: c384, Mid60: mid}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func TestParseSinf2MetadataAndSeedContext(t *testing.T) {
 	if ctxA.HasAccountMaterial() == false || ctxB.HasAccountMaterial() != false {
 		t.Fatal("HasAccountMaterial mismatch")
 	}
-	if _, err := NewClassicSeedContext(SeedContextOptions{accountFields: &SeedAccountFields{X16: x16[:15], Context384: c384, Mid60: mid}}); err == nil {
+	if _, err := NewClassicSeedContext(SeedContextOptions{AccountFields: &SeedAccountFields{X16: x16[:15], Context384: c384, Mid60: mid}}); err == nil {
 		t.Fatal("expected invalid fields error")
 	}
 	if _, err := NewClassicSeedContext(SeedContextOptions{FallbackSeed: make([]byte, 383)}); err == nil {

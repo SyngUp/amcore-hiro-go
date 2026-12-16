@@ -2,9 +2,11 @@ package classic
 
 import (
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/binary"
+	"io"
 	"testing"
 )
 
@@ -343,5 +345,148 @@ func TestExtractTrackSamplesRejectsCraftedStszOOM(t *testing.T) {
 	moov := makeTestBox("moov", makeTestBox("trak", makeTestBox("mdia", append(makeTestBox("hdlr", hdlrP), makeTestBox("minf", stbl)...))))
 	if _, err := listTrackSamples(moov, "soun"); err == nil {
 		t.Fatal("expected error for crafted stsz fixed sampleCount=0xFFFFFFFF")
+	}
+}
+
+func buildHeadMoovClassicAudioMP4(t *testing.T, ftypBrand string, sinfPayload []byte, audSamples [][]byte, ak, aiv []byte) []byte {
+	t.Helper()
+	encryptAudio := func(s []byte) []byte {
+		out := bytes.Clone(s)
+		nblk := (len(out) / 16) * 16
+		if nblk > 0 {
+			blk, _ := aes.NewCipher(ak)
+			cipher.NewCBCEncrypter(blk, aiv).CryptBlocks(out[:nblk], out[:nblk])
+		}
+		return out
+	}
+	ftypPayload := append([]byte(ftypBrand), 0, 0, 0, 0)
+	ftypPayload = append(ftypPayload, []byte(ftypBrand)...)
+	ftypPayload = append(ftypPayload, []byte("mp42isom")...)
+	ftyp := makeTestBox("ftyp", ftypPayload)
+
+	var mdatPayload []byte
+	var encSamples [][]byte
+	for _, s := range audSamples {
+		enc := encryptAudio(s)
+		encSamples = append(encSamples, enc)
+		mdatPayload = append(mdatPayload, enc...)
+	}
+
+	buildMoov := func(baseOffset uint32) []byte {
+		hdlrP := make([]byte, 16)
+		copy(hdlrP[8:12], "soun")
+		hdlr := makeTestBox("hdlr", hdlrP)
+		sinf := makeTestBox("sinf", sinfPayload)
+		// AudioSampleEntry v0 (28 bytes) + sinf child
+		entryBody := make([]byte, 28)
+		entryBody = append(entryBody, sinf...)
+		entry := makeTestBox("drms", entryBody)
+		stsdP := make([]byte, 8)
+		binary.BigEndian.PutUint32(stsdP[4:8], 1)
+		stsd := makeTestBox("stsd", append(stsdP, entry...))
+
+		stszP := make([]byte, 12+4*len(encSamples))
+		binary.BigEndian.PutUint32(stszP[8:12], uint32(len(encSamples)))
+		for i, s := range encSamples {
+			binary.BigEndian.PutUint32(stszP[12+i*4:16+i*4], uint32(len(s)))
+		}
+		stsz := makeTestBox("stsz", stszP)
+
+		stscP := make([]byte, 20)
+		binary.BigEndian.PutUint32(stscP[4:8], 1)
+		binary.BigEndian.PutUint32(stscP[8:12], 1)
+		binary.BigEndian.PutUint32(stscP[12:16], uint32(len(encSamples)))
+		binary.BigEndian.PutUint32(stscP[16:20], 1)
+		stsc := makeTestBox("stsc", stscP)
+
+		stcoP := make([]byte, 12)
+		binary.BigEndian.PutUint32(stcoP[4:8], 1)
+		binary.BigEndian.PutUint32(stcoP[8:12], baseOffset)
+		stco := makeTestBox("stco", stcoP)
+
+		stbl := makeTestBox("stbl", append(append(append(stsd, stsz...), stsc...), stco...))
+		minf := makeTestBox("minf", stbl)
+		mdia := makeTestBox("mdia", append(hdlr, minf...))
+		return makeTestBox("moov", makeTestBox("trak", mdia))
+	}
+
+	probeMoov := buildMoov(0)
+	freeBox := makeTestBox("free", make([]byte, 64))
+	mdatDataOff := uint32(len(ftyp) + len(probeMoov) + len(freeBox) + 8)
+	moov := buildMoov(mdatDataOff)
+	mdat := makeTestBox("mdat", mdatPayload)
+	out := append([]byte(nil), ftyp...)
+	out = append(out, moov...)
+	out = append(out, freeBox...)
+	out = append(out, mdat...)
+	return out
+}
+
+func TestDecryptMP4PatchesM4PFtypZeroesSinfAndStreamsBitIdentically(t *testing.T) {
+	t.Parallel()
+	ka := bytes.Repeat([]byte{0x11}, 16)
+	iva := bytes.Repeat([]byte{0x22}, 16)
+	kv := bytes.Repeat([]byte{0x33}, 16)
+	ivv := bytes.Repeat([]byte{0x44}, 16)
+	secretSinf := []byte("frmamp4aschiUSER_EMAIL_SECRET_DATA")
+	aud0 := bytes.Repeat([]byte{0xAB}, 48)
+	aud1 := bytes.Repeat([]byte{0xCD}, 37) // non-16-byte multiple tail
+
+	headMP4 := buildHeadMoovClassicAudioMP4(t, "M4P ", secretSinf, [][]byte{aud0, aud1}, ka, iva)
+	keys := map[string]TrackKey{"audio": {Key: ka, IV: iva}}
+
+	want, stats, err := DecryptMP4(headMP4, keys, true)
+	if err != nil {
+		t.Fatalf("DecryptMP4: %v", err)
+	}
+	if !stats.HeadFaststart || stats.BoxesPatched["ftyp"] != 2 || stats.BoxesPatched["mp4a"] != 1 || stats.BoxesPatched["free"] != 1 {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+	if bytes.Contains(want, []byte("M4P ")) {
+		t.Fatal("M4P brand still present in decrypted ftyp")
+	}
+	if bytes.Contains(want, []byte("USER_EMAIL_SECRET_DATA")) {
+		t.Fatal("sinf payload was not zeroed when patched to free")
+	}
+
+	// Head-moov DecryptMP4Stream must flush before mdat and match DecryptMP4 bit-for-bit.
+	var flushedAt int
+	var streamOut bytes.Buffer
+	stStats, err := DecryptMP4Stream(context.Background(), struct{ io.Reader }{bytes.NewReader(headMP4)}, &streamOut, keys, DecryptStreamOptions{
+		OnFlush: func() { flushedAt = streamOut.Len() },
+	})
+	if err != nil {
+		t.Fatalf("DecryptMP4Stream head-moov: %v", err)
+	}
+	if flushedAt <= 0 || flushedAt >= len(want) {
+		t.Fatalf("expected OnFlush after ftyp+moov before mdat, got flushedAt=%d total=%d", flushedAt, len(want))
+	}
+	if !stStats.HeadFaststart || !bytes.Equal(streamOut.Bytes(), want) {
+		t.Fatalf("DecryptMP4Stream head-moov mismatch: stats=%+v", stStats)
+	}
+
+	// Tail-moov multi-track container: both seekable and non-seekable DecryptMP4Stream must match DecryptMP4 bit-for-bit.
+	vid0 := bytes.Repeat([]byte{0x77}, 1200)
+	tailMP4 := buildClassicMP4Test(t, [][]byte{vid0}, kv, ivv, [][]byte{aud0, aud1}, ka, iva, nil, nil, nil, false, "", nil)
+	bothKeys := map[string]TrackKey{"video": {Key: kv, IV: ivv}, "audio": {Key: ka, IV: iva}}
+	wantTail, _, err := DecryptMP4(tailMP4, bothKeys, true)
+	if err != nil {
+		t.Fatalf("DecryptMP4 tail: %v", err)
+	}
+
+	var seekOut bytes.Buffer
+	if _, err := DecryptMP4Stream(context.Background(), bytes.NewReader(tailMP4), &seekOut, bothKeys, DecryptStreamOptions{}); err != nil {
+		t.Fatalf("DecryptMP4Stream tail seekable: %v", err)
+	}
+	if !bytes.Equal(seekOut.Bytes(), wantTail) {
+		t.Fatal("DecryptMP4Stream tail seekable mismatch")
+	}
+
+	var nonSeekOut bytes.Buffer
+	if _, err := DecryptMP4Stream(context.Background(), struct{ io.Reader }{bytes.NewReader(tailMP4)}, &nonSeekOut, bothKeys, DecryptStreamOptions{}); err != nil {
+		t.Fatalf("DecryptMP4Stream tail non-seekable: %v", err)
+	}
+	if !bytes.Equal(nonSeekOut.Bytes(), wantTail) {
+		t.Fatal("DecryptMP4Stream tail non-seekable mismatch")
 	}
 }

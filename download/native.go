@@ -49,10 +49,16 @@ type classicTrackClient interface {
 	ClassicSeedContext() *classic.ClassicSeedContext
 }
 
+func isClassicQuality(quality string) bool {
+	q := strings.ToLower(strings.TrimSpace(quality))
+	return q == "aac-classic" || q == "classic"
+}
+
 func native(ctx context.Context, c nativeClient, adamID, quality string, dst File) (*Result, error) {
 	if quality == "" {
 		quality = "alac"
 	}
+	wantClassic := isClassicQuality(quality)
 	codec, limits := resolveQuality(quality)
 	hc := c.HTTPClient()
 	// A playlist can switch origins at every level. Preserve the host's
@@ -70,13 +76,18 @@ func native(ctx context.Context, c nativeClient, adamID, quality string, dst Fil
 	var classicClient classicTrackClient
 	if cc, ok := c.(classicTrackClient); ok {
 		classicClient = cc
-		disp, err := cc.DispatchTrack(ctx, adamID, amcore.DispatchOptions{})
+		seedCtx := cc.ClassicSeedContext()
+		bootOnFirst := wantClassic && seedCtx != nil && !seedCtx.HasAccountMaterial() && seedCtx.FallbackSeed() == nil
+		disp, err := cc.DispatchTrack(ctx, adamID, amcore.DispatchOptions{Bootstrap: bootOnFirst})
 		if err != nil {
+			if wantClassic {
+				return nil, fmt.Errorf("download: select %s stream: %w", quality, err)
+			}
 			prefetchedErr = err
 		} else {
 			prefetched = disp
 			title = disp.Title
-			if shouldUseClassicDispatch(disp) {
+			if shouldUseClassicDispatch(disp, quality, codec) {
 				res, latest, handled, classicErr := nativeClassic(ctx, c, cc, adamID, quality, dst, disp, hc, headers)
 				if latest != nil {
 					prefetched = latest
@@ -87,14 +98,21 @@ func native(ctx context.Context, c nativeClient, adamID, quality string, dst Fil
 					return res, classicErr
 				}
 				classicFallbackErr = classicErr
+				if wantClassic {
+					return nil, fmt.Errorf("download: select %s stream: %w", quality, classicErr)
+				}
 				if prefetched == nil || prefetched.MasterURL == "" {
 					prefetched = nil
 					prefetchedErr = fairplay.ErrNoHLSPlaylist
 				} else {
 					prefetchedErr = nil
 				}
+			} else if wantClassic {
+				return nil, fmt.Errorf("download: select %s stream: %w", quality, amcore.ErrNoClassicAssets)
 			}
 		}
+	} else if wantClassic {
+		return nil, fmt.Errorf("download: select %s stream: %w", quality, amcore.ErrNoClassicAssets)
 	}
 	sel, err := playback.SelectEnhancedStream(ctx, playback.EnhancedSelectOptions{
 		SongID: adamID, Codec: codec, MaxSampleRate: limits.MaxSampleRate, MaxBitDepth: limits.MaxBitDepth,
@@ -225,19 +243,27 @@ func nativeKeySource(ctx context.Context, c nativeClient, adamID string, sel *pl
 	}, nil
 }
 
-func shouldUseClassicDispatch(disp *amcore.DispatchResult) bool {
+func shouldUseClassicDispatch(disp *amcore.DispatchResult, quality, codec string) bool {
 	if disp == nil || len(disp.ClassicAssets) == 0 {
 		return false
 	}
-	if disp.MasterURL == "" {
-		return true
+	if isClassicQuality(quality) {
+		for _, a := range disp.ClassicAssets {
+			if a.IsAudio() {
+				return true
+			}
+		}
+		return false
 	}
 	for _, a := range disp.ClassicAssets {
 		if a.IsVideo() {
 			return true
 		}
 	}
-	return false
+	// For audio-only tracks without an HLS master playlist, only fall back to
+	// Classic .m4p when the caller asked for AAC; strict lossless/Atmos requests
+	// must report missing codec rather than silently downloading lossy AAC.
+	return disp.MasterURL == "" && codec == hls.CodecAAC
 }
 
 func nativeClassic(ctx context.Context, c nativeClient, cc classicTrackClient, adamID, quality string, dst File, disp *amcore.DispatchResult, hc *http.Client, headers map[string]string) (*Result, *amcore.DispatchResult, bool, error) {
@@ -273,13 +299,21 @@ func nativeClassic(ctx context.Context, c nativeClient, cc classicTrackClient, a
 		return nil, disp, false, nil
 	}
 	preferVideo := false
-	for _, a := range disp.ClassicAssets {
-		if a.IsVideo() {
-			preferVideo = true
-			break
+	if !isClassicQuality(quality) {
+		for _, a := range disp.ClassicAssets {
+			if a.IsVideo() {
+				preferVideo = true
+				break
+			}
 		}
 	}
-	ordered, err := classic.OrderClassicAssets(disp.ClassicAssets, "best", preferVideo)
+	var ordered []classic.ClassicAsset
+	var err error
+	if preferVideo {
+		ordered, err = classic.OrderClassicAssets(disp.ClassicAssets, "best", true)
+	} else {
+		ordered, err = classic.OrderClassicAudioAssets(disp.ClassicAssets, 0)
+	}
 	if err != nil {
 		return nil, disp, false, err
 	}
@@ -318,32 +352,43 @@ func nativeClassic(ctx context.Context, c nativeClient, cc classicTrackClient, a
 		for name, km := range keys {
 			trackKeys[name] = classic.TrackKey{Key: km.Key, IV: km.IV}
 		}
-		plain, _, err := classic.DecryptMP4(data, trackKeys, true)
-		if err != nil {
-			lastErr = err
-			continue
-		}
+		var detectedCodec string
 		n, err := dst.save(ctx, func(out *os.File) error {
-			if _, err := out.Write(plain); err != nil {
+			stats, err := classic.DecryptMP4Stream(ctx, bytes.NewReader(data), out, trackKeys, classic.DecryptStreamOptions{})
+			if err != nil {
 				return err
 			}
+			detectedCodec = classicSelectionCodecFromMap(stats.TrackCodecs)
 			if dst.Progress != nil {
-				dst.Progress(int64(len(plain)), int64(len(plain)))
+				dst.Progress(int64(len(data)), int64(len(data)))
 			}
 			return nil
 		})
 		if err != nil {
+			// If decryption failed, try the next fallback flavor; file I/O errors abort.
+			if strings.Contains(err.Error(), "classic:") {
+				lastErr = err
+				continue
+			}
 			return nil, disp, true, err
 		}
 		title := disp.Title
 		if title == "" {
-			if s, ok := asset.Metadata["itemName"].(string); ok {
-				title = strings.TrimSpace(s)
-			}
+			title = asset.Title()
+		}
+		actualQuality := "classic"
+		if asset.IsAudio() {
+			actualQuality = "aac-classic"
 		}
 		return &Result{
 			Path: dst.Path, Bytes: n, Title: title,
-			Selection: playback.SelectionResult{RequestedQuality: quality, ActualQuality: "classic", Codec: classicSelectionCodec(plain)},
+			Selection: playback.SelectionResult{
+				RequestedQuality: quality,
+				ActualQuality:    actualQuality,
+				Codec:            detectedCodec,
+				SampleRate:       asset.SampleRate(),
+				BitRate:          asset.BitRate(),
+			},
 		}, disp, true, nil
 	}
 	if lastErr == nil {
@@ -356,8 +401,7 @@ func nativeClassic(ctx context.Context, c nativeClient, cc classicTrackClient, a
 	return nil, disp, false, lastErr
 }
 
-func classicSelectionCodec(plain []byte) string {
-	codecs := classic.InspectTrackCodecs(plain)
+func classicSelectionCodecFromMap(codecs map[string][]string) string {
 	for _, tag := range codecs["soun"] {
 		switch strings.ToLower(tag) {
 		case "alac":

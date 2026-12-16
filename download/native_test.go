@@ -381,8 +381,47 @@ func TestFetchClassicAssetPreservesCooldown(t *testing.T) {
 
 func TestClassicSelectionCodecReportsActualAudio(t *testing.T) {
 	audio, _ := nativeTestAudio(t)
-	if got := classicSelectionCodec(audio.Bytes()); got != "aac" {
-		t.Fatalf("classicSelectionCodec = %q, want aac", got)
+	if got := classicSelectionCodecFromMap(classic.InspectTrackCodecs(audio.Bytes())); got != "aac" {
+		t.Fatalf("classicSelectionCodecFromMap = %q, want aac", got)
+	}
+}
+
+func TestNativeStrictCodecDoesNotDowngradeClassicAudioOnly(t *testing.T) {
+	t.Parallel()
+	seed, err := classic.NewClassicSeedContext(classic.SeedContextOptions{
+		FallbackSeed: bytes.Repeat([]byte{0x11}, 384),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	audioOnly := []classic.ClassicAsset{{
+		Flavor:        "HQ",
+		FileExtension: "m4p",
+		URL:           "https://cdn.example/hq.m4p",
+		Sinfs:         []classic.SinfEntry{{ID: 1, Sinf2: []byte{1}}},
+	}}
+	for _, quality := range []string{"alac", "lossless", "hires", "ec3", "ac3"} {
+		t.Run(quality, func(t *testing.T) {
+			c := &classicReviewClient{
+				nativeTestClient: &nativeTestClient{Client: http.DefaultClient},
+				seed:             seed,
+				first:            &amcore.DispatchResult{ClassicAssets: audioOnly},
+			}
+			_, err := native(t.Context(), c, "1436643507", quality, File{Path: filepath.Join(t.TempDir(), "out.m4a")})
+			if !errors.Is(err, hls.ErrCodecNotFound) {
+				t.Fatalf("quality %q: err = %v, want ErrCodecNotFound", quality, err)
+			}
+		})
+	}
+	// Explicit aac-classic must surface DispatchTrack errors without WebPlayback fallback.
+	cErr := &classicReviewClient{
+		nativeTestClient: &nativeTestClient{Client: http.DefaultClient, media: "https://cdn.example/media.m3u8"},
+		seed:             seed,
+		bootstrapErr:     amcore.ErrSessionExpired,
+	}
+	cErr.seed, _ = classic.NewClassicSeedContext(classic.SeedContextOptions{})
+	if _, err := native(t.Context(), cErr, "1436643507", "aac-classic", File{Path: filepath.Join(t.TempDir(), "out.m4a")}); !errors.Is(err, amcore.ErrSessionExpired) || cErr.web != 0 {
+		t.Fatalf("explicit aac-classic dispatch err = %v, web = %d, want ErrSessionExpired and web=0", err, cErr.web)
 	}
 }
 
