@@ -17,9 +17,9 @@ const (
 	provChallengeMin = 324
 	provPTMMarker    = uint32(0xED9281D8)
 
-	PlatformMac     uint32 = 1
-	PlatformWindows uint32 = 2
-	PlatformAndroid uint32 = 4
+	platformMac     uint32 = 1
+	platformWindows uint32 = 2
+	platformAndroid uint32 = 4
 )
 
 // bodyEntropy carries the 84 random bytes embedded in a provisioning start body.
@@ -693,11 +693,11 @@ func (s *storeProvisioningSession) Finish(ptm, trustKey []byte) (StateBody, erro
 
 func gsaSecondarySizeForPlatform(platform uint32) (int, bool) {
 	switch platform {
-	case PlatformMac:
+	case platformMac:
 		return 400, true
-	case PlatformWindows:
-		return WindowsSecondarySize, true
-	case PlatformAndroid:
+	case platformWindows:
+		return windowsSecondarySize, true
+	case platformAndroid:
 		return 384, true
 	default:
 		return 0, false
@@ -905,7 +905,7 @@ func (s *grandSlamProvisioningSession) Finish(ptm, trustKey []byte) (StateBody, 
 		return StateBody{}, errors.New("auth: GrandSlam response belongs to a different start session")
 	}
 	sb := StateBody{
-		Profile:       ProfileGrandSlam,
+		Profile:       profileGrandSlam,
 		ProfileData:   append([]byte(nil), s.startBody[72:132]...),
 		Secondary:     append([]byte(nil), payload[4:4+secSize]...),
 		EncryptedSeed: append([]byte(nil), s.startBody[4:36]...),

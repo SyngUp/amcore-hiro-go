@@ -96,7 +96,7 @@ func TestCBCSDecrypterPatternAndSubsamples(t *testing.T) {
 		encryptCBCSRegionForTest(key, iv, prot2, 1, 9)...,
 	)
 
-	dec, err := NewCBCSDecrypter(key, iv, 1, 9)
+	dec, err := newCBCSDecrypter(key, iv, 1, 9)
 	if err != nil {
 		t.Fatalf("NewCBCSDecrypter: %v", err)
 	}
@@ -128,7 +128,7 @@ func TestDecryptSegmentMultiMoof(t *testing.T) {
 	plain2 := bytes.Repeat([]byte("B"), 48)
 
 	seg := append(makeMultiMoofMdat(t, plain1, key, iv1), makeMultiMoofMdat(t, plain2, key, iv2)...)
-	dec, err := NewCBCSDecrypter(key, nil, 0, 0)
+	dec, err := newCBCSDecrypter(key, nil, 0, 0)
 	if err != nil {
 		t.Fatalf("NewCBCSDecrypter: %v", err)
 	}
@@ -136,7 +136,7 @@ func TestDecryptSegmentMultiMoof(t *testing.T) {
 		Scheme:                 "cbcs",
 		DefaultPerSampleIVSize: 16,
 	}
-	out, err := DecryptSegment(seg, encInfo, dec)
+	out, err := decryptSegment(seg, encInfo, dec)
 	if err != nil {
 		t.Fatalf("DecryptSegment: %v", err)
 	}
@@ -164,7 +164,7 @@ func TestRebaseFragmentTimestamps(t *testing.T) {
 	moof := makeRawBox("moof", makeRawBox("traf", makeRawBox("tfdt", tfdtP[:])))
 	seg1 := append(sidx, moof...)
 
-	rebased1, base, err := RebaseFragmentTimestamps(seg1, nil)
+	rebased1, base, err := rebaseFragmentTimestamps(seg1, nil)
 	if err != nil {
 		t.Fatalf("RebaseFragmentTimestamps(seg1): %v", err)
 	}
@@ -176,7 +176,7 @@ func TestRebaseFragmentTimestamps(t *testing.T) {
 	binary.BigEndian.PutUint64(sidxP[12:20], 148000)
 	binary.BigEndian.PutUint64(tfdtP[4:12], 148000)
 	seg2 := append(makeRawBox("sidx", sidxP[:]), makeRawBox("moof", makeRawBox("traf", makeRawBox("tfdt", tfdtP[:])))...)
-	rebased2, _, err := RebaseFragmentTimestamps(seg2, base)
+	rebased2, _, err := rebaseFragmentTimestamps(seg2, base)
 	if err != nil {
 		t.Fatalf("RebaseFragmentTimestamps(seg2): %v", err)
 	}
@@ -219,7 +219,7 @@ func TestCBCSSubsampleCompactScatter(t *testing.T) {
 	blk, _ := aes.NewCipher(key)
 	ct := bytes.Clone(plain)
 	cipher.NewCBCEncrypter(blk, iv).CryptBlocks(ct, ct[:32])
-	dec, err := NewCBCSDecrypter(key, iv, 0, 0)
+	dec, err := newCBCSDecrypter(key, iv, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,11 +287,11 @@ func TestWalkRawBoxesHandlesUint64OverflowAndDecryptSegmentNoDataOffset(t *testi
 	mdat := mkBox("mdat", ct)
 	seg := append(moof, mdat...)
 
-	dec, err := NewCBCSDecrypter(key, iv, 0, 0)
+	dec, err := newCBCSDecrypter(key, iv, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := DecryptSegment(seg, InitEncryption{Scheme: "cbcs", DefaultConstantIV: iv}, dec)
+	out, err := decryptSegment(seg, InitEncryption{Scheme: "cbcs", DefaultConstantIV: iv}, dec)
 	if err != nil {
 		t.Fatalf("DecryptSegment without trun data-offset: %v", err)
 	}
@@ -334,7 +334,7 @@ func TestDecryptSegmentMultiTrafBaseDataOffsetAndOrphanMoof(t *testing.T) {
 		seen = append(seen, sample[0])
 		return nil
 	})
-	if _, err := DecryptSegment(seg, InitEncryption{Scheme: "cbcs", DefaultConstantIV: make([]byte, 16)}, rec); err != nil {
+	if _, err := decryptSegment(seg, InitEncryption{Scheme: "cbcs", DefaultConstantIV: make([]byte, 16)}, rec); err != nil {
 		t.Fatalf("DecryptSegment multi-traf: %v", err)
 	}
 	if !bytes.Equal(seen, []byte{1, 2}) {
@@ -343,13 +343,13 @@ func TestDecryptSegmentMultiTrafBaseDataOffsetAndOrphanMoof(t *testing.T) {
 
 	// Trailing orphan moof without matching mdat must return an error.
 	withTrailing := append(bytes.Clone(seg), moof...)
-	if _, err := DecryptSegment(withTrailing, InitEncryption{Scheme: "cbcs", DefaultConstantIV: make([]byte, 16)}, rec); err == nil {
+	if _, err := decryptSegment(withTrailing, InitEncryption{Scheme: "cbcs", DefaultConstantIV: make([]byte, 16)}, rec); err == nil {
 		t.Fatal("expected error for trailing orphan moof without mdat")
 	}
 
 	// Back-to-back moof without intervening mdat must return an error.
 	doubleMoof := append(bytes.Clone(moof), seg...)
-	if _, err := DecryptSegment(doubleMoof, InitEncryption{Scheme: "cbcs", DefaultConstantIV: make([]byte, 16)}, rec); err == nil {
+	if _, err := decryptSegment(doubleMoof, InitEncryption{Scheme: "cbcs", DefaultConstantIV: make([]byte, 16)}, rec); err == nil {
 		t.Fatal("expected error for consecutive moof without mdat")
 	}
 }

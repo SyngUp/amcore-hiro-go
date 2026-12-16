@@ -7,7 +7,7 @@ import (
 )
 
 func TestSeedExpandGoldenVectors(t *testing.T) {
-	out, err := DeriveSeed(make([]byte, 16), make([]byte, 384), make([]byte, 60), 0, 0)
+	out, err := deriveSeed(make([]byte, 16), make([]byte, 384), make([]byte, 60), 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +28,7 @@ func TestSeedExpandGoldenVectors(t *testing.T) {
 		k[i] = byte(i)
 	}
 	const mask = uint64(0x3A2623BB4DD32B71)
-	out, err = DeriveSeed(x, c, k, 0x01020304^mask, 0x1122334455^mask)
+	out, err = deriveSeed(x, c, k, 0x01020304^mask, 0x1122334455^mask)
 	if err != nil {
 		t.Fatal(err)
 	}

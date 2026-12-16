@@ -17,10 +17,10 @@ import (
 )
 
 const (
-	KBSyncLength        = 164
-	KBSyncContextLength = 12
-	KBSyncInnerLength   = 128
-	KBSyncMACLength     = 20
+	kbsyncLength        = 164
+	kbsyncContextLength = 12
+	kbsyncInnerLength   = 128
+	kbsyncMACLength     = 20
 	kbsyncFixedMagic    = uint32(0x92DA105C)
 )
 
@@ -97,7 +97,7 @@ func kbsyncSampleNonzero(n int) ([]byte, error) {
 }
 
 // HardwareFromGUID extracts raw hardware bytes (6B, 18B, or 20B) from a dotted or hex GUID string.
-func HardwareFromGUID(guid string) ([]byte, error) {
+func hardwareFromGUID(guid string) ([]byte, error) {
 	s := strings.TrimSpace(guid)
 	if s == "" {
 		return nil, errors.New("kbsync: guid must not be empty")
@@ -114,7 +114,7 @@ func HardwareFromGUID(guid string) ([]byte, error) {
 }
 
 // PaddedInteger encodes a 1..27-bit unsigned integer into the 32-bit padded kbsync record format.
-func PaddedInteger(value, randBits uint32) (uint32, error) {
+func paddedInteger(value, randBits uint32) (uint32, error) {
 	width := uint32(1)
 	if value != 0 {
 		width = uint32(bits.Len32(value))
@@ -126,7 +126,7 @@ func PaddedInteger(value, randBits uint32) (uint32, error) {
 }
 
 // DecodePaddedInteger decodes a 32-bit padded kbsync record integer into (value, randBits).
-func DecodePaddedInteger(word uint32) (value, randBits uint32, err error) {
+func decodePaddedInteger(word uint32) (value, randBits uint32, err error) {
 	width := (word >> 27) & 0x1F
 	if width == 0 || width > 27 {
 		return 0, 0, fmt.Errorf("kbsync: invalid padded integer width %d", width)
@@ -337,19 +337,19 @@ func kbsyncPrehashByteKernel(state319, table64, pad64 []byte) (st, tab, pad, out
 }
 
 // PrepareKBSyncKeyBody derives the 255-byte MD5 body from hardware (6/18/20B) and context (12B).
-func PrepareKBSyncKeyBody(hardware, context []byte) ([]byte, error) {
+func prepareKBSyncKeyBody(hardware, context []byte) ([]byte, error) {
 	hlen := len(hardware)
 	if hlen != 6 && hlen != 18 && hlen != 20 {
 		return nil, fmt.Errorf("kbsync: hardware must be 6, 18, or 20 bytes, got %d", hlen)
 	}
-	if len(context) != KBSyncContextLength {
-		return nil, fmt.Errorf("kbsync: context must be %d bytes, got %d", KBSyncContextLength, len(context))
+	if len(context) != kbsyncContextLength {
+		return nil, fmt.Errorf("kbsync: context must be %d bytes, got %d", kbsyncContextLength, len(context))
 	}
 	body := kbsyncPrehashTemplate
 	for i := 0; i < hlen; i++ {
 		body[i] ^= hardware[i]
 	}
-	for i := 0; i < KBSyncContextLength; i++ {
+	for i := 0; i < kbsyncContextLength; i++ {
 		body[hlen+i] ^= context[i]
 	}
 	for i := 0; i < hlen+8; i++ {
@@ -376,11 +376,11 @@ func PrepareKBSyncKeyBody(hardware, context []byte) ([]byte, error) {
 }
 
 // DeriveKBSyncKeys derives (innerKey, macKey) for a 00040004 kbsync packet.
-func DeriveKBSyncKeys(dsid uint64, hardware, context []byte) (innerKey, macKey []byte, err error) {
+func deriveKBSyncKeys(dsid uint64, hardware, context []byte) (innerKey, macKey []byte, err error) {
 	if dsid == 0 {
 		return nil, nil, errors.New("kbsync: dsid must be non-zero")
 	}
-	body, err := PrepareKBSyncKeyBody(hardware, context)
+	body, err := prepareKBSyncKeyBody(hardware, context)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -408,7 +408,7 @@ func DeriveKBSyncKeys(dsid uint64, hardware, context []byte) (innerKey, macKey [
 }
 
 // KBSyncOptions customizes GenerateKBSync (nil/zero fields are randomly generated).
-type KBSyncOptions struct {
+type kbsyncOptions struct {
 	Context   []byte
 	TxType    uint32
 	Rand1     *uint32
@@ -427,8 +427,8 @@ func kbsyncRandomU32() (uint32, error) {
 }
 
 // BuildKBSyncInnerPlaintext constructs the 128-byte inner record plaintext for a 00040004 kbsync packet.
-func BuildKBSyncInnerPlaintext(opts *KBSyncOptions) ([]byte, error) {
-	var o KBSyncOptions
+func buildKBSyncInnerPlaintext(opts *kbsyncOptions) ([]byte, error) {
+	var o kbsyncOptions
 	if opts != nil {
 		o = *opts
 	}
@@ -474,15 +474,15 @@ func BuildKBSyncInnerPlaintext(opts *KBSyncOptions) ([]byte, error) {
 	if len(t16) != 16 {
 		return nil, fmt.Errorf("kbsync: trailer16 must be 16 bytes, got %d", len(t16))
 	}
-	w1, err := PaddedInteger(1, r1)
+	w1, err := paddedInteger(1, r1)
 	if err != nil {
 		return nil, err
 	}
-	w52, err := PaddedInteger(52, r52)
+	w52, err := paddedInteger(52, r52)
 	if err != nil {
 		return nil, err
 	}
-	buf := make([]byte, KBSyncInnerLength)
+	buf := make([]byte, kbsyncInnerLength)
 	binary.BigEndian.PutUint32(buf[0:4], 0x00000069)
 	binary.BigEndian.PutUint16(buf[4:6], 0x0149)
 	binary.BigEndian.PutUint16(buf[14:16], 0x0042)
@@ -501,11 +501,11 @@ func BuildKBSyncInnerPlaintext(opts *KBSyncOptions) ([]byte, error) {
 }
 
 // AssembleKBSyncPacket encrypts a 128B plaintext and assembles the 164B 00040004 kbsync packet.
-func AssembleKBSyncPacket(dsid uint64, hardware, context, plaintext128 []byte) ([]byte, error) {
-	if len(plaintext128) != KBSyncInnerLength {
-		return nil, fmt.Errorf("kbsync: plaintext128 must be %d bytes, got %d", KBSyncInnerLength, len(plaintext128))
+func assembleKBSyncPacket(dsid uint64, hardware, context, plaintext128 []byte) ([]byte, error) {
+	if len(plaintext128) != kbsyncInnerLength {
+		return nil, fmt.Errorf("kbsync: plaintext128 must be %d bytes, got %d", kbsyncInnerLength, len(plaintext128))
 	}
-	innerKey, macKey, err := DeriveKBSyncKeys(dsid, hardware, context)
+	innerKey, macKey, err := deriveKBSyncKeys(dsid, hardware, context)
 	if err != nil {
 		return nil, err
 	}
@@ -513,7 +513,7 @@ func AssembleKBSyncPacket(dsid uint64, hardware, context, plaintext128 []byte) (
 	if err != nil {
 		return nil, err
 	}
-	pkt := make([]byte, 0, KBSyncLength)
+	pkt := make([]byte, 0, kbsyncLength)
 	pkt = append(pkt, kbsyncHeader[:]...)
 	pkt = append(pkt, context...)
 	pkt = append(pkt, ct...)
@@ -524,38 +524,38 @@ func AssembleKBSyncPacket(dsid uint64, hardware, context, plaintext128 []byte) (
 }
 
 // GenerateKBSync generates a fresh 164-byte 00040004 kbsync packet.
-func GenerateKBSync(dsid uint64, hardware []byte, opts *KBSyncOptions) ([]byte, error) {
+func generateKBSync(dsid uint64, hardware []byte, opts *kbsyncOptions) ([]byte, error) {
 	var ctx []byte
 	var err error
 	if opts != nil && len(opts.Context) > 0 {
 		ctx = opts.Context
 	} else {
-		if ctx, err = kbsyncSampleNonzero(KBSyncContextLength); err != nil {
+		if ctx, err = kbsyncSampleNonzero(kbsyncContextLength); err != nil {
 			return nil, err
 		}
 	}
-	pt, err := BuildKBSyncInnerPlaintext(opts)
+	pt, err := buildKBSyncInnerPlaintext(opts)
 	if err != nil {
 		return nil, err
 	}
-	return AssembleKBSyncPacket(dsid, hardware, ctx, pt)
+	return assembleKBSyncPacket(dsid, hardware, ctx, pt)
 }
 
 // GenerateKBSyncForGUID extracts hardware bytes from guid and generates a 164B kbsync packet.
-func GenerateKBSyncForGUID(dsid uint64, guid string, opts *KBSyncOptions) ([]byte, error) {
-	hw, err := HardwareFromGUID(guid)
+func generateKBSyncForGUID(dsid uint64, guid string, opts *kbsyncOptions) ([]byte, error) {
+	hw, err := hardwareFromGUID(guid)
 	if err != nil {
 		return nil, err
 	}
-	return GenerateKBSync(dsid, hw, opts)
+	return generateKBSync(dsid, hw, opts)
 }
 
 // VerifyKBSync verifies header, length, and 20-byte HMAC-SHA1 MAC of a 164B kbsync packet.
-func VerifyKBSync(packet []byte, dsid uint64, hardware []byte) bool {
-	if len(packet) != KBSyncLength || !bytes.Equal(packet[:4], kbsyncHeader[:]) {
+func verifyKBSync(packet []byte, dsid uint64, hardware []byte) bool {
+	if len(packet) != kbsyncLength || !bytes.Equal(packet[:4], kbsyncHeader[:]) {
 		return false
 	}
-	_, macKey, err := DeriveKBSyncKeys(dsid, hardware, packet[4:16])
+	_, macKey, err := deriveKBSyncKeys(dsid, hardware, packet[4:16])
 	if err != nil {
 		return false
 	}
@@ -565,7 +565,7 @@ func VerifyKBSync(packet []byte, dsid uint64, hardware []byte) bool {
 }
 
 // DecodedKBSync holds the verified and decrypted fields of a 164B kbsync packet.
-type DecodedKBSync struct {
+type decodedKBSync struct {
 	Header       []byte
 	Context      []byte
 	InnerKey     []byte
@@ -592,15 +592,15 @@ type DecodedKBSync struct {
 }
 
 // DecryptKBSync verifies MAC and decrypts a 164B 00040004 kbsync packet.
-func DecryptKBSync(packet []byte, dsid uint64, hardware []byte) (*DecodedKBSync, error) {
-	if len(packet) != KBSyncLength {
-		return nil, fmt.Errorf("kbsync: expected %dB packet, got %dB", KBSyncLength, len(packet))
+func decryptKBSync(packet []byte, dsid uint64, hardware []byte) (*decodedKBSync, error) {
+	if len(packet) != kbsyncLength {
+		return nil, fmt.Errorf("kbsync: expected %dB packet, got %dB", kbsyncLength, len(packet))
 	}
 	if !bytes.Equal(packet[:4], kbsyncHeader[:]) {
 		return nil, fmt.Errorf("kbsync: unexpected header %x", packet[:4])
 	}
 	ctx := append([]byte(nil), packet[4:16]...)
-	innerKey, macKey, err := DeriveKBSyncKeys(dsid, hardware, ctx)
+	innerKey, macKey, err := deriveKBSyncKeys(dsid, hardware, ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -613,15 +613,15 @@ func DecryptKBSync(packet []byte, dsid uint64, hardware []byte) (*DecodedKBSync,
 	if err != nil {
 		return nil, err
 	}
-	p1Val, p1Rand, err := DecodePaddedInteger(binary.BigEndian.Uint32(pt[29:33]))
+	p1Val, p1Rand, err := decodePaddedInteger(binary.BigEndian.Uint32(pt[29:33]))
 	if err != nil {
 		return nil, err
 	}
-	p52Val, p52Rand, err := DecodePaddedInteger(binary.BigEndian.Uint32(pt[37:41]))
+	p52Val, p52Rand, err := decodePaddedInteger(binary.BigEndian.Uint32(pt[37:41]))
 	if err != nil {
 		return nil, err
 	}
-	return &DecodedKBSync{
+	return &decodedKBSync{
 		Header:       append([]byte(nil), packet[:4]...),
 		Context:      ctx,
 		InnerKey:     innerKey,

@@ -22,7 +22,7 @@ func TestKeybagPrimitiveVectors(t *testing.T) {
 		{make([]byte, 256), "7a09f76935add1e6a5862d91bf08457b"},
 		{rampBytes(256), "942483d99ab68bc8b553d5069360471c"},
 	} {
-		got, err := X16FromTraw(tc.in)
+		got, err := x16FromTraw(tc.in)
 		if err != nil || hex.EncodeToString(got) != tc.want {
 			t.Fatalf("X16FromTraw = %x, %v; want %s", got, err, tc.want)
 		}
@@ -34,7 +34,7 @@ func TestKeybagPrimitiveVectors(t *testing.T) {
 		{make([]byte, 16), "2d5a3410949976d1ef8e06ed0c900fdf"},
 		{rampBytes(16), "0da2ca3cf0e885e1b33f4d073018d3b6"},
 	} {
-		got, err := Run439(tc.in)
+		got, err := run439(tc.in)
 		if err != nil || hex.EncodeToString(got) != tc.want {
 			t.Fatalf("Run439 = %x, %v; want %s", got, err, tc.want)
 		}
@@ -48,7 +48,7 @@ func TestKeybagPrimitiveVectors(t *testing.T) {
 		{rampBytes(16), "4f916b90c6fb8d8acce9a84b1d3625c1"},
 		{ramp64, "4f916b90c6fb8d8acce9a84b1d3625c10ad18201e100e0996da679f827d399c1017c128044d2d1a7974f94583addcddcd2fa0c9469743996e1885b09bb16d43f"},
 	} {
-		got, err := Decrypt408(tc.in, key)
+		got, err := decrypt408(tc.in, key)
 		want, _ := hex.DecodeString(tc.want)
 		if err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("Decrypt408 = %x, %v; want %s", got, err, tc.want)
@@ -67,7 +67,7 @@ func TestKeybagRoundTripVectors(t *testing.T) {
 	}
 	dec := func(s string) []byte { b, _ := hex.DecodeString(s); return b }
 	for i, tc := range cases {
-		res, err := DecryptSubKeyBag(dec(tc.bag), dec(tc.plain), tc.dsid, dec(tc.mid18))
+		res, err := decryptSubKeyBag(dec(tc.bag), dec(tc.plain), tc.dsid, dec(tc.mid18))
 		if err != nil {
 			t.Fatalf("case %d: %v", i, err)
 		}

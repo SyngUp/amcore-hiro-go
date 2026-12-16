@@ -14,7 +14,7 @@ import (
 
 const (
 	ProfileStore     uint64 = 0xFFFFFFFFFFFFFFFF
-	ProfileGrandSlam uint64 = 0xFFFFFFFFFFFFFFFE
+	profileGrandSlam uint64 = 0xFFFFFFFFFFFFFFFE
 )
 
 var (
@@ -89,7 +89,7 @@ func (s StateBody) Validate() error {
 		if len(s.Secondary) != 272 {
 			return fmt.Errorf("auth: store profile requires 272-byte secondary, got %d", len(s.Secondary))
 		}
-	case ProfileGrandSlam:
+	case profileGrandSlam:
 		if len(s.Secondary) != 208 && len(s.Secondary) != 384 && len(s.Secondary) != 400 {
 			return fmt.Errorf("auth: grandslam profile requires 208, 384, or 400-byte secondary, got %d", len(s.Secondary))
 		}

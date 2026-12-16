@@ -1,9 +1,154 @@
 package classic
 
 import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/binary"
 	"encoding/hex"
 	"testing"
 )
+
+type testSIDSRecordSpec struct {
+	id   *uint64
+	x16  []byte
+	c384 []byte
+}
+
+// buildTestSIDSSnapshot synthesizes an authenticated IC-Info.sids test fixture
+// for androidID using the same synthetic layout as Hiro's test_classic_seed.py.
+func buildTestSIDSSnapshot(t *testing.T, androidID string, salt []byte, stride int, specs []testSIDSRecordSpec) []byte {
+	t.Helper()
+	src18, err := sidsDeviceSource(androidID)
+	if err != nil {
+		t.Fatalf("sidsDeviceSource: %v", err)
+	}
+	ks, err := sidsDeriveParserKeystream(src18, salt, stride)
+	if err != nil {
+		t.Fatalf("sidsDeriveParserKeystream: %v", err)
+	}
+	ksLen := len(ks)
+	divKS := ksLen - 5
+	ksU32 := func(off int) uint32 {
+		p := off % divKS
+		return binary.BigEndian.Uint32(ks[p : p+4])
+	}
+	hdrSize := func(pos int) int {
+		return (4 + int(ks[pos%ksLen]%5)) +
+			int(ks[(0x137*pos)%ksLen]%13) +
+			8 +
+			int((ks[(0xD3*pos)%ksLen]^0x77)%13)
+	}
+	encTLV := func(pos, tagID int, body []byte) []byte {
+		tagLen := 4 + int(ks[pos%ksLen]%5)
+		pad2 := int(ks[(0x137*pos)%ksLen] % 13)
+		pad3 := int((ks[(0xD3*pos)%ksLen] ^ 0x77) % 13)
+		toff := tagID + stride*(pos%(10*stride))
+		mulK := ksU32(0x14) | 1
+		rawLen := ((uint32(len(body)) ^ ksU32(0x1BBC)) * mulK) + ksU32(0x226)
+		var hdr8 [8]byte
+		binary.BigEndian.PutUint32(hdr8[4:8], rawLen)
+		for k := 0; k < 16; k++ {
+			a := ks[(k+17)%ksLen] & 7
+			b := ks[(2*k+15)%ksLen] & 7
+			if a != b {
+				hdr8[a], hdr8[b] = hdr8[b], hdr8[a]
+			}
+		}
+		out := make([]byte, 0, tagLen+pad2+8+pad3+len(body))
+		out = append(out, ks[toff:toff+tagLen]...)
+		out = append(out, make([]byte, pad2)...)
+		out = append(out, hdr8[:]...)
+		out = append(out, make([]byte, pad3)...)
+		out = append(out, body...)
+		return out
+	}
+	encAffine := func(plain []byte) []byte {
+		out := make([]byte, len(plain))
+		for i, v := range plain {
+			out[i] = byte((int(v)*(2*i+1) + i) & 0xFF)
+		}
+		return out
+	}
+	encRecID := func(posBody int, recID uint64) []byte {
+		mulID := ksU32(0x11E3) | 1
+		addID := ksU32(0x2746) * uint32(2*posBody+1)
+		xorID := ksU32(0x193D)
+		hi := uint32(recID >> 32)
+		lo := uint32(recID)
+		hiIn := ((hi ^ addID) * mulID) + xorID
+		loIn := ((lo ^ xorID) * mulID) + addID
+		var out [8]byte
+		binary.BigEndian.PutUint32(out[0:4], hiIn)
+		binary.BigEndian.PutUint32(out[4:8], loIn)
+		return out[:]
+	}
+
+	ptBase := 4 + len(salt) + 1
+	pad0 := int(ks[0] % 35)
+	pos := ptBase + 12 + pad0
+	mulC := ksU32(0x0C) | 1
+	addC := ksU32(0x14A)
+	xorC := ksU32(0x9FC)
+	var tlvs []byte
+	for _, spec := range specs {
+		p := pos + hdrSize(pos)
+		var rparts []byte
+		if spec.id != nil {
+			t1 := encTLV(p, 1, encRecID(p+hdrSize(p), *spec.id))
+			rparts = append(rparts, t1...)
+			p += len(t1)
+		}
+		if spec.x16 != nil && spec.c384 != nil {
+			dp := p + hdrSize(p)
+			clenRaw := ((uint32(384) ^ xorC) * mulC) + addC
+			var clenBuf [4]byte
+			binary.BigEndian.PutUint32(clenBuf[:], clenRaw)
+			t12 := encTLV(dp, 12, append(clenBuf[:], encAffine(spec.c384)...))
+			dp += len(t12)
+			t13 := encTLV(dp, 13, encAffine(spec.x16))
+			td := encTLV(p, 2, append(t12, t13...))
+			rparts = append(rparts, td...)
+			p += len(td)
+		}
+		rec := encTLV(pos, 0, rparts)
+		tlvs = append(tlvs, rec...)
+		pos += len(rec)
+	}
+
+	raw := make([]byte, 0, 12+pad0+len(tlvs)+16)
+	hdrMagic, _ := hex.DecodeString("8a817f1c831a2b65")
+	raw = append(raw, hdrMagic...)
+	var strideBuf [4]byte
+	binary.BigEndian.PutUint32(strideBuf[:], uint32(stride))
+	raw = append(raw, strideBuf[:]...)
+	raw = append(raw, make([]byte, pad0)...)
+	raw = append(raw, tlvs...)
+	padByte := 16 - (len(raw) % 16)
+	raw = append(raw, make([]byte, padByte)...)
+
+	h1 := sidsComputeH1(salt, src18)
+	h1Pre := make([]byte, 16)
+	for i := 0; i < 16; i++ {
+		h1Pre[i] = h1[i] ^ sidsPreCipherXor[i]
+	}
+	kAES, err := sidsAESECBEncrypt(sidsS3KEnc1, h1Pre)
+	if err != nil {
+		t.Fatalf("sidsAESECBEncrypt: %v", err)
+	}
+	ct, err := sidsAESCBCEncrypt(kAES, sidsS3CBCIV, raw)
+	if err != nil {
+		t.Fatalf("sidsAESCBCEncrypt: %v", err)
+	}
+	body := make([]byte, 0, 5+len(salt)+len(ct)+1+20)
+	body = append(body, 0x00, 0x0a, 0x00, 0x02, byte(len(salt)+1))
+	body = append(body, salt...)
+	body = append(body, ct...)
+	body = append(body, byte(padByte))
+	mac := hmac.New(sha1.New, sidsDeriveHMACKeyFromH1(h1))
+	mac.Write(body)
+	return append(body, mac.Sum(nil)...)
+}
 
 func TestSIDSDeviceSourceVectors(t *testing.T) {
 	cases := []struct{ aid, want string }{
@@ -26,35 +171,62 @@ func TestSIDSDeviceSourceVectors(t *testing.T) {
 }
 
 func TestSIDSSnapshotVectors(t *testing.T) {
-	type vec struct {
-		aid, s1, h3full, h3part string
-		f1, fh3                 []string
-		fhp                     []string
+	const aid = "0123456789abcdef"
+	salt := []byte{0x11, 0x22, 0x33, 0x44}
+	id101 := uint64(101)
+	id202 := uint64(202)
+	x16A := make([]byte, 16)
+	x16B := make([]byte, 16)
+	for i := 0; i < 16; i++ {
+		x16A[i] = byte(i)
+		x16B[i] = byte(16 + i)
 	}
-	cases := []vec{
-		{aid: "9e1d4bc5ffc163b0", s1: "000a000206ee7cdd8183a7533c85ed0818707305458a2d63758286974c1033aa23a1dc5b20d4efb1dd079f1f6b9282b238c1f81b186be2e0c4f6b9fd007f3c6f04de8a24ad22afc4db2b98ed77168adbef6eadb817fa0dd8f2096476650952da48adaf44d90eb3c21bea5a93340c490adebd3c57c9a80068cff5563dd65bbcf4f4ae27877182a7b862dd3d9a19a16320dad1b758fddb995d1e2a75293f89d696bd8d23b2b6e156fca13fba40e288cce6ce94b02f4e77e0ca0c50d63094353f729a037e91507f45ff968c7544d76c51d468855bfd5cdd34509197a2aa65ebf810cc8ba4e10619ecf193bcc02e73e6569fd873d55ea492e82ee2c9ed1a885255fd423d9653a4631f6f59f0f2c2c8b5aea05607195f46193ca3856d42b341495c2e61b13c0c8cdfbe0fce8925f7e82a46a0c52e68816e0a65753003213fec65dd5bf54b064ab7f9d55de266c1fb55c0a93b222b85f621eaa55ad7c148a42be46104d4f080bcff8a7bcb2a2688e905ddca530065895d31fedabdf8bfea6eeb7e865632c1550c65c5871cf829744645f0d8cadb02fbc940bad0554c293ded0af70c584eccb161b144417f7bd41596e9cbf759377e89d8a847c29f01da7240b009f58b3fa8d079e8ac206a6c87f43f963fcdad8a28ec55d17c1971f4cdc1a9dc5dae08944249ae72b6f8c46ceedcce384352c8aabea3704bc128004116549b7cb7c2518ceebfabb4b6c9a7b49cd07e0ceb25a0308c39639d07da5510c0af72d0bab3ade409e28acb599e77667401b93ec53db198d9c4016157611d28c2bb3b55e68256b2d6f95af03d9a19c75408a8cb8590daaa8453e6e0d7cfd7e36324df60195d", h3full: "000a000206ee7cdd8183a7533c85ed0818707305458a2d63758286974c1033aa23a1dc5b20d4efb1dd079f1f6b9282b238c1f81b186be2e0c4f6b9fd007f3c6f04de8a24ad22afc4db2b98ed77168adbef6eadb817fa0dd8f2096476650952da48adaf44d90eb3c21bea5a93340c490adebd3c57c9a80068cff5563dd65bbcf4f4ae27877182a7b862dd3d9a19a16320dad1b758fddb995d1e2a75293f89d696bd8d23b2b6e156fca13fba40e288cce6ce94b02f4e77e0ca0c50d63094353f729a037e91507f45ff968c7544d76c51d468855bfd5cdd34509197a2aa65ebf810cc8ba4e10619ecf193bcc02e73e6569fd873d55ea492e82ee2c9ed1a885255fd423d9653a4631f6f59f0f2c2c8b5aea05607195f46193ca3856d42b341495c2e61b13c0c8cdfbe0fce8925f7e82a46a0c52e68816e0a65753003213fec65dd5bf54b064ab7f9d55de266c1fb55c0a93b222b85f621eaa55ad7c148a42be46104d4f080bcff8a7bcb2a2688e905ddca530065895d31fedabdf8bfea6eeb7e865632c1550c65c5871cf829744645f0d8cadb02fbc940bad0554c293ded0af70c584eccb161b144417f7bd41596e9cbf759377e89d8a847c29f01da7240b009f58b3fa8d079e8ac206a6c87f43f963fcdad8a28ec55d17c1971f4cdc1a9dc5dae08944249ae72b6f8c46ceedcce384352c8aabea3704bc128004116549b7cb7c2518ceebfabb4b6c9a7b49cd07e0ceb25a0308c39639d07da5510c0af72d0bab3ade409e28acb599e77667401b93ec53db198d9c4016157611d28c27ff717d0f3abc9fd79120354220c5c048300d122619e6e0f188227b7745f2e26d27dccb94e36edf34688df63f9b7fab06a0955879998d2b8fa05727808464373f609ce44773c82d37e2e158df6ae1b3d7170320bfdbe5bb72f22c576f6c4ab109248e35415e632bb0b651bcb1ba1a78f79d4ef3f69e3524866023fe039f6abeb1cab3bb3c9f42e01a0b481c491ffc6f28f7186fbf8d4e5fd16ad8c12eb1a3dfee8b55224891b4dc600a9c3ecded139419318f1b86d3d4771d14aeb4aab7f29b047caecc0865804e3faeb6842dc33f7cd8623b8af4e8fd18ce7f0b0fb955c69841b3fb4e46aefdd22cf8c9477f64215eedae7be143d2f7d6739cb78431f2d59a8d60a5849109bea1a39bf8b8a5aa219eb927d4583db3a80498c749449806c3828e23b26311a560355f00f50ce035e94a8c26da93d8ae8fe736d1f286d4ff195c997813229685b18bea7aab24040f883754448d1ca968801629434ea9c79ab7ff1f1b958dc1336350e36d343a78069db4bea8d371b80e35f09b5a390e4c0be25962f4817c169f9d35f133e1d0121f2b6579e2b1281f6f75524a9b8a28e5811f9afe0c6f8f2c3d1bdb93552553db165cd297e299b24b8f1add287ee290286ad3fa11144bc0c929a091459a338b3db289f7e2fdfa3ee7d8cca036351a689781ac4191cf20fed121dc8347ca21aa2978b424be5eb663d5db209f1a6035221a1a4fcae820cb2d4b8e250fe12ffc85ed4238e4807edfd9a8fad4b098f1625a1d0cfefe8daa8c7da2eb114c04fad44691cc234ce7313eb6b63642e355aedf3633ca7c21209443207d86e749576d371b1fe0de05205528a9227", h3part: "000a000206ee7cdd8183a7533c85ed0818707305458a2d63758286974c1033aa23a1dc5b20d4efb1dd079f1f6b9282b238c1f81b186be2e0c4f6999cf4a32875b5607820c0d5dfb93a6dfc3fc30c947b0bb52238bb883a7e8fe91a46ee978590ba7e168d737b67a9344ffff0fc13ed9b59a4d8e622db365fb021d2fdce6b18a089dd62227cd1352439c7e3f4be98363e0f524491f7bc3e84eebd99805b449425a88bc1c9c26a6d44bd3b5a17f1f51e0d62ad9c320d056a94b82af81ed719053d1245b7050305009d8b4bcb948a0e3b7a3c5ba2480d2a1f80c207f39082616ad35922b7349eef13898b6a4b5d6a15c6fbce3b06d51f3588b453d814a4e99584a0ef00954d2c9a6821d765ce25ddeca4d213081c207c72a4e1425f7623db4a8fec88f3793e2e4ac7c0872293221d4b7006eca3ef48e5e7a864e69e4cc08d5ea33d90fad267748c799bb643cb50ea180fe99f10fc068c2e6ab256c3e7f591c2cdda645f18dfb7312a95da2e932e656ecb4f93b74fde5055d65a36debff061bd0fa2134091d9660d7a2721811243ac49444c4f86b164516d4037644c7fe34c92b949405e8b361c5fcb0743d632127b2dfbbeb5f1d528f2f9b50d8c139b0c1df35c0b74e3526f99447ad34ba13e8528f8cc64c9608acb89d2ef0f70372e8ec65622321bfd0eb571a92098da4675df83a7ed65faff199f45df54cdcc787ee1e1ca016a2a40da8bf2e1e9607eb94e8a51c12f8c20e0fc8b1604f4f60fd6c5fdb2f47862a01921a3eed430052694f586d4ecd8a9445865371ce1f06536f504860f94c651d8b51acc2cba946db59d5b710f637aba0415a5ce355abe14e5c89de4ca848777a9e7e5997fcbd4688aa2740dfc152535a990e388dbfc6aff6bb1ff5339e8307f6ee41c5e1fb1c0f5c3e2017a426713f866197b3cc14e130bc5521882c0f083", f1: []string{"e8f0264fdf42d944243f488f58f954c9", "73e2323b41ee00ae8a14aaea03f7056616c5bb3b9537243fa761c26b16e0bd8e40950c78d8f5e57c0ebbdbb32d7f6aba94866a3d2838b16cae4dbeb4820cf182433ab628ce0c79a9ec35212fc7c1563fdec45291b48aa459f2f7a5a77913876377d51a06c3cf147ed34eaadcdfdc622f1df65d0ab14d60b2270aec24ebf6f9b918b9c13bc81ca3de47b9780d3e439dcc7be85674113efe1db2fed8ac0746451975116ed302e6f84841238a64ca5f7770a1609b28aad8c9b89222819a79e22d46a1e3bdc029a4ac2a7e9ef8417685e8e1872765f686ed271ec2b46d46f397b66044ea529c40ceac0bce50e5ff0987a1e9e8f0ed9a657dd91d1578d2a2e3dbb77d6510b8edab0b33665d4351be4a2d5df8964d27957172aac1422ef69caa268b8816ef14b30e30212336bfd87b68c0ac714d1990dca3113d2cdd016698eeface56fe965adc14d569d177eb741da53fa4894016b43fa9156187824f6ce8f2926d69c76da269b996725eef4cf0900ee75d2fa2ff1dc34af9bd68f4c03b1b9750ebdb"}, fh3: []string{"e8f0264fdf42d944243f488f58f954c9", "73e2323b41ee00ae8a14aaea03f7056616c5bb3b9537243fa761c26b16e0bd8e40950c78d8f5e57c0ebbdbb32d7f6aba94866a3d2838b16cae4dbeb4820cf182433ab628ce0c79a9ec35212fc7c1563fdec45291b48aa459f2f7a5a77913876377d51a06c3cf147ed34eaadcdfdc622f1df65d0ab14d60b2270aec24ebf6f9b918b9c13bc81ca3de47b9780d3e439dcc7be85674113efe1db2fed8ac0746451975116ed302e6f84841238a64ca5f7770a1609b28aad8c9b89222819a79e22d46a1e3bdc029a4ac2a7e9ef8417685e8e1872765f686ed271ec2b46d46f397b66044ea529c40ceac0bce50e5ff0987a1e9e8f0ed9a657dd91d1578d2a2e3dbb77d6510b8edab0b33665d4351be4a2d5df8964d27957172aac1422ef69caa268b8816ef14b30e30212336bfd87b68c0ac714d1990dca3113d2cdd016698eeface56fe965adc14d569d177eb741da53fa4894016b43fa9156187824f6ce8f2926d69c76da269b996725eef4cf0900ee75d2fa2ff1dc34af9bd68f4c03b1b9750ebdb"}, fhp: nil},
-		{aid: "4c0b393d95c47204", s1: "000a000202052302abeb5b5739c14bbf343219b49b896887d949da0afe5ed008c1f2dac642bda470e4884faa4a304a8e71aeffd7ea8bab3f01f2be0cfa1065ff0733b4b2f4ca28b4c8b856375ddf20bb049c8eba061e4058ec8e4fde66995b317672003bc212ba00b4370fdf9e93af1ef69374ddf5bf64da699b4553588fcfcbcf9c5f90f10b4b1c985b208cb4737779929701d7aee506b47cd3617e837b25a561ca1186404a83d449bcb63691864d91ed1c32714edb5a907b3c97e04e1d6613447bb8b7af6aec211240f46f90d6d74043ef9ad6beef2d8e7c4884d034977130ef637a577bca2bc831ae864b872f8269b91689d98b6bf43712475dd257331cafb6ecff14fab241377915e7bc33b408f93bcc044669c2c888a68c608796dde9b2c3a7b0412a27eb60fde00dfe8e15647f7872924887c41494186dd968ec56c9f3530f06dc6188774278bf67780e7c4c8701aebe7887afefcaf7ba6b294e0f1e142939bd544d2818a5a5431873bc771a76011a430cb74c4484c7ce6b4b990fc195851a181e10107bf0a3acf8255d6926758cdbfeb267777d5ccb3b623602f5701cc0c88de6faeaa62cbfa2cf1fc3223418e98d86a993e8bc8f6d2f3ac412f055d0461c1fb19bebd4dab7af0bf163edbad4654cbd49ac88a73975e81069b91aea59f47e419b74aca5429d9f47c4c54e3f39694d82818ae0841d8d97bd5b8aca6b7a75c6a7e0fbb63f614028d8e9c5c0b0475319d0bed0c4a3670f837f2d6b66b584f1c43ed85048820a13c95b77732c61809cd277972448e5619a4cd8bb34ad3edaa4195e27f6cdf5beebdafc91f10a5b98ee84396cae9b9356bbb7b52926b391a10023a6084c8a02436985d0d4c868257833635b21801dc8d1ace0c8", h3full: "000a000202052302abeb5b5739c14bbf343219b49b896887d949da0afe5ed008c1f2dac642bda470e4884faa4a304a8e71aeffd7ea8bab3f01f2be0cfa1065ff0733b4b2f4ca28b4c8b856375ddf20bb049c8eba061e4058ec8e4fde66995b317672003bc212ba00b4370fdf9e93af1ef69374ddf5bf64da699b4553588fcfcbcf9c5f90f10b4b1c985b208cb4737779929701d7aee506b47cd3617e837b25a561ca1186404a83d449bcb63691864d91ed1c32714edb5a907b3c97e04e1d6613447bb8b7af6aec211240f46f90d6d74043ef9ad6beef2d8e7c4884d034977130ef637a577bca2bc831ae864b872f8269b91689d98b6bf43712475dd257331cafb6ecff14fab241377915e7bc33b408f93bcc044669c2c888a68c608796dde9b2c3a7b0412a27eb60fde00dfe8e15647f7872924887c41494186dd968ec56c9f3530f06dc6188774278bf67780e7c4c8701aebe7887afefcaf7ba6b294e0f1e142939bd544d2818a5a5431873bc771a76011a430cb74c4484c7ce6b4b990fc195851a181e10107bf0a3acf8255d6926758cdbfeb267777d5ccb3b623602f5701cc0c88de6faeaa62cbfa2cf1fc3223418e98d86a993e8bc8f6d2f3ac412f055d0461c1fb19bebd4dab7af0bf163edbad4654cbd49ac88a73975e81069b91aea59f47e419b74aca5429d9f47c4c54e3f39694d82818ae0841d8d97bd5b8aca6b7a75c6a7e0fbb63f614028d8e9c5c0b0475319d0bed0c4a3670f837f2d6b66b584f1c43ed85048820a13c95b77732c61809cd277972448e5619a4cd8bb34ad3edaa4195e27f6cdf5beebdafc91f10a5b98ee84396cae9b4f63be6cf76cf317f91f7e37fd2982c89c932926a961eba7f3368e8b399a51a126b0d9cca7cd5bd57351207e0c8d9b38dd377fba554b78967419ee34965a4008e01276218911889f06d2c67e8c06f56e106db1894851f4f3b757fb099cad2b373c32c73057fc0ea16714a97daf626e4bcafadd9cc3fff427a061e4ee58b31c9f2626f8c7142790c43cd0331545918cced77bef4f54f61519e8144a5168ac8a836a3e94b6a1daeb7cfcf20c04e5f34e03a1dc90a440aac301584003c6da8dbed583301c2f289f25c33925b757d99500f0694c76faf3d7826461873e4e1a3afcfb55f80f4424239996e457852821949194c577c5f3c68e13c29fb19a1b9109b13cd741a0b49252b6bf57a5f0fbd74665a4ba08e2c9997eead309e7567045f03aee77e28bf26759a0a3919eb61484b64865cbb85e7f03311c9dd26ea7ad4249820aa292521e02c9e112e484529454b58d1de4493ee16d1802bb673fd58f539ccc232912e922aecca2824a03b1da6918cd067f4497d3f2b87e83ffee7155933bd381ed5831936b52c4f5531a3767bad85c201845b38a9ca7805a2699a552c1757643d0921cf8484c2f505d9ed560ddf00c2cc5a43c641733292ac4df2295f1c8f5f4535ef4ded8fc74377d101357d48eddb725f7b94959bade1e6f31701070fd3e0ef7ad4f477e8f8c38fb189937a2ef0a669710bdcab234e245cc319f1058023e3a45d0fdc83ce0c71f6cc08ca78ba59c8e4043baebf296876d3ab4ae42e8c6d99a614a6e6a0759995665b6a445317f1f92100d2c077ed9e2ff660b1ac9826370f30cfc3e45d7", h3part: "000a000202052302abeb5b5739c14bbf343219b49b896887d949da0afe5ed008c1f2dac642bda470e4884faa4a304a8e71aeffd7ea8b168dacb8eca15fa351c48458f64d180a9ad16ca290c294b455dd25f3c56559bdd0fa7c38db6471c85e9c0162a9428d6c2598e237786e7d313f73c66dc4606b64e3aabd7bb72cdd4729b8f90baad42608a36e15e9fec201e4e95e0dfe328afa5ba1abf4ef27505c5cc0e5e30e2b7a95f78e8dd3278c90f783f363118392c246276cb227bf7d81a3e14bc6eb8f4f039a22ced9326e6985d5dd011a9e17bddb8cac1283439d3f760c88fed9b14eb4a24f77bd8b374c1c18e6493371867ab7541c5459773fa3f8e1a5ac79640e887b5b59ce002f76d72c03b601f82641d89ddc14b0d63853b16a3b8382b6fbe9c7923c71afcc1a303874b16d32bb02954b1fe0cfd69cf9ccbbc6058e73c0bd886981eea1063d15329695356e07b551ee54ce30f45801a002c68f80f9f65d07a68604781413382b9a0d2dae193820bac4f96ae01f290443ab40e0b11c26e6fa04f8441b36ac5f730229c61dcfa2e475f5b116b647211071117038e6de9fd315279ab82b375e96abdc42d08c5ff72e8f2f7d9c993302853da473822590299efd0bd22db30fde1db6b802e945ca801fc34fdb9cd78f0203035edcbbe8f13f4adc5bda9b5b4a2113eda8a9b019d8047d6bc0e47ca9aaf1718a68a2370049bdf4a1017374d4d67fab392de309e2f0b6f69648703cc2e793dbe30d251d1c68f4ae3f9c0d1095b708d091607191c5b74de61b62c751b1290455dbc6967a5606b72e78546de930ca6c7ae6a86004841cf3555178519bf0cf2190ca20988c5f38487f79cec0c98daa709b541351cf1317e6b0ba36f3015356f7091e9ab704fc8146a1fea7248531e5339c2b2a7ce1964db1481bbe7212c6ae600e33aded48cfcf5de0d028bb40450062e7231c3025", f1: []string{"b8e755bf06c2712a55553a5bf03ac0ab", "65e60959f549b54bc0cc9e3ad3ce9ceb64c9d16e155e87212684544d761714bbc37c8fb7b9265017c8ee9db232801baf4953118a40d4b3e306dd3fc74031cdc0465a35e4da7c6d69ec2ee0c1f189b8373b22b46df3791f680c28749aaab9475cd49e68f99ea421950c78def8d06da5bc699f1a70296f1e3886d57cd771b1475fe6cfec5d15ddaeb68e20b497f19105d200d736d1651d0c7abdd9967e8a61dbcb8fecf47e77a672c30320938ba338cf1f38bea9749074403098f99b6ab140658db12e321aed11440e5cd92de05e6d6943a8a75d7972392b4aa5f9d7cd49025c125bc3417ac1ff48c4a2dd7da832abb565e50d7c0b18d6d6345439b2ccee096d35f14b131ec7ec4d6a71c6c88ae7cb30cb8ccaf1b0f6e198294515a40decf780cafa6a4cfaa2604a8e78962420beac2ed74ed28a1d6f0f300e881f88e3425339308c2c18e48165c96065e3b89113eca89a15de86cdad8923c4cad1782c2d1dd99afe44b30d800032d5da0cc961a0d65ac988b3aeb28104acfbeaafad397e8a9972"}, fh3: []string{"b8e755bf06c2712a55553a5bf03ac0ab", "65e60959f549b54bc0cc9e3ad3ce9ceb64c9d16e155e87212684544d761714bbc37c8fb7b9265017c8ee9db232801baf4953118a40d4b3e306dd3fc74031cdc0465a35e4da7c6d69ec2ee0c1f189b8373b22b46df3791f680c28749aaab9475cd49e68f99ea421950c78def8d06da5bc699f1a70296f1e3886d57cd771b1475fe6cfec5d15ddaeb68e20b497f19105d200d736d1651d0c7abdd9967e8a61dbcb8fecf47e77a672c30320938ba338cf1f38bea9749074403098f99b6ab140658db12e321aed11440e5cd92de05e6d6943a8a75d7972392b4aa5f9d7cd49025c125bc3417ac1ff48c4a2dd7da832abb565e50d7c0b18d6d6345439b2ccee096d35f14b131ec7ec4d6a71c6c88ae7cb30cb8ccaf1b0f6e198294515a40decf780cafa6a4cfaa2604a8e78962420beac2ed74ed28a1d6f0f300e881f88e3425339308c2c18e48165c96065e3b89113eca89a15de86cdad8923c4cad1782c2d1dd99afe44b30d800032d5da0cc961a0d65ac988b3aeb28104acfbeaafad397e8a9972"}, fhp: nil},
+	c384A := make([]byte, 384)
+	c384B := make([]byte, 384)
+	for i := 0; i < 384; i++ {
+		c384A[i] = byte((i*7 + 3) & 0xFF)
+		c384B[i] = byte((i*11 + 5) & 0xFF)
 	}
-	dec := func(s string) []byte { b, _ := hex.DecodeString(s); return b }
-	for i, tc := range cases {
-		x16, c384, err := DeriveAccountFields(dec(tc.s1), tc.aid)
-		if err != nil || hex.EncodeToString(x16) != tc.f1[0] || hex.EncodeToString(c384) != tc.f1[1] {
-			t.Fatalf("case %d fields = %x/%x %v", i, x16, c384, err)
-		}
-		fh, err := DeriveH3AccountFields(dec(tc.h3full), tc.aid)
-		if err != nil || fh == nil || hex.EncodeToString(fh.X16) != tc.fh3[0] || hex.EncodeToString(fh.C384) != tc.fh3[1] {
-			t.Fatalf("case %d h3 full mismatch: %+v %v", i, fh, err)
-		}
-		fp, err := DeriveH3AccountFields(dec(tc.h3part), tc.aid)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if tc.fhp == nil {
-			if fp != nil {
-				t.Fatalf("case %d partial expected nil", i)
-			}
-		} else if fp == nil || hex.EncodeToString(fp.X16) != tc.fhp[0] || hex.EncodeToString(fp.C384) != tc.fhp[1] {
-			t.Fatalf("case %d partial mismatch: %+v", i, fp)
-		}
+	wantX16A := sidsEncodeBytes(x16A)
+
+	sids1 := buildTestSIDSSnapshot(t, aid, salt, 18, []testSIDSRecordSpec{
+		{id: &id101, x16: x16A, c384: c384A},
+	})
+	x16, c384, err := deriveAccountFields(sids1, aid)
+	if err != nil || !bytes.Equal(x16, wantX16A) || !bytes.Equal(c384, c384A) {
+		t.Fatalf("single-record fields = %x/%x %v", x16, c384, err)
+	}
+	if gx16, err := deriveX16(sids1, nil, aid); err != nil || !bytes.Equal(gx16, wantX16A) {
+		t.Fatalf("deriveX16 = %x, %v", gx16, err)
+	}
+
+	// Two-record full h3: prepended in reverse wire order; record2 is index 1.
+	h3Full := buildTestSIDSSnapshot(t, aid, salt, 18, []testSIDSRecordSpec{
+		{id: &id101, x16: x16A, c384: c384A},
+		{id: &id202, x16: x16B, c384: c384B},
+	})
+	fh, err := deriveH3AccountFields(h3Full, aid)
+	if err != nil || fh == nil || !bytes.Equal(fh.X16, wantX16A) || !bytes.Equal(fh.C384, c384A) {
+		t.Fatalf("h3 full mismatch: %+v %v", fh, err)
+	}
+
+	// Two-record partial h3 where record2 (index 1) has no fields -> nil.
+	h3Part := buildTestSIDSSnapshot(t, aid, salt, 18, []testSIDSRecordSpec{
+		{id: &id101},
+		{id: &id202, x16: x16B, c384: c384B},
+	})
+	fp, err := deriveH3AccountFields(h3Part, aid)
+	if err != nil || fp != nil {
+		t.Fatalf("h3 partial expected (nil, nil), got (%+v, %v)", fp, err)
+	}
+
+	// Duplicate record ID across different offsets is deduplicated.
+	sidsDup := buildTestSIDSSnapshot(t, aid, salt, 18, []testSIDSRecordSpec{
+		{id: &id101, x16: x16A, c384: c384A},
+		{id: &id101, x16: x16B, c384: c384B},
+	})
+	recs, err := deriveAccountRecords(sidsDup, aid)
+	if err != nil || len(recs) != 1 || len(recs[0]) != 1 || !bytes.Equal(recs[0][0].X16, wantX16A) || !bytes.Equal(recs[0][0].C384, c384A) {
+		t.Fatalf("duplicate record dedup mismatch: %+v %v", recs, err)
 	}
 }

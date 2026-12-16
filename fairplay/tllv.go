@@ -30,16 +30,16 @@ const (
 	TagR2                        uint64 = 0x71B5595AC1521133
 
 	// Extended / client-profile semantic tags (Kotone 0.2.0 / SPC v3).
-	TagSupportedKeyFormats     uint64 = 0x8D8E84FA6CC35EB7
-	TagKextDenyList            uint64 = 0x70ECA6573388E329
-	TagDeviceIdentity          uint64 = 0x94C17CD676C69B59
-	TagSKR1V3                  uint64 = 0x697AF6213858562F
-	TagR2V3                    uint64 = 0xDB30B89DCB5834B3
-	TagWindowsExtContext       uint64 = 0xC7C67FDBAF10FB7E
-	TagWindowsExtFlags         uint64 = 0xCDE1413EB749A58C
-	TagMacOSPlatformExt        uint64 = 0x44D4A37A8E2A749E
-	TagAppleSiliconAttestation uint64 = 0x43EFAE046D5449A5
-	TagAppleSiliconChipID      uint64 = 0x756440E240499F70
+	tagSupportedKeyFormats     uint64 = 0x8D8E84FA6CC35EB7
+	tagKextDenyList            uint64 = 0x70ECA6573388E329
+	tagDeviceIdentity          uint64 = 0x94C17CD676C69B59
+	tagSKR1V3                  uint64 = 0x697AF6213858562F
+	tagR2V3                    uint64 = 0xDB30B89DCB5834B3
+	tagWindowsExtContext       uint64 = 0xC7C67FDBAF10FB7E
+	tagWindowsExtFlags         uint64 = 0xCDE1413EB749A58C
+	tagMacOSPlatformExt        uint64 = 0x44D4A37A8E2A749E
+	tagAppleSiliconAttestation uint64 = 0x43EFAE046D5449A5
+	tagAppleSiliconChipID      uint64 = 0x756440E240499F70
 
 	PlaybackStateReadyToStart uint32 = 0xF4DEE5A2
 	PlaybackStateUnregistered uint32 = 0x5991BF20
@@ -89,16 +89,16 @@ var knownTagNames = func() map[uint64]string {
 		TagSessionKeyR1Integrity:     "SessionKeyR1Integrity",
 		TagSessionKeyR1:              "SessionKeyR1",
 		TagR2:                        "R2",
-		TagSupportedKeyFormats:       "SupportedKeyFormats",
-		TagKextDenyList:              "KextDenyList",
-		TagDeviceIdentity:            "DeviceIdentity",
-		TagSKR1V3:                    "SessionKeyR1V3",
-		TagR2V3:                      "R2V3",
-		TagWindowsExtContext:         "WindowsExtContext",
-		TagWindowsExtFlags:           "WindowsExtFlags",
-		TagMacOSPlatformExt:          "MacosPlatformExt",
-		TagAppleSiliconAttestation:   "AppleSiliconAttestation",
-		TagAppleSiliconChipID:        "AppleSiliconChipId",
+		tagSupportedKeyFormats:       "SupportedKeyFormats",
+		tagKextDenyList:              "KextDenyList",
+		tagDeviceIdentity:            "DeviceIdentity",
+		tagSKR1V3:                    "SessionKeyR1V3",
+		tagR2V3:                      "R2V3",
+		tagWindowsExtContext:         "WindowsExtContext",
+		tagWindowsExtFlags:           "WindowsExtFlags",
+		tagMacOSPlatformExt:          "MacosPlatformExt",
+		tagAppleSiliconAttestation:   "AppleSiliconAttestation",
+		tagAppleSiliconChipID:        "AppleSiliconChipId",
 	}
 }()
 

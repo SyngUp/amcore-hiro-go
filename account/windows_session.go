@@ -31,17 +31,17 @@ import (
 )
 
 const (
-	WindowsBagURL            = "https://init.itunes.apple.com/bag.xml?ix=6&os=windows"
-	WindowsClientApplication = "com.apple.AMPLibraryAgent"
-	WindowsAMDSyncURL        = "https://auth.itunes.apple.com/auth/v1/otp/1.5/sync"
-	WindowsUserAgent         = "AMPLibraryAgent/1.7 (Windows 10.0.26300 x64; x64) Chromium/158.0.4370.45 build/156 (dt:2)"
-	WindowsSAPDeviceType     = uint32(1)
-	WindowsSAPPlatform       = "windows"
-	WindowsDefaultTZ         = "28800"
+	windowsBagURL            = "https://init.itunes.apple.com/bag.xml?ix=6&os=windows"
+	windowsClientApplication = "com.apple.AMPLibraryAgent"
+	windowsAMDSyncURL        = "https://auth.itunes.apple.com/auth/v1/otp/1.5/sync"
+	windowsUserAgent         = "AMPLibraryAgent/1.7 (Windows 10.0.26300 x64; x64) Chromium/158.0.4370.45 build/156 (dt:2)"
+	windowsSAPDeviceType     = uint32(1)
+	windowsSAPPlatform       = "windows"
+	windowsDefaultTZ         = "28800"
 
-	WindowsVerifyAutomatic     = "automatic"
-	WindowsVerifyTrustedDevice = "trusted_device"
-	WindowsVerifySMS           = "sms"
+	windowsVerifyAutomatic     = "automatic"
+	windowsVerifyTrustedDevice = "trusted_device"
+	windowsVerifySMS           = "sms"
 
 	xcodeAppInfo   = "com.apple.gs.xcode.auth"
 	xcodeUserAgent = "Xcode"
@@ -101,37 +101,37 @@ var (
 )
 
 // TrustedPhoneNumber represents one SMS verification target returned by GrandSlam.
-type TrustedPhoneNumber struct {
+type trustedPhoneNumber struct {
 	ID     int    `json:"id"`
 	Number string `json:"number"`
 }
 
 // WindowsVerificationOptions controls interactive 2FA channel and SMS phone selection.
-type WindowsVerificationOptions struct {
+type windowsVerificationOptions struct {
 	Method        string // "automatic" (default), "trusted_device", or "sms"
 	PhoneNumberID int
-	SelectPhone   func([]TrustedPhoneNumber) (int, error)
+	SelectPhone   func([]trustedPhoneNumber) (int, error)
 }
 
 // WindowsTwoFactorChallenge is returned when GrandSlam requires interactive 2FA
 // and no callback was provided.
-type WindowsTwoFactorChallenge struct {
+type windowsTwoFactorChallenge struct {
 	Channel       string
 	AlreadySent   bool
 	ADSID         string
 	Status        map[string]any
 	Session       map[string]any
 	URLs          map[string]string
-	TrustedPhones []TrustedPhoneNumber
+	TrustedPhones []trustedPhoneNumber
 }
 
-func (e *WindowsTwoFactorChallenge) Error() string {
+func (e *windowsTwoFactorChallenge) Error() string {
 	return fmt.Sprintf("auth: windows two-factor verification required (%s)", e.Channel)
 }
 
 // WindowsGSALoginResult holds the authenticated GrandSlam session dictionary,
 // account identifiers, and Password Equivalent Token (PET).
-type WindowsGSALoginResult struct {
+type windowsGSALoginResult struct {
 	Session map[string]any
 	ADSID   string
 	DSID    string
@@ -140,38 +140,38 @@ type WindowsGSALoginResult struct {
 
 // WindowsSessionBundle holds the dual ADI profiles, Windows StoreClient,
 // authenticated StoreSession, and GrandSlam login result.
-type WindowsSessionBundle struct {
+type windowsSessionBundle struct {
 	WindowsProfile *DeviceProfile
 	StoreProfile   *DeviceProfile
 	StoreClient    *StoreClient
 	StoreSession   *StoreSession
-	GSA            *WindowsGSALoginResult
+	GSA            *windowsGSALoginResult
 }
 
 // ValidateWindowsProfile verifies that p is a Windows GrandSlam (208B secondary) profile.
-func ValidateWindowsProfile(p *DeviceProfile) error {
+func validateWindowsProfile(p *DeviceProfile) error {
 	if p == nil {
 		return errors.New("auth: Windows GrandSlam auth requires a non-nil device profile")
 	}
-	if p.State.Profile != ProfileGrandSlam {
+	if p.State.Profile != profileGrandSlam {
 		return fmt.Errorf("auth: Windows GrandSlam auth requires a GrandSlam device profile, got 0x%x", p.State.Profile)
 	}
-	if len(p.State.Secondary) != WindowsSecondarySize {
-		return fmt.Errorf("auth: Windows GrandSlam auth requires a %dB secondary profile, got %dB", WindowsSecondarySize, len(p.State.Secondary))
+	if len(p.State.Secondary) != windowsSecondarySize {
+		return fmt.Errorf("auth: Windows GrandSlam auth requires a %dB secondary profile, got %dB", windowsSecondarySize, len(p.State.Secondary))
 	}
 	return nil
 }
 
 // BuildWindowsStoreHeaders returns Windows GrandSlam Anisette headers to overlay
 // on Store and Play requests.
-func BuildWindowsStoreHeaders(p *DeviceProfile, now time.Time, includeFullAnisette bool, tzOffset, acceptLanguage string) (map[string]string, error) {
-	if err := ValidateWindowsProfile(p); err != nil {
+func buildWindowsStoreHeaders(p *DeviceProfile, now time.Time, includeFullAnisette bool, tzOffset, acceptLanguage string) (map[string]string, error) {
+	if err := validateWindowsProfile(p); err != nil {
 		return nil, err
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	full, err := p.AnisetteHeaders(now.Unix())
+	full, err := p.anisetteHeaders(now.Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -196,13 +196,13 @@ func BuildWindowsStoreHeaders(p *DeviceProfile, now time.Time, includeFullAniset
 
 // LookupGSAURLs fetches Apple's GrandSlam URL bag dictionary once for shared
 // provisioning and SRP authentication.
-func LookupGSAURLs(ctx context.Context, hc *http.Client, extraHeaders map[string]string) (map[string]string, error) {
+func lookupGSAURLs(ctx context.Context, hc *http.Client, extraHeaders map[string]string) (map[string]string, error) {
 	hdrs := make(map[string]string, len(extraHeaders)+4)
 	for k, v := range extraHeaders {
 		hdrs[k] = v
 	}
 	if _, ok := hdrs["User-Agent"]; !ok {
-		env := ClientEnvironmentFor("windows")
+		env := clientEnvironmentFor("windows")
 		hdrs["User-Agent"] = env.UserAgent
 		if _, ok := hdrs["X-MMe-Client-Info"]; !ok {
 			hdrs["X-MMe-Client-Info"] = env.ClientInfo
@@ -398,7 +398,7 @@ func parseGSASessionPlist(clear []byte) (map[string]any, error) {
 
 // WindowsGrandSlamClient performs GrandSlam SRP-6a and 2FA authentication
 // using a Windows platform=2 Anisette DeviceProfile.
-type WindowsGrandSlamClient struct {
+type windowsGrandSlamClient struct {
 	http         *http.Client
 	profile      *DeviceProfile
 	nowFn        func() time.Time
@@ -408,8 +408,8 @@ type WindowsGrandSlamClient struct {
 }
 
 // NewWindowsGrandSlamClient creates a WindowsGrandSlamClient bound to a 208B Windows profile.
-func NewWindowsGrandSlamClient(hc *http.Client, profile *DeviceProfile, urls map[string]string, nowFn func() time.Time) (*WindowsGrandSlamClient, error) {
-	if err := ValidateWindowsProfile(profile); err != nil {
+func newWindowsGrandSlamClient(hc *http.Client, profile *DeviceProfile, urls map[string]string, nowFn func() time.Time) (*windowsGrandSlamClient, error) {
+	if err := validateWindowsProfile(profile); err != nil {
 		return nil, err
 	}
 	if hc == nil {
@@ -418,7 +418,7 @@ func NewWindowsGrandSlamClient(hc *http.Client, profile *DeviceProfile, urls map
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	return &WindowsGrandSlamClient{
+	return &windowsGrandSlamClient{
 		http:    hc,
 		profile: profile,
 		nowFn:   nowFn,
@@ -434,28 +434,28 @@ func cloneStringMap(m map[string]string) map[string]string {
 	return out
 }
 
-func (c *WindowsGrandSlamClient) urlFor(key string) string {
+func (c *windowsGrandSlamClient) urlFor(key string) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.urls[key]
 }
 
-func (c *WindowsGrandSlamClient) urlsSnapshot() map[string]string {
+func (c *windowsGrandSlamClient) urlsSnapshot() map[string]string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return cloneStringMap(c.urls)
 }
 
-func (c *WindowsGrandSlamClient) hasURLs() bool {
+func (c *windowsGrandSlamClient) hasURLs() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return len(c.urls) > 0
 }
 
 // Headers returns fresh Windows GrandSlam authentication headers for the current clock instant.
-func (c *WindowsGrandSlamClient) Headers() (map[string]string, error) {
+func (c *windowsGrandSlamClient) Headers() (map[string]string, error) {
 	now := c.nowFn().UTC()
-	anisette, err := c.profile.AnisetteHeaders(now.Unix())
+	anisette, err := c.profile.anisetteHeaders(now.Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -478,14 +478,14 @@ func (c *WindowsGrandSlamClient) Headers() (map[string]string, error) {
 	anisette["Content-Type"] = "text/x-xml-plist"
 	anisette["Accept"] = "*/*"
 	if anisette["User-Agent"] == "" {
-		anisette["User-Agent"] = ClientEnvironmentFor("windows").UserAgent
+		anisette["User-Agent"] = clientEnvironmentFor("windows").UserAgent
 	}
 	return anisette, nil
 }
 
 // Lookup fetches and caches the GrandSlam URL bag dictionary, deduplicating
 // concurrent lookups and returning an independent copy.
-func (c *WindowsGrandSlamClient) Lookup(ctx context.Context) (map[string]string, error) {
+func (c *windowsGrandSlamClient) Lookup(ctx context.Context) (map[string]string, error) {
 	urls, err := c.lookupFlight.Do(ctx, struct{}{}, func(shared context.Context) (map[string]string, error) {
 		hdrs, err := c.Headers()
 		if err != nil {
@@ -493,7 +493,7 @@ func (c *WindowsGrandSlamClient) Lookup(ctx context.Context) (map[string]string,
 		}
 		fetchCtx, cancel := context.WithTimeout(shared, 30*time.Second)
 		defer cancel()
-		fetched, err := LookupGSAURLs(fetchCtx, c.http, hdrs)
+		fetched, err := lookupGSAURLs(fetchCtx, c.http, hdrs)
 		if err != nil {
 			return nil, err
 		}
@@ -544,7 +544,7 @@ func checkGSAStatus(resp map[string]any) error {
 	return nil
 }
 
-func (c *WindowsGrandSlamClient) postGSA(ctx context.Context, targetURL string, req map[string]any) (map[string]any, error) {
+func (c *windowsGrandSlamClient) postGSA(ctx context.Context, targetURL string, req map[string]any) (map[string]any, error) {
 	hdrs, err := c.Headers()
 	if err != nil {
 		return nil, err
@@ -672,7 +672,7 @@ func cleanSixDigitCode(raw string) (string, error) {
 	return code, nil
 }
 
-func (c *WindowsGrandSlamClient) jsonHeaders(identityToken string) (map[string]string, error) {
+func (c *windowsGrandSlamClient) jsonHeaders(identityToken string) (map[string]string, error) {
 	base, err := c.Headers()
 	if err != nil {
 		return nil, err
@@ -683,7 +683,7 @@ func (c *WindowsGrandSlamClient) jsonHeaders(identityToken string) (map[string]s
 	return hdrs, nil
 }
 
-func (c *WindowsGrandSlamClient) trustedPhones(ctx context.Context, secondaryURL string, hdrs map[string]string, opts WindowsVerificationOptions) (int, bool, []TrustedPhoneNumber, error) {
+func (c *windowsGrandSlamClient) trustedPhones(ctx context.Context, secondaryURL string, hdrs map[string]string, opts windowsVerificationOptions) (int, bool, []trustedPhoneNumber, error) {
 	status, _, body, err := doHTTP(ctx, c.http, http.MethodGet, secondaryURL, hdrs, nil)
 	if err != nil {
 		return 0, false, nil, err
@@ -703,7 +703,7 @@ func (c *WindowsGrandSlamClient) trustedPhones(ctx context.Context, secondaryURL
 	if len(rawPhones) == 0 || len(rawPhones) > 32 {
 		return 0, false, nil, errors.New("auth: no trusted SMS phone numbers are available")
 	}
-	choices := make([]TrustedPhoneNumber, 0, len(rawPhones))
+	choices := make([]trustedPhoneNumber, 0, len(rawPhones))
 	for _, item := range rawPhones {
 		pm, ok := item.(map[string]any)
 		if !ok {
@@ -713,7 +713,7 @@ func (c *WindowsGrandSlamClient) trustedPhones(ctx context.Context, secondaryURL
 		if !ok || id <= 0 {
 			return 0, false, nil, errors.New("auth: invalid trusted phone identifier")
 		}
-		choices = append(choices, TrustedPhoneNumber{
+		choices = append(choices, trustedPhoneNumber{
 			ID:     id,
 			Number: stringField(pm, "numberWithDialCode"),
 		})
@@ -744,7 +744,7 @@ func (c *WindowsGrandSlamClient) trustedPhones(ctx context.Context, secondaryURL
 	return phoneID, alreadySent, choices, nil
 }
 
-func (c *WindowsGrandSlamClient) triggerTrustedDevice(ctx context.Context, complete, session map[string]any, identityToken string) (bool, error) {
+func (c *windowsGrandSlamClient) triggerTrustedDevice(ctx context.Context, complete, session map[string]any, identityToken string) (bool, error) {
 	if trustedDeviceCodeAlreadySent(complete, session) {
 		return true, nil
 	}
@@ -767,7 +767,7 @@ func (c *WindowsGrandSlamClient) triggerTrustedDevice(ctx context.Context, compl
 }
 
 // SubmitTrustedDeviceCode submits a 6-digit trusted-device 2FA code to GrandSlam.
-func (c *WindowsGrandSlamClient) SubmitTrustedDeviceCode(ctx context.Context, session map[string]any, code string) error {
+func (c *windowsGrandSlamClient) submitTrustedDeviceCode(ctx context.Context, session map[string]any, code string) error {
 	target := c.urlFor("validateCode")
 	if target == "" {
 		return errors.New("auth: URL bag has no validateCode entry")
@@ -803,20 +803,20 @@ func (c *WindowsGrandSlamClient) SubmitTrustedDeviceCode(ctx context.Context, se
 	return nil
 }
 
-func (c *WindowsGrandSlamClient) verifyTwoFactor(
+func (c *windowsGrandSlamClient) verifyTwoFactor(
 	ctx context.Context,
 	complete, session map[string]any,
 	state string,
 	twoFactorFn func() (string, error),
-	opts WindowsVerificationOptions,
+	opts windowsVerificationOptions,
 	triggerPushWhenMissingCallback bool,
 ) error {
 	method := opts.Method
 	if method == "" {
-		method = WindowsVerifyAutomatic
+		method = windowsVerifyAutomatic
 	}
 	token := gsaIdentityToken(session)
-	useSMS := method == WindowsVerifySMS || (method == WindowsVerifyAutomatic && state == "sms")
+	useSMS := method == windowsVerifySMS || (method == windowsVerifyAutomatic && state == "sms")
 	if state == "sms" && !useSMS {
 		return errors.New("auth: the account requires SMS verification; choose the SMS method")
 	}
@@ -827,7 +827,7 @@ func (c *WindowsGrandSlamClient) verifyTwoFactor(
 		}
 		phoneID := opts.PhoneNumberID
 		alreadySent := false
-		var choices []TrustedPhoneNumber
+		var choices []trustedPhoneNumber
 		if phoneID <= 0 {
 			hdrs, err := c.jsonHeaders(token)
 			if err != nil {
@@ -840,8 +840,8 @@ func (c *WindowsGrandSlamClient) verifyTwoFactor(
 		}
 		if twoFactorFn == nil {
 			st, _ := complete["Status"].(map[string]any)
-			return &WindowsTwoFactorChallenge{
-				Channel:       WindowsVerifySMS,
+			return &windowsTwoFactorChallenge{
+				Channel:       windowsVerifySMS,
 				AlreadySent:   alreadySent,
 				ADSID:         stringField(session, "adsid"),
 				Status:        st,
@@ -903,8 +903,8 @@ func (c *WindowsGrandSlamClient) verifyTwoFactor(
 			alreadySent = true
 		}
 		st, _ := complete["Status"].(map[string]any)
-		return &WindowsTwoFactorChallenge{
-			Channel:     WindowsVerifyTrustedDevice,
+		return &windowsTwoFactorChallenge{
+			Channel:     windowsVerifyTrustedDevice,
 			AlreadySent: alreadySent,
 			ADSID:       stringField(session, "adsid"),
 			Status:      st,
@@ -919,18 +919,18 @@ func (c *WindowsGrandSlamClient) verifyTwoFactor(
 	if err != nil {
 		return err
 	}
-	return c.SubmitTrustedDeviceCode(ctx, session, rawCode)
+	return c.submitTrustedDeviceCode(ctx, session, rawCode)
 }
 
 // Login executes GrandSlam SRP-6a authentication (with optional 2FA) and returns
 // the decrypted session and PET token.
-func (c *WindowsGrandSlamClient) Login(
+func (c *windowsGrandSlamClient) Login(
 	ctx context.Context,
 	email, password string,
 	twoFactorFn func() (string, error),
-	verification WindowsVerificationOptions,
+	verification windowsVerificationOptions,
 	triggerPushWhenMissingCallback bool,
-) (*WindowsGSALoginResult, error) {
+) (*windowsGSALoginResult, error) {
 	if email == "" || password == "" {
 		return nil, errors.New("auth: account name and password are required")
 	}
@@ -1021,7 +1021,7 @@ func (c *WindowsGrandSlamClient) Login(
 			if pet == "" || adsid == "" || dsid == "" {
 				return nil, errors.New("auth: session is missing PET token or account identifier")
 			}
-			return &WindowsGSALoginResult{
+			return &windowsGSALoginResult{
 				Session: session,
 				ADSID:   adsid,
 				DSID:    dsid,
@@ -1053,9 +1053,9 @@ func rewriteWindowsFastBag(bag map[string]any) map[string]any {
 }
 
 // OpenWindowsSAPSession opens a desktop Windows SAP session (deviceType=1, application/x-plist).
-func OpenWindowsSAPSession(ctx context.Context, hc *http.Client, bag map[string]any, userAgent, clientApplication string, extraHeaders map[string]string) (*SAPSession, error) {
+func openWindowsSAPSession(ctx context.Context, hc *http.Client, bag map[string]any, userAgent, clientApplication string, extraHeaders map[string]string) (*SAPSession, error) {
 	if strings.TrimSpace(userAgent) == "" {
-		userAgent = WindowsUserAgent
+		userAgent = windowsUserAgent
 	}
 	hdrs := map[string]string{"User-Agent": userAgent}
 	if clientApplication != "" {
@@ -1064,11 +1064,11 @@ func OpenWindowsSAPSession(ctx context.Context, hc *http.Client, bag map[string]
 	for k, v := range extraHeaders {
 		hdrs[k] = v
 	}
-	return openSAPSessionWithDeviceType(ctx, hc, bag, hdrs, WindowsSAPPlatform, WindowsSAPDeviceType)
+	return openSAPSessionWithDeviceType(ctx, hc, bag, hdrs, windowsSAPPlatform, windowsSAPDeviceType)
 }
 
 // WindowsPETLoginOptions configures LoginWindowsStoreWithPET.
-type WindowsPETLoginOptions struct {
+type windowsPETLoginOptions struct {
 	StoreProfile      *DeviceProfile
 	WindowsProfile    *DeviceProfile
 	Email             string
@@ -1089,14 +1089,14 @@ type WindowsPETLoginOptions struct {
 
 // LoginWindowsStoreWithPET exchanges a GrandSlam PET for a Windows StoreSession
 // carrying dual AMD + I-MD ADI headers.
-func LoginWindowsStoreWithPET(ctx context.Context, hc *http.Client, opts WindowsPETLoginOptions) (*StoreClient, *StoreSession, error) {
+func loginWindowsStoreWithPET(ctx context.Context, hc *http.Client, opts windowsPETLoginOptions) (*StoreClient, *StoreSession, error) {
 	if opts.Email == "" || opts.DSID == "" || opts.PET == "" {
 		return nil, nil, errors.New("auth: Windows store PET login requires email, dsid, and pet")
 	}
 	if opts.StoreProfile == nil || opts.StoreProfile.State.Profile != ProfileStore {
 		return nil, nil, errors.New("auth: Windows store PET login requires a store device profile")
 	}
-	if err := ValidateWindowsProfile(opts.WindowsProfile); err != nil {
+	if err := validateWindowsProfile(opts.WindowsProfile); err != nil {
 		return nil, nil, err
 	}
 	if hc == nil {
@@ -1108,15 +1108,15 @@ func LoginWindowsStoreWithPET(ctx context.Context, hc *http.Client, opts Windows
 	}
 	ua := opts.UserAgent
 	if ua == "" {
-		ua = WindowsUserAgent
+		ua = windowsUserAgent
 	}
 	bagURL := opts.BagURL
 	if bagURL == "" {
-		bagURL = WindowsBagURL
+		bagURL = windowsBagURL
 	}
 	tzOffset := opts.TZOffset
 	if tzOffset == "" {
-		tzOffset = WindowsDefaultTZ
+		tzOffset = windowsDefaultTZ
 	}
 	fastNative := true
 	if opts.FastNative != nil {
@@ -1124,7 +1124,7 @@ func LoginWindowsStoreWithPET(ctx context.Context, hc *http.Client, opts Windows
 	}
 	clientApp := opts.ClientApplication
 	if clientApp == "" && fastNative {
-		clientApp = WindowsClientApplication
+		clientApp = windowsClientApplication
 	}
 	effectiveGUID := opts.GUID
 	if effectiveGUID == "" {
@@ -1138,7 +1138,7 @@ func LoginWindowsStoreWithPET(ctx context.Context, hc *http.Client, opts Windows
 		}
 	}
 
-	client, err := NewStoreClientWithOptions(hc, opts.StoreProfile, StoreClientOptions{
+	client, err := newStoreClientWithOptions(hc, opts.StoreProfile, storeClientOptions{
 		UserAgent: ua,
 		BagURL:    bagURL,
 		SAP:       opts.SAP,
@@ -1163,11 +1163,11 @@ func LoginWindowsStoreWithPET(ctx context.Context, hc *http.Client, opts Windows
 		}
 		client.mu.Unlock()
 	} else {
-		bagHdrs, err := BuildWindowsStoreHeaders(opts.WindowsProfile, nowFn(), false, tzOffset, "")
+		bagHdrs, err := buildWindowsStoreHeaders(opts.WindowsProfile, nowFn(), false, tzOffset, "")
 		if err != nil {
 			return nil, nil, err
 		}
-		resolvedBag, err = client.LoadBagWithHeaders(ctx, bagHdrs)
+		resolvedBag, err = client.loadBagWithHeaders(ctx, bagHdrs)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1190,7 +1190,7 @@ func LoginWindowsStoreWithPET(ctx context.Context, hc *http.Client, opts Windows
 		if fastNative {
 			sapApp = clientApp
 		}
-		sap, err = OpenWindowsSAPSession(ctx, hc, effectiveBag, ua, sapApp, nil)
+		sap, err = openWindowsSAPSession(ctx, hc, effectiveBag, ua, sapApp, nil)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1241,7 +1241,7 @@ func LoginWindowsStoreWithPET(ctx context.Context, hc *http.Client, opts Windows
 		}
 		if fastNative {
 			delete(hdrs, "X-Apple-Store-Front")
-			fullAnisette, err := opts.WindowsProfile.AnisetteHeaders(nowFn().Unix())
+			fullAnisette, err := opts.WindowsProfile.anisetteHeaders(nowFn().Unix())
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1257,7 +1257,7 @@ func LoginWindowsStoreWithPET(ctx context.Context, hc *http.Client, opts Windows
 				hdrs["X-Apple-Client-Application"] = clientApp
 			}
 		} else {
-			winHdrs, err := BuildWindowsStoreHeaders(opts.WindowsProfile, nowFn(), true, tzOffset, "")
+			winHdrs, err := buildWindowsStoreHeaders(opts.WindowsProfile, nowFn(), true, tzOffset, "")
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1337,13 +1337,13 @@ func LoginWindowsStoreWithPET(ctx context.Context, hc *http.Client, opts Windows
 }
 
 // EstablishWindowsSessionOptions configures EstablishWindowsSession.
-type EstablishWindowsSessionOptions struct {
+type establishWindowsSessionOptions struct {
 	StoreProfile                   *DeviceProfile
 	WindowsProfile                 *DeviceProfile // provisioned automatically when nil
 	Email                          string
 	Password                       string
 	TwoFactorFn                    func() (string, error)
-	Verification                   WindowsVerificationOptions
+	Verification                   windowsVerificationOptions
 	NowFn                          func() time.Time
 	GUID                           string
 	UserAgent                      string
@@ -1354,7 +1354,7 @@ type EstablishWindowsSessionOptions struct {
 
 // EstablishWindowsSession provisions a Windows ADI profile (if nil), runs
 // GrandSlam SRP-6a authentication, and exchanges the PET for a Windows StoreSession.
-func EstablishWindowsSession(ctx context.Context, hc *http.Client, opts EstablishWindowsSessionOptions) (*WindowsSessionBundle, error) {
+func establishWindowsSession(ctx context.Context, hc *http.Client, opts establishWindowsSessionOptions) (*windowsSessionBundle, error) {
 	if opts.StoreProfile == nil || opts.StoreProfile.State.Profile != ProfileStore {
 		return nil, errors.New("auth: EstablishWindowsSession requires a store device profile")
 	}
@@ -1369,11 +1369,11 @@ func EstablishWindowsSession(ctx context.Context, hc *http.Client, opts Establis
 	winProf := opts.WindowsProfile
 	if winProf == nil {
 		var err error
-		sharedURLs, err = LookupGSAURLs(ctx, hc, nil)
+		sharedURLs, err = lookupGSAURLs(ctx, hc, nil)
 		if err != nil {
 			return nil, err
 		}
-		winProf, err = ProvisionWindowsDevice(ctx, hc, WindowsProvisionOptions{
+		winProf, err = provisionWindowsDevice(ctx, hc, windowsProvisionOptions{
 			Now:       nowFn(),
 			StartURL:  sharedURLs["midStartProvisioning"],
 			FinishURL: sharedURLs["midFinishProvisioning"],
@@ -1381,10 +1381,10 @@ func EstablishWindowsSession(ctx context.Context, hc *http.Client, opts Establis
 		if err != nil {
 			return nil, err
 		}
-	} else if err := ValidateWindowsProfile(winProf); err != nil {
+	} else if err := validateWindowsProfile(winProf); err != nil {
 		return nil, err
 	}
-	gsaClient, err := NewWindowsGrandSlamClient(hc, winProf, sharedURLs, nowFn)
+	gsaClient, err := newWindowsGrandSlamClient(hc, winProf, sharedURLs, nowFn)
 	if err != nil {
 		return nil, err
 	}
@@ -1396,7 +1396,7 @@ func EstablishWindowsSession(ctx context.Context, hc *http.Client, opts Establis
 	if err != nil {
 		return nil, err
 	}
-	storeClient, storeSess, err := LoginWindowsStoreWithPET(ctx, hc, WindowsPETLoginOptions{
+	storeClient, storeSess, err := loginWindowsStoreWithPET(ctx, hc, windowsPETLoginOptions{
 		StoreProfile:   opts.StoreProfile,
 		WindowsProfile: winProf,
 		Email:          opts.Email,
@@ -1411,7 +1411,7 @@ func EstablishWindowsSession(ctx context.Context, hc *http.Client, opts Establis
 	if err != nil {
 		return nil, err
 	}
-	return &WindowsSessionBundle{
+	return &windowsSessionBundle{
 		WindowsProfile: winProf,
 		StoreProfile:   opts.StoreProfile,
 		StoreClient:    storeClient,
@@ -1422,7 +1422,7 @@ func EstablishWindowsSession(ctx context.Context, hc *http.Client, opts Establis
 
 // RequestWindowsStore sends an authenticated Windows Store/Play request carrying
 // dual AMD (Store) and I-MD (Windows GrandSlam) headers.
-func RequestWindowsStore(
+func requestWindowsStore(
 	ctx context.Context,
 	storeClient *StoreClient,
 	session *StoreSession,
@@ -1435,12 +1435,12 @@ func RequestWindowsStore(
 	now time.Time,
 ) (int, http.Header, []byte, error) {
 	if tzOffset == "" {
-		tzOffset = WindowsDefaultTZ
+		tzOffset = windowsDefaultTZ
 	}
 	if acceptLanguage == "" {
 		acceptLanguage = "zh-cn"
 	}
-	merged, err := BuildWindowsStoreHeaders(windowsProfile, now, false, tzOffset, acceptLanguage)
+	merged, err := buildWindowsStoreHeaders(windowsProfile, now, false, tzOffset, acceptLanguage)
 	if err != nil {
 		return 0, nil, nil, err
 	}
@@ -1451,7 +1451,7 @@ func RequestWindowsStore(
 }
 
 // BuildWindowsDispatchBody constructs an AMPLibraryAgent XML plist payload for subPlaybackDispatch.
-func BuildWindowsDispatchBody(guid, adamID, action, sbsyncB64 string, kbsync []byte, spc string) ([]byte, error) {
+func buildWindowsDispatchBody(guid, adamID, action, sbsyncB64 string, kbsync []byte, spc string) ([]byte, error) {
 	rawID := strings.TrimSpace(adamID)
 	if rawID == "" {
 		return nil, errors.New("auth: adamID must be non-empty")
@@ -1481,7 +1481,7 @@ func BuildWindowsDispatchBody(guid, adamID, action, sbsyncB64 string, kbsync []b
 
 // WindowsPlaybackLease is the lease state parsed from a Windows lease-start
 // subPlaybackDispatch response.
-type WindowsPlaybackLease struct {
+type windowsPlaybackLease struct {
 	GUID                 string
 	Active               bool
 	StartedAt            time.Time
@@ -1496,10 +1496,10 @@ type WindowsPlaybackLease struct {
 
 // WindowsPlaybackContext holds the resolved Windows playback pre-context
 // (HLS playlist URL, key server/cert URLs, playlist hints, and raw dispatch docs).
-type WindowsPlaybackContext struct {
+type windowsPlaybackContext struct {
 	GUID              string
 	AdamID            string
-	Lease             *WindowsPlaybackLease
+	Lease             *windowsPlaybackLease
 	HLSPlaylistURL    string
 	KeyServerURL      string
 	KeyCertURL        string
@@ -1512,7 +1512,7 @@ type WindowsPlaybackContext struct {
 }
 
 // WindowsPlaybackOptions customizes EstablishWindowsPlaybackContext.
-type WindowsPlaybackOptions struct {
+type windowsPlaybackOptions struct {
 	GUID                 string
 	SPC                  string
 	LeaseFormat          string // defaults to "json"
@@ -1544,18 +1544,18 @@ func decodeWindowsPlaybackResponse(raw []byte) (map[string]any, error) {
 // EstablishWindowsPlaybackContext establishes a Windows playback pre-context:
 // lease-start subPlaybackDispatch (with optional track-dispatch fallback) -> HLS
 // playlist and key hints.
-func EstablishWindowsPlaybackContext(
+func establishWindowsPlaybackContext(
 	ctx context.Context,
 	storeClient *StoreClient,
 	session *StoreSession,
 	windowsProfile, storeProfile *DeviceProfile,
 	adamID string,
-	opts WindowsPlaybackOptions,
-) (*WindowsPlaybackContext, error) {
+	opts windowsPlaybackOptions,
+) (*windowsPlaybackContext, error) {
 	if storeProfile == nil || storeProfile.State.Profile != ProfileStore {
 		return nil, errors.New("auth: Windows playback context requires a store device profile")
 	}
-	if err := ValidateWindowsProfile(windowsProfile); err != nil {
+	if err := validateWindowsProfile(windowsProfile); err != nil {
 		return nil, err
 	}
 	if session == nil {
@@ -1570,13 +1570,13 @@ func EstablishWindowsPlaybackContext(
 	if leaseFormat == "" {
 		leaseFormat = "json"
 	}
-	doc, err := RequestWindowsSubPlaybackDispatch(ctx, storeClient, session, windowsProfile, storeProfile,
+	doc, err := requestWindowsSubPlaybackDispatch(ctx, storeClient, session, windowsProfile, storeProfile,
 		adamID, "lease-start", fairplay.SyncTypeLease, effectiveGUID, opts.SPC, leaseFormat,
 		!opts.NoSign, opts.DispatchURL, opts.TZOffset, opts.AcceptLanguage, opts.CUID, now)
 	if err != nil {
 		return nil, err
 	}
-	out := &WindowsPlaybackContext{
+	out := &windowsPlaybackContext{
 		GUID:          effectiveGUID,
 		AdamID:        strings.TrimSpace(adamID),
 		LeaseDocument: doc,
@@ -1591,7 +1591,7 @@ func EstablishWindowsPlaybackContext(
 		durationSeconds = int(v)
 	}
 	if durationSeconds > 0 {
-		lease := &WindowsPlaybackLease{
+		lease := &windowsPlaybackLease{
 			GUID:            effectiveGUID,
 			Active:          true,
 			StartedAt:       now,
@@ -1638,7 +1638,7 @@ func EstablishWindowsPlaybackContext(
 		if dispatchURL == "" {
 			dispatchURL = defaultPlayDispatchURL
 		}
-		status, respHdr, respBody, rerr := RequestWindowsStore(ctx, storeClient, session, windowsProfile, http.MethodPost, dispatchURL, body, trackHdrs, !opts.NoSign, opts.TZOffset, opts.AcceptLanguage, now)
+		status, respHdr, respBody, rerr := requestWindowsStore(ctx, storeClient, session, windowsProfile, http.MethodPost, dispatchURL, body, trackHdrs, !opts.NoSign, opts.TZOffset, opts.AcceptLanguage, now)
 		if rerr != nil {
 			return nil, rerr
 		}
@@ -1668,20 +1668,20 @@ func EstablishWindowsPlaybackContext(
 		}
 	}
 	if !opts.SkipFetchPlaylist && playlistURL != "" {
-		text, sid, ferr := FetchWindowsHLSPlaylist(ctx, storeClient, session, playlistURL, "")
+		text, sid, ferr := fetchWindowsHLSPlaylist(ctx, storeClient, session, playlistURL, "")
 		if ferr != nil {
 			return nil, ferr
 		}
 		out.PlaylistText = text
 		out.PlaybackSessionID = sid
-		out.HLSFormat, out.KeyURIs = ParseWindowsPlaylistHints(text)
+		out.HLSFormat, out.KeyURIs = parseWindowsPlaylistHints(text)
 	}
 	return out, nil
 }
 
 // FetchWindowsHLSPlaylist fetches an HLS master playlist URL with AMPLibraryAgent
 // headers and session cookies.
-func FetchWindowsHLSPlaylist(ctx context.Context, storeClient *StoreClient, session *StoreSession, playlistURL, playbackSessionID string) (string, string, error) {
+func fetchWindowsHLSPlaylist(ctx context.Context, storeClient *StoreClient, session *StoreSession, playlistURL, playbackSessionID string) (string, string, error) {
 	sid := strings.TrimSpace(playbackSessionID)
 	if sid == "" {
 		var err error
@@ -1692,7 +1692,7 @@ func FetchWindowsHLSPlaylist(ctx context.Context, storeClient *StoreClient, sess
 	}
 	ua := session.UserAgent
 	if ua == "" {
-		ua = WindowsUserAgent
+		ua = windowsUserAgent
 	}
 	hdrs := map[string]string{
 		"User-Agent":            ua,
@@ -1721,7 +1721,7 @@ func FetchWindowsHLSPlaylist(ctx context.Context, storeClient *StoreClient, sess
 
 // ParseWindowsPlaylistHints extracts the com.apple.hls.format value and unique
 // skd:// key URIs from an HLS master playlist text.
-func ParseWindowsPlaylistHints(text string) (hlsFormat string, keyURIs []string) {
+func parseWindowsPlaylistHints(text string) (hlsFormat string, keyURIs []string) {
 	seen := make(map[string]struct{})
 	for _, line := range strings.Split(text, "\n") {
 		if hlsFormat == "" && strings.Contains(line, "com.apple.hls.format") {
@@ -1741,7 +1741,7 @@ func ParseWindowsPlaylistHints(text string) (hlsFormat string, keyURIs []string)
 
 // RequestWindowsSubPlaybackDispatch sends a Windows-header subPlaybackDispatch
 // request (plist or JSON) using a freshly generated 708-byte sbsync packet.
-func RequestWindowsSubPlaybackDispatch(
+func requestWindowsSubPlaybackDispatch(
 	ctx context.Context,
 	storeClient *StoreClient,
 	session *StoreSession,
@@ -1756,7 +1756,7 @@ func RequestWindowsSubPlaybackDispatch(
 	if storeProfile == nil || storeProfile.State.Profile != ProfileStore {
 		return nil, errors.New("auth: Windows dispatch requires a store device profile")
 	}
-	if err := ValidateWindowsProfile(windowsProfile); err != nil {
+	if err := validateWindowsProfile(windowsProfile); err != nil {
 		return nil, err
 	}
 	if syncType == 0 {
@@ -1806,7 +1806,7 @@ func RequestWindowsSubPlaybackDispatch(
 		}
 		contentType = "application/json"
 	} else {
-		body, err = BuildWindowsDispatchBody(effectiveGUID, adamID, action, sbsyncB64, nil, spc)
+		body, err = buildWindowsDispatchBody(effectiveGUID, adamID, action, sbsyncB64, nil, spc)
 		if err != nil {
 			return nil, err
 		}
@@ -1823,7 +1823,7 @@ func RequestWindowsSubPlaybackDispatch(
 	if dispatchURL == "" {
 		dispatchURL = defaultPlayDispatchURL
 	}
-	status, respHdr, respBody, err := RequestWindowsStore(ctx, storeClient, session, windowsProfile, http.MethodPost, dispatchURL, body, extra, sign, tzOffset, acceptLanguage, now)
+	status, respHdr, respBody, err := requestWindowsStore(ctx, storeClient, session, windowsProfile, http.MethodPost, dispatchURL, body, extra, sign, tzOffset, acceptLanguage, now)
 	if err != nil {
 		return nil, err
 	}
@@ -1898,7 +1898,7 @@ func (e *windowsStatusError) Unwrap() []error {
 
 // RequestWindowsFPSLicense sends a FairPlay /fps license request over a Windows
 // Store session carrying dual AMD + I-MD headers.
-func RequestWindowsFPSLicense(
+func requestWindowsFPSLicense(
 	ctx context.Context,
 	storeClient *StoreClient,
 	session *StoreSession,
@@ -1936,7 +1936,7 @@ func RequestWindowsFPSLicense(
 	if cuid != "" {
 		extra["X-Apple-Cuid"] = cuid
 	}
-	status, hdr, respBody, err := RequestWindowsStore(ctx, storeClient, session, windowsProfile, http.MethodPost, fpsURL, body, extra, sign, tzOffset, acceptLanguage, now)
+	status, hdr, respBody, err := requestWindowsStore(ctx, storeClient, session, windowsProfile, http.MethodPost, fpsURL, body, extra, sign, tzOffset, acceptLanguage, now)
 	if err != nil {
 		return 0, nil, nil, err
 	}

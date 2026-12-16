@@ -16,7 +16,7 @@ const (
 )
 
 // TrackHandlers maps canonical Classic track names to their 4CC MP4 hdlr types.
-var TrackHandlers = map[string]string{
+var trackHandlers = map[string]string{
 	"audio":    "soun",
 	"video":    "vide",
 	"subtitle": "clcp",
@@ -29,7 +29,7 @@ type TrackKey struct {
 }
 
 // SampleSpan locates one media sample inside a non-fragmented MP4 container.
-type SampleSpan struct {
+type sampleSpan struct {
 	Offset int64
 	Size   int64
 }
@@ -125,7 +125,7 @@ func listClassicTracks(data []byte) ([]classicTrack, error) {
 	return tracks, nil
 }
 
-func extractTrackSamples(data []byte, stbl rawBox) ([]SampleSpan, error) {
+func extractTrackSamples(data []byte, stbl rawBox) ([]sampleSpan, error) {
 	stsz, hasStsz := findRawBox(data, stbl.payload, stbl.end, "stsz")
 	stsc, hasStsc := findRawBox(data, stbl.payload, stbl.end, "stsc")
 	stco, hasStco := findRawBox(data, stbl.payload, stbl.end, "stco")
@@ -235,7 +235,7 @@ func extractTrackSamples(data []byte, stbl rawBox) ([]SampleSpan, error) {
 			sizes[i] = int64(binary.BigEndian.Uint32(data[off : off+4]))
 		}
 	}
-	samples := make([]SampleSpan, 0, sampleCount)
+	samples := make([]sampleSpan, 0, sampleCount)
 	sampleIdx := 0
 	entIdx = 0
 	for chunkIdx, chunkOff := range chunks {
@@ -250,7 +250,7 @@ func extractTrackSamples(data []byte, stbl rawBox) ([]SampleSpan, error) {
 				break
 			}
 			sz := sizes[sampleIdx]
-			samples = append(samples, SampleSpan{Offset: off, Size: sz})
+			samples = append(samples, sampleSpan{Offset: off, Size: sz})
 			off += sz
 			sampleIdx++
 		}
@@ -263,7 +263,7 @@ func extractTrackSamples(data []byte, stbl rawBox) ([]SampleSpan, error) {
 
 // ListTrackHandlers returns the 4CC media handler types (e.g. "vide", "soun", "clcp")
 // present in a non-fragmented Classic MP4 container.
-func ListTrackHandlers(data []byte) ([]string, error) {
+func listTrackHandlers(data []byte) ([]string, error) {
 	tracks, err := listClassicTracks(data)
 	if err != nil {
 		return nil, err
@@ -277,12 +277,12 @@ func ListTrackHandlers(data []byte) ([]string, error) {
 
 // ListTrackSamples extracts (fileOffset, byteSize) spans for all tracks matching
 // one track handler from moov/stbl.
-func ListTrackSamples(data []byte, handler string) ([]SampleSpan, error) {
+func listTrackSamples(data []byte, handler string) ([]sampleSpan, error) {
 	tracks, err := listClassicTracks(data)
 	if err != nil {
 		return nil, err
 	}
-	var all []SampleSpan
+	var all []sampleSpan
 	for _, tr := range tracks {
 		if tr.handler != handler {
 			continue
@@ -297,7 +297,7 @@ func ListTrackSamples(data []byte, handler string) ([]SampleSpan, error) {
 }
 
 // DecryptAudioSamples decrypts Classic full-sample AES-128-CBC audio or subtitle samples in place.
-func DecryptAudioSamples(buf []byte, samples []SampleSpan, key, iv []byte) (int, error) {
+func decryptAudioSamples(buf []byte, samples []sampleSpan, key, iv []byte) (int, error) {
 	blk, err := aes.NewCipher(key)
 	if err != nil {
 		return 0, fmt.Errorf("classic: audio key: %w", err)
@@ -324,7 +324,7 @@ func DecryptAudioSamples(buf []byte, samples []SampleSpan, key, iv []byte) (int,
 
 // DecryptVideoSamples decrypts Classic video samples in place (offset 16,
 // stride 512, 32-byte continuous AES-128-CBC chunks per sample).
-func DecryptVideoSamples(buf []byte, samples []SampleSpan, key, iv []byte) (int, error) {
+func decryptVideoSamples(buf []byte, samples []sampleSpan, key, iv []byte) (int, error) {
 	blk, err := aes.NewCipher(key)
 	if err != nil {
 		return 0, fmt.Errorf("classic: video key: %w", err)
@@ -504,13 +504,13 @@ func patchClassicCodecBoxes(buf []byte, handlers []string, allowedTracks map[int
 
 // PatchClassicCodecBoxes patches encrypted codec sample entries inside moov/trak
 // stsd for tracks whose hdlr is in handlers (nil means all tracks).
-func PatchClassicCodecBoxes(buf []byte, handlers []string) map[string]int {
+func patchClassicCodecBoxesByHandler(buf []byte, handlers []string) map[string]int {
 	return patchClassicCodecBoxes(buf, handlers, nil)
 }
 
 // PatchCodecBoxes patches all Classic encrypted codec boxes in buf.
-func PatchCodecBoxes(buf []byte) map[string]int {
-	return PatchClassicCodecBoxes(buf, nil)
+func patchCodecBoxes(buf []byte) map[string]int {
+	return patchClassicCodecBoxesByHandler(buf, nil)
 }
 
 func classifyClassicTrackProtection(buf []byte, tr classicTrack) (encrypted bool, err error) {
@@ -558,7 +558,7 @@ func DecryptMP4(data []byte, keysByTrack map[string]TrackKey, patchBoxes bool) (
 	tracksDecrypted := make(map[string]int)
 	decryptedTrackStarts := make(map[int]bool)
 	for _, trackName := range []string{"audio", "video", "subtitle"} {
-		handler := TrackHandlers[trackName]
+		handler := trackHandlers[trackName]
 		var matching []classicTrack
 		for _, tr := range tracks {
 			if tr.handler != handler {
@@ -581,7 +581,7 @@ func DecryptMP4(data []byte, keysByTrack map[string]TrackKey, patchBoxes bool) (
 		}
 		type trackWork struct {
 			track   classicTrack
-			samples []SampleSpan
+			samples []sampleSpan
 		}
 		works := make([]trackWork, 0, len(matching))
 		for _, tr := range matching {
@@ -595,9 +595,9 @@ func DecryptMP4(data []byte, keysByTrack map[string]TrackKey, patchBoxes bool) (
 		for _, w := range works {
 			var n int
 			if trackName == "video" {
-				n, err = DecryptVideoSamples(buf, w.samples, tk.Key, tk.IV)
+				n, err = decryptVideoSamples(buf, w.samples, tk.Key, tk.IV)
 			} else {
-				n, err = DecryptAudioSamples(buf, w.samples, tk.Key, tk.IV)
+				n, err = decryptAudioSamples(buf, w.samples, tk.Key, tk.IV)
 			}
 			if err != nil {
 				return nil, nil, fmt.Errorf("classic: decrypt %s track: %w", trackName, err)

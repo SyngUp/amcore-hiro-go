@@ -61,7 +61,7 @@ func TestCKCExtendedAndMetadata(t *testing.T) {
 
 	extVal := make([]byte, 0, 72+len(extBlob))
 	var hdr8 [8]byte
-	binary.BigEndian.PutUint32(hdr8[0:4], ExtendedCKPrimaryLen)
+	binary.BigEndian.PutUint32(hdr8[0:4], extendedCKPrimaryLen)
 	binary.BigEndian.PutUint32(hdr8[4:8], uint32(len(extBlob)))
 	extVal = append(extVal, hdr8[:]...)
 	extVal = append(extVal, contentIV...)
@@ -75,19 +75,19 @@ func TestCKCExtendedAndMetadata(t *testing.T) {
 
 	var skVer [16]byte
 	binary.BigEndian.PutUint32(skVer[0:4], 1)
-	binary.BigEndian.PutUint64(skVer[8:16], SessionKeyVideo)
+	binary.BigEndian.PutUint64(skVer[8:16], sessionKeyVideo)
 
 	var hdcp [16]byte
-	binary.BigEndian.PutUint64(hdcp[0:8], HDCPType1)
+	binary.BigEndian.PutUint64(hdcp[0:8], hdcpType1)
 
 	var secReq [16]byte
-	binary.BigEndian.PutUint64(secReq[8:16], SecurityLevelMain)
+	binary.BigEndian.PutUint64(secReq[8:16], securityLevelMain)
 
 	payload := append([]byte(nil), ckcSlabBytes(CKCTagR1, r1)...)
-	payload = append(payload, ckcSlabBytes(CKCTagExtendedCK, extVal)...)
-	payload = append(payload, ckcSlabBytes(CKCTagSessionKeyVersionUsed, skVer[:])...)
+	payload = append(payload, ckcSlabBytes(ckcTagExtendedCK, extVal)...)
+	payload = append(payload, ckcSlabBytes(ckcTagSessionKeyVersionUsed, skVer[:])...)
 	payload = append(payload, ckcSlabBytes(CKCTagHDCP, hdcp[:])...)
-	payload = append(payload, ckcSlabBytes(CKCTagSecurityLevelRequired, secReq[:])...)
+	payload = append(payload, ckcSlabBytes(ckcTagSecurityLevelRequired, secReq[:])...)
 
 	raw, err := wrapCKCPayloadForTest(r1, arSeed, ivSeed, payload)
 	if err != nil {
@@ -98,7 +98,7 @@ func TestCKCExtendedAndMetadata(t *testing.T) {
 		t.Fatalf("ParseCKC: %v", err)
 	}
 
-	ext, meta, slabs, err := UnwrapCKCExtended(msg, r1, arSeed)
+	ext, meta, slabs, err := unwrapCKCExtended(msg, r1, arSeed)
 	if err != nil {
 		t.Fatalf("UnwrapCKCExtended: %v", err)
 	}
@@ -114,7 +114,7 @@ func TestCKCExtendedAndMetadata(t *testing.T) {
 	if ext.HeaderVersion != 2 || ext.HeaderMagic != 0xCAFEBABE {
 		t.Fatalf("unexpected header: ver=%d magic=0x%x", ext.HeaderVersion, ext.HeaderMagic)
 	}
-	if meta.KeyFormatTag != CKCTagExtendedCK || meta.HDCPLevel != "type-1" || meta.SecurityLevelRequired != "main" {
+	if meta.KeyFormatTag != ckcTagExtendedCK || meta.HDCPLevel != "type-1" || meta.SecurityLevelRequired != "main" {
 		t.Fatalf("unexpected metadata: %+v", meta)
 	}
 	if meta.SessionKeyVersion == nil || meta.SessionKeyVersion.Kind() != "video" {

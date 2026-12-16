@@ -20,17 +20,17 @@ func TestClassicAssetExtractionSelectionAndChunks(t *testing.T) {
 	if len(assets) != 3 {
 		t.Fatalf("ExtractClassicAssets = %d", len(assets))
 	}
-	if a, err := SelectClassicAsset(assets, "best", true); err != nil || a.Flavor != "1080p" {
+	if a, err := selectClassicAsset(assets, "best", true); err != nil || a.Flavor != "1080p" {
 		t.Fatalf("best = %+v, %v", a, err)
 	}
-	if a, err := SelectClassicAsset(assets, "720p", true); err != nil || a.Flavor != "hdmv" {
+	if a, err := selectClassicAsset(assets, "720p", true); err != nil || a.Flavor != "hdmv" {
 		t.Fatalf("720p = %+v, %v", a, err)
 	}
 	ordered, err := OrderClassicAssets(assets, "sd", true)
 	if err != nil || ordered[0].Flavor != "SDMV" || ordered[1].Flavor != "1080p" {
 		t.Fatalf("ordered = %+v, %v", ordered, err)
 	}
-	desc := DescribeClassicAsset(assets[1])
+	desc := describeClassicAsset(assets[1])
 	if desc.QualityTier != "1080p" || desc.Resolution != "1920x1080" {
 		t.Fatalf("describe = %+v", desc)
 	}
@@ -47,13 +47,13 @@ func TestClassicAssetExtractionSelectionAndChunks(t *testing.T) {
 	}
 	docID := map[string]any{"songList": []any{map[string]any{"assets": []any{map[string]any{
 		"URL": "https://example.invalid/item.m4v", "flavor": "hdmv",
-		"sinfs": []any{map[string]any{"id": "1", "sinf2": makeSeedTestSinf2(TrackTypeVideo, 6, "avc1", 1)}},
+		"sinfs": []any{map[string]any{"id": "1", "sinf2": makeSeedTestSinf2(trackTypeVideo, 6, "avc1", 1)}},
 	}}}}}
 	extracted := ExtractClassicAssets(docID)
 	if len(extracted) != 1 || len(extracted[0].Sinfs) != 1 || extracted[0].Sinfs[0].ID != 1 {
 		t.Fatalf("string sinf id not parsed: %+v", extracted)
 	}
-	if tracks := DescribeClassicAsset(extracted[0]).Tracks; len(tracks) != 1 || tracks[0] != "video" {
+	if tracks := describeClassicAsset(extracted[0]).Tracks; len(tracks) != 1 || tracks[0] != "video" {
 		t.Fatalf("string sinf id tracks = %v", tracks)
 	}
 }

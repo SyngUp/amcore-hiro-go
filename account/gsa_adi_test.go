@@ -117,9 +117,9 @@ func TestGrandSlamProvisioningAllPlatforms(t *testing.T) {
 		wantSec  int
 	}{
 		{"store", 0, REF_STORE_CPIMHex, REF_STORE_PTMHex, 272},
-		{"android", PlatformAndroid, REF_ANDROID_CPIMHex, REF_ANDROID_PTMHex, 384},
-		{"mac", PlatformMac, REF_MAC_CPIMHex, REF_MAC_PTMHex, 400},
-		{"windows", PlatformWindows, REF_WIN_CPIMHex, REF_WIN_PTMHex, 208},
+		{"android", platformAndroid, REF_ANDROID_CPIMHex, REF_ANDROID_PTMHex, 384},
+		{"mac", platformMac, REF_MAC_CPIMHex, REF_MAC_PTMHex, 400},
+		{"windows", platformWindows, REF_WIN_CPIMHex, REF_WIN_PTMHex, 208},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -138,7 +138,7 @@ func TestGrandSlamProvisioningAllPlatforms(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Finish: %v", err)
 			}
-			if state.Profile != ProfileGrandSlam || len(state.Secondary) != tc.wantSec {
+			if state.Profile != profileGrandSlam || len(state.Secondary) != tc.wantSec {
 				t.Fatalf("state profile=0x%x sec=%d want %d", state.Profile, len(state.Secondary), tc.wantSec)
 			}
 		})
@@ -217,7 +217,7 @@ func TestStoreADIVectorsAndProfileGSASelection(t *testing.T) {
 		{208, make([]byte, 208), 28, 2},
 	}
 	for _, tc := range states {
-		sb := StateBody{Profile: ProfileGrandSlam, ProfileData: make([]byte, 60), Secondary: tc.sec, EncryptedSeed: encryptSeed(seed), ExtraData: make([]byte, 8)}
+		sb := StateBody{Profile: profileGrandSlam, ProfileData: make([]byte, 60), Secondary: tc.sec, EncryptedSeed: encryptSeed(seed), ExtraData: make([]byte, 8)}
 		prof := &DeviceProfile{State: sb, PlatformName: "windows"}
 		if _, err := prof.DeviceKey(); err != nil {
 			t.Fatalf("DeviceKey(%dB): %v", tc.size, err)
@@ -230,7 +230,7 @@ func TestStoreADIVectorsAndProfileGSASelection(t *testing.T) {
 		if len(raw) != tc.wantLen || raw[3] != 5 || raw[27] != tc.platform {
 			t.Fatalf("OTP envelope(%dB) = %x", tc.size, raw)
 		}
-		hdrs, err := prof.AnisetteHeaders(1700000000)
+		hdrs, err := prof.anisetteHeaders(1700000000)
 		if err != nil || hdrs["X-Apple-I-MD"] != hdr || hdrs["X-MMe-Client-Info"] == "" || hdrs["User-Agent"] == "" {
 			t.Fatalf("AnisetteHeaders(%dB) = %+v, %v", tc.size, hdrs, err)
 		}

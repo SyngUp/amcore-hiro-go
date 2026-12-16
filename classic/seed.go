@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math/big"
 	"os"
-	"strings"
 	"sync"
 )
 
@@ -31,7 +30,7 @@ type SeedAccountFields struct {
 // SeedContextOptions configures NewClassicSeedContext.
 type SeedContextOptions struct {
 	AccountMaterial *AccountMaterial
-	AccountFields   *SeedAccountFields
+	accountFields   *SeedAccountFields
 	FallbackSeed    []byte
 }
 
@@ -57,7 +56,7 @@ func validateAccountMaterial(sids []byte, androidID string, mid60 []byte) (*Acco
 	if len(mid60) != 60 {
 		return nil, fmt.Errorf("classic: mid60 must be 60 bytes, got %d", len(mid60))
 	}
-	if err := ValidateSIDSFraming(sids); err != nil {
+	if err := validateSIDSFraming(sids); err != nil {
 		return nil, err
 	}
 	return &AccountMaterial{SIDS: copyBytes(sids), AndroidID: androidID, Mid60: copyBytes(mid60)}, nil
@@ -86,8 +85,8 @@ func NewClassicSeedContext(opts SeedContextOptions) (*ClassicSeedContext, error)
 		}
 		c.material = m
 	}
-	if opts.AccountFields != nil {
-		f, err := validateAccountFields(opts.AccountFields.X16, opts.AccountFields.Context384, opts.AccountFields.Mid60)
+	if opts.accountFields != nil {
+		f, err := validateAccountFields(opts.accountFields.X16, opts.accountFields.Context384, opts.accountFields.Mid60)
 		if err != nil {
 			return nil, err
 		}
@@ -160,11 +159,11 @@ func (c *ClassicSeedContext) SetAccountMaterial(sids []byte, androidID string, m
 
 // BindSubKeyBag decrypts subKeyBag and binds its h3 record2 fields; returns whether full.
 func (c *ClassicSeedContext) BindSubKeyBag(subkeybag, sbsyncPlain []byte, dsid uint64, mid18 []byte, androidID string, mid60 []byte) (bool, error) {
-	result, err := DecryptSubKeyBag(subkeybag, sbsyncPlain, dsid, mid18)
+	result, err := decryptSubKeyBag(subkeybag, sbsyncPlain, dsid, mid18)
 	if err != nil {
 		return false, err
 	}
-	fields, err := DeriveH3AccountFields(result.H3, androidID)
+	fields, err := deriveH3AccountFields(result.H3, androidID)
 	if err != nil {
 		return false, err
 	}
@@ -208,7 +207,7 @@ func (c *ClassicSeedContext) ResolveSeed(sinf2 []byte) ([]byte, error) {
 	fallback := c.fallback
 	c.mu.Unlock()
 	if fields != nil {
-		meta10, meta18, err := ParseSinf2Metadata(sinf2)
+		meta10, meta18, err := parseSinf2Metadata(sinf2)
 		if err != nil {
 			return nil, err
 		}
@@ -223,7 +222,7 @@ func (c *ClassicSeedContext) ResolveSeed(sinf2 []byte) ([]byte, error) {
 		if cached != nil {
 			return copyBytes(cached), nil
 		}
-		seed, err := DeriveSeed(fields.x16, fields.c384, fields.mid60, meta10, meta18)
+		seed, err := deriveSeed(fields.x16, fields.c384, fields.mid60, meta10, meta18)
 		if err != nil {
 			return nil, err
 		}
@@ -236,7 +235,7 @@ func (c *ClassicSeedContext) ResolveSeed(sinf2 []byte) ([]byte, error) {
 		return seed, nil
 	}
 	if material != nil {
-		meta10, meta18, err := ParseSinf2Metadata(sinf2)
+		meta10, meta18, err := parseSinf2Metadata(sinf2)
 		if err != nil {
 			return nil, err
 		}
@@ -246,7 +245,7 @@ func (c *ClassicSeedContext) ResolveSeed(sinf2 []byte) ([]byte, error) {
 		derived := c.materialCache[mkey]
 		c.mu.Unlock()
 		if derived == nil {
-			x16, c384, err := DeriveAccountFields(material.SIDS, material.AndroidID)
+			x16, c384, err := deriveAccountFields(material.SIDS, material.AndroidID)
 			if err != nil {
 				return nil, err
 			}
@@ -265,7 +264,7 @@ func (c *ClassicSeedContext) ResolveSeed(sinf2 []byte) ([]byte, error) {
 		if cached != nil {
 			return copyBytes(cached), nil
 		}
-		seed, err := DeriveSeed(derived.x16, derived.c384, material.Mid60, meta10, meta18)
+		seed, err := deriveSeed(derived.x16, derived.c384, material.Mid60, meta10, meta18)
 		if err != nil {
 			return nil, err
 		}
@@ -299,7 +298,7 @@ func bigIntLow64(v *big.Int) uint64 {
 }
 
 // ParseSinf2Metadata returns (meta10_raw, meta18_raw) from a Classic sinf2 payload.
-func ParseSinf2Metadata(sinf2 []byte) (uint64, uint64, error) {
+func parseSinf2Metadata(sinf2 []byte) (uint64, uint64, error) {
 	data := sinf2
 	pos, _, _ := findSinfBlock(data)
 	if pos < 0 {
@@ -349,61 +348,31 @@ func ParseSinf2Metadata(sinf2 []byte) (uint64, uint64, error) {
 }
 
 // DeriveSeedForAccountFields derives the 384-byte seed from decoded account fields.
-func DeriveSeedForAccountFields(x16, context384, mid60, sinf2 []byte) ([]byte, error) {
+func deriveSeedForAccountFields(x16, context384, mid60, sinf2 []byte) ([]byte, error) {
 	f, err := validateAccountFields(x16, context384, mid60)
 	if err != nil {
 		return nil, err
 	}
-	meta10, meta18, err := ParseSinf2Metadata(sinf2)
+	meta10, meta18, err := parseSinf2Metadata(sinf2)
 	if err != nil {
 		return nil, err
 	}
-	return DeriveSeed(f.x16, f.c384, f.mid60, meta10, meta18)
+	return deriveSeed(f.x16, f.c384, f.mid60, meta10, meta18)
 }
 
 // DeriveSeedForSinf2 derives the 384-byte seed from an IC-Info.sids snapshot and sinf2 bytes.
-func DeriveSeedForSinf2(sids []byte, androidID string, mid60, sinf2 []byte) ([]byte, error) {
+func deriveSeedForSinf2(sids []byte, androidID string, mid60, sinf2 []byte) ([]byte, error) {
 	if len(mid60) != 60 {
 		return nil, fmt.Errorf("classic: mid60 must be 60 bytes, got %d", len(mid60))
 	}
-	x16, c384, err := DeriveAccountFields(sids, androidID)
+	x16, c384, err := deriveAccountFields(sids, androidID)
 	if err != nil {
 		return nil, err
 	}
-	return DeriveSeedForAccountFields(x16, c384, mid60, sinf2)
+	return deriveSeedForAccountFields(x16, c384, mid60, sinf2)
 }
 
-var (
-	mediaD80Mu sync.Mutex
-	mediaD80   []byte
-
-	globalSeedMu  sync.Mutex
-	globalSeedCtx *ClassicSeedContext
-)
-
-// SetMediaD80 binds the process-level fallback 384-byte media seed.
-func SetMediaD80(seed []byte) error {
-	raw := copyBytes(seed)
-	if len(raw) != 384 && len(raw) != 512 {
-		return fmt.Errorf("classic: media d80 seed must be 384 bytes, got %d", len(raw))
-	}
-	mediaD80Mu.Lock()
-	mediaD80 = raw[:384]
-	mediaD80Mu.Unlock()
-	return nil
-}
-
-// MediaD80 returns the process-level fallback 384-byte seed or nil if unset.
-func MediaD80() []byte {
-	mediaD80Mu.Lock()
-	defer mediaD80Mu.Unlock()
-	if mediaD80 == nil {
-		return nil
-	}
-	return copyBytes(mediaD80)
-}
-
-// ReadMediaD80File reads and validates a 384-byte seed file without mutating globals.
+// ReadMediaD80File reads and validates a 384-byte seed file.
 func ReadMediaD80File(path string) ([]byte, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -413,113 +382,4 @@ func ReadMediaD80File(path string) ([]byte, error) {
 		return nil, fmt.Errorf("classic: media d80 seed must be 384 bytes, got %d", len(raw))
 	}
 	return copyBytes(raw[:384]), nil
-}
-
-// LoadMediaD80File reads a seed file and binds it at process level.
-func LoadMediaD80File(path string) ([]byte, error) {
-	raw, err := ReadMediaD80File(path)
-	if err != nil {
-		return nil, err
-	}
-	return raw, SetMediaD80(raw)
-}
-
-// ReadMediaD80Env reads a 384-byte fallback seed from HIRO_MEDIA_D80 or HIRO_MEDIA_D80_FILE.
-func ReadMediaD80Env() ([]byte, string, error) {
-	hexStr := strings.TrimSpace(os.Getenv("HIRO_MEDIA_D80"))
-	if hexStr != "" {
-		raw, err := seedHexErr(hexStr)
-		if err != nil {
-			return nil, "", err
-		}
-		if len(raw) != 384 && len(raw) != 512 {
-			return nil, "", fmt.Errorf("classic: HIRO_MEDIA_D80 must decode to 384 bytes, got %d", len(raw))
-		}
-		return copyBytes(raw[:384]), "env:HIRO_MEDIA_D80", nil
-	}
-	path := strings.TrimSpace(os.Getenv("HIRO_MEDIA_D80_FILE"))
-	if path != "" {
-		raw, err := ReadMediaD80File(path)
-		if err != nil {
-			return nil, "", err
-		}
-		return raw, "env:HIRO_MEDIA_D80_FILE", nil
-	}
-	return nil, "", nil
-}
-
-func seedHexErr(s string) ([]byte, error) {
-	var out []byte
-	if len(s)%2 != 0 {
-		return nil, errors.New("odd hex length")
-	}
-	out = make([]byte, len(s)/2)
-	for i := 0; i < len(out); i++ {
-		hi, ok1 := hexNibble(s[2*i])
-		lo, ok2 := hexNibble(s[2*i+1])
-		if !ok1 || !ok2 {
-			return nil, errors.New("invalid hex")
-		}
-		out[i] = hi<<4 | lo
-	}
-	return out, nil
-}
-
-func hexNibble(c byte) (byte, bool) {
-	switch {
-	case c >= '0' && c <= '9':
-		return c - '0', true
-	case c >= 'a' && c <= 'f':
-		return c - 'a' + 10, true
-	case c >= 'A' && c <= 'F':
-		return c - 'A' + 10, true
-	}
-	return 0, false
-}
-
-// SetAccountMaterial binds process-level account inputs for contexts without explicit material.
-func SetAccountMaterial(sids []byte, androidID string, mid60 []byte) error {
-	m, err := validateAccountMaterial(sids, androidID, mid60)
-	if err != nil {
-		return err
-	}
-	ctx, err := NewClassicSeedContext(SeedContextOptions{AccountMaterial: m})
-	if err != nil {
-		return err
-	}
-	globalSeedMu.Lock()
-	globalSeedCtx = ctx
-	globalSeedMu.Unlock()
-	return nil
-}
-
-// ClearAccountMaterial drops process-level bound account inputs.
-func ClearAccountMaterial() {
-	globalSeedMu.Lock()
-	globalSeedCtx = nil
-	globalSeedMu.Unlock()
-}
-
-// AccountMaterialBound reports whether process-level account material is bound.
-func AccountMaterialBound() bool {
-	globalSeedMu.Lock()
-	defer globalSeedMu.Unlock()
-	return globalSeedCtx != nil
-}
-
-// ResolveSeedForSinf2 returns the process-level bound account seed, or nil if unbound.
-func ResolveSeedForSinf2(sinf2 []byte) ([]byte, error) {
-	globalSeedMu.Lock()
-	ctx := globalSeedCtx
-	globalSeedMu.Unlock()
-	if ctx == nil {
-		return nil, nil
-	}
-	return ctx.ResolveSeed(sinf2)
-}
-
-func init() {
-	if seed, _, err := ReadMediaD80Env(); err == nil && seed != nil {
-		_ = SetMediaD80(seed)
-	}
 }

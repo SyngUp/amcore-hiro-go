@@ -60,7 +60,7 @@ type ChunkVerificationReport struct {
 }
 
 // AssetDescription is a summary of a ClassicAsset for variant listing / dry-run output.
-type AssetDescription struct {
+type assetDescription struct {
 	Protocol      string   `json:"protocol"`
 	Flavor        string   `json:"flavor"`
 	QualityTier   string   `json:"quality_tier"`
@@ -97,7 +97,7 @@ var (
 )
 
 // IsVMAvailable reports whether pure-Go Classic key derivation is available.
-func IsVMAvailable() bool { return true }
+func isVMAvailable() bool { return true }
 
 // IsVideo reports whether a carries a video stream (music-video or m4v).
 func (a ClassicAsset) IsVideo() bool {
@@ -109,7 +109,7 @@ func (a ClassicAsset) IsVideo() bool {
 }
 
 // NormalizeVideoQuality normalizes a user-supplied video quality string to a canonical tier.
-func NormalizeVideoQuality(value string) (string, error) {
+func normalizeVideoQuality(value string) (string, error) {
 	s := strings.ToLower(strings.TrimSpace(value))
 	if s == "" {
 		return "best", nil
@@ -139,7 +139,7 @@ func resolveSinfTracks(entries []SinfEntry, isVideo bool) []resolvedSinf {
 		tts := make([]uint32, len(ordered))
 		allKnown := true
 		for i, e := range ordered {
-			tt, ok := Sinf2TrackType(e.Sinf2)
+			tt, ok := sinf2TrackType(e.Sinf2)
 			if !ok || seen[tt] {
 				allKnown = false
 				break
@@ -175,7 +175,7 @@ func resolveSinfTracks(entries []SinfEntry, isVideo bool) []resolvedSinf {
 }
 
 // DeriveAssetKeys derives AES-128 keys/IVs for every track declared in sinfs.
-func DeriveAssetKeys(sinfs []SinfEntry, isVideo, includeSubtitles bool) (map[string]TrackKeyMaterial, error) {
+func deriveAssetKeys(sinfs []SinfEntry, isVideo, includeSubtitles bool) (map[string]TrackKeyMaterial, error) {
 	return DeriveAssetKeysWithContext(sinfs, isVideo, includeSubtitles, nil)
 }
 
@@ -195,7 +195,7 @@ func DeriveAssetKeysWithContext(sinfs []SinfEntry, isVideo, includeSubtitles boo
 		if rs.track == "subtitle" && !includeSubtitles {
 			continue
 		}
-		key, iv, steps, err := DeriveTrackKeyIVWithContext(rs.raw, rs.track, ctx)
+		key, iv, steps, err := deriveTrackKeyIVWithContext(rs.raw, rs.track, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -306,7 +306,7 @@ func ExtractClassicAssets(doc map[string]any) []ClassicAsset {
 }
 
 // SelectClassicAsset chooses the best matching Classic asset for videoQuality.
-func SelectClassicAsset(assets []ClassicAsset, videoQuality string, preferVideo bool) (ClassicAsset, error) {
+func selectClassicAsset(assets []ClassicAsset, videoQuality string, preferVideo bool) (ClassicAsset, error) {
 	if len(assets) == 0 {
 		return ClassicAsset{}, errors.New("classic: dispatch response contains no Classic assets")
 	}
@@ -318,7 +318,7 @@ func SelectClassicAsset(assets []ClassicAsset, videoQuality string, preferVideo 
 			}
 		}
 		if len(videos) > 0 {
-			tier, err := NormalizeVideoQuality(videoQuality)
+			tier, err := normalizeVideoQuality(videoQuality)
 			if err != nil {
 				return ClassicAsset{}, err
 			}
@@ -363,7 +363,7 @@ func OrderClassicAssets(assets []ClassicAsset, videoQuality string, preferVideo 
 	if len(assets) == 0 {
 		return nil, nil
 	}
-	primary, err := SelectClassicAsset(assets, videoQuality, preferVideo)
+	primary, err := selectClassicAsset(assets, videoQuality, preferVideo)
 	if err != nil {
 		return nil, err
 	}
@@ -431,7 +431,7 @@ func VerifyClassicChunks(data []byte, chunks *ChunksInfo, expectedMD5 string, ex
 }
 
 // DescribeClassicAsset returns a structured summary of asset.
-func DescribeClassicAsset(asset ClassicAsset) AssetDescription {
+func describeClassicAsset(asset ClassicAsset) assetDescription {
 	tier := asset.Flavor
 	if tier == "" {
 		tier = "classic"
@@ -465,7 +465,7 @@ func DescribeClassicAsset(asset ClassicAsset) AssetDescription {
 			ext = "m4a"
 		}
 	}
-	return AssetDescription{
+	return assetDescription{
 		Protocol: "classic", Flavor: asset.Flavor, QualityTier: tier, Resolution: res,
 		FileSize: asset.FileSize, FileExtension: ext, Kind: asset.Kind,
 		Tracks: tracks, HasChunks: asset.Chunks != nil,

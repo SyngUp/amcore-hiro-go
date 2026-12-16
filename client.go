@@ -861,30 +861,17 @@ func (c *Client) MasterPlaylistURL(ctx context.Context, adamID string) (string, 
 	return res.MasterURL, nil
 }
 
-// FetchKeyOptions configures optional SPC TLLV alignment and container version
-// (Kotone 0.2.0 / Hiro passthrough) for Client.FetchKeyWithOptions.
-type FetchKeyOptions struct {
-	TLLVOptions *fairplay.SPCTLLVOptions
-	SPCVersion  uint32
-}
-
 // FetchKey builds a fresh SPC v2, posts it to Apple's /music/fps endpoint
 // (or acquireWebPlaybackLicense for WebPlayback skd://itunes.apple.com/afs_*
 // key URIs), and unwraps the returned CKC directly into a hardware-accelerated
 // *fairplay.Key.
 func (c *Client) FetchKey(ctx context.Context, adamID, keyURI string) (*KeyMaterial, error) {
-	return c.FetchKeyWithOptions(ctx, adamID, keyURI, FetchKeyOptions{})
-}
-
-// FetchKeyWithOptions builds an SPC v2 or v3 (with optional TLLV client profile
-// options), posts it to Apple's /music/fps endpoint, and unwraps the returned CKC.
-func (c *Client) FetchKeyWithOptions(ctx context.Context, adamID, keyURI string, opts FetchKeyOptions) (*KeyMaterial, error) {
 	keyURI = strings.TrimSpace(keyURI)
 	if keyURI == "" {
 		return nil, errors.New("amcore: empty keyURI")
 	}
 	if IsWebPlaybackKeyURI(keyURI) {
-		return c.fetchWebPlaybackKeyWithOptions(ctx, adamID, keyURI, opts)
+		return c.fetchWebPlaybackKey(ctx, adamID, keyURI)
 	}
 	certDER, err := c.FPSCertificate(ctx)
 	if err != nil {
@@ -895,11 +882,9 @@ func (c *Client) FetchKeyWithOptions(ctx context.Context, adamID, keyURI string,
 		numericAdam, _ = strconv.ParseUint(strings.TrimSpace(adamID), 10, 64)
 	}
 	art, err := fairplay.BuildSPC(fairplay.SPCRequest{
-		CertDER:          certDER,
-		KeyURI:           keyURI,
-		AdamID:           numericAdam,
-		TLLVOptions:      opts.TLLVOptions,
-		ContainerVersion: opts.SPCVersion,
+		CertDER: certDER,
+		KeyURI:  keyURI,
+		AdamID:  numericAdam,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("amcore: build SPC: %w", err)

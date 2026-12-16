@@ -632,7 +632,7 @@ type StoreClient struct {
 }
 
 // StoreClientOptions customizes StoreClient creation (e.g. for Windows Store flows).
-type StoreClientOptions struct {
+type storeClientOptions struct {
 	UserAgent string
 	BagURL    string
 	SAP       *SAPSession
@@ -642,11 +642,11 @@ type StoreClientOptions struct {
 
 // NewStoreClient creates a StoreClient bound to a provisioned Store DeviceProfile.
 func NewStoreClient(hc *http.Client, profile *DeviceProfile) (*StoreClient, error) {
-	return NewStoreClientWithOptions(hc, profile, StoreClientOptions{})
+	return newStoreClientWithOptions(hc, profile, storeClientOptions{})
 }
 
 // NewStoreClientWithOptions creates a StoreClient with custom UserAgent, BagURL, SAP, or clock.
-func NewStoreClientWithOptions(hc *http.Client, profile *DeviceProfile, opts StoreClientOptions) (*StoreClient, error) {
+func newStoreClientWithOptions(hc *http.Client, profile *DeviceProfile, opts storeClientOptions) (*StoreClient, error) {
 	if profile == nil {
 		return nil, errors.New("auth: nil device profile")
 	}
@@ -833,13 +833,13 @@ func (c *StoreClient) SyncClockFromResponse(rawURL string, hdr http.Header) bool
 // LoadBag fetches and caches Apple's Store URL bag, deduplicating concurrent
 // cold-start requests via singleflight.
 func (c *StoreClient) LoadBag(ctx context.Context) (map[string]any, error) {
-	return c.LoadBagWithHeaders(ctx, nil)
+	return c.loadBagWithHeaders(ctx, nil)
 }
 
 // LoadBagWithHeaders fetches and caches Apple's Store URL bag, attaching optional
 // extraHeaders on the bag GET request when the cache is cold, and deduplicating
 // concurrent cold-start requests via singleflight.
-func (c *StoreClient) LoadBagWithHeaders(ctx context.Context, extraHeaders map[string]string) (map[string]any, error) {
+func (c *StoreClient) loadBagWithHeaders(ctx context.Context, extraHeaders map[string]string) (map[string]any, error) {
 	c.mu.Lock()
 	if c.bag != nil {
 		b := c.bag

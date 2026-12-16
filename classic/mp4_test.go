@@ -181,15 +181,15 @@ func TestDecryptClassicMP4TracksAndScopedBoxPatch(t *testing.T) {
 	if stats.BoxesPatched["mp4a"] != 1 || stats.BoxesPatched["avc1"] != 1 || stats.BoxesPatched["c608"] != 1 || stats.BoxesPatched["free"] != 3 {
 		t.Fatalf("patched %+v", stats.BoxesPatched)
 	}
-	vSpans, _ := ListTrackSamples(pt, "vide")
+	vSpans, _ := listTrackSamples(pt, "vide")
 	if !bytes.Equal(pt[vSpans[0].Offset:vSpans[0].Offset+vSpans[0].Size], vidS0) || !bytes.Equal(pt[vSpans[1].Offset:vSpans[1].Offset+vSpans[1].Size], vidS1) {
 		t.Fatal("video samples mismatch")
 	}
-	aSpans, _ := ListTrackSamples(pt, "soun")
+	aSpans, _ := listTrackSamples(pt, "soun")
 	if !bytes.Equal(pt[aSpans[0].Offset:aSpans[0].Offset+aSpans[0].Size], audS0) || !bytes.Equal(pt[aSpans[1].Offset:aSpans[1].Offset+aSpans[1].Size], audS1) {
 		t.Fatal("audio samples mismatch")
 	}
-	sSpans, _ := ListTrackSamples(pt, "clcp")
+	sSpans, _ := listTrackSamples(pt, "clcp")
 	if !bytes.Equal(pt[sSpans[0].Offset:sSpans[0].Offset+sSpans[0].Size], subS0) {
 		t.Fatal("subtitle sample mismatch")
 	}
@@ -200,7 +200,7 @@ func TestDecryptClassicMP4PartialTrackKeepsUnprocessedSubtitle(t *testing.T) {
 	ks, ivs := rampBytes(32)[:16], rampBytes(32)[16:]
 	subPT := []byte("SUBTITLE_SAMPLE!SUBTITLE_SAMPLE!")
 	enc := buildClassicMP4Test(t, nil, nil, nil, [][]byte{bytes.Repeat([]byte("A"), 32)}, ka, iva, [][]byte{subPT}, ks, ivs, false, "p608", nil)
-	subBefore, _ := ListTrackSamples(enc, "clcp")
+	subBefore, _ := listTrackSamples(enc, "clcp")
 	encSub := bytes.Clone(enc[subBefore[0].Offset : subBefore[0].Offset+subBefore[0].Size])
 	pt, stats, err := DecryptMP4(enc, map[string]TrackKey{"audio": {Key: ka, IV: iva}}, true)
 	if err != nil {
@@ -212,7 +212,7 @@ func TestDecryptClassicMP4PartialTrackKeepsUnprocessedSubtitle(t *testing.T) {
 	if !bytes.Contains(pt, []byte("p608")) {
 		t.Fatal("unprocessed subtitle codec box was patched")
 	}
-	subAfter, _ := ListTrackSamples(pt, "clcp")
+	subAfter, _ := listTrackSamples(pt, "clcp")
 	if !bytes.Equal(pt[subAfter[0].Offset:subAfter[0].Offset+subAfter[0].Size], encSub) {
 		t.Fatal("unprocessed subtitle sample modified")
 	}
@@ -230,7 +230,7 @@ func TestDecryptClassicMP4MultipleAudioTracks(t *testing.T) {
 	if stats.TracksDecrypted["audio"] != 2 || stats.BoxesPatched["mp4a"] != 2 {
 		t.Fatalf("stats = %+v", stats)
 	}
-	spans, err := ListTrackSamples(pt, "soun")
+	spans, err := listTrackSamples(pt, "soun")
 	if err != nil || len(spans) != 2 {
 		t.Fatalf("spans = %+v, %v", spans, err)
 	}
@@ -276,7 +276,7 @@ func TestDecryptMP4PreservesClearTrackAndRejectsMixedSTSD(t *testing.T) {
 	enc := buildClassicMP4Test(t, nil, nil, nil, [][]byte{aud0}, ka, iva, nil, nil, nil, false, "", [][]byte{clearSample})
 
 	// Convert the second audio track into a clear mp4a track (no drms, no sinf) with plaintext sample.
-	spans, err := ListTrackSamples(enc, "soun")
+	spans, err := listTrackSamples(enc, "soun")
 	if err != nil || len(spans) != 2 {
 		t.Fatalf("spans = %+v, %v", spans, err)
 	}

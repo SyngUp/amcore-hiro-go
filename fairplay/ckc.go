@@ -13,22 +13,22 @@ import (
 const (
 	CKCTagR1                    uint64 = 0xEA74C4645D5EFEE9
 	CKCTagEncryptedCK           uint64 = 0x58B38165AF0E3D5A
-	CKCTagExtendedCK            uint64 = 0x657F8B8DA628EF83
-	CKCTagSessionKeyVersionUsed uint64 = 0x42CA089E8E9FA924
+	ckcTagExtendedCK            uint64 = 0x657F8B8DA628EF83
+	ckcTagSessionKeyVersionUsed uint64 = 0x42CA089E8E9FA924
 	CKCTagDurationCK            uint64 = 0x47ACF6A418CD091A
 	CKCTagHDCP                  uint64 = 0x2E52F1530D8DDB4A
-	CKCTagSecurityLevelRequired uint64 = 0x644CB1DAC0313250
-	CKCTagOfflineKey            uint64 = 0x6375D9727060218C
+	ckcTagSecurityLevelRequired uint64 = 0x644CB1DAC0313250
+	ckcTagOfflineKey            uint64 = 0x6375D9727060218C
 
-	SessionKeyGeneric uint64 = 0x182B0BB9F37383D1
-	SessionKeyVideo   uint64 = 0x02A69D25F4B94C7C
+	sessionKeyGeneric uint64 = 0x182B0BB9F37383D1
+	sessionKeyVideo   uint64 = 0x02A69D25F4B94C7C
 
-	HDCPNotRequired uint64 = 0xEF72894CA7895B78
-	HDCPType0       uint64 = 0x40791AC78BD5C571
-	HDCPType1       uint64 = 0x285A0863BBA8E1D3
+	hdcpNotRequired uint64 = 0xEF72894CA7895B78
+	hdcpType0       uint64 = 0x40791AC78BD5C571
+	hdcpType1       uint64 = 0x285A0863BBA8E1D3
 
-	ExtendedCKPrimaryLen = 0x20
-	ExtendedCKHeaderLen  = 32
+	extendedCKPrimaryLen = 0x20
+	extendedCKHeaderLen  = 32
 
 	ckcHeaderLen     = 28
 	ckcSlabHeaderLen = 16
@@ -38,29 +38,29 @@ var (
 	ckcSlabNames = map[uint64]string{
 		CKCTagR1:                    "R1",
 		CKCTagEncryptedCK:           "EncryptedCK",
-		CKCTagExtendedCK:            "ExtendedCK",
-		CKCTagSessionKeyVersionUsed: "SessionKeyVersionUsed",
+		ckcTagExtendedCK:            "ExtendedCK",
+		ckcTagSessionKeyVersionUsed: "SessionKeyVersionUsed",
 		CKCTagDurationCK:            "DurationCK",
 		CKCTagHDCP:                  "HDCPEnforcement",
-		CKCTagSecurityLevelRequired: "SecurityLevelRequired",
-		CKCTagOfflineKey:            "OfflineKey",
+		ckcTagSecurityLevelRequired: "SecurityLevelRequired",
+		ckcTagOfflineKey:            "OfflineKey",
 	}
 
 	sessionKeyNames = map[uint64]string{
-		SessionKeyGeneric: "generic",
-		SessionKeyVideo:   "video",
+		sessionKeyGeneric: "generic",
+		sessionKeyVideo:   "video",
 	}
 
 	hdcpNames = map[uint64]string{
-		HDCPNotRequired: "none",
-		HDCPType0:       "type-0",
-		HDCPType1:       "type-1",
+		hdcpNotRequired: "none",
+		hdcpType0:       "type-0",
+		hdcpType1:       "type-1",
 	}
 
 	securityLevelNames = map[uint64]string{
-		SecurityLevelAudio:    "audio",
-		SecurityLevelBaseline: "baseline",
-		SecurityLevelMain:     "main",
+		securityLevelAudio:    "audio",
+		securityLevelBaseline: "baseline",
+		securityLevelMain:     "main",
 	}
 )
 
@@ -73,14 +73,14 @@ type CKCMessage struct {
 }
 
 // CKCSlab is one TLV block inside a decrypted CKC payload.
-type CKCSlab struct {
+type ckcSlab struct {
 	Tag   uint64
 	Value []byte
 	Total uint32
 }
 
 // Name returns the known symbolic slab name for s.Tag, or its hex representation.
-func (s CKCSlab) Name() string {
+func (s ckcSlab) Name() string {
 	if name, ok := ckcSlabNames[s.Tag]; ok {
 		return name
 	}
@@ -88,14 +88,14 @@ func (s CKCSlab) Name() string {
 }
 
 // SessionKeyVersionInfo is a parsed SessionKeyVersionUsed (0x42ca089e8e9fa924) CKC TLV block.
-type SessionKeyVersionInfo struct {
+type sessionKeyVersionInfo struct {
 	Version  uint32
 	Reserved uint32
 	Value    uint64
 }
 
 // Kind returns the symbolic session key kind ("generic", "video", or hex).
-func (s SessionKeyVersionInfo) Kind() string {
+func (s sessionKeyVersionInfo) Kind() string {
 	if name, ok := sessionKeyNames[s.Value]; ok {
 		return name
 	}
@@ -103,7 +103,7 @@ func (s SessionKeyVersionInfo) Kind() string {
 }
 
 // ExtendedCKPayload is a parsed extended video content-key TLV (0x657f8b8da628ef83).
-type ExtendedCKPayload struct {
+type extendedCKPayload struct {
 	PrimaryLen    uint32
 	ExtendedLen   uint32
 	ContentIV     []byte
@@ -115,12 +115,12 @@ type ExtendedCKPayload struct {
 }
 
 // CKCMetadata holds structured policy and key-format metadata parsed from CKC slabs.
-type CKCMetadata struct {
+type ckcMetadata struct {
 	KeyFormatTag          uint64
-	SessionKeyVersion     *SessionKeyVersionInfo
+	SessionKeyVersion     *sessionKeyVersionInfo
 	HDCPLevel             string
 	SecurityLevelRequired string
-	ExtendedCK            *ExtendedCKPayload
+	ExtendedCK            *extendedCKPayload
 }
 
 // CKCKey holds the unwrapped AES-128 content key and IV from a CKC.
@@ -128,15 +128,15 @@ type CKCKey struct {
 	Key   []byte
 	IV    []byte
 	R1    []byte
-	Slabs []CKCSlab
+	Slabs []ckcSlab
 }
 
 // ParseSessionKeyVersion parses a 16-byte SessionKeyVersionUsed CKC TLV value.
-func ParseSessionKeyVersion(value []byte) (*SessionKeyVersionInfo, error) {
+func parseSessionKeyVersion(value []byte) (*sessionKeyVersionInfo, error) {
 	if len(value) != 16 {
 		return nil, fmt.Errorf("kotone: SessionKeyVersionUsed must be 16 bytes, got %d", len(value))
 	}
-	return &SessionKeyVersionInfo{
+	return &sessionKeyVersionInfo{
 		Version:  binary.BigEndian.Uint32(value[0:4]),
 		Reserved: binary.BigEndian.Uint32(value[4:8]),
 		Value:    binary.BigEndian.Uint64(value[8:16]),
@@ -144,21 +144,21 @@ func ParseSessionKeyVersion(value []byte) (*SessionKeyVersionInfo, error) {
 }
 
 // ParseExtendedCK parses an extended video content-key TLV (0x657f8b8da628ef83, typically 520 bytes).
-func ParseExtendedCK(value []byte) (*ExtendedCKPayload, error) {
-	minLen := 8 + ExtendedCKPrimaryLen + ExtendedCKHeaderLen
+func parseExtendedCK(value []byte) (*extendedCKPayload, error) {
+	minLen := 8 + extendedCKPrimaryLen + extendedCKHeaderLen
 	if len(value) < minLen {
 		return nil, fmt.Errorf("kotone: ExtendedCK block is truncated (%d < %d)", len(value), minLen)
 	}
 	primaryLen := binary.BigEndian.Uint32(value[0:4])
 	extendedLen := binary.BigEndian.Uint32(value[4:8])
-	if primaryLen != ExtendedCKPrimaryLen {
+	if primaryLen != extendedCKPrimaryLen {
 		return nil, fmt.Errorf("kotone: ExtendedCK primary block length must be 32 bytes, got %d", primaryLen)
 	}
-	expectedLen := 8 + int(primaryLen) + ExtendedCKHeaderLen + int(extendedLen)
+	expectedLen := 8 + int(primaryLen) + extendedCKHeaderLen + int(extendedLen)
 	if len(value) != expectedLen {
 		return nil, fmt.Errorf("kotone: ExtendedCK length mismatch (declared=%d actual=%d primary=%d extended=%d)", expectedLen, len(value), primaryLen, extendedLen)
 	}
-	return &ExtendedCKPayload{
+	return &extendedCKPayload{
 		PrimaryLen:    primaryLen,
 		ExtendedLen:   extendedLen,
 		ContentIV:     append([]byte(nil), value[8:24]...),
@@ -171,24 +171,24 @@ func ParseExtendedCK(value []byte) (*ExtendedCKPayload, error) {
 }
 
 // InspectCKCSlabs extracts key-format, session-key, HDCP, and security-level metadata from CKC slabs.
-func InspectCKCSlabs(slabs []CKCSlab) (*CKCMetadata, error) {
-	byTag := make(map[uint64]CKCSlab, len(slabs))
+func inspectCKCSlabs(slabs []ckcSlab) (*ckcMetadata, error) {
+	byTag := make(map[uint64]ckcSlab, len(slabs))
 	for _, s := range slabs {
 		byTag[s.Tag] = s
 	}
-	meta := &CKCMetadata{}
+	meta := &ckcMetadata{}
 	if _, ok := byTag[CKCTagEncryptedCK]; ok {
 		meta.KeyFormatTag = CKCTagEncryptedCK
-	} else if extSlab, ok := byTag[CKCTagExtendedCK]; ok {
-		meta.KeyFormatTag = CKCTagExtendedCK
-		ext, err := ParseExtendedCK(extSlab.Value)
+	} else if extSlab, ok := byTag[ckcTagExtendedCK]; ok {
+		meta.KeyFormatTag = ckcTagExtendedCK
+		ext, err := parseExtendedCK(extSlab.Value)
 		if err != nil {
 			return nil, err
 		}
 		meta.ExtendedCK = ext
 	}
-	if skSlab, ok := byTag[CKCTagSessionKeyVersionUsed]; ok {
-		skVer, err := ParseSessionKeyVersion(skSlab.Value)
+	if skSlab, ok := byTag[ckcTagSessionKeyVersionUsed]; ok {
+		skVer, err := parseSessionKeyVersion(skSlab.Value)
 		if err != nil {
 			return nil, err
 		}
@@ -202,7 +202,7 @@ func InspectCKCSlabs(slabs []CKCSlab) (*CKCMetadata, error) {
 			meta.HDCPLevel = fmt.Sprintf("0x%x", hdcpVal)
 		}
 	}
-	if secSlab, ok := byTag[CKCTagSecurityLevelRequired]; ok && len(secSlab.Value) == 16 {
+	if secSlab, ok := byTag[ckcTagSecurityLevelRequired]; ok && len(secSlab.Value) == 16 {
 		secVal := binary.BigEndian.Uint64(secSlab.Value[8:16])
 		if name, ok := securityLevelNames[secVal]; ok {
 			meta.SecurityLevelRequired = name
@@ -237,8 +237,8 @@ func ParseCKC(data []byte) (*CKCMessage, error) {
 }
 
 // ParseCKCSlabs parses a decrypted CKC TLV stream.
-func ParseCKCSlabs(buf []byte) ([]CKCSlab, error) {
-	var slabs []CKCSlab
+func parseCKCSlabs(buf []byte) ([]ckcSlab, error) {
+	var slabs []ckcSlab
 	off := 0
 	for off < len(buf) {
 		if len(buf)-off < ckcSlabHeaderLen {
@@ -257,7 +257,7 @@ func ParseCKCSlabs(buf []byte) ([]CKCSlab, error) {
 		if end > len(buf) {
 			return nil, fmt.Errorf("kotone: CKC TLV 0x%016x overruns buffer at offset %d", tag, off)
 		}
-		slabs = append(slabs, CKCSlab{
+		slabs = append(slabs, ckcSlab{
 			Tag:   tag,
 			Value: append([]byte(nil), buf[off+ckcSlabHeaderLen:off+ckcSlabHeaderLen+int(vlen)]...),
 			Total: total,
@@ -280,7 +280,7 @@ func ckcWrapKey(r1, antiReplaySeed []byte) ([]byte, error) {
 }
 
 // DecryptCKCSlabs decrypts msg's payload with the anti-replay wrap key, verifies the R1 echo, and parses its TLV slabs.
-func DecryptCKCSlabs(msg *CKCMessage, r1, antiReplaySeed []byte) ([]CKCSlab, error) {
+func decryptCKCSlabs(msg *CKCMessage, r1, antiReplaySeed []byte) ([]ckcSlab, error) {
 	if msg == nil {
 		return nil, errors.New("kotone: nil CKC message")
 	}
@@ -292,7 +292,7 @@ func DecryptCKCSlabs(msg *CKCMessage, r1, antiReplaySeed []byte) ([]CKCSlab, err
 	if err != nil {
 		return nil, err
 	}
-	slabs, err := ParseCKCSlabs(plain)
+	slabs, err := parseCKCSlabs(plain)
 	if err != nil {
 		return nil, err
 	}
@@ -305,12 +305,12 @@ func DecryptCKCSlabs(msg *CKCMessage, r1, antiReplaySeed []byte) ([]CKCSlab, err
 }
 
 // UnwrapCKCExtended decrypts a CKC message and parses its extended video key block (0x657f8b8da628ef83) and metadata.
-func UnwrapCKCExtended(msg *CKCMessage, r1, antiReplaySeed []byte) (*ExtendedCKPayload, *CKCMetadata, []CKCSlab, error) {
-	slabs, err := DecryptCKCSlabs(msg, r1, antiReplaySeed)
+func unwrapCKCExtended(msg *CKCMessage, r1, antiReplaySeed []byte) (*extendedCKPayload, *ckcMetadata, []ckcSlab, error) {
+	slabs, err := decryptCKCSlabs(msg, r1, antiReplaySeed)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	meta, err := InspectCKCSlabs(slabs)
+	meta, err := inspectCKCSlabs(slabs)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -325,18 +325,18 @@ func UnwrapCKC(msg *CKCMessage, r1, antiReplaySeed, sk []byte) (*CKCKey, error) 
 	if len(sk) != 16 {
 		return nil, fmt.Errorf("kotone: session key must be 16 bytes, got %d", len(sk))
 	}
-	slabs, err := DecryptCKCSlabs(msg, r1, antiReplaySeed)
+	slabs, err := decryptCKCSlabs(msg, r1, antiReplaySeed)
 	if err != nil {
 		return nil, err
 	}
-	byTag := make(map[uint64]CKCSlab, len(slabs))
+	byTag := make(map[uint64]ckcSlab, len(slabs))
 	for _, s := range slabs {
 		byTag[s.Tag] = s
 	}
 	encSlab, ok := byTag[CKCTagEncryptedCK]
 	if !ok {
-		if _, hasExt := byTag[CKCTagExtendedCK]; hasExt {
-			meta, merr := InspectCKCSlabs(slabs)
+		if _, hasExt := byTag[ckcTagExtendedCK]; hasExt {
+			meta, merr := inspectCKCSlabs(slabs)
 			if merr == nil && meta != nil && meta.ExtendedCK != nil {
 				skKind := ""
 				if meta.SessionKeyVersion != nil {
@@ -344,12 +344,12 @@ func UnwrapCKC(msg *CKCMessage, r1, antiReplaySeed, sk []byte) (*CKCKey, error) 
 				}
 				return nil, fmt.Errorf(
 					"kotone: CKC uses extended video key format (0x%x) instead of v1 EncryptedCK (sessionKey=%s hdcp=%s securityLevel=%s primaryLen=%d extendedLen=%d headerMagic=0x%x contentIV=%s)",
-					CKCTagExtendedCK, skKind, meta.HDCPLevel, meta.SecurityLevelRequired,
+					ckcTagExtendedCK, skKind, meta.HDCPLevel, meta.SecurityLevelRequired,
 					meta.ExtendedCK.PrimaryLen, meta.ExtendedCK.ExtendedLen, meta.ExtendedCK.HeaderMagic,
 					hex.EncodeToString(meta.ExtendedCK.ContentIV),
 				)
 			}
-			return nil, fmt.Errorf("kotone: CKC uses extended video key format (0x%x) instead of v1 EncryptedCK", CKCTagExtendedCK)
+			return nil, fmt.Errorf("kotone: CKC uses extended video key format (0x%x) instead of v1 EncryptedCK", ckcTagExtendedCK)
 		}
 		return nil, errors.New("kotone: CKC has no EncryptedCK block")
 	}

@@ -1071,39 +1071,26 @@ func resolveMediaSeed(sinf2 []byte, ctx *ClassicSeedContext) ([]byte, error) {
 		if seed != nil {
 			return seed, nil
 		}
-		return nil, errors.New("classic: Classic media seed is not configured for this account (provide IC-Info.sids + device.json, <state>/media_d80.bin, or --d80)")
 	}
-	if AccountMaterialBound() {
-		seed, err := ResolveSeedForSinf2(sinf2)
-		if err != nil {
-			return nil, fmt.Errorf("classic: classic account seed derivation failed: %w", err)
-		}
-		if seed != nil {
-			return seed, nil
-		}
-	}
-	if d80 := MediaD80(); d80 != nil {
-		return d80, nil
-	}
-	return nil, errors.New("classic: Classic media seed is not configured for this account (provide IC-Info.sids + device.json, <state>/media_d80.bin, or --d80)")
+	return nil, errors.New("classic: Classic media seed is not configured for this account (provide IC-Info.sids + device.json or <state>/media_d80.bin)")
 }
 
 // DeriveVideoKeyIV derives (key16, iv16, steps) for a Classic video track.
-func DeriveVideoKeyIV(sinf2 []byte) (key, iv []byte, steps int, err error) {
-	return DeriveVideoKeyIVWithContext(sinf2, nil)
+func deriveVideoKeyIV(sinf2 []byte) (key, iv []byte, steps int, err error) {
+	return deriveVideoKeyIVWithContext(sinf2, nil)
 }
 
 // DeriveVideoKeyIVWithContext derives a Classic video track key using an optional seed context.
-func DeriveVideoKeyIVWithContext(sinf2 []byte, ctx *ClassicSeedContext) (key, iv []byte, steps int, err error) {
-	tt, hasTT := Sinf2TrackType(sinf2)
-	if hasTT && tt != TrackTypeVideo {
+func deriveVideoKeyIVWithContext(sinf2 []byte, ctx *ClassicSeedContext) (key, iv []byte, steps int, err error) {
+	tt, hasTT := sinf2TrackType(sinf2)
+	if hasTT && tt != trackTypeVideo {
 		return nil, nil, 0, fmt.Errorf("classic: sinf2 track type is not video: 0x%x", tt)
 	}
-	iv, err = IVFromSinf2(sinf2)
+	iv, err = ivFromSinf2(sinf2)
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	sinfIV, sinfBody, err := ParseVideoSinf2(sinf2)
+	sinfIV, sinfBody, err := parseVideoSinf2(sinf2)
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -1123,20 +1110,20 @@ func DeriveVideoKeyIVWithContext(sinf2 []byte, ctx *ClassicSeedContext) (key, iv
 }
 
 // DeriveAudioKeyIV derives (key16, iv16, steps) for a Classic audio/subtitle track.
-func DeriveAudioKeyIV(sinf2 []byte) (key, iv []byte, steps int, err error) {
-	return DeriveAudioKeyIVWithContext(sinf2, nil)
+func deriveAudioKeyIV(sinf2 []byte) (key, iv []byte, steps int, err error) {
+	return deriveAudioKeyIVWithContext(sinf2, nil)
 }
 
 // DeriveAudioKeyIVWithContext derives an audio key (TT=0x24, or text for TT=0x23) with optional context.
-func DeriveAudioKeyIVWithContext(sinf2 []byte, ctx *ClassicSeedContext) (key, iv []byte, steps int, err error) {
-	tt, hasTT := Sinf2TrackType(sinf2)
-	if hasTT && tt == TrackTypeText {
-		return DeriveTextKeyIVWithContext(sinf2, ctx)
+func deriveAudioKeyIVWithContext(sinf2 []byte, ctx *ClassicSeedContext) (key, iv []byte, steps int, err error) {
+	tt, hasTT := sinf2TrackType(sinf2)
+	if hasTT && tt == trackTypeText {
+		return deriveTextKeyIVWithContext(sinf2, ctx)
 	}
-	if hasTT && tt != TrackTypeAudio {
+	if hasTT && tt != trackTypeAudio {
 		return nil, nil, 0, fmt.Errorf("classic: sinf2 track type is not audio: 0x%x", tt)
 	}
-	iv, sinfIV, sinfBody, err := ParseAudioSinf2(sinf2)
+	iv, sinfIV, sinfBody, err := parseAudioSinf2(sinf2)
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -1156,17 +1143,17 @@ func DeriveAudioKeyIVWithContext(sinf2 []byte, ctx *ClassicSeedContext) (key, iv
 }
 
 // DeriveTextKeyIV derives (key16, iv16, steps) for a Classic text/subtitle track (TT=0x23).
-func DeriveTextKeyIV(sinf2 []byte) (key, iv []byte, steps int, err error) {
-	return DeriveTextKeyIVWithContext(sinf2, nil)
+func deriveTextKeyIV(sinf2 []byte) (key, iv []byte, steps int, err error) {
+	return deriveTextKeyIVWithContext(sinf2, nil)
 }
 
 // DeriveTextKeyIVWithContext derives a subtitle/text key using an optional seed context.
-func DeriveTextKeyIVWithContext(sinf2 []byte, ctx *ClassicSeedContext) (key, iv []byte, steps int, err error) {
-	tt, hasTT := Sinf2TrackType(sinf2)
-	if hasTT && tt != TrackTypeText {
+func deriveTextKeyIVWithContext(sinf2 []byte, ctx *ClassicSeedContext) (key, iv []byte, steps int, err error) {
+	tt, hasTT := sinf2TrackType(sinf2)
+	if hasTT && tt != trackTypeText {
 		return nil, nil, 0, fmt.Errorf("classic: sinf2 track type is not text/subtitle: 0x%x", tt)
 	}
-	iv, sinfIV, sinfBody, err := ParseAudioSinf2(sinf2)
+	iv, sinfIV, sinfBody, err := parseAudioSinf2(sinf2)
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -1186,17 +1173,17 @@ func DeriveTextKeyIVWithContext(sinf2 []byte, ctx *ClassicSeedContext) (key, iv 
 }
 
 // DeriveTrackKeyIV derives (key16, iv16, steps) for a Classic track (audio, video, or subtitle/text/clcp).
-func DeriveTrackKeyIV(sinf2 []byte, track string) (key, iv []byte, steps int, err error) {
-	return DeriveTrackKeyIVWithContext(sinf2, track, nil)
+func deriveTrackKeyIV(sinf2 []byte, track string) (key, iv []byte, steps int, err error) {
+	return deriveTrackKeyIVWithContext(sinf2, track, nil)
 }
 
 // DeriveTrackKeyIVWithContext derives a track key with an optional seed context.
-func DeriveTrackKeyIVWithContext(sinf2 []byte, track string, ctx *ClassicSeedContext) (key, iv []byte, steps int, err error) {
+func deriveTrackKeyIVWithContext(sinf2 []byte, track string, ctx *ClassicSeedContext) (key, iv []byte, steps int, err error) {
 	normalized := strings.ToLower(strings.TrimSpace(track))
 	if normalized != "video" && normalized != "audio" && normalized != "subtitle" && normalized != "text" && normalized != "clcp" {
 		return nil, nil, 0, errors.New("classic: track must be 'audio', 'video', or 'subtitle'")
 	}
-	tt, hasTT := Sinf2TrackType(sinf2)
+	tt, hasTT := sinf2TrackType(sinf2)
 	expected := ""
 	if hasTT {
 		expected = ttToTrack[tt]
@@ -1208,17 +1195,17 @@ func DeriveTrackKeyIVWithContext(sinf2 []byte, track string, ctx *ClassicSeedCon
 	if expected != "" && requested != expected && !(expected == "subtitle" && normalized == "audio") {
 		return nil, nil, 0, fmt.Errorf("classic: sinf2 track type does not match requested track %q (type=0x%x)", normalized, tt)
 	}
-	if hasTT && tt == TrackTypeText {
-		return DeriveTextKeyIVWithContext(sinf2, ctx)
+	if hasTT && tt == trackTypeText {
+		return deriveTextKeyIVWithContext(sinf2, ctx)
 	}
-	if hasTT && tt == TrackTypeAudio {
-		return DeriveAudioKeyIVWithContext(sinf2, ctx)
+	if hasTT && tt == trackTypeAudio {
+		return deriveAudioKeyIVWithContext(sinf2, ctx)
 	}
 	if normalized == "video" {
-		return DeriveVideoKeyIVWithContext(sinf2, ctx)
+		return deriveVideoKeyIVWithContext(sinf2, ctx)
 	}
 	if normalized == "subtitle" || normalized == "text" || normalized == "clcp" {
-		return DeriveTextKeyIVWithContext(sinf2, ctx)
+		return deriveTextKeyIVWithContext(sinf2, ctx)
 	}
-	return DeriveAudioKeyIVWithContext(sinf2, ctx)
+	return deriveAudioKeyIVWithContext(sinf2, ctx)
 }

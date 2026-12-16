@@ -24,13 +24,6 @@ func loadClassicSeedContext(stateDir string, profile *account.DeviceProfile, ove
 			slog.Warn("classic: ignoring invalid media_d80.bin", "error", err)
 		}
 	}
-	if opts.FallbackSeed == nil {
-		if seed, _, err := classic.ReadMediaD80Env(); err == nil && seed != nil {
-			opts.FallbackSeed = seed
-		} else if err != nil {
-			slog.Warn("classic: ignoring invalid HIRO_MEDIA_D80 env override", "error", err)
-		}
-	}
 	if stateDir != "" && profile != nil && profile.AndroidID != "" {
 		if raw, err := os.ReadFile(filepath.Join(stateDir, "IC-Info.sids")); err == nil {
 			if len(profile.State.ProfileData) == 60 {

@@ -36,7 +36,7 @@ func TestSPCV3AndDeviceAuthGoldenVectors(t *testing.T) {
 	for i := range mk {
 		mk[i] = byte(i)
 	}
-	ek, eiv, ik, err := DeriveSPCV3Keys(mk)
+	ek, eiv, ik, err := deriveSPCV3Keys(mk)
 	if err != nil {
 		t.Fatalf("DeriveSPCV3Keys: %v", err)
 	}
@@ -61,7 +61,7 @@ func TestSPCV3AndDeviceAuthGoldenVectors(t *testing.T) {
 		}(), "10bbe762a1ca2ef82b61e7046d2f52ab"},
 	}
 	for i, tc := range cmacCases {
-		got, err := ComputeSPCV3CMAC(ik, tc.in)
+		got, err := computeSPCV3CMAC(ik, tc.in)
 		if err != nil {
 			t.Fatalf("cmac[%d]: %v", i, err)
 		}
@@ -82,7 +82,7 @@ func TestSPCV3AndDeviceAuthGoldenVectors(t *testing.T) {
 	for i := range mat {
 		mat[i] = byte(i)
 	}
-	eda, err := EncodeExtDeviceAuthBlock(ExtDeviceAuthOptions{
+	eda, err := encodeExtDeviceAuthBlock(extDeviceAuthOptions{
 		CertSHA1:        certSHA1,
 		Nonce:           nonce,
 		SessionMaterial: mat,
@@ -94,22 +94,22 @@ func TestSPCV3AndDeviceAuthGoldenVectors(t *testing.T) {
 	if hex.EncodeToString(eda) != wantEDA {
 		t.Fatalf("ext_dev_auth = %x\nwant           %s", eda, wantEDA)
 	}
-	decEDA, err := DecodeExtDeviceAuthBlock(eda)
+	decEDA, err := decodeExtDeviceAuthBlock(eda)
 	if err != nil {
 		t.Fatalf("DecodeExtDeviceAuthBlock: %v", err)
 	}
-	if decEDA.Version != 2 || decEDA.Flags != ExtDeviceAuthFlags || decEDA.AuthType != ExtDeviceAuthType || !bytes.Equal(decEDA.CertSHA1, certSHA1) {
+	if decEDA.Version != 2 || decEDA.Flags != extDeviceAuthFlags || decEDA.AuthType != extDeviceAuthType || !bytes.Equal(decEDA.CertSHA1, certSHA1) {
 		t.Fatalf("unexpected decoded ExtDeviceAuth: %+v", decEDA)
 	}
 
-	macID, err := EncodeMacOSDeviceIdentityFromUUID("11223344-5566-7788-99AA-BBCCDDEEFF00", 1, 2, 0x001A0703)
+	macID, err := encodeMacOSDeviceIdentityFromUUID("11223344-5566-7788-99AA-BBCCDDEEFF00", 1, 2, 0x001A0703)
 	if err != nil {
 		t.Fatalf("EncodeMacOSDeviceIdentityFromUUID: %v", err)
 	}
 	if hex.EncodeToString(macID) != "0000000100000002112233445566778899aabbccddeeff000000000000000000001a0703" {
 		t.Fatalf("macos_dev_id = %x", macID)
 	}
-	decMac, err := DecodeMacOSDeviceIdentityValue(macID)
+	decMac, err := decodeMacOSDeviceIdentityValue(macID)
 	if err != nil {
 		t.Fatalf("DecodeMacOSDeviceIdentityValue: %v", err)
 	}
@@ -120,45 +120,45 @@ func TestSPCV3AndDeviceAuthGoldenVectors(t *testing.T) {
 
 func TestBuildSPCV3VideoAndInspectRoundTrip(t *testing.T) {
 	certDER, priv := generateTestRSA2048Cert(t)
-	r2v3 := bytes.Repeat([]byte{0xAB}, R2V3StdLen)
-	skr1v3 := bytes.Repeat([]byte{0xCD}, SKR1V3StdLen)
-	winCtx := EncodeWindowsExtContextValue(0x0102030405060708, 0, 0, []byte{1, 2, 3, 4})
-	opts := WindowsV3VideoTLLVOptions(2, nil, nil, r2v3, skr1v3, winCtx)
+	r2v3 := bytes.Repeat([]byte{0xAB}, r2v3StdLen)
+	skr1v3 := bytes.Repeat([]byte{0xCD}, skr1v3StdLen)
+	winCtx := encodeWindowsExtContextValue(0x0102030405060708, 0, 0, []byte{1, 2, 3, 4})
+	opts := windowsV3VideoTLLVOptions(2, nil, nil, r2v3, skr1v3, winCtx)
 
-	art, err := BuildSPCV3Video(SPCRequest{
+	art, err := buildSPCV3Video(SPCRequest{
 		CertDER:     certDER,
 		KeyURI:      "skd://itunes.apple.com/P123456789/s1/e1",
 		AdamID:      123456789,
-		TLLVOptions: &opts,
+		tLLVOptions: &opts,
 	})
 	if err != nil {
 		t.Fatalf("BuildSPCV3Video: %v", err)
 	}
 
-	insp, err := InspectSPC(art.Data, certDER, nil, priv)
+	insp, err := inspectSPC(art.Data, certDER, nil, priv)
 	if err != nil {
 		t.Fatalf("InspectSPC(priv): %v", err)
 	}
-	if !insp.Valid || insp.Version != SPCv3Version || !insp.Decrypted {
+	if !insp.Valid || insp.Version != spcv3Version || !insp.Decrypted {
 		t.Fatalf("unexpected SPC v3 inspection: %+v", insp)
 	}
 	tags := make(map[uint64][]byte)
 	for _, b := range insp.Blocks {
 		tags[b.Tag] = b.Value
 	}
-	if !bytes.Equal(tags[TagR2V3], r2v3) {
+	if !bytes.Equal(tags[tagR2V3], r2v3) {
 		t.Fatalf("TagR2V3 mismatch")
 	}
-	if !bytes.Equal(tags[TagSKR1V3], skr1v3) {
+	if !bytes.Equal(tags[tagSKR1V3], skr1v3) {
 		t.Fatalf("TagSKR1V3 mismatch")
 	}
-	if !bytes.Equal(tags[TagWindowsExtContext], winCtx) {
+	if !bytes.Equal(tags[tagWindowsExtContext], winCtx) {
 		t.Fatalf("TagWindowsExtContext mismatch")
 	}
-	if _, ok := tags[TagSupportedKeyFormats]; !ok {
+	if _, ok := tags[tagSupportedKeyFormats]; !ok {
 		t.Fatal("missing TagSupportedKeyFormats")
 	}
-	if _, ok := tags[TagWindowsExtFlags]; !ok {
+	if _, ok := tags[tagWindowsExtFlags]; !ok {
 		t.Fatal("missing TagWindowsExtFlags")
 	}
 }

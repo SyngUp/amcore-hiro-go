@@ -68,7 +68,7 @@ func TestWindowsADIGoldenVectors(t *testing.T) {
 		t.Fatalf("win otp = %s", got)
 	}
 
-	guid, err := WindowsMachineGUID([]byte("test-seed"))
+	guid, err := windowsMachineGUID([]byte("test-seed"))
 	if err != nil {
 		t.Fatalf("WindowsMachineGUID: %v", err)
 	}
@@ -299,7 +299,7 @@ func TestWindowsGrandSlamProvisioningRoundTrip(t *testing.T) {
 		entropy.SessionRandom[i] = byte(0x20 + i)
 	}
 	nonce := []byte("0123456789ABCDEF")
-	sess, err := newGrandSlamProvisioningSession(spim, selRand, hw, entropy, nonce, 1733700000, PlatformWindows)
+	sess, err := newGrandSlamProvisioningSession(spim, selRand, hw, entropy, nonce, 1733700000, platformWindows)
 	if err != nil {
 		t.Fatalf("newGrandSlamProvisioningSession: %v", err)
 	}
@@ -307,15 +307,15 @@ func TestWindowsGrandSlamProvisioningRoundTrip(t *testing.T) {
 		t.Fatalf("cpim length = %d, want %d", len(sess.Request()), provGSAPktLen)
 	}
 
-	sec := make([]byte, WindowsSecondarySize)
+	sec := make([]byte, windowsSecondarySize)
 	for i := range sec {
 		sec[i] = byte((i*17 + 3) & 0xFF)
 	}
-	payload := make([]byte, WindowsSecondarySize+48)
-	binary.BigEndian.PutUint32(payload[0:4], WindowsSecondarySize)
-	copy(payload[4:4+WindowsSecondarySize], sec)
-	binary.BigEndian.PutUint32(payload[WindowsSecondarySize+4:WindowsSecondarySize+8], 32)
-	copy(payload[WindowsSecondarySize+8:WindowsSecondarySize+40], entropy.SessionRandom)
+	payload := make([]byte, windowsSecondarySize+48)
+	binary.BigEndian.PutUint32(payload[0:4], windowsSecondarySize)
+	copy(payload[4:4+windowsSecondarySize], sec)
+	binary.BigEndian.PutUint32(payload[windowsSecondarySize+4:windowsSecondarySize+8], 32)
+	copy(payload[windowsSecondarySize+8:windowsSecondarySize+40], entropy.SessionRandom)
 
 	trustKey := []byte("fedcba9876543210")
 	ptm := makeSignedTestPTM(t, spim, trustKey, payload, []byte("1122334455667788"))
@@ -323,7 +323,7 @@ func TestWindowsGrandSlamProvisioningRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Finish: %v", err)
 	}
-	if state.Profile != ProfileGrandSlam || len(state.Secondary) != WindowsSecondarySize {
+	if state.Profile != profileGrandSlam || len(state.Secondary) != windowsSecondarySize {
 		t.Fatalf("unexpected state: profile=0x%x sec=%d", state.Profile, len(state.Secondary))
 	}
 
@@ -335,7 +335,7 @@ func TestWindowsGrandSlamProvisioningRoundTrip(t *testing.T) {
 		RoutingInfo:   "17106176",
 		PlatformName:  "windows",
 	}
-	hdrs, err := prof.AnisetteHeaders(1733700000)
+	hdrs, err := prof.anisetteHeaders(1733700000)
 	if err != nil {
 		t.Fatalf("AnisetteHeaders: %v", err)
 	}
@@ -397,7 +397,7 @@ func TestStoreLoginDirectNativeConfirmationAndBodyCookies(t *testing.T) {
 		macKey: make([]byte, 16),
 		blob:   make([]byte, 448),
 	}
-	sc, err := NewStoreClientWithOptions(srv.Client(), prof, StoreClientOptions{
+	sc, err := newStoreClientWithOptions(srv.Client(), prof, storeClientOptions{
 		BagURL: srv.URL + "/bag",
 		SAP:    sap,
 	})
@@ -496,9 +496,9 @@ func TestWindowsGrandSlamClientConcurrentLookupNoRace(t *testing.T) {
 	hc := &http.Client{Transport: &rewriteHostTransport{base: srv.Client().Transport, target: target}}
 	winProf := &DeviceProfile{
 		State: StateBody{
-			Profile:       ProfileGrandSlam,
+			Profile:       profileGrandSlam,
 			ProfileData:   make([]byte, 60),
-			Secondary:     make([]byte, WindowsSecondarySize),
+			Secondary:     make([]byte, windowsSecondarySize),
 			EncryptedSeed: make([]byte, 32),
 			ExtraData:     make([]byte, 8),
 		},
@@ -507,7 +507,7 @@ func TestWindowsGrandSlamClientConcurrentLookupNoRace(t *testing.T) {
 		RoutingInfo:   "17106176",
 		PlatformName:  "windows",
 	}
-	cli, err := NewWindowsGrandSlamClient(hc, winProf, nil, func() time.Time { return time.Unix(1743703500, 0).UTC() })
+	cli, err := newWindowsGrandSlamClient(hc, winProf, nil, func() time.Time { return time.Unix(1743703500, 0).UTC() })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -557,9 +557,9 @@ func TestEstablishWindowsPlaybackContextFallbackPropagatesHTTPErrors(t *testing.
 	}
 	winProf := &DeviceProfile{
 		State: StateBody{
-			Profile:       ProfileGrandSlam,
+			Profile:       profileGrandSlam,
 			ProfileData:   make([]byte, 60),
-			Secondary:     make([]byte, WindowsSecondarySize),
+			Secondary:     make([]byte, windowsSecondarySize),
 			EncryptedSeed: make([]byte, 32),
 			ExtraData:     make([]byte, 8),
 		},
@@ -595,11 +595,11 @@ func TestEstablishWindowsPlaybackContextFallbackPropagatesHTTPErrors(t *testing.
 			}))
 			defer srv.Close()
 
-			sc, err := NewStoreClientWithOptions(srv.Client(), storeProf, StoreClientOptions{Protocol: "windows"})
+			sc, err := newStoreClientWithOptions(srv.Client(), storeProf, storeClientOptions{Protocol: "windows"})
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = EstablishWindowsPlaybackContext(context.Background(), sc, sess, winProf, storeProf, "12345", WindowsPlaybackOptions{
+			_, err = establishWindowsPlaybackContext(context.Background(), sc, sess, winProf, storeProf, "12345", windowsPlaybackOptions{
 				GUID:              guid,
 				DispatchURL:       srv.URL + "/dispatch",
 				NoSign:            true,
@@ -643,7 +643,7 @@ func TestStoreClientLoadBagWithHeadersSingleflightAndCancel(t *testing.T) {
 		_, _ = w.Write([]byte(`{"urlBag":{"storefront":"143462-1,31"}}`))
 	}))
 	defer srv.Close()
-	sc, err := NewStoreClientWithOptions(srv.Client(), storeProf, StoreClientOptions{BagURL: srv.URL + "/bag?format=json"})
+	sc, err := newStoreClientWithOptions(srv.Client(), storeProf, storeClientOptions{BagURL: srv.URL + "/bag?format=json"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -652,7 +652,7 @@ func TestStoreClientLoadBagWithHeadersSingleflightAndCancel(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := sc.LoadBagWithHeaders(context.Background(), map[string]string{"X-Test": "1"}); err != nil {
+			if _, err := sc.loadBagWithHeaders(context.Background(), map[string]string{"X-Test": "1"}); err != nil {
 				t.Errorf("LoadBagWithHeaders: %v", err)
 			}
 		}()
@@ -672,14 +672,14 @@ func TestStoreClientLoadBagWithHeadersSingleflightAndCancel(t *testing.T) {
 		_, _ = w.Write([]byte(`{"urlBag":{"storefront":"143462-1,31"}}`))
 	}))
 	defer srv2.Close()
-	sc2, err := NewStoreClientWithOptions(srv2.Client(), storeProf, StoreClientOptions{BagURL: srv2.URL + "/bag?format=json"})
+	sc2, err := newStoreClientWithOptions(srv2.Client(), storeProf, storeClientOptions{BagURL: srv2.URL + "/bag?format=json"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		_, err := sc2.LoadBagWithHeaders(ctx, map[string]string{"X-Test": "1"})
+		_, err := sc2.loadBagWithHeaders(ctx, map[string]string{"X-Test": "1"})
 		done <- err
 	}()
 	<-started

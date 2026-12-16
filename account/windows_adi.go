@@ -11,7 +11,7 @@ import (
 )
 
 // WindowsSecondarySize is the ADI secondary block size for Windows GrandSlam profiles (platform=2).
-const WindowsSecondarySize = 208
+const windowsSecondarySize = 208
 
 var windowsGSAMixPositions = [192]byte{
 	159, 50, 19, 192, 58, 95, 24, 84, 99, 185, 34, 77, 173, 174, 154, 75,
@@ -53,13 +53,13 @@ var windowsGSAHashRoundConsts = [64]uint32{
 }
 
 func decodeWindowsSecondary(ciphertext []byte) ([]byte, error) {
-	if len(ciphertext) != WindowsSecondarySize {
-		return nil, fmt.Errorf("auth: expected %d-byte windows secondary state, got %d", WindowsSecondarySize, len(ciphertext))
+	if len(ciphertext) != windowsSecondarySize {
+		return nil, fmt.Errorf("auth: expected %d-byte windows secondary state, got %d", windowsSecondarySize, len(ciphertext))
 	}
 	p := getStateParams().secondaryCipher
 	prev := p.iv[:]
-	out := make([]byte, WindowsSecondarySize)
-	for off := 0; off < WindowsSecondarySize; off += 16 {
+	out := make([]byte, windowsSecondarySize)
+	for off := 0; off < windowsSecondarySize; off += 16 {
 		blk := ciphertext[off : off+16]
 		pt, err := aesBlockDecrypt(p.key[:], blk)
 		if err != nil {
@@ -75,10 +75,10 @@ func decodeWindowsSecondary(ciphertext []byte) ([]byte, error) {
 }
 
 func mixWindowsKeyState(state []byte) ([]byte, error) {
-	if len(state) != WindowsSecondarySize {
-		return nil, fmt.Errorf("auth: expected %d-byte windows state, got %d", WindowsSecondarySize, len(state))
+	if len(state) != windowsSecondarySize {
+		return nil, fmt.Errorf("auth: expected %d-byte windows state, got %d", windowsSecondarySize, len(state))
 	}
-	val := make([]byte, WindowsSecondarySize)
+	val := make([]byte, windowsSecondarySize)
 	for i, b := range state {
 		val[i] = b ^ 5
 	}
@@ -104,14 +104,14 @@ func mixWindowsKeyState(state []byte) ([]byte, error) {
 }
 
 func decodeWindowsFinalRoundKey(mixedState []byte) ([]byte, error) {
-	if len(mixedState) != WindowsSecondarySize {
-		return nil, fmt.Errorf("auth: expected %d-byte mixed windows state, got %d", WindowsSecondarySize, len(mixedState))
+	if len(mixedState) != windowsSecondarySize {
+		return nil, fmt.Errorf("auth: expected %d-byte mixed windows state, got %d", windowsSecondarySize, len(mixedState))
 	}
 	mk := getStateParams().mixedKey
 	rk := make([]byte, 16)
 	for i := 0; i < 16; i++ {
 		src := mk.sources[i]
-		if int(src[0]) >= WindowsSecondarySize || int(src[1]) >= WindowsSecondarySize || int(src[2]) >= WindowsSecondarySize {
+		if int(src[0]) >= windowsSecondarySize || int(src[1]) >= windowsSecondarySize || int(src[2]) >= windowsSecondarySize {
 			return nil, errors.New("auth: windows key source exceeds 208-byte state")
 		}
 		mapped := mixedState[src[1]] ^ mixedState[src[2]]
@@ -219,7 +219,7 @@ func generateWindowsOTP(seed []byte, counter uint32, deviceKey []byte) ([]byte, 
 // WindowsMachineGUID generates a 7-segment uppercase hex Windows machine GUID
 // matching AuthKitWin layout (e.g. "AABBCCDD.11223344..."). If seed is nil,
 // random bytes are used; otherwise SHA-256(seed)[:28] is used deterministically.
-func WindowsMachineGUID(seed []byte) (string, error) {
+func windowsMachineGUID(seed []byte) (string, error) {
 	var raw [28]byte
 	if seed == nil {
 		if _, err := rand.Read(raw[:]); err != nil {

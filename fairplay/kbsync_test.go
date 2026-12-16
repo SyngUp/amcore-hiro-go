@@ -21,7 +21,7 @@ func TestKBSyncVectorParity(t *testing.T) {
 	dec := func(s string) []byte { b, _ := hex.DecodeString(s); return b }
 	for i, tc := range cases {
 		hw, ctx := dec(tc.hw), dec(tc.ctx)
-		ik, mk, err := DeriveKBSyncKeys(tc.dsid, hw, ctx)
+		ik, mk, err := deriveKBSyncKeys(tc.dsid, hw, ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -29,17 +29,17 @@ func TestKBSyncVectorParity(t *testing.T) {
 			t.Fatalf("case %d key mismatch", i)
 		}
 		r1, r52, n31 := tc.r1, tc.r52, tc.n31
-		pkt, err := GenerateKBSync(tc.dsid, hw, &KBSyncOptions{Context: ctx, TxType: uint32(tc.tx), Rand1: &r1, Rand52: &r52, Nonce31: &n31, Payload48: dec(tc.p48), Trailer16: dec(tc.t16)})
+		pkt, err := generateKBSync(tc.dsid, hw, &kbsyncOptions{Context: ctx, TxType: uint32(tc.tx), Rand1: &r1, Rand52: &r52, Nonce31: &n31, Payload48: dec(tc.p48), Trailer16: dec(tc.t16)})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if hex.EncodeToString(pkt) != tc.pkt {
 			t.Fatalf("case %d packet mismatch", i)
 		}
-		if !VerifyKBSync(pkt, tc.dsid, hw) {
+		if !verifyKBSync(pkt, tc.dsid, hw) {
 			t.Fatalf("case %d verify failed", i)
 		}
-		d, err := DecryptKBSync(pkt, tc.dsid, hw)
+		d, err := decryptKBSync(pkt, tc.dsid, hw)
 		if err != nil {
 			t.Fatal(err)
 		}

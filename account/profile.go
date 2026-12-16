@@ -37,35 +37,35 @@ const (
 
 // ClientEnvironment holds the matched (UserAgent, ClientInfo, AppName) tuple
 // for a given Apple platform name.
-type ClientEnvironment struct {
+type clientEnvironment struct {
 	UserAgent  string
 	ClientInfo string
 	AppName    string
 }
 
 // ClientEnvironmentFor returns the GrandSlam client environment matched to platformName.
-func ClientEnvironmentFor(platformName string) ClientEnvironment {
+func clientEnvironmentFor(platformName string) clientEnvironment {
 	switch strings.ToLower(strings.TrimSpace(platformName)) {
 	case "iphone":
-		return ClientEnvironment{
+		return clientEnvironment{
 			UserAgent:  "akd/1.0",
 			ClientInfo: "<iPhone15,2> <iPhone OS;17.4;21E219> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
 			AppName:    "akd",
 		}
 	case "windows":
-		return ClientEnvironment{
+		return clientEnvironment{
 			UserAgent:  "iCloud/7.4",
 			ClientInfo: "<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKitWin/1 (com.apple.iCloud/1)>",
 			AppName:    "Setup",
 		}
 	case "android":
-		return ClientEnvironment{
+		return clientEnvironment{
 			UserAgent:  "AppleMusic/4.9.6",
 			ClientInfo: "<Pixel 8> <Android;14;UQ1A.240205.004> <com.apple.AuthKit/1 (com.apple.android.music/4.9.6)>",
 			AppName:    "Music",
 		}
 	default:
-		return ClientEnvironment{
+		return clientEnvironment{
 			UserAgent:  controlAgent,
 			ClientInfo: macClientInfo,
 			AppName:    "akd",
@@ -74,8 +74,8 @@ func ClientEnvironmentFor(platformName string) ClientEnvironment {
 }
 
 // ClientEnvironment returns the platform-matched GrandSlam client environment for p.
-func (p *DeviceProfile) ClientEnvironment() ClientEnvironment {
-	return ClientEnvironmentFor(p.PlatformName)
+func (p *DeviceProfile) clientEnvironment() clientEnvironment {
+	return clientEnvironmentFor(p.PlatformName)
 }
 
 // DeviceProfile represents a provisioned Apple device profile (Hiro device.json compatible).
@@ -110,7 +110,7 @@ func (p *DeviceProfile) UserAgent() string {
 	if isAndroid {
 		return fairplay.AndroidUserAgent(p.AndroidID)
 	}
-	return p.ClientEnvironment().UserAgent
+	return p.clientEnvironment().UserAgent
 }
 
 type deviceProfileJSON struct {
@@ -211,7 +211,7 @@ func (p *DeviceProfile) OTPHeader(unixSeconds int64) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		return encodeOTPHeader(payload, true, byte(PlatformWindows)), nil
+		return encodeOTPHeader(payload, true, byte(platformWindows)), nil
 	default:
 		payload, err := generateAndroidOTP(seed, cnt, dk)
 		if err != nil {
@@ -220,22 +220,22 @@ func (p *DeviceProfile) OTPHeader(unixSeconds int64) (string, error) {
 		grandslam := p.State.Profile != ProfileStore
 		var platform byte = 1
 		if len(p.State.Secondary) == 384 {
-			platform = byte(PlatformAndroid)
+			platform = byte(platformAndroid)
 		}
 		return encodeOTPHeader(payload, grandslam, platform), nil
 	}
 }
 
 // AnisetteHeaders builds the GrandSlam anisette header bundle (X-Apple-I-MD*) for a GrandSlam DeviceProfile.
-func (p *DeviceProfile) AnisetteHeaders(unixSeconds int64) (map[string]string, error) {
-	if p.State.Profile != ProfileGrandSlam {
+func (p *DeviceProfile) anisetteHeaders(unixSeconds int64) (map[string]string, error) {
+	if p.State.Profile != profileGrandSlam {
 		return nil, errors.New("auth: AnisetteHeaders requires a GrandSlam ADI profile")
 	}
 	otp, err := p.OTPHeader(unixSeconds)
 	if err != nil {
 		return nil, err
 	}
-	env := p.ClientEnvironment()
+	env := p.clientEnvironment()
 	headers := map[string]string{
 		"X-Apple-I-MD":            otp,
 		"X-Apple-I-MD-M":          p.MachineIDHeader(),
@@ -888,7 +888,7 @@ func finishStoreSession(
 }
 
 // WindowsProvisionOptions customizes ProvisionWindowsDevice. All fields are optional.
-type WindowsProvisionOptions struct {
+type windowsProvisionOptions struct {
 	DeviceID      string
 	LocalUserHash string
 	Hardware      []byte
@@ -913,7 +913,7 @@ func randomUUIDv4Upper() (string, error) {
 
 // ProvisionWindowsDevice provisions a fresh Windows GrandSlam ADI device profile
 // (platform=2, 208-byte secondary).
-func ProvisionWindowsDevice(ctx context.Context, hc *http.Client, opts WindowsProvisionOptions) (*DeviceProfile, error) {
+func provisionWindowsDevice(ctx context.Context, hc *http.Client, opts windowsProvisionOptions) (*DeviceProfile, error) {
 	now := opts.Now
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -951,13 +951,13 @@ func ProvisionWindowsDevice(ctx context.Context, hc *http.Client, opts WindowsPr
 	machineGUID := strings.TrimSpace(opts.MachineGUID)
 	if machineGUID == "" {
 		var err error
-		machineGUID, err = WindowsMachineGUID(hw)
+		machineGUID, err = windowsMachineGUID(hw)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	env := ClientEnvironmentFor("windows")
+	env := clientEnvironmentFor("windows")
 	control := map[string]string{
 		"User-Agent":              env.UserAgent,
 		"Content-Type":            "application/x-www-form-urlencoded",
@@ -1046,7 +1046,7 @@ func ProvisionWindowsDevice(ctx context.Context, hc *http.Client, opts WindowsPr
 		FirstNonce:    n1[:],
 		SecondNonce:   n2[:],
 		Padding:       pad[:],
-	}, nonce[:], uint32(now.Unix()), PlatformWindows)
+	}, nonce[:], uint32(now.Unix()), platformWindows)
 	if err != nil {
 		return nil, err
 	}

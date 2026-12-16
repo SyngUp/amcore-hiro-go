@@ -20,7 +20,7 @@ const (
 )
 
 // AccountFields holds record2 (x16, C384) Classic account fields.
-type AccountFields struct {
+type accountFields struct {
 	X16  []byte
 	C384 []byte
 }
@@ -341,7 +341,7 @@ func sidsInvMod32(a uint32) uint32 {
 }
 
 // ValidateSIDSFraming validates the outer 0x000a0002 IC-Info.sids framing.
-func ValidateSIDSFraming(sids []byte) error {
+func validateSIDSFraming(sids []byte) error {
 	if len(sids) < 42 || len(sids) > 0x100000 {
 		return errors.New("classic: invalid sids length")
 	}
@@ -394,8 +394,8 @@ func sidsReadTLV(rawPt []byte, ptBase, ksLen, stride int, ks []byte, off, limit 
 	return res, off + hdrSize, off + total, nil
 }
 
-func sidsDecodeRecords(sids []byte, androidID string) ([][]AccountFields, error) {
-	if err := ValidateSIDSFraming(sids); err != nil {
+func sidsDecodeRecords(sids []byte, androidID string) ([][]accountFields, error) {
+	if err := validateSIDSFraming(sids); err != nil {
 		return nil, err
 	}
 	n := int(sids[4])
@@ -475,7 +475,7 @@ func sidsDecodeRecords(sids []byte, androidID string) ([][]AccountFields, error)
 	}
 	defaultX16 := sidsEncodeBytes(make([]byte, 16))
 	off := 12 + int(ks[0]%35)
-	var records [][]AccountFields
+	var records [][]accountFields
 	seen := map[uint64]bool{}
 	for off < ptEnd {
 		tid, bs, be, err := sidsReadTLV(rawPt, ptBase, ksLen, stride, ks, off, ptEnd, addLen, invMulLen, xorLen, perm)
@@ -484,7 +484,7 @@ func sidsDecodeRecords(sids []byte, androidID string) ([][]AccountFields, error)
 		}
 		if tid == 0 {
 			var recID uint64
-			var fields []AccountFields
+			var fields []accountFields
 			rOff := bs
 			for rOff < be {
 				rtid, rbs, rbe, err := sidsReadTLV(rawPt, ptBase, ksLen, stride, ks, rOff, be, addLen, invMulLen, xorLen, perm)
@@ -529,13 +529,13 @@ func sidsDecodeRecords(sids []byte, androidID string) ([][]AccountFields, error)
 					if c384 == nil {
 						return nil, errors.New("classic: authenticated sids record decoding failed")
 					}
-					fields = append([]AccountFields{{X16: x16, C384: c384}}, fields...)
+					fields = append([]accountFields{{X16: x16, C384: c384}}, fields...)
 				}
 				rOff = rbe
 			}
 			if !seen[recID] {
 				seen[recID] = true
-				records = append([][]AccountFields{fields}, records...)
+				records = append([][]accountFields{fields}, records...)
 			}
 		}
 		off = be
@@ -544,17 +544,17 @@ func sidsDecodeRecords(sids []byte, androidID string) ([][]AccountFields, error)
 }
 
 // DeriveAccountRecords returns per-record descriptor field lists from a sids-format snapshot.
-func DeriveAccountRecords(sids []byte, androidID string) ([][]AccountFields, error) {
+func deriveAccountRecords(sids []byte, androidID string) ([][]accountFields, error) {
 	return sidsDecodeRecords(sids, androidID)
 }
 
 // DeriveH3AccountFields returns record2 (x16, C384) from a decrypted h3 payload, or nil for partial bags.
-func DeriveH3AccountFields(h3 []byte, androidID string) (*AccountFields, error) {
+func deriveH3AccountFields(h3 []byte, androidID string) (*accountFields, error) {
 	records, err := sidsDecodeRecords(h3, androidID)
 	if err != nil {
 		return nil, err
 	}
-	var selected []AccountFields
+	var selected []accountFields
 	if len(records) < 2 {
 		if len(records) > 0 {
 			selected = records[0]
@@ -569,16 +569,16 @@ func DeriveH3AccountFields(h3 []byte, androidID string) (*AccountFields, error) 
 		return nil, fmt.Errorf("classic: expected one field set in h3 record2, found %d", len(selected))
 	}
 	f := selected[0]
-	return &AccountFields{X16: append([]byte(nil), f.X16...), C384: append([]byte(nil), f.C384...)}, nil
+	return &accountFields{X16: append([]byte(nil), f.X16...), C384: append([]byte(nil), f.C384...)}, nil
 }
 
 // DeriveAccountFields returns the unique (x16, C384) derived from an IC-Info.sids snapshot and Android ID.
-func DeriveAccountFields(sids []byte, androidID string) ([]byte, []byte, error) {
+func deriveAccountFields(sids []byte, androidID string) ([]byte, []byte, error) {
 	records, err := sidsDecodeRecords(sids, androidID)
 	if err != nil {
 		return nil, nil, err
 	}
-	var uniq []AccountFields
+	var uniq []accountFields
 	for _, rec := range records {
 		for _, f := range rec {
 			dup := false
@@ -600,8 +600,8 @@ func DeriveAccountFields(sids []byte, androidID string) ([]byte, []byte, error) 
 }
 
 // DeriveX16 returns the account's encoded 16-byte x16 from a stable sids snapshot.
-func DeriveX16(sids, _ []byte, androidID string) ([]byte, error) {
-	x16, _, err := DeriveAccountFields(sids, androidID)
+func deriveX16(sids, _ []byte, androidID string) ([]byte, error) {
+	x16, _, err := deriveAccountFields(sids, androidID)
 	return x16, err
 }
 

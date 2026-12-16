@@ -9,9 +9,9 @@ import (
 )
 
 const (
-	TrackTypeText  uint32 = 0x23
-	TrackTypeAudio uint32 = 0x24
-	TrackTypeVideo uint32 = 0x25
+	trackTypeText  uint32 = 0x23
+	trackTypeAudio uint32 = 0x24
+	trackTypeVideo uint32 = 0x25
 )
 
 var (
@@ -20,9 +20,9 @@ var (
 	pkcs7DataOID = []byte{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01}
 
 	ttToTrack = map[uint32]string{
-		TrackTypeVideo: "video",
-		TrackTypeAudio: "audio",
-		TrackTypeText:  "subtitle",
+		trackTypeVideo: "video",
+		trackTypeAudio: "audio",
+		trackTypeText:  "subtitle",
 	}
 )
 
@@ -153,7 +153,7 @@ func parseSinf2DERMetadata(data []byte) (bool, []byte, *big.Int, []byte) {
 }
 
 // IVFromSinf2 extracts the 16-byte plaintext IV from a Classic sinf2 payload.
-func IVFromSinf2(sinf2 []byte) ([]byte, error) {
+func ivFromSinf2(sinf2 []byte) ([]byte, error) {
 	data := append([]byte(nil), sinf2...)
 	isPKCS7, _, _, derIV := parseSinf2DERMetadata(data)
 	if isPKCS7 {
@@ -207,7 +207,7 @@ func findSinfBlock(data []byte) (pos int, trackType uint32, hasTT bool) {
 }
 
 // Sinf2KeyID returns the 4-byte FairPlay key id carried by the sinf2 block preamble, if present.
-func Sinf2KeyID(sinf2 []byte) []byte {
+func sinf2KeyID(sinf2 []byte) []byte {
 	pos, _, _ := findSinfBlock(sinf2)
 	if pos < 0 || pos+352 > len(sinf2) {
 		return nil
@@ -216,13 +216,13 @@ func Sinf2KeyID(sinf2 []byte) []byte {
 }
 
 // Sinf2TrackType returns the Classic sinf2 track type (0x25=video, 0x24=audio, 0x23=text/subtitle).
-func Sinf2TrackType(sinf2 []byte) (uint32, bool) {
+func sinf2TrackType(sinf2 []byte) (uint32, bool) {
 	_, tt, ok := findSinfBlock(sinf2)
 	return tt, ok
 }
 
 // ParseVideoSinf2 extracts (sinfIV, sinfBody) inputs for the Classic video sinf2 VM.
-func ParseVideoSinf2(sinf2 []byte) (sinfIV, sinfBody []byte, err error) {
+func parseVideoSinf2(sinf2 []byte) (sinfIV, sinfBody []byte, err error) {
 	data := append([]byte(nil), sinf2...)
 	pos, _, _ := findSinfBlock(data)
 	if pos >= 0 && pos+352 <= len(data) {
@@ -235,9 +235,9 @@ func ParseVideoSinf2(sinf2 []byte) (sinfIV, sinfBody []byte, err error) {
 }
 
 // ParseAudioSinf2 extracts (iv, sinfIV, sinfBody) inputs for the Classic audio/subtitle sinf2 VM.
-func ParseAudioSinf2(sinf2 []byte) (iv, sinfIV, sinfBody []byte, err error) {
+func parseAudioSinf2(sinf2 []byte) (iv, sinfIV, sinfBody []byte, err error) {
 	data := append([]byte(nil), sinf2...)
-	iv, err = IVFromSinf2(data)
+	iv, err = ivFromSinf2(data)
 	if err != nil {
 		return nil, nil, nil, err
 	}

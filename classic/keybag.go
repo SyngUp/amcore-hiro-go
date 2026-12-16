@@ -108,7 +108,7 @@ func keybagX408DeriveEffKeyWords(key []byte) [4]uint32 {
 }
 
 // ParseSBSyncTLVs parses a 16-byte-aligned sbsync plaintext into its TLV value list.
-func ParseSBSyncTLVs(sbsyncPlain []byte) ([][]byte, error) {
+func parseSBSyncTLVs(sbsyncPlain []byte) ([][]byte, error) {
 	pt := sbsyncPlain
 	if len(pt) < 16 || len(pt)%16 != 0 {
 		return nil, errors.New("classic: expected 16-byte-aligned sbsync plaintext")
@@ -134,11 +134,11 @@ func ParseSBSyncTLVs(sbsyncPlain []byte) ([][]byte, error) {
 }
 
 // TrawFromSBSync builds the 256-byte Traw table from sbsync plaintext and mid18.
-func TrawFromSBSync(sbsyncPlain, mid18 []byte) ([]byte, error) {
+func trawFromSBSync(sbsyncPlain, mid18 []byte) ([]byte, error) {
 	if len(mid18) != 18 {
 		return nil, errors.New("classic: mid18 must be 18 bytes")
 	}
-	tlvs, err := ParseSBSyncTLVs(sbsyncPlain)
+	tlvs, err := parseSBSyncTLVs(sbsyncPlain)
 	if err != nil {
 		return nil, err
 	}
@@ -160,7 +160,7 @@ func TrawFromSBSync(sbsyncPlain, mid18 []byte) ([]byte, error) {
 }
 
 // X16FromTraw runs the lifted X16 preparation slice on a 256-byte Traw table.
-func X16FromTraw(traw []byte) ([]byte, error) {
+func x16FromTraw(traw []byte) ([]byte, error) {
 	data := traw
 	if len(data) != 256 {
 		return nil, errors.New("classic: traw must be 256 bytes")
@@ -292,7 +292,7 @@ func X16FromTraw(traw []byte) ([]byte, error) {
 }
 
 // Run439 runs the lifted 439570 key transform on a 16-byte inr value.
-func Run439(inr []byte) ([]byte, error) {
+func run439(inr []byte) ([]byte, error) {
 	data := inr
 	if len(data) != 16 {
 		return nil, errors.New("classic: inr must be 16 bytes")
@@ -336,7 +336,7 @@ func Run439(inr []byte) ([]byte, error) {
 }
 
 // Decrypt408 runs the lifted 408230 block transform on ciphertext with a 16-byte key.
-func Decrypt408(ciphertext, keyY []byte) ([]byte, error) {
+func decrypt408(ciphertext, keyY []byte) ([]byte, error) {
 	if len(keyY) != 16 {
 		return nil, errors.New("classic: Y must be 16 bytes")
 	}
@@ -356,7 +356,7 @@ func Decrypt408(ciphertext, keyY []byte) ([]byte, error) {
 }
 
 // SubKeyBagResult holds decoded subKeyBag material.
-type SubKeyBagResult struct {
+type subKeyBagResult struct {
 	H2   []byte
 	H3   []byte
 	INR  []byte
@@ -365,16 +365,16 @@ type SubKeyBagResult struct {
 }
 
 // DecryptSubKeyBag decrypts a 00080009 subKeyBag using sbsync plaintext and account ids.
-func DecryptSubKeyBag(subkeybag, sbsyncPlain []byte, dsid uint64, mid18 []byte) (*SubKeyBagResult, error) {
+func decryptSubKeyBag(subkeybag, sbsyncPlain []byte, dsid uint64, mid18 []byte) (*subKeyBagResult, error) {
 	bag := subkeybag
 	if len(bag) < 8 || string(bag[:4]) != "\x00\x08\x00\x09" || (len(bag)-8)%16 != 0 {
 		return nil, errors.New("classic: invalid subKeyBag framing")
 	}
-	traw, err := TrawFromSBSync(sbsyncPlain, mid18)
+	traw, err := trawFromSBSync(sbsyncPlain, mid18)
 	if err != nil {
 		return nil, err
 	}
-	xraw, err := X16FromTraw(traw)
+	xraw, err := x16FromTraw(traw)
 	if err != nil {
 		return nil, err
 	}
@@ -392,11 +392,11 @@ func DecryptSubKeyBag(subkeybag, sbsyncPlain []byte, dsid uint64, mid18 []byte) 
 	for i := 0; i < 16; i++ {
 		inr[i] = digest[i] ^ keybagINRMask[i]
 	}
-	keyY, err := Run439(inr)
+	keyY, err := run439(inr)
 	if err != nil {
 		return nil, err
 	}
-	plaintext, err := Decrypt408(bag[8:], keyY)
+	plaintext, err := decrypt408(bag[8:], keyY)
 	if err != nil {
 		return nil, err
 	}
@@ -421,5 +421,5 @@ func DecryptSubKeyBag(subkeybag, sbsyncPlain []byte, dsid uint64, mid18 []byte) 
 		return nil, errors.New("classic: h2 HMAC verification failed")
 	}
 	h3 := append([]byte(nil), h2[4:len(h2)-20]...)
-	return &SubKeyBagResult{H2: h2, H3: h3, INR: inr, Y: keyY, Xraw: xraw}, nil
+	return &subKeyBagResult{H2: h2, H3: h3, INR: inr, Y: keyY, Xraw: xraw}, nil
 }

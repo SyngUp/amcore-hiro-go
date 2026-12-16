@@ -23,8 +23,8 @@ type SPCRequest struct {
 	Config  string
 
 	// Optional Kotone 0.2.0 TLLV alignment options and container version (0 or 2 -> SPC v2, 3 -> SPC v3).
-	TLLVOptions      *SPCTLLVOptions
-	ContainerVersion uint32
+	tLLVOptions      *spcTLLVOptions
+	containerVersion uint32
 
 	// Optional overrides for testing/deterministic builds.
 	R2                    []byte
@@ -187,28 +187,28 @@ func BuildSPC(req SPCRequest) (*SPCArtifact, error) {
 		return nil, err
 	}
 
-	if req.TLLVOptions != nil {
-		tllvBytes, err = TransformTLLVStream(tllvBytes, *req.TLLVOptions, r)
+	if req.tLLVOptions != nil {
+		tllvBytes, err = transformTLLVStream(tllvBytes, *req.tLLVOptions, r)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	version := req.ContainerVersion
+	version := req.containerVersion
 	if version == 0 {
 		version = SPCv2Version
 	}
-	if version != SPCv2Version && version != SPCv3Version {
+	if version != SPCv2Version && version != spcv3Version {
 		return nil, fmt.Errorf("kotone: unsupported SPC container version %d", version)
 	}
 
 	var spcBytes []byte
-	if version == SPCv3Version {
-		spcBytes, _, _, err = BuildSPCV3Container(tllvBytes, req.CertDER, spck, nil)
+	if version == spcv3Version {
+		spcBytes, _, _, err = buildSPCV3Container(tllvBytes, req.CertDER, spck, nil)
 		if err != nil {
 			return nil, err
 		}
-		parsedV3, err := ParseSPCV3Container(spcBytes, req.CertDER, spck, nil)
+		parsedV3, err := parseSPCV3Container(spcBytes, req.CertDER, spck, nil)
 		if err != nil {
 			return nil, fmt.Errorf("kotone: SPC v3 container self-check failed: %w", err)
 		}
@@ -249,8 +249,8 @@ func parseSPCMaterials(spcBytes, spck []byte) (SPCMaterials, error) {
 		plainTLLV []byte
 		dataIV    []byte
 	)
-	if len(spcBytes) >= 4 && binary.BigEndian.Uint32(spcBytes[0:4]) == SPCv3Version {
-		parsedV3, err := ParseSPCV3Container(spcBytes, nil, spck, nil)
+	if len(spcBytes) >= 4 && binary.BigEndian.Uint32(spcBytes[0:4]) == spcv3Version {
+		parsedV3, err := parseSPCV3Container(spcBytes, nil, spck, nil)
 		if err != nil {
 			return SPCMaterials{}, err
 		}

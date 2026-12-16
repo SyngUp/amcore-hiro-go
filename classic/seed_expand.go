@@ -690,7 +690,7 @@ func expandSeedHalf2(key16, in16, uIn16, state384 []byte) ([]byte, error) {
 }
 
 // DeriveSeed derives the 384-byte Classic media VM seed from account fields and metadata.
-func DeriveSeed(x16, context384, key60 []byte, meta10Raw, meta18Raw uint64) ([]byte, error) {
+func deriveSeed(x16, context384, key60 []byte, meta10Raw, meta18Raw uint64) ([]byte, error) {
 	if len(x16) != 16 {
 		return nil, errors.New("classic: x16 must be 16 bytes")
 	}

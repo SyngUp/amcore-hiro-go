@@ -15,7 +15,7 @@ import (
 // CBCSDecrypter decrypts ISO/IEC 23001-7 CBCS (AES-128-CBC with optional
 // subsample clear/protected ranges and crypt:skip block patterns such as 1:9
 // for FairPlay H.264/HEVC video).
-type CBCSDecrypter struct {
+type cbcsDecrypter struct {
 	block       cipher.Block
 	defaultIV   []byte
 	cryptBlocks int
@@ -23,12 +23,12 @@ type CBCSDecrypter struct {
 }
 
 // FastPath reports that CBCSDecrypter uses hardware-accelerated AES-CBC.
-func (d *CBCSDecrypter) FastPath() bool { return true }
+func (d *cbcsDecrypter) FastPath() bool { return true }
 
 // NewCBCSDecrypter creates an ISO/IEC 23001-7 CBCS SampleDecrypter.
 // defaultIV may be empty, 8 bytes (zero-padded to 16), or 16 bytes.
 // When cryptByteBlock == 0 or skipByteBlock == 0, full-region CBC is used.
-func NewCBCSDecrypter(key, defaultIV []byte, cryptByteBlock, skipByteBlock byte) (*CBCSDecrypter, error) {
+func newCBCSDecrypter(key, defaultIV []byte, cryptByteBlock, skipByteBlock byte) (*cbcsDecrypter, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, fmt.Errorf("mp4: cbcs key: %w", err)
@@ -36,7 +36,7 @@ func NewCBCSDecrypter(key, defaultIV []byte, cryptByteBlock, skipByteBlock byte)
 	if len(defaultIV) != 0 && len(defaultIV) != 8 && len(defaultIV) != 16 {
 		return nil, fmt.Errorf("mp4: cbcs default IV must be 0, 8, or 16 bytes, got %d", len(defaultIV))
 	}
-	return &CBCSDecrypter{
+	return &cbcsDecrypter{
 		block:       block,
 		defaultIV:   bytes.Clone(defaultIV),
 		cryptBlocks: int(cryptByteBlock),
@@ -45,7 +45,7 @@ func NewCBCSDecrypter(key, defaultIV []byte, cryptByteBlock, skipByteBlock byte)
 }
 
 // DecryptSample decrypts sample in place using CBCS subsample and pattern rules.
-func (d *CBCSDecrypter) DecryptSample(sample []byte, enc SampleEncryption) error {
+func (d *cbcsDecrypter) DecryptSample(sample []byte, enc SampleEncryption) error {
 	ivSrc := enc.IV
 	if len(ivSrc) == 0 {
 		ivSrc = d.defaultIV
@@ -106,7 +106,7 @@ func (d *CBCSDecrypter) DecryptSample(sample []byte, enc SampleEncryption) error
 	return nil
 }
 
-func (d *CBCSDecrypter) decryptRegion(region []byte, iv [aes.BlockSize]byte) {
+func (d *cbcsDecrypter) decryptRegion(region []byte, iv [aes.BlockSize]byte) {
 	if len(region) < aes.BlockSize {
 		return
 	}
@@ -143,7 +143,7 @@ func (d *CBCSDecrypter) decryptRegion(region []byte, iv [aes.BlockSize]byte) {
 // DecryptSegment decrypts all sequential (moof, mdat) fragments inside a single
 // fMP4 media segment (supporting multi-moof CMAF/HLS segments) and returns the
 // decrypted segment bytes with non-mdat boxes preserved intact.
-func DecryptSegment(segment []byte, encInfo InitEncryption, dec SampleDecrypter) ([]byte, error) {
+func decryptSegment(segment []byte, encInfo InitEncryption, dec SampleDecrypter) ([]byte, error) {
 	if dec == nil {
 		return nil, errors.New("mp4: nil SampleDecrypter")
 	}
@@ -368,7 +368,7 @@ func extractCBCSFragmentEncryption(moof *mp4ff.MoofBox, sampleCount int, encInfo
 // the first tfdt timestamp encountered becomes the resolved base and is returned.
 // Segments carrying multiple distinct track IDs are rejected because tracks may
 // use different timescales.
-func RebaseFragmentTimestamps(segment []byte, baseDecodeTime *uint64) ([]byte, *uint64, error) {
+func rebaseFragmentTimestamps(segment []byte, baseDecodeTime *uint64) ([]byte, *uint64, error) {
 	buf := bytes.Clone(segment)
 	trackIDs := make(map[uint32]struct{})
 	walkRawBoxes(buf, 0, len(buf), func(boxType string, _, payload, end int) {

@@ -24,8 +24,8 @@ const (
 
 	PacketLen             = 708
 	PlaintextLen          = 672
-	BootstrapPacketLen    = 628
-	BootstrapPlaintextLen = 592
+	bootstrapPacketLen    = 628
+	bootstrapPlaintextLen = 592
 	fsiExpiryWindowSecond = 30 * 86400
 	provBlobDefaultLen    = 103
 )
@@ -265,7 +265,7 @@ func GenerateSBSync(dsid uint64, syncType uint32, in60, machineID18 []byte, opts
 
 	plainCap := PlaintextLen
 	if o.Bootstrap {
-		plainCap = BootstrapPlaintextLen
+		plainCap = bootstrapPlaintextLen
 	}
 	plain := make([]byte, 0, plainCap)
 	for i, spec := range tlvSpecs {
@@ -354,8 +354,8 @@ func DecryptSBSync(pkt []byte, dsid uint64, machineID18 []byte) (*DecodedSBSyncP
 	var plainLen, pktLen int
 	var bootstrap bool
 	switch len(pkt) {
-	case BootstrapPacketLen:
-		plainLen, bootstrap = BootstrapPlaintextLen, true
+	case bootstrapPacketLen:
+		plainLen, bootstrap = bootstrapPlaintextLen, true
 	case PacketLen:
 		plainLen = PlaintextLen
 	default:
@@ -403,7 +403,7 @@ func decryptSBSync(pkt []byte, dsid uint64, machineID18 []byte) (*DecodedSBSyncP
 func parsePlaintext(plain []byte, bootstrap bool) ([]decodedSBSyncTLV, error) {
 	wantLen := PlaintextLen
 	if bootstrap {
-		wantLen = BootstrapPlaintextLen
+		wantLen = bootstrapPlaintextLen
 	}
 	if len(plain) != wantLen {
 		return nil, fmt.Errorf("sbsync: plaintext must be %d bytes", wantLen)
