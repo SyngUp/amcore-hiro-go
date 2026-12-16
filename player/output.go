@@ -107,7 +107,7 @@ func (e *Engine) SetOutput(ctx context.Context, opts OutputOptions) error {
 }
 
 func (h *TrackHandle) directEligible() bool {
-	return h != nil && h.verified && h.decoded.Codec == "alac" && h.decoded.Channels == 2 &&
+	return h != nil && h.verified && (h.decoded.Codec == "alac" || h.decoded.Codec == "flac") && h.decoded.Channels == 2 &&
 		(h.decoded.BitDepth == 16 || h.decoded.BitDepth == 24) && h.decoded.SampleRate > 0
 }
 func (e *Engine) reserveLocked(ctx context.Context, id string, h *TrackHandle) error {

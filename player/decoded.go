@@ -199,6 +199,18 @@ func (s *DecodedStream) setStarved(fn func() bool) {
 	}
 }
 
+// openAudioStream dispatches dl to the live, FLAC, or MP4 decoder based on
+// stream metadata and container magic.
+func openAudioStream(dl *Download, st *StreamInfo, measure bool, active *atomic.Bool) (*DecodedStream, error) {
+	if dl.live != nil {
+		return openLiveStream(dl, measure, active)
+	}
+	if isFLACStream(dl, st) {
+		return openFLACStream(dl, measure, active)
+	}
+	return openMP4Stream(dl, measure, active)
+}
+
 // openMP4Stream opens an .m4a as OpenMP4Stream does, measuring its spectrum
 // only where measure asks for it.
 func openMP4Stream(dl *Download, measure bool, active *atomic.Bool) (*DecodedStream, error) {
