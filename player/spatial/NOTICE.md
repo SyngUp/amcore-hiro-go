@@ -29,3 +29,17 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## Headphone impulse responses
+
+Copyright 2018, University of York. The SADIE II D2 (KEMAR) data is
+licensed under the [Apache License, Version 2.0](hrir/LICENSE).
+See the [SADIE II database](https://www.york.ac.uk/sadie-project/database.html)
+and [measurement paper](https://doi.org/10.3390/app8112029).
+
+[hrir/d2.f32](hrir/d2.f32) is a modified subset of
+[D2_48K_24bit_256tap_FIR_SOFA.sofa](https://sofacoustics.org/data/database/sadie/D2_48K_24bit_256tap_FIR_SOFA.sofa).
+Only eleven measured directions are retained, in WAVE speaker order excluding
+LFE. The two 256-sample responses per direction were converted to little-endian
+float32 without resampling. [hrir/extract.py](hrir/extract.py) checks the source
+digest and reproduces the file. No SOFA parser is linked into the player.
