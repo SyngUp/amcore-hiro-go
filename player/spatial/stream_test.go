@@ -244,6 +244,42 @@ func TestStreamConcurrentPoseAndSeek(t *testing.T) {
 	}
 }
 
+func TestListenerFollowsTwoStreams(t *testing.T) {
+	b := ToneMP4(t, 0, 0)
+	var listener Listener
+	open := func() *Stream {
+		s, err := OpenMP4(bytes.NewReader(b), Binaural)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.UseListener(&listener); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	a, bstream := open(), open()
+	read := func(s *Stream) [Samples]float32 {
+		if err := s.SetPosition(2 * Samples); err != nil {
+			t.Fatal(err)
+		}
+		var dst [Samples]float32
+		if n, err := s.Read(dst[:]); err != nil || n != len(dst) {
+			t.Fatal(n, err)
+		}
+		return dst
+	}
+	front := read(a)
+	if err := listener.SetOrientation(Orientation{Yaw: -90, Pitch: 5, Roll: 12}); err != nil {
+		t.Fatal(err)
+	}
+	if left := read(a); left == front || left != read(bstream) {
+		t.Fatal("streams did not follow the same rotated pose")
+	}
+	if err := bstream.SetOrientation(Orientation{}); err != nil || read(a) != front {
+		t.Fatal("recenter changed the original signal", err)
+	}
+}
+
 func TestStreamMetadataFailure(t *testing.T) {
 	b := ToneMP4(t, 0, 0)
 	const packet = 1600

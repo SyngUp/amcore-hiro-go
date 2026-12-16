@@ -27,6 +27,9 @@ func TestPlayerSignalPath(t *testing.T) {
 	for _, l := range []spatial.Layout{"", spatial.Surround512, spatial.Surround714, spatial.Binaural} {
 		e := player.NewEngine(player.Events{}, player.WithSpatialOutput(l), player.WithSpectrum())
 		t.Cleanup(e.Close)
+		if err := e.SetHeadOrientation(spatial.Orientation{Yaw: 15}); (err == nil) != (l == spatial.Binaural) {
+			t.Fatalf("%s orientation: %v", l, err)
+		}
 		h, err := e.OpenFile(t.Context(), player.FileRequest{Path: path, TrackID: "test"})
 		if err != nil {
 			t.Fatal(err)

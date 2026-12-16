@@ -63,13 +63,21 @@ func (r *Renderer) SetOrientation(o Orientation) error {
 	if r.ears == nil {
 		return unsupported("head orientation requires binaural output")
 	}
+	return r.rotation.set(o)
+}
+
+func (r *rotation) set(o Orientation) error {
 	for _, v := range [...]float64{o.Yaw, o.Pitch, o.Roll} {
 		if math.IsNaN(v) || math.IsInf(v, 0) {
 			return errors.New("spatial: non-finite orientation")
 		}
 	}
+	if o == (Orientation{}) {
+		*r = rotation{}
+		return nil
+	}
 	const deg = math.Pi / 180
-	r.rotation = rotation{phasor(o.Yaw * deg), phasor(-o.Pitch * deg), phasor(o.Roll * deg)}
+	*r = rotation{phasor(o.Yaw * deg), phasor(-o.Pitch * deg), phasor(o.Roll * deg)}
 	return nil
 }
 

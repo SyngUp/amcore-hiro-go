@@ -13,17 +13,17 @@ import (
 // player/audio.Decoder. The caller owns the input and must serialize Read
 // and SetPosition. Len and SetOrientation may be called concurrently.
 type Stream struct {
-	core *eac3.MP4Decoder
-	dec  Decoder
-	out  *Renderer
-	pose sync.Mutex
-	len  atomic.Int64
-	pos  int64
-	skip int64
-	end  bool
-	err  error
-	buf  [Samples * maxSpeakers]float32
-	rest []float32
+	core     *eac3.MP4Decoder
+	dec      Decoder
+	out      *Renderer
+	listener *Listener
+	len      atomic.Int64
+	pos      int64
+	skip     int64
+	end      bool
+	err      error
+	buf      [Samples * maxSpeakers]float32
+	rest     []float32
 }
 
 // OpenMP4 opens progressive or fragmented MP4 without decoding the entire
@@ -49,6 +49,9 @@ func NewStream(md *eac3.MP4Decoder, layout Layout) (*Stream, error) {
 	}
 	md.Decoder().SetDecodeDependent(true)
 	s := &Stream{core: md, out: out}
+	if layout == Binaural {
+		s.listener = new(Listener)
+	}
 	if err := s.SetPosition(0); err != nil {
 		return nil, err
 	}
@@ -68,11 +71,37 @@ func (s *Stream) ChannelMask() uint32 { return s.out.layout.ChannelMask() }
 // a fragmented track becomes known.
 func (s *Stream) Len() int64 { return s.len.Load() }
 
-// SetOrientation sets the pose for the next headphone render update.
+// Listener shares the latest head pose across concurrent headphone streams.
+// Its zero value faces forward. It has no device or sensor dependencies.
+type Listener struct {
+	mu   sync.Mutex
+	pose rotation
+}
+
+// SetOrientation affects newly rendered metadata updates. Already buffered
+// PCM and previously scheduled transitions keep their original orientation.
+func (l *Listener) SetOrientation(o Orientation) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.pose.set(o)
+}
+
+// UseListener binds a shared pose to a headphone stream. Call this before
+// handing the stream to a player, without concurrent calls on the stream.
+func (s *Stream) UseListener(l *Listener) error {
+	if s.listener == nil || l == nil {
+		return unsupported("a listener requires a binaural stream")
+	}
+	s.listener = l
+	return nil
+}
+
+// SetOrientation updates this stream's listener, shared if UseListener was called.
 func (s *Stream) SetOrientation(o Orientation) error {
-	s.pose.Lock()
-	defer s.pose.Unlock()
-	return s.out.SetOrientation(o)
+	if s.listener == nil {
+		return unsupported("head orientation requires binaural output")
+	}
+	return s.listener.SetOrientation(o)
 }
 
 // SetPosition seeks in presentation samples per channel. Decode whole access
@@ -178,10 +207,12 @@ func (s *Stream) fill() error {
 	} else if err != nil {
 		return err
 	}
-	s.pose.Lock()
-	err = s.out.Render(f, s.buf[:])
-	s.pose.Unlock()
-	if err != nil {
+	if l := s.listener; l != nil {
+		l.mu.Lock()
+		s.out.rotation = l.pose
+		l.mu.Unlock()
+	}
+	if err = s.out.Render(f, s.buf[:]); err != nil {
 		return err
 	}
 	s.rest = s.buf[:Samples*s.Channels()]

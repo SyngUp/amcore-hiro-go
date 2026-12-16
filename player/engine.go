@@ -219,6 +219,16 @@ func WithSpatialOutput(layout spatial.Layout) EngineOption {
 	return func(e *Engine) { e.spatialLayout = layout }
 }
 
+// SetHeadOrientation supplies a pose in degrees for binaural playback,
+// including prefetches and crossfades. It affects future decoding. Audio
+// already in the player or hardware buffer keeps its previous orientation.
+func (e *Engine) SetHeadOrientation(o spatial.Orientation) error {
+	if e.spatialLayout != spatial.Binaural {
+		return spatial.ErrUnsupported
+	}
+	return e.listener.SetOrientation(o)
+}
+
 // WithSpectrum makes the engine measure the frequency spectrum of what it
 // decodes, for visualizers. Without it that work isn't done.
 func WithSpectrum() EngineOption {
@@ -259,6 +269,7 @@ type Engine struct {
 	userAgent  string
 
 	spatialLayout  spatial.Layout // immutable after NewEngine
+	listener       spatial.Listener
 	cache          AudioStore
 	fades          bool
 	spectrum       bool
@@ -829,7 +840,13 @@ func (e *Engine) decodeTrack(ctx context.Context, req TrackRequest, dl *Download
 		source.BitDepth = req.Format.BitDepth
 	}
 	format := Format{Codec: source.Codec, SampleRate: dec.SampleRate(), Channels: dec.Channels()}
-	if _, ok := dec.Decoder.(*spatial.Stream); ok {
+	if objects, ok := dec.Decoder.(*spatial.Stream); ok {
+		if e.spatialLayout == spatial.Binaural {
+			if err := objects.UseListener(&e.listener); err != nil {
+				dec.Close()
+				return nil, err
+			}
+		}
 		format.Spatial = e.spatialLayout
 		format.ChannelMask = dec.ChannelMask()
 		format.Codec = "ec3"
