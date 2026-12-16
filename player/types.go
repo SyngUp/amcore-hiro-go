@@ -45,6 +45,7 @@ const (
 	AtmosOff        = playback.AtmosOff
 	AtmosHeadphones = playback.AtmosHeadphones
 	AtmosSpeakers   = playback.AtmosSpeakers
+	AtmosEC3        = playback.AtmosEC3
 )
 
 // AtmosQualities are the stream qualities of the two stereo Dolby Atmos

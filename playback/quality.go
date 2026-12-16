@@ -10,13 +10,15 @@ const (
 	AtmosOff        = ""
 	AtmosHeadphones = "headphones"
 	AtmosSpeakers   = "speakers"
+	AtmosEC3        = "ec3"
 )
 
-// AtmosQualities are the stream qualities of the two stereo Dolby Atmos
-// renderings, by the setting they were asked with.
+// AtmosQualities are the stream qualities of Dolby Atmos renderings, by the
+// setting they were asked with.
 var AtmosQualities = map[string]string{
 	AtmosHeadphones: "atmos-binaural",
 	AtmosSpeakers:   "atmos-downmix",
+	AtmosEC3:        "atmos-ec3",
 }
 
 // IsLossless reports whether quality is one of the ALAC lossless levels.
@@ -26,7 +28,9 @@ func IsLossless(quality string) bool {
 
 // IsAtmos reports whether quality is one of [AtmosQualities].
 func IsAtmos(quality string) bool {
-	return quality == AtmosQualities[AtmosHeadphones] || quality == AtmosQualities[AtmosSpeakers]
+	return quality == AtmosQualities[AtmosHeadphones] ||
+		quality == AtmosQualities[AtmosSpeakers] ||
+		quality == AtmosQualities[AtmosEC3]
 }
 
 // Ask joins a level and an Atmos setting into the quality key a source is
@@ -48,6 +52,8 @@ func SplitAsk(ask string) (level, atmos string) {
 		return "high", AtmosHeadphones
 	case "atmos-speakers", "atmos-downmix":
 		return "high", AtmosSpeakers
+	case "atmos-ec3", "ec3", "ec-3", "atmos-native", "atmos-surround":
+		return "high", AtmosEC3
 	}
 	level, atmos, _ = strings.Cut(ask, "+")
 	if _, ok := AtmosQualities[atmos]; !ok {

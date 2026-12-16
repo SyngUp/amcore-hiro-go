@@ -9,7 +9,6 @@ import (
 	"time"
 
 	_ "github.com/egoist/mygo/audio/aac" // AAC in MP4
-	"github.com/egoist/mygo/audio/mp4"
 
 	coremp4 "github.com/SyngUp/amcore-hiro-go/mp4"
 	"github.com/SyngUp/amcore-hiro-go/player/audio"
@@ -160,15 +159,15 @@ func defaultRebufferBPS(sampleRate int) int64 {
 	}
 }
 
-// openDecoded opens dl with open, one of MyGo's decoders, which must decode to
-// mono or stereo. Its spectrum is measured only where measure asks for it.
+// openDecoded opens dl with open, which decodes to 1..audio.MaxChannels
+// interleaved float32 channels. Its spectrum is measured only where measure asks for it.
 func openDecoded(dl *Download, open func(io.ReadSeeker) (audio.Decoder, error), measure bool, active *atomic.Bool) (*DecodedStream, error) {
 	f := &downloadFile{dl: dl}
 	d, err := open(f)
 	if err != nil {
 		return nil, err
 	}
-	if ch := d.Channels(); ch < 1 || ch > 2 {
+	if ch := d.Channels(); ch < 1 || ch > audio.MaxChannels {
 		return nil, errors.New("player: unsupported channel count")
 	}
 	var spec *Spectrum
@@ -205,7 +204,7 @@ func openMP4Stream(dl *Download, measure bool, active *atomic.Bool) (*DecodedStr
 	if dl.live != nil {
 		return openLiveStream(dl, measure, active)
 	}
-	s, err := openDecoded(dl, func(r io.ReadSeeker) (audio.Decoder, error) { return mp4.NewDecoder(r) }, measure, active)
+	s, err := openDecoded(dl, openMP4Decoder, measure, active)
 	if err != nil {
 		return nil, err
 	}

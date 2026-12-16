@@ -322,8 +322,13 @@ func (m *MP4Decoder) readPacketBytes(idx int) error {
 		m.pktBuf = make([]byte, sz)
 	}
 	m.pktBuf = m.pktBuf[:sz]
-	_, err := m.r.ReadAt(m.pktBuf, m.offs[idx])
-	return err
+	if _, err := m.r.ReadAt(m.pktBuf, m.offs[idx]); err != nil {
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return io.EOF
+		}
+		return err
+	}
+	return nil
 }
 
 func (m *MP4Decoder) ensurePacket(idx int) error {

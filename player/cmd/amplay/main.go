@@ -33,6 +33,7 @@ const usage = `amplay — Apple Music audio
 
   --state <dir>       Account state (default ~/.amcore)
   --account <id>      Account ID, email or region (default active login)
+  --quality <level>   Quality (e.g. high, lossless, hires, ec3, hires+ec3)
   --device <id>       Audio output from devices (default system output)
   --volume <0..1>     Volume (default 1; 0 mutes)
   --duration <time>   Stop after playback time, e.g. 3s (default entire queue)
@@ -122,10 +123,10 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 }
 
 type options struct {
-	config                 amsdk.Config
-	song, playlist, device string
-	volume                 float64
-	duration               time.Duration
+	config                          amsdk.Config
+	song, playlist, device, quality string
+	volume                          float64
+	duration                        time.Duration
 }
 
 func parsePlay(args []string) (options, error) {
@@ -139,6 +140,7 @@ func parsePlay(args []string) (options, error) {
 	fs.StringVar(&o.config.StateDir, "state", dir, "state directory")
 	fs.StringVar(&o.config.Account, "account", "", "account selector")
 	fs.StringVar(&o.playlist, "playlist", "", "playlist ID")
+	fs.StringVar(&o.quality, "quality", "", "preferred audio quality")
 	fs.StringVar(&o.device, "device", "", "output ID")
 	fs.Float64Var(&o.volume, "volume", 1, "volume")
 	fs.DurationVar(&o.duration, "duration", 0, "playback time")
@@ -188,7 +190,11 @@ func (o options) play(ctx context.Context, out io.Writer) (err error) {
 	if err != nil {
 		return err
 	}
-	p, err := player.New(s)
+	var playerOpts []player.Option
+	if o.quality != "" {
+		playerOpts = append(playerOpts, player.WithQuality(o.quality, playback.QualityPolicy{}))
+	}
+	p, err := player.New(s, playerOpts...)
 	if err != nil {
 		return err
 	}

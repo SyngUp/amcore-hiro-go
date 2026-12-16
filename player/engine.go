@@ -827,6 +827,10 @@ func (e *Engine) decodeTrack(ctx context.Context, req TrackRequest, dl *Download
 			verified = dec.header.SampleRate == format.SampleRate && dec.header.Channels == format.Channels
 		case "mp4a":
 			format.Codec = "aac"
+		case "ec-3":
+			format.Codec = "ec3"
+		case "ac-3":
+			format.Codec = "ac3"
 		default:
 			format.Codec = dec.header.Codec
 		}
