@@ -106,6 +106,12 @@ type TagWriteOptions struct {
 	// PreserveModTime restores the file's original modification time after
 	// [WriteTags] finishes.
 	PreserveModTime bool
+	// MaxFreePaddingBytes bounds the spare padding kept inside moov/udta/meta
+	// on an in-place head-slot write. When positive and the remaining head-slot
+	// space exceeds this ceiling (for example Apple's 512 KiB leading free box
+	// on Classic .m4p assets with small covers), WriteTags falls through to a
+	// single-pass faststart rewrite using the standard 16 KiB editing cushion.
+	MaxFreePaddingBytes int
 }
 
 const (

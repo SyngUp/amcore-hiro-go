@@ -272,7 +272,11 @@ func writeTagsWithMode(ctx context.Context, path string, tags TrackTags, opts Ta
 		rem := slotSize - int64(len(newMoovBytes))
 		// Don't turn an arbitrarily large legacy free box into a moov that
 		// subsequent editors would have to load entirely into memory.
-		if rem == 0 || (rem >= minMP4FreeBoxBytes && rem <= maxHeadReserveBytes && slotSize <= math.MaxUint32) {
+		maxPad := int64(maxHeadReserveBytes)
+		if opts.MaxFreePaddingBytes > 0 && int64(opts.MaxFreePaddingBytes) < maxPad {
+			maxPad = int64(opts.MaxFreePaddingBytes)
+		}
+		if rem == 0 || (rem >= minMP4FreeBoxBytes && rem <= maxPad && slotSize <= math.MaxUint32) {
 			if err = writeHeadSlotInPlace(source, layout, boxes, origMoovBytes, newMoovBytes, rem); err != nil {
 				return tagWriteModeInPlaceHead, err
 			}

@@ -766,3 +766,31 @@ func TestZeroLoadProbes_AudioInfo_Lyrics_CatalogID(t *testing.T) {
 		t.Fatalf("ReadCatalogID on bare file = (%d, %v, %v), want (0, false, nil)", id, found, err)
 	}
 }
+
+func TestWriteTagsMaxFreePaddingBytesRepacksOversizedFreeBox(t *testing.T) {
+	t.Parallel()
+	payload := bytes.Repeat([]byte("classic-aac-audio"), 256)
+	raw := buildTestProgressiveFile(t, payload, 256<<10, false)
+	path := filepath.Join(t.TempDir(), "classic.m4a")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mode, err := writeTagsWithMode(t.Context(), path, TrackTags{Title: "Classic"}, TagWriteOptions{MaxFreePaddingBytes: 24 << 10})
+	if err != nil {
+		t.Fatalf("writeTagsWithMode: %v", err)
+	}
+	if mode != tagWriteModeStreamFaststart {
+		t.Fatalf("mode = %v, want tagWriteModeStreamFaststart", mode)
+	}
+	if _, pad := checkTaggedHead(t, path, payload); pad != faststartFreePaddingBytes {
+		t.Fatalf("repacked padding = %d, want %d", pad, faststartFreePaddingBytes)
+	}
+	// Subsequent small edit within the 16 KiB cushion stays in-place.
+	mode2, err := writeTagsWithMode(t.Context(), path, TrackTags{Lyrics: "Line 1"}, TagWriteOptions{MaxFreePaddingBytes: 24 << 10})
+	if err != nil {
+		t.Fatalf("second writeTagsWithMode: %v", err)
+	}
+	if mode2 != tagWriteModeInPlaceHead {
+		t.Fatalf("second mode = %v, want tagWriteModeInPlaceHead", mode2)
+	}
+}
