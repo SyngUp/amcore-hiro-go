@@ -16,6 +16,7 @@ type Renderer struct {
 	current, target  [MaxObjects]gains
 	remaining        int
 	started          bool
+	reached          bool // an authored target was reached in the last Render
 	// A start time can include up to 2047 samples of EMDF offset and 2047
 	// of OAMD offset. At most three generations of updates can be pending.
 	events [3 * MaxUpdates]event
@@ -50,6 +51,7 @@ func (r *Renderer) Reset() {
 	r.current, r.target = [MaxObjects]gains{}, [MaxObjects]gains{}
 	r.remaining, r.count = 0, 0
 	r.started = false
+	r.reached = false
 	if r.ears != nil {
 		r.ears.reset()
 	}
@@ -82,7 +84,8 @@ func (r *Renderer) Latency() int {
 
 // Render writes Samples interleaved frames. It honors all within-frame update
 // times, including ramps that continue into the next access unit. A marked
-// discontinuity automatically discards stale events and filter history.
+// discontinuity resets the scene and filters while preserving delayed
+// headphone samples from before the splice. Use Reset for a hard seek.
 func (r *Renderer) Render(f *Frame, dst []float32) error {
 	n := r.layout.Channels() * Samples
 	if len(dst) < n {
@@ -104,12 +107,24 @@ func (r *Renderer) Render(f *Frame, dst []float32) error {
 			return invalid("object update timing")
 		}
 	}
+	var tail [2 * (taps - 1)]float32
+	var carry int
 	if f.Discontinuity {
-		r.Reset()
+		if r.ears != nil && (r.started || r.count > 0) {
+			// Drain resets the old scene. Its final Latency frames belong
+			// before the cut, where the new sequence has only preroll.
+			if _, err := r.Drain(tail[:]); err != nil {
+				return err
+			}
+			carry = 2 * r.Latency()
+		} else {
+			r.Reset()
+		}
 	}
 	if r.count+m.Updates > len(r.events) {
 		return invalid("too many pending updates")
 	}
+	r.reached = f.Discontinuity
 	for i := range m.Updates {
 		u := &m.Update[i]
 		// Insertion sort the short queue. A later packet may schedule updates
@@ -138,6 +153,9 @@ func (r *Renderer) Render(f *Frame, dst []float32) error {
 		r.mix(f, speakers, at, e.at)
 		r.target = e.target
 		r.remaining = e.ramp
+		if e.ramp == 0 {
+			r.reached = true
+		}
 		if !r.started || r.remaining == 0 {
 			r.current = r.target
 			r.remaining = 0
@@ -153,6 +171,7 @@ func (r *Renderer) Render(f *Frame, dst []float32) error {
 	}
 	if r.ears != nil {
 		r.ears.process(speakers, dst[:n])
+		copy(dst, tail[:carry])
 	}
 	return nil
 }
@@ -195,6 +214,9 @@ func (r *Renderer) mix(f *Frame, out []float32, start, end int) {
 				r.current[obj][i] = a + step*float32(ramp)
 			}
 		}
+	}
+	if ramp > 0 && ramp == r.remaining {
+		r.reached = true
 	}
 	r.remaining -= ramp
 }

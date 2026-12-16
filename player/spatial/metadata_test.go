@@ -94,23 +94,40 @@ func (w *writer) symbol(tree [][2]int16, want int) {
 
 // One LFE and one full-band object with a 0 dB gain in an authored position.
 func objectPayload(x, y, z int) []byte {
+	return singleObject(objectElement(x, y, z, 1))
+}
+
+func singleObject(e writer) []byte {
 	var w writer
 	w.put(0, 2)
 	w.put(1, 5)
 	w.put(3, 2)
 	w.put(0, 1)
 	w.put(1, 4)
-	w.element(1, objectElement(x, y, z, 1))
+	w.element(1, e)
 	return w.buf
 }
 
 func objectElement(x, y, z, rows int) writer {
+	return objectRamp(x, y, z, rows, 1536)
+}
+
+func objectRamp(x, y, z, rows, ramp int) writer {
 	var e writer
 	e.put(0, 1)
 	e.put(0, 2)
 	e.put(0, 3)
 	e.put(0, 6)
-	e.put(2, 2)
+	switch ramp {
+	case 1536:
+		e.put(2, 2)
+	case 2048:
+		e.put(3, 2)
+		e.put(1, 1)
+		e.put(15, 4)
+	default:
+		panic("unsupported test ramp")
+	}
 	e.put(1, 1)
 	e.put(0, 1)
 	e.put(0, 2)

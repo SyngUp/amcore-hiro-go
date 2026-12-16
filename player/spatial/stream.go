@@ -79,8 +79,39 @@ func (s *Stream) SetOrientation(o Orientation) error {
 // units to warm the IMDCT, phase filter, QMF, previous matrix, deferred OAMD
 // updates and convolution. Only the final interleaved output is trimmed.
 func (s *Stream) SetPosition(frame int64) error {
-	const preroll = 6
 	frame = max(0, frame)
+	for preroll := 6; ; preroll *= 2 {
+		if err := s.restart(frame, preroll); err != nil {
+			return err
+		}
+		if s.err == io.EOF || s.skip-int64(s.out.Latency())-s.core.Priming() >= frame {
+			return nil // at EOF or decoding from the first packet
+		}
+		// An interrupted ramp starts from the instantaneous previous gain.
+		// A chain of those can span arbitrarily many access units. Look
+		// farther back until one ramp completes, leaving at least one more
+		// whole unit for the headphone FIR before the requested sample.
+		for i := 0; s.skip >= 2*Samples; i++ {
+			if s.err = s.fill(); s.err != nil {
+				return s.err
+			}
+			if s.end {
+				s.err = io.ErrUnexpectedEOF
+				return s.err
+			}
+			s.skip -= Samples
+			s.rest = nil
+			// The last event from a skipped unit can occur at 4094-1536
+			// and its ramp can last 2048 samples. By the fourth rendered
+			// unit, reaching any target erases all earlier gain history.
+			if i >= 3 && s.out.reached {
+				return nil
+			}
+		}
+	}
+}
+
+func (s *Stream) restart(frame int64, preroll int) error {
 	skip, err := s.core.SeekAccessUnit(frame, preroll)
 	if err != nil {
 		s.err = err

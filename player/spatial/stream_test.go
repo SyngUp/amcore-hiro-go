@@ -20,6 +20,12 @@ const toneFile = "../../eac3/testdata/tones_48k_5p1_384k.eac3.mp4"
 // Each moof uses a relative data offset and a fixed tfhd sample size. Leave
 // dec3 unmodified to test remuxed streams with missing JOC signalling.
 func ToneMP4(t testing.TB, prime, padding int) []byte {
+	return toneWithAux(t, prime, padding, func(seq int) []byte {
+		return testAux(objectPayload((seq*11)%62, (seq*7)%62, seq%16), jocPayload(3, seq, seq%5))
+	})
+}
+
+func toneWithAux(t testing.TB, prime, padding int, build func(int) []byte) []byte {
 	t.Helper()
 	src, err := os.ReadFile(toneFile)
 	if err != nil {
@@ -48,7 +54,7 @@ func ToneMP4(t testing.TB, prime, padding int) []byte {
 				packet := make([]byte, size)
 				copy(packet, box[pos:pos+1536])
 				be.PutUint16(packet[2:], size/2-1)
-				aux := testAux(objectPayload((seq*11)%62, (seq*7)%62, seq%16), jocPayload(3, seq, seq%5))
+				aux := build(seq)
 				copy(packet[size-4-len(aux):], aux)
 				be.PutUint16(packet[size-4:], uint16(len(aux)<<5|2))
 				sealPacket(t, packet)
@@ -65,6 +71,56 @@ func ToneMP4(t testing.TB, prime, padding int) []byte {
 		t.Fatal("unexpected fixture length", seq)
 	}
 	return out
+}
+
+func TestHeadphoneSplicePreservesTail(t *testing.T) {
+	// Start another sequence every four access units, on fragment boundaries.
+	data := toneWithAux(t, 0, 0, func(seq int) []byte {
+		return testAux(objectPayload(31, 12, 7), jocPayload(3, seq%4, 0))
+	})
+	first := bytes.Index(data, []byte("moof"))
+	end := first + 4 + bytes.Index(data[first+4:], []byte("moof")) - 4
+	decode := func(b []byte) []float32 {
+		s, err := OpenMP4(bytes.NewReader(b), Binaural)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return readAll(t, s)
+	}
+	a := decode(data[:end])
+	b := decode(data)
+	if len(a) != 4*Samples*2 || len(b) != 32*Samples*2 {
+		t.Fatalf("unexpected segment lengths %d and %d", len(a), len(b))
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			t.Fatalf("first sequence changed %d frames before splice", (len(a)-i+1)/2)
+		}
+	}
+}
+
+func TestSeekThroughInterruptedRamps(t *testing.T) {
+	// Each update arrives before the last 2048-sample ramp can finish.
+	// Finite filter history alone is insufficient to recover the exact gain.
+	data := toneWithAux(t, 0, 0, func(seq int) []byte {
+		e := objectRamp(62*(seq%2), 0, 0, 1, 2048)
+		return testAux(singleObject(e), jocPayload(3, seq, 0))
+	})
+	for _, layout := range []Layout{Surround714, Binaural} {
+		s, err := OpenMP4(bytes.NewReader(data), layout)
+		if err != nil {
+			t.Fatal(err)
+		}
+		continuous := readAll(t, s)
+		for _, pos := range []int64{10 * Samples, 21*Samples + 300, 31*Samples + 1500} {
+			if err := s.SetPosition(pos); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(readAll(t, s), continuous[int(pos)*s.Channels():]) {
+				t.Errorf("%s: gain history differs at sample %d", layout, pos)
+			}
+		}
+	}
 }
 
 func readAll(t testing.TB, s *Stream) []float32 {
