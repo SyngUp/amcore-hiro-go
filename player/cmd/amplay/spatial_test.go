@@ -59,3 +59,21 @@ func TestSpatialPlayFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestFilePlaybackOptions(t *testing.T) {
+	o, err := parsePlay([]string{"--spatial", "7.1.4", "--file", "a b.m4a", "--duration", "2s", "--device", "monitor"})
+	if err != nil || o.file != "a b.m4a" || o.device != "monitor" || o.layout != "7.1.4" || o.quality != "" {
+		t.Fatal(o, err)
+	}
+	for _, args := range []string{"--file=", "42 --file a", "--file a --playlist p.x", "--file a --state private", "--account jp --file a", "--file a --quality ec3", "--file a --spatial 8"} {
+		if _, err := parsePlay(strings.Fields(args)); !errors.Is(err, errUsage) {
+			t.Fatal(args, err)
+		}
+	}
+	if err := run(t.Context(), []string{"play", "--file", filepath.Join(t.TempDir(), "private.m4a")}, io.Discard); !errors.Is(err, os.ErrNotExist) || strings.Contains(diagnostic(err), "private") {
+		t.Fatal(err)
+	}
+	if err := run(t.Context(), []string{"play", "--file", "../../../eac3/testdata/tones_48k_5p1_384k.eac3.mp4", "--spatial", "binaural"}, io.Discard); !errors.Is(err, spatial.ErrNoJOC) {
+		t.Fatal(err)
+	}
+}

@@ -32,6 +32,7 @@ const usage = `amplay — Apple Music audio
   amplay devices
   amplay inspect <local.m4a> [--positions]
   amplay render <local.m4a> --out <new.wav> [--layout binaural|5.1|7.1|5.1.2|7.1.4]
+  amplay play --file <local.m4a> [--spatial <layout>] [--device <id>] [--volume <0..1>] [--duration <time>]
   amplay play <song-id> [options]
   amplay play --playlist <id> [options]
 
@@ -146,7 +147,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 type options struct {
 	config                          amsdk.Config
 	song, playlist, device, quality string
-	layout                          string
+	file, layout                    string
 	volume                          float64
 	duration                        time.Duration
 }
@@ -161,6 +162,7 @@ func parsePlay(args []string) (options, error) {
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&o.config.StateDir, "state", dir, "state directory")
 	fs.StringVar(&o.config.Account, "account", "", "account selector")
+	fs.StringVar(&o.file, "file", "", "play a local file without an account")
 	fs.StringVar(&o.playlist, "playlist", "", "playlist ID")
 	fs.StringVar(&o.quality, "quality", "", "preferred audio quality")
 	fs.StringVar(&o.layout, "spatial", "", "local EC-3 JOC render layout")
@@ -180,17 +182,31 @@ func parsePlay(args []string) (options, error) {
 		return o, errUsage
 	}
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "duration" && o.duration <= 0 || f.Name == "playlist" && o.playlist == "" {
-			err = errUsage
+		switch f.Name {
+		case "file":
+			if o.file == "" || o.song != "" {
+				err = errUsage
+			}
+		case "playlist", "quality", "account", "state":
+			if o.file != "" || f.Name == "playlist" && o.playlist == "" {
+				err = errUsage
+			}
+		case "duration":
+			if o.duration <= 0 {
+				err = errUsage
+			}
 		}
 	})
 	if err != nil {
 		return o, err
 	}
+	if o.layout != "" && spatial.Layout(o.layout).Channels() == 0 {
+		return o, errUsage
+	}
+	if o.file != "" {
+		return o, nil
+	}
 	if o.layout != "" {
-		if spatial.Layout(o.layout).Channels() == 0 {
-			return o, errUsage
-		}
 		if o.quality == "" {
 			o.quality = playback.AtmosEC3
 		}
@@ -209,6 +225,9 @@ func parsePlay(args []string) (options, error) {
 }
 
 func (o options) play(ctx context.Context, out io.Writer) (err error) {
+	if o.file != "" {
+		return o.playFile(ctx, out)
+	}
 	client, err := amsdk.Open(o.config)
 	if err != nil {
 		return err
@@ -236,14 +255,8 @@ func (o options) play(ctx context.Context, out io.Writer) (err error) {
 		return err
 	}
 	defer p.Close()
-	p.Engine().SetVolume(o.volume)
-	if o.device != "" {
-		route, done := context.WithTimeout(start, 5*time.Second)
-		err := p.Engine().SetOutput(route, player.OutputOptions{DeviceID: o.device})
-		done()
-		if err != nil {
-			return errors.Join(audio.ErrDevice, err)
-		}
+	if err := o.configureOutput(start, p.Engine()); err != nil {
+		return err
 	}
 	if err := p.Play(start, songs...); err != nil {
 		return err
@@ -253,4 +266,17 @@ func (o options) play(ctx context.Context, out io.Writer) (err error) {
 		path = p.Engine().SignalPath
 	}
 	return wait(ctx, p, audio.Err, o.duration, out, path)
+}
+
+func (o options) configureOutput(ctx context.Context, engine *player.Engine) error {
+	engine.SetVolume(o.volume)
+	if o.device != "" {
+		route, done := context.WithTimeout(ctx, 5*time.Second)
+		err := engine.SetOutput(route, player.OutputOptions{DeviceID: o.device})
+		done()
+		if err != nil {
+			return errors.Join(audio.ErrDevice, err)
+		}
+	}
+	return ctx.Err()
 }

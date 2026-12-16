@@ -74,12 +74,14 @@ func localSpatial(ctx context.Context, command string, args []string, out io.Wri
 }
 
 type spatialSummary struct {
-	SampleRate, CoreChannels                   int
-	Priming, Frames                            int64
-	ComplexityIndex                            uint8
-	AccessUnits, Updates                       int
-	Downmix, Objects, Dynamic, Bands           map[int]int
-	SparseRows, MissingCodecData, ReservedWarp int
+	SampleRate, CoreChannels                      int
+	Priming, Frames                               int64
+	ComplexityIndex                               uint8
+	AccessUnits, Updates                          int
+	Downmix, Objects, Dynamic, Bands              map[int]int
+	FineRows, SparseRows, SteepRows, TwoPointRows int
+	MinClipGain, MaxClipGain                      float32
+	MissingCodecData, ReservedWarp                int
 }
 
 type position struct {
@@ -122,11 +124,14 @@ func inspect(ctx context.Context, f io.ReadSeeker, enc *json.Encoder, positions 
 			return err
 		}
 		if summary.AccessUnits == 0 {
+			summary.MinClipGain = m.ClipGain
 			summary.CoreChannels = m.Inputs
 			if m.LFE >= 0 {
 				summary.CoreChannels++
 			}
 		}
+		summary.MinClipGain = min(summary.MinClipGain, m.ClipGain)
+		summary.MaxClipGain = max(summary.MaxClipGain, m.ClipGain)
 		summary.AccessUnits++
 		summary.Updates += m.Updates
 		summary.Downmix[m.Downmix]++
@@ -141,6 +146,15 @@ func inspect(ctx context.Context, f io.ReadSeeker, enc *json.Encoder, positions 
 		for _, row := range m.Row[:m.Rows] {
 			if row.Points != 0 {
 				summary.Bands[row.Bands]++
+			}
+			if row.Fine {
+				summary.FineRows++
+			}
+			if row.Steep {
+				summary.SteepRows++
+			}
+			if row.Points == 2 {
+				summary.TwoPointRows++
 			}
 			if row.Sparse {
 				summary.SparseRows++

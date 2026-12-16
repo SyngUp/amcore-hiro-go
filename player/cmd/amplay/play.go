@@ -9,6 +9,7 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/amsdk"
 	"github.com/SyngUp/amcore-hiro-go/player"
 	"github.com/SyngUp/amcore-hiro-go/player/audio"
+	"github.com/SyngUp/amcore-hiro-go/player/spatial"
 )
 
 type playlists interface {
@@ -92,4 +93,44 @@ func wait(ctx context.Context, p observer, outputErr func() error, limit time.Du
 		case _, open = <-changes: // read the final State on revocation
 		}
 	}
+}
+
+// A local file uses the engine directly. Share progress, device error and
+// timeout handling with account playback without opening a session.
+type fileObserver struct {
+	engine  *player.Engine
+	failure <-chan error
+}
+
+func (o fileObserver) State() player.PlayerState {
+	st := player.PlayerState{Snapshot: o.engine.State(), Length: 1}
+	select {
+	case st.Err = <-o.failure:
+	default:
+	}
+	return st
+}
+
+func (o fileObserver) Changes() <-chan struct{} { return nil }
+
+func (o options) playFile(ctx context.Context, out io.Writer) error {
+	failure := make(chan error, 1)
+	engine := player.NewEngine(player.Events{Error: func(e player.ErrorEvent) {
+		if e.Token != 0 {
+			failure <- e.Err
+		}
+	}}, player.WithSpatialOutput(spatial.Layout(o.layout)))
+	defer engine.Close()
+	h, err := engine.OpenFile(ctx, player.FileRequest{Path: o.file, TrackID: "Local file"})
+	if err != nil {
+		return err
+	}
+	if err = o.configureOutput(ctx, engine); err != nil {
+		h.Close()
+		return err
+	}
+	if _, err = engine.Activate(h, player.ActivationRequest{}); err != nil {
+		return err
+	}
+	return wait(ctx, fileObserver{engine, failure}, audio.Err, o.duration, out, engine.SignalPath)
 }
