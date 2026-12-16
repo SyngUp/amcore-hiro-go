@@ -2,12 +2,16 @@ package amcore
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"errors"
 	"io"
 	"net/http"
+	"sync/atomic"
 	"testing"
 
+	"github.com/SyngUp/amcore-hiro-go/cache"
+	"github.com/SyngUp/amcore-hiro-go/classic"
 	"github.com/SyngUp/amcore-hiro-go/internal/plist"
 )
 
@@ -81,5 +85,194 @@ func TestDispatchTrackAcceptsValidHLSURLWithDiagnosticFields(t *testing.T) {
 				t.Fatalf("MasterURL = %q, want https://cdn.example/master.m3u8", res.MasterURL)
 			}
 		})
+	}
+}
+
+func classicAudioPlist(t *testing.T, url, title, masterURL string) []byte {
+	t.Helper()
+	song := map[string]any{
+		"assets": []any{
+			map[string]any{
+				"URL":           url,
+				"flavor":        "HQ",
+				"fileExtension": "m4p",
+				"metadata": map[string]any{
+					"itemName":   title,
+					"bitRate":    256,
+					"sampleRate": 44100,
+					"duration":   180000,
+				},
+				"sinfs": []any{
+					map[string]any{"id": 1, "sinf2": []byte{1, 2, 3, 4}},
+				},
+			},
+		},
+	}
+	if masterURL != "" {
+		song["hls-playlist-url"] = masterURL
+	}
+	body, err := plist.MarshalXML(map[string]any{"songList": []any{song}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+func TestClientClassicDispatchBootstrapWarmAndMetadataTitle(t *testing.T) {
+	t.Parallel()
+	body := classicAudioPlist(t, "https://cdn.example/hq.m4p", "Asset Metadata Title", "")
+	var pktLens []int
+	cl := newDispatchTestClient(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		reqBody, _ := io.ReadAll(r.Body)
+		reqDoc, _ := plist.UnmarshalXMLDict(reqBody)
+		pkt, _ := base64.StdEncoding.DecodeString(reqDoc["sbsync"].(string))
+		pktLens = append(pktLens, len(pkt))
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(body))}, nil
+	}))
+
+	// Cold client without seed material starts with a 628-byte bootstrap sbsync.
+	disp, err := cl.ClassicDispatch(t.Context(), "1436643507")
+	if err != nil {
+		t.Fatalf("cold ClassicDispatch: %v", err)
+	}
+	if len(pktLens) != 1 || pktLens[0] != 628 {
+		t.Fatalf("cold sbsync lengths = %v, want [628]", pktLens)
+	}
+	if disp.Title != "Asset Metadata Title" {
+		t.Fatalf("Title = %q, want Asset Metadata Title", disp.Title)
+	}
+	if len(disp.Assets) != 1 || disp.Assets[0].BitRate() != 256000 || disp.Assets[0].SampleRate() != 44100 {
+		t.Fatalf("unexpected Assets: %+v", disp.Assets)
+	}
+
+	// Warm client with bound seed context uses normal 708-byte sbsync.
+	seed, err := classic.NewClassicSeedContext(classic.SeedContextOptions{FallbackSeed: bytes.Repeat([]byte{0x42}, 384)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl.classicSeed = seed
+	pktLens = nil
+	if _, err := cl.ClassicDispatch(t.Context(), "1436643507"); err != nil {
+		t.Fatalf("warm ClassicDispatch: %v", err)
+	}
+	if len(pktLens) != 1 || pktLens[0] != 708 {
+		t.Fatalf("warm sbsync lengths = %v, want [708]", pktLens)
+	}
+
+	// Empty classic assets return ErrNoClassicAssets.
+	emptyBody, err := plist.MarshalXML(map[string]any{
+		"songList": []any{map[string]any{"hls-playlist-url": "https://cdn.example/master.m3u8"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clEmpty := newDispatchTestClient(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(emptyBody))}, nil
+	}))
+	if _, err := clEmpty.ClassicDispatch(t.Context(), "123"); !errors.Is(err, ErrNoClassicAssets) {
+		t.Fatalf("empty ClassicDispatch err = %v, want ErrNoClassicAssets", err)
+	}
+}
+
+func TestManagerAndPlaybackAccountClassicDispatchCachingAndEviction(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	seedTestAccount(t, dir, "jp1@example.com", "143462-1,31", "20001")
+	seedTestAccount(t, dir, "jp2@example.com", "143462-1,31", "20002")
+
+	var hits atomic.Int32
+	classicOnly := classicAudioPlist(t, "https://cdn.example/classic.m4p", "Classic Song", "")
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		hits.Add(1)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/x-apple-plist"}},
+			Body:       io.NopCloser(bytes.NewReader(classicOnly)),
+		}, nil
+	})
+
+	mgr, err := Open(dir, ManagerOptions{
+		HTTPClient:       &http.Client{Transport: rt},
+		DisableStoreGate: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	// Pre-populate each account's seed context with distinct material so warm
+	// opportunistic caching from M3U8 is directly consumable by ClassicDispatch.
+	mgr.mu.Lock()
+	for i, a := range mgr.accounts {
+		seed, serr := classic.NewClassicSeedContext(classic.SeedContextOptions{
+			FallbackSeed: bytes.Repeat([]byte{byte(0x10 + i)}, 384),
+		})
+		if serr != nil {
+			mgr.mu.Unlock()
+			t.Fatal(serr)
+		}
+		a.client.classicSeed = seed
+	}
+	mgr.mu.Unlock()
+
+	// 1. M3U8 on a Classic-only track returns ErrNoHLSPlaylist while populating classicCache.
+	ctx := context.Background()
+	if _, err := mgr.M3U8(ctx, "1436643507"); !errors.Is(err, ErrNoHLSPlaylist) {
+		t.Fatalf("M3U8 err = %v, want ErrNoHLSPlaylist", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("hits after M3U8 = %d, want 1", hits.Load())
+	}
+
+	// 2. Subsequent ClassicDispatch hits classicCache in 0 HTTP round-trips.
+	disp, err := mgr.ClassicDispatch(ctx, "1436643507")
+	if err != nil {
+		t.Fatalf("cached ClassicDispatch: %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("hits after cached ClassicDispatch = %d, want 1", hits.Load())
+	}
+	if disp.AccountID == "" || !disp.HasSeedMaterial() || len(disp.Assets) != 1 {
+		t.Fatalf("unexpected cached ClassicDispatch: %+v", disp)
+	}
+	firstAcctID := disp.AccountID
+
+	// 3. Removing the dispatching account evicts region-scoped classicCache entries bound to it.
+	if err := mgr.RemoveAccount(firstAcctID); err != nil {
+		t.Fatalf("RemoveAccount(%s): %v", firstAcctID, err)
+	}
+	disp2, err := mgr.ClassicDispatch(ctx, "1436643507")
+	if err != nil {
+		t.Fatalf("ClassicDispatch after RemoveAccount: %v", err)
+	}
+	if hits.Load() != 2 || disp2.AccountID == firstAcctID {
+		t.Fatalf("after RemoveAccount: hits=%d acct=%q (prev %q)", hits.Load(), disp2.AccountID, firstAcctID)
+	}
+
+	// 4. PlaybackAccount.ClassicDispatch stays scoped and respects ClearCache(Manifests).
+	acct, err := mgr.BindPlayback(disp2.AccountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acct.ClassicDispatch(ctx, "999"); err != nil {
+		t.Fatalf("PlaybackAccount.ClassicDispatch: %v", err)
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("hits = %d, want 3", hits.Load())
+	}
+	if _, err := acct.ClassicDispatch(ctx, "999"); err != nil {
+		t.Fatalf("PlaybackAccount.ClassicDispatch cached: %v", err)
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("hits after cached PlaybackAccount.ClassicDispatch = %d, want 3", hits.Load())
+	}
+	if err := acct.ClearCache(ctx, cache.Manifests); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acct.ClassicDispatch(ctx, "999"); err != nil {
+		t.Fatalf("PlaybackAccount.ClassicDispatch after ClearCache: %v", err)
+	}
+	if hits.Load() != 4 {
+		t.Fatalf("hits after ClearCache = %d, want 4", hits.Load())
 	}
 }

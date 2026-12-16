@@ -20,6 +20,7 @@ import (
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/cdnhttp"
+	"github.com/SyngUp/amcore-hiro-go/classic"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/hls"
 	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
@@ -128,12 +129,15 @@ func startServer(cfg Config, listenTCP bool) (*Server, error) {
 	prefix := "/" + secretHex
 
 	coverClient := &http.Client{Timeout: coverTime, Transport: cdn.Transport}
+	classicCDN := *cdn
+	classicCDN.CheckRedirect = checkAppleClassicCDNRedirect
 	ts := &trackStore{dir: cfg.Cache}
 	s := &server{
 		ctx:               ctx,
 		engine:            engine,
 		trackStore:        ts,
 		cdn:               cdn,
+		classicCDN:        &classicCDN,
 		covers:            newCovers(ctx, cfg.Covers, coverClient),
 		uploads:           newUploads(ctx, cfg.Uploads, cdn),
 		disableALACRepair: cfg.DisableALACRepair,
@@ -249,6 +253,7 @@ type server struct {
 	engine            FairPlayEngine
 	trackStore        *trackStore
 	cdn               *http.Client
+	classicCDN        *http.Client
 	covers            *covers
 	uploads           *uploads
 	disableALACRepair bool
@@ -639,7 +644,7 @@ func (s *server) resolve(ctx context.Context, eng FairPlayEngine, req trackReque
 			if s.resolving[flightKey] == call {
 				delete(s.resolving, flightKey)
 				if err == nil {
-					verified := needsVerified || call.tm.Source == "native" || call.tm.Source == "webplayback"
+					verified := needsVerified || call.tm.Source == "native" || call.tm.Source == "webplayback" || call.tm.Source == "classic"
 					prev, hadPrev := s.tracks.get(cacheKey)
 					if !hadPrev || time.Since(prev.at) >= trackTTL || verified || !prev.verified {
 						s.tracks.put(cacheKey, cachedTrack{t: t, at: time.Now(), verified: verified})
@@ -688,7 +693,101 @@ func (s *server) forgetTrack(req trackRequest) {
 	s.trackStore.save(s.allTracks)
 }
 
+type classicDispatcher interface {
+	ClassicDispatch(context.Context, string) (*amcore.ClassicDispatch, error)
+}
+
+func (s *server) findClassic(ctx context.Context, eng FairPlayEngine, req trackRequest, call *resolveCall, warm bool) (Track, error) {
+	cd, ok := eng.(classicDispatcher)
+	if !ok {
+		return Track{}, hlssource.ErrMissing
+	}
+	tm := &call.tm
+	start := time.Now()
+	disp, err := cd.ClassicDispatch(ctx, req.id)
+	tm.M3U8 += time.Since(start).Milliseconds()
+	if err != nil {
+		if errors.Is(err, amcore.ErrNoClassicAssets) {
+			return Track{}, hlssource.ErrMissing
+		}
+		return Track{}, err
+	}
+	ordered, err := classic.OrderClassicAudioAssets(disp.Assets, req.maxBitRate)
+	if err != nil {
+		if errors.Is(err, classic.ErrBitRateLimit) {
+			return Track{}, hlssource.ErrLimit
+		}
+		if errors.Is(err, classic.ErrNoAudioAssets) {
+			return Track{}, hlssource.ErrMissing
+		}
+		return Track{}, err
+	}
+	var lastKeyErr error
+	for _, asset := range ordered {
+		if ctx.Err() != nil {
+			return Track{}, ctx.Err()
+		}
+		keys, kerr := disp.DeriveKeys(asset, false)
+		if kerr != nil {
+			lastKeyErr = kerr
+			continue
+		}
+		audioKey, hasAudio := keys["audio"]
+		if !hasAudio {
+			lastKeyErr = errors.New("amhelper: classic asset missing audio track key")
+			continue
+		}
+		headStart := time.Now()
+		loudness, prefix, lerr := fetchClassicLoudness(ctx, s.classicCDN, asset.URL, warm)
+		tm.Head += time.Since(headStart).Milliseconds()
+		if _, blocked := mediahttp.Cooldown(lerr); blocked {
+			return Track{}, lerr
+		}
+		if lerr != nil && ctx.Err() == nil {
+			log.Printf("amhelper: classic loudness probe for %s (%s): %v", req.id, asset.Flavor, errtext.Media(lerr))
+		}
+		if prefix != nil && warm {
+			s.mu.Lock()
+			s.prefixes.put(asset.URL, *prefix)
+			s.mu.Unlock()
+		}
+		tm.Source = "classic"
+		br := asset.BitRate()
+		return Track{
+			MediaURL:   asset.URL,
+			Classic:    true,
+			ClassicKey: audioKey,
+			Codec:      "aac",
+			SampleRate: asset.SampleRate(),
+			Bandwidth:  br,
+			BitRate:    br,
+			Seconds:    float64(asset.DurationMS()) / 1000.0,
+			Loudness:   loudness,
+		}, ctx.Err()
+	}
+	if lastKeyErr != nil {
+		return Track{}, lastKeyErr
+	}
+	return Track{}, hlssource.ErrMissing
+}
+
+func classicFallbackAllowed(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if _, blocked := mediahttp.Cooldown(err); blocked {
+		return false
+	}
+	if amcore.ErrorCategory(err) != "" || errors.Is(err, amcore.ErrRegionalUnavailable) {
+		return false
+	}
+	return true
+}
+
 func (s *server) find(ctx context.Context, eng FairPlayEngine, req trackRequest, call *resolveCall, warm bool) (Track, error) {
+	if req.hlsCodec == classicKind {
+		return s.findClassic(ctx, eng, req, call, warm)
+	}
 	tm := &call.tm
 	selectOpts := hls.SelectOptions{
 		MaxSampleRate: req.maxRate,
@@ -750,6 +849,15 @@ func (s *server) find(ctx context.Context, eng FairPlayEngine, req trackRequest,
 	}
 	set, err := hlssource.Resolve(ctx, opts)
 	if err != nil {
+		if req.hlsCodec == hls.CodecAAC && classicFallbackAllowed(ctx, err) {
+			if _, ok := eng.(classicDispatcher); ok {
+				if ctr, cerr := s.findClassic(ctx, eng, req, call, warm); cerr == nil {
+					return ctr, nil
+				} else if cerr == hlssource.ErrLimit {
+					return Track{}, hlssource.ErrLimit
+				}
+			}
+		}
 		return Track{}, err
 	}
 	tm.Source = set.Source
@@ -791,24 +899,26 @@ func (s *server) prepare(eng FairPlayEngine, w http.ResponseWriter, r *http.Requ
 		return
 	}
 	start := time.Now()
-	if cdErr := s.activeKeyCooldown(req.id); cdErr != nil {
-		fail(w, cdErr)
-		return
-	}
-	if s.canDeferTrackKeys(req, t) {
-		s.warmKeysAsync(ctx, eng, req, t.Keys[1:], true)
-		if _, err := fetchKeys(ctx, eng, req.id, t.Keys[:1]); err != nil {
-			s.recordKeyCooldown(req.id, err)
-			fail(w, err)
+	if !t.Classic {
+		if cdErr := s.activeKeyCooldown(req.id); cdErr != nil {
+			fail(w, cdErr)
 			return
 		}
-	} else {
-		if _, err := aheadKeys.get(ctx, eng, req.id, t.Keys); err != nil {
-			s.recordKeyCooldown(req.id, err)
-			fail(w, err)
-			return
+		if s.canDeferTrackKeys(req, t) {
+			s.warmKeysAsync(ctx, eng, req, t.Keys[1:], true)
+			if _, err := fetchKeys(ctx, eng, req.id, t.Keys[:1]); err != nil {
+				s.recordKeyCooldown(req.id, err)
+				fail(w, err)
+				return
+			}
+		} else {
+			if _, err := aheadKeys.get(ctx, eng, req.id, t.Keys); err != nil {
+				s.recordKeyCooldown(req.id, err)
+				fail(w, err)
+				return
+			}
+			s.clearNeedsFullKeys(req.id)
 		}
-		s.clearNeedsFullKeys(req.id)
 	}
 	tm.Keys = time.Since(start).Milliseconds()
 	log.Printf("amhelper: prepare %s%s: %s (%s); m3u8 %dms, master %dms, media %dms, head %dms, keys %dms",
@@ -882,28 +992,30 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 				origCodec, origRate, origBits, t.Codec, t.SampleRate, t.BitDepth))
 			return
 		}
-		if cdErr := s.activeKeyCooldown(id); cdErr != nil {
-			fail(w, cdErr)
-			return
-		}
-		if s.canDeferTrackKeys(req, t) {
-			s.warmKeysAsync(ctx, eng, req, t.Keys[1:], true)
-			prefKeys, kerr := fetchKeys(ctx, eng, id, t.Keys[:1])
-			if kerr != nil {
-				s.recordKeyCooldown(id, kerr)
-				fail(w, kerr)
+		if !t.Classic {
+			if cdErr := s.activeKeyCooldown(id); cdErr != nil {
+				fail(w, cdErr)
 				return
 			}
-			keys = make([]*fairplay.Key, len(t.Keys))
-			keys[0] = prefKeys[0]
-		} else {
-			keys, err = aheadKeys.get(ctx, eng, id, t.Keys)
-			if err != nil {
-				s.recordKeyCooldown(id, err)
-				fail(w, err)
-				return
+			if s.canDeferTrackKeys(req, t) {
+				s.warmKeysAsync(ctx, eng, req, t.Keys[1:], true)
+				prefKeys, kerr := fetchKeys(ctx, eng, id, t.Keys[:1])
+				if kerr != nil {
+					s.recordKeyCooldown(id, kerr)
+					fail(w, kerr)
+					return
+				}
+				keys = make([]*fairplay.Key, len(t.Keys))
+				keys[0] = prefKeys[0]
+			} else {
+				keys, err = aheadKeys.get(ctx, eng, id, t.Keys)
+				if err != nil {
+					s.recordKeyCooldown(id, err)
+					fail(w, err)
+					return
+				}
+				s.clearNeedsFullKeys(id)
 			}
-			s.clearNeedsFullKeys(id)
 		}
 		ready = time.Since(start)
 		var prefix *mediaPrefix
@@ -915,8 +1027,12 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 			}
 			s.mu.Unlock()
 		}
+		mediaClient := s.cdn
+		if t.Classic {
+			mediaClient = s.classicCDN
+		}
 		var status int
-		body, status, err = openSongMediaWithPrefix(ctx, s.cdn, t.MediaURL, id, prefix)
+		body, status, err = openSongMediaWithPrefix(ctx, mediaClient, t.MediaURL, id, prefix)
 		if err == nil {
 			break
 		}
@@ -942,57 +1058,76 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 	var firstAudio time.Duration
 
 	var alacReport ammp4.ALACRepairReport
-	alacRepairMode := ammp4.ALACRepairConceal
-	if s.disableALACRepair {
-		alacRepairMode = ammp4.ALACRepairNone
-	}
-
-	err = ammp4.DecryptStream(
-		ctx,
-		body,
-		w,
-		func(desc int, fresh bool) (ammp4.SampleDecrypter, error) {
-			i := desc - 1
-			if i < 0 || i >= len(keys) {
-				i = 0
-			}
-			if fresh || keys[i] == nil {
-				if fresh {
-					eng.InvalidateKey(t.Keys[i])
-				}
-				k, kerr := fetchKey(ctx, eng, id, t.Keys[i])
-				if kerr != nil {
-					if ctx.Err() == nil {
-						s.recordKeyCooldown(id, kerr)
-						if !fresh {
-							s.markNeedsFullKeys(id)
-							s.forgetTrack(req)
-						}
+	if t.Classic {
+		_, err = classic.DecryptMP4Stream(
+			ctx,
+			body,
+			w,
+			map[string]classic.TrackKey{"audio": t.ClassicKey},
+			classic.DecryptStreamOptions{
+				OnFlush: func() {
+					if flusher != nil {
+						flusher.Flush()
 					}
-					return nil, kerr
-				}
-				keys[i] = k
-			}
-			return ammp4.NewFairPlayDecrypter(keys[i])
-		},
-		ammp4.StreamOptions{
-			Mode:            ammp4.OutputRefragment,
-			DurationSeconds: t.Seconds,
-			Check:           ammp4.PlausibilityChecker(t.Codec),
-			ALACRepair:      alacRepairMode,
-			OnALACRepair: func(r ammp4.ALACRepairReport) {
-				alacReport = r
+					if firstAudio == 0 && time.Since(start) > headers {
+						firstAudio = time.Since(start)
+					}
+				},
 			},
-			OnFlush: func() {
-				if flusher != nil {
-					flusher.Flush()
+		)
+	} else {
+		alacRepairMode := ammp4.ALACRepairConceal
+		if s.disableALACRepair {
+			alacRepairMode = ammp4.ALACRepairNone
+		}
+
+		err = ammp4.DecryptStream(
+			ctx,
+			body,
+			w,
+			func(desc int, fresh bool) (ammp4.SampleDecrypter, error) {
+				i := desc - 1
+				if i < 0 || i >= len(keys) {
+					i = 0
 				}
-				if firstAudio == 0 && time.Since(start) > headers {
-					firstAudio = time.Since(start)
+				if fresh || keys[i] == nil {
+					if fresh {
+						eng.InvalidateKey(t.Keys[i])
+					}
+					k, kerr := fetchKey(ctx, eng, id, t.Keys[i])
+					if kerr != nil {
+						if ctx.Err() == nil {
+							s.recordKeyCooldown(id, kerr)
+							if !fresh {
+								s.markNeedsFullKeys(id)
+								s.forgetTrack(req)
+							}
+						}
+						return nil, kerr
+					}
+					keys[i] = k
 				}
+				return ammp4.NewFairPlayDecrypter(keys[i])
 			},
-		},
-	)
+			ammp4.StreamOptions{
+				Mode:            ammp4.OutputRefragment,
+				DurationSeconds: t.Seconds,
+				Check:           ammp4.PlausibilityChecker(t.Codec),
+				ALACRepair:      alacRepairMode,
+				OnALACRepair: func(r ammp4.ALACRepairReport) {
+					alacReport = r
+				},
+				OnFlush: func() {
+					if flusher != nil {
+						flusher.Flush()
+					}
+					if firstAudio == 0 && time.Since(start) > headers {
+						firstAudio = time.Since(start)
+					}
+				},
+			},
+		)
+	}
 	if err != nil {
 		if ctx.Err() == nil {
 			log.Printf("amhelper: song %s: %v", id, errtext.Media(err))
@@ -1032,6 +1167,20 @@ func checkAppleCDNRedirect(req *http.Request, via []*http.Request) error {
 	if hlssource.LegacyAsset(raw) {
 		return errors.New("amhelper: redirect to legacy .m4p asset rejected")
 	}
+	if len(via) > 0 && via[0].URL != nil && appleURL(via[0].URL.String()) && !appleURL(raw) {
+		return errors.New("amhelper: redirect left Apple CDN domain")
+	}
+	return nil
+}
+
+func checkAppleClassicCDNRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if req == nil || req.URL == nil {
+		return errors.New("amhelper: empty redirect target")
+	}
+	raw := req.URL.String()
 	if len(via) > 0 && via[0].URL != nil && appleURL(via[0].URL.String()) && !appleURL(raw) {
 		return errors.New("amhelper: redirect left Apple CDN domain")
 	}

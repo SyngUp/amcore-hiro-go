@@ -334,6 +334,7 @@ type Manager struct {
 	keys                 *KeyStore
 	m3u8                 *m3u8Cache
 	webPlayback          *webPlaybackCache
+	classicCache         *classicCache
 	disableStoreGate     bool
 	storeMaxParallel     int
 	storeRPS             int
@@ -360,16 +361,17 @@ type Manager struct {
 	pendingLoginTTL    time.Duration
 	pendingMaxFails    int
 
-	flightMu     sync.Mutex
-	flights      map[string]*keyFlight
-	manifestMu   sync.Mutex
-	m3u8Flights  map[string]*m3u8Flight
-	wpFlights    map[string]*webPlaybackFlight
-	leaseMu      sync.Mutex
-	leases       map[string]*LeaseState
-	leaseFlights map[string]*leaseFlight
-	lbMu         sync.Mutex
-	lbCursor     atomic.Uint64
+	flightMu       sync.Mutex
+	flights        map[string]*keyFlight
+	manifestMu     sync.Mutex
+	m3u8Flights    map[string]*m3u8Flight
+	wpFlights      map[string]*webPlaybackFlight
+	classicFlights map[string]*classicFlight
+	leaseMu        sync.Mutex
+	leases         map[string]*LeaseState
+	leaseFlights   map[string]*leaseFlight
+	lbMu           sync.Mutex
+	lbCursor       atomic.Uint64
 }
 
 // Open opens (or initializes) a native Apple Music state directory, loading any
@@ -403,9 +405,11 @@ func Open(stateDir string, opts ManagerOptions) (*Manager, error) {
 	}
 	var m3u8Store *m3u8Cache
 	var wpStore *webPlaybackCache
+	var classicStore *classicCache
 	if !opts.DisableM3U8Cache {
 		m3u8Store = newM3U8Cache(opts.M3U8CacheSize, opts.M3U8CacheTTL)
 		wpStore = newWebPlaybackCache(opts.M3U8CacheSize, opts.M3U8CacheTTL)
+		classicStore = newClassicCache(opts.M3U8CacheSize, opts.M3U8CacheTTL)
 	}
 
 	hc := opts.HTTPClient
@@ -424,6 +428,7 @@ func Open(stateDir string, opts ManagerOptions) (*Manager, error) {
 		keys:                 ks,
 		m3u8:                 m3u8Store,
 		webPlayback:          wpStore,
+		classicCache:         classicStore,
 		disableStoreGate:     opts.DisableStoreGate,
 		storeMaxParallel:     opts.StoreMaxParallel,
 		storeRPS:             opts.StoreRequestsPerSecond,
@@ -440,6 +445,7 @@ func Open(stateDir string, opts ManagerOptions) (*Manager, error) {
 		flights:              map[string]*keyFlight{},
 		m3u8Flights:          map[string]*m3u8Flight{},
 		wpFlights:            map[string]*webPlaybackFlight{},
+		classicFlights:       map[string]*classicFlight{},
 		leases:               map[string]*LeaseState{},
 		leaseFlights:         map[string]*leaseFlight{},
 	}
@@ -2189,6 +2195,7 @@ func (m *Manager) retireAccountLocked(a *managedAccount) {
 	}
 	m.stopLeaseLocked(a.id)
 	m.clearManifestScope(a.playbackScope())
+	m.classicCache.DeleteDispatchAccount(a.id)
 }
 
 // RemoveAccount logs out the stored account matching selector. Keep the
@@ -2270,11 +2277,21 @@ func (m *Manager) Dispatch(ctx context.Context, adamID string) (*DispatchResult,
 	if err != nil {
 		return nil, err
 	}
+	var fetchedClassic *ClassicDispatch
 	res, err := runWithPlaybackPool(ctx, ctx, m, "dispatch", pool, adamID, func(attemptCtx context.Context, a *managedAccount) (*DispatchResult, error) {
-		return a.client.Dispatch(attemptCtx, adamID)
+		r, rerr := a.client.Dispatch(attemptCtx, adamID)
+		if rerr == nil && r != nil && len(r.ClassicAssets) > 0 {
+			fetchedClassic = newClassicDispatchFromClient(a.client, a.id, r)
+		}
+		return r, rerr
 	})
-	if err == nil && res != nil && res.MasterURL != "" {
-		m.m3u8.Put(pool.scope, adamID, res.MasterURL)
+	if err == nil && res != nil {
+		if res.MasterURL != "" {
+			m.m3u8.Put(pool.scope, adamID, res.MasterURL)
+		}
+		if fetchedClassic != nil && m.classicCache != nil {
+			m.classicCache.Put(pool.scope, adamID, fetchedClassic)
+		}
 	}
 	return res, err
 }
@@ -2296,6 +2313,7 @@ func (m *Manager) M3U8(ctx context.Context, adamID string) (string, error) {
 }
 
 func (m *Manager) manifest(ctx context.Context, adamID string, pool playbackPool) (string, error) {
+	var fetchedClassic *ClassicDispatch
 	return resolveManifest(ctx, m, m.m3u8Flights, pool, adamID, "m3u8",
 		func() (string, error, bool) {
 			u, noHLS, hit := m.m3u8.GetState(pool.scope, adamID)
@@ -2305,13 +2323,22 @@ func (m *Manager) manifest(ctx context.Context, adamID string, pool playbackPool
 			return u, nil, hit
 		},
 		func(work context.Context, a *managedAccount) (string, error) {
-			res, err := a.client.Dispatch(work, adamID)
+			res, err := a.client.DispatchTrack(work, adamID, DispatchOptions{})
 			if err != nil {
 				return "", err
+			}
+			if len(res.ClassicAssets) > 0 {
+				fetchedClassic = newClassicDispatchFromClient(a.client, a.id, res)
+			}
+			if res.MasterURL == "" {
+				return "", fmt.Errorf("amcore: %w", fairplay.ErrNoHLSPlaylist)
 			}
 			return res.MasterURL, nil
 		},
 		func(url string, err error) {
+			if fetchedClassic != nil && m.classicCache != nil {
+				m.classicCache.Put(pool.scope, adamID, fetchedClassic)
+			}
 			if err == nil {
 				m.m3u8.Put(pool.scope, adamID, url)
 			} else if errors.Is(err, fairplay.ErrNoHLSPlaylist) {
@@ -2404,6 +2431,8 @@ func (m *Manager) evictTargetManifestCache(targetRegion, adamID string, asset pl
 			m.m3u8.Delete(scope, id)
 		case assetWebPlayback:
 			m.webPlayback.Delete(scope, id)
+		case assetClassic:
+			m.classicCache.Delete(scope, id)
 		}
 	}
 	m.manifestMu.Unlock()
@@ -2416,11 +2445,13 @@ func (m *Manager) invalidateManifests(scopes []string, adamID string) {
 	if len(scopes) == 0 {
 		m.m3u8.DeleteAdamID(adamID)
 		m.webPlayback.DeleteAdamID(adamID)
+		m.classicCache.DeleteAdamID(adamID)
 		return
 	}
 	for _, scope := range scopes {
 		m.m3u8.Delete(scope, adamID)
 		m.webPlayback.Delete(scope, adamID)
+		m.classicCache.Delete(scope, adamID)
 	}
 }
 

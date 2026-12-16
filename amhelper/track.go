@@ -12,9 +12,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/SyngUp/amcore-hiro-go/classic"
 	"github.com/SyngUp/amcore-hiro-go/hls"
 	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
 	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
@@ -31,18 +33,20 @@ const (
 // access track and album loudness without an extra import.
 type Loudness = ammp4.Loudness
 
-// Track describes a resolved HLS audio rendition ready for decryption.
+// Track describes a resolved HLS or Classic audio rendition ready for decryption.
 type Track struct {
-	MediaURL      string    `json:"-"`
-	Keys          []string  `json:"-"`
-	PrefetchFirst bool      `json:"-"`
-	Codec         string    `json:"codec"`
-	SampleRate    int       `json:"sampleRate"`
-	BitDepth      int       `json:"bitDepth"`
-	Bandwidth     int       `json:"bandwidth"`
-	BitRate       int       `json:"bitRate,omitempty"`
-	Seconds       float64   `json:"seconds,omitempty"`
-	Loudness      *Loudness `json:"loudness,omitempty"`
+	MediaURL      string           `json:"-"`
+	Keys          []string         `json:"-"`
+	PrefetchFirst bool             `json:"-"`
+	Classic       bool             `json:"-"`
+	ClassicKey    classic.TrackKey `json:"-"`
+	Codec         string           `json:"codec"`
+	SampleRate    int              `json:"sampleRate"`
+	BitDepth      int              `json:"bitDepth"`
+	Bandwidth     int              `json:"bandwidth"`
+	BitRate       int              `json:"bitRate,omitempty"`
+	Seconds       float64          `json:"seconds,omitempty"`
+	Loudness      *Loudness        `json:"loudness,omitempty"`
 }
 
 func (t Track) describe() string {
@@ -65,9 +69,14 @@ type Timings struct {
 	Source string `json:"source,omitempty"`
 }
 
+const classicKind = "aac-classic"
+
 func normalizeKind(kind string) (string, bool) {
 	if kind == "" {
 		return hls.CodecALAC, true
+	}
+	if low := strings.ToLower(strings.TrimSpace(kind)); low == classicKind || low == "classic" {
+		return classicKind, true
 	}
 	c := hls.NormalizeAudioCodec(kind)
 	return c, hls.KnownAudioCodec(c)
@@ -239,6 +248,55 @@ func fetchLoudness(ctx context.Context, client *http.Client, mediaURL string, he
 	return &l, prefix, nil
 }
 
+func fetchClassicLoudness(ctx context.Context, client *http.Client, mediaURL string, wantPrefix bool) (*Loudness, *mediaPrefix, error) {
+	probeLen := mediaPrefixBytes
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, mediaURL, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", probeLen-1))
+	res, err := client.Do(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusPartialContent && res.StatusCode != http.StatusOK {
+		return nil, nil, mediahttp.Failure(res)
+	}
+	raw, err := io.ReadAll(io.LimitReader(res.Body, int64(probeLen)))
+	if err != nil {
+		return nil, nil, err
+	}
+	var loudness *Loudness
+	if l, ok := ammp4.ReadLoudness(raw); ok {
+		loudness = &l
+	}
+	var prefix *mediaPrefix
+	if wantPrefix && len(raw) > 0 {
+		switch res.StatusCode {
+		case http.StatusPartialContent:
+			if start, end, total, ok := parseContentRange(res.Header.Get("Content-Range")); ok && start == 0 && int64(len(raw)) == end+1 {
+				prefix = &mediaPrefix{
+					data:  raw,
+					total: total,
+					etag:  res.Header.Get("ETag"),
+					at:    time.Now(),
+				}
+			}
+		case http.StatusOK:
+			if res.ContentLength > 0 && int64(len(raw)) == res.ContentLength {
+				prefix = &mediaPrefix{
+					data:  raw,
+					total: res.ContentLength,
+					etag:  res.Header.Get("ETag"),
+					at:    time.Now(),
+				}
+			}
+		}
+	}
+	return loudness, prefix, nil
+}
+
 // trackStore persists resolved tracks in <dir>/tracks.json with debounced
 // atomic writes. FairPlay key persistence is handled by amcore.KeyStore.
 type trackStore struct {
@@ -326,6 +384,10 @@ func (s *trackStore) save(all func() map[string]cachedTrack) {
 		s.mu.Unlock()
 		kept := map[string]keptTrack{}
 		for k, c := range all() {
+			if c.t.Classic {
+				// Never persist raw Classic AES keys or signed .m4p URLs to disk.
+				continue
+			}
 			kept[k] = keptTrack{
 				MediaURL:      c.t.MediaURL,
 				Keys:          c.t.Keys,

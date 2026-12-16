@@ -794,12 +794,19 @@ func (c *Client) Dispatch(ctx context.Context, adamID string) (*DispatchResult, 
 		return nil, errors.New(msg)
 	}
 	inlineCKC, _ := fairplay.DispatchCKC(doc)
+	assets := classic.ExtractClassicAssets(doc)
+	subKeyBag := fairplay.DispatchSubKeyBag(doc)
+	if subKeyBag != nil && pkt != nil && c.classicSeed != nil && !c.classicSeed.HasAccountMaterial() {
+		c.bindClassicSeedFromSubKeyBag(subKeyBag, pkt)
+	}
 	return &DispatchResult{
-		MasterURL:    masterURL,
-		InlineCKC:    inlineCKC,
-		Title:        extractTrackTitle(doc),
-		Raw:          doc,
-		SBSyncPacket: pkt,
+		MasterURL:     masterURL,
+		InlineCKC:     inlineCKC,
+		Title:         extractTrackTitle(doc),
+		Raw:           doc,
+		SBSyncPacket:  pkt,
+		ClassicAssets: assets,
+		SubKeyBag:     subKeyBag,
 	}, nil
 }
 
@@ -1054,10 +1061,21 @@ func extractTrackTitle(doc map[string]any) string {
 		item, _ = list[0].(map[string]any)
 	}
 	var meta map[string]any
+	var assetMeta map[string]any
 	if item != nil {
 		meta, _ = item["metadata"].(map[string]any)
+		if rawAssets, ok := item["assets"].([]any); ok {
+			for _, rawAsset := range rawAssets {
+				if am, ok := rawAsset.(map[string]any); ok {
+					if m, ok := am["metadata"].(map[string]any); ok && len(m) > 0 {
+						assetMeta = m
+						break
+					}
+				}
+			}
+		}
 	}
-	for _, container := range []map[string]any{meta, item, doc} {
+	for _, container := range []map[string]any{meta, assetMeta, item, doc} {
 		if container == nil {
 			continue
 		}
