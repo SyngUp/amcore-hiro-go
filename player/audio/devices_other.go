@@ -9,3 +9,6 @@ import (
 
 func listDevices(context.Context) ([]Device, error)                  { return nil, errUnsupported }
 func openNamedDevice(route, time.Duration, int) (device, int, error) { return nil, 0, errUnsupported }
+func openNamedDeviceChannels(route, time.Duration, int, int) (device, int, error) {
+	return nil, 0, errUnsupported
+}

@@ -56,7 +56,7 @@ type stream struct {
 	d        Decoder
 	linear   bool // a forward-only decoder must keep its ring across device flushes
 	channels int  // of d
-	keep     int  // channels kept: 1 or 2
+	keep     int  // channels kept: 1..MaxChannels
 
 	mu     sync.Mutex
 	cond   sync.Cond
@@ -77,7 +77,7 @@ type stream struct {
 
 func newStream(d Decoder) *stream {
 	ch := max(d.Channels(), 1)
-	s := &stream{d: d, channels: ch, keep: min(ch, 2), seekTo: -1}
+	s := &stream{d: d, channels: ch, keep: min(ch, MaxChannels), seekTo: -1}
 	if capability, ok := d.(interface{ Seekable() bool }); ok {
 		s.linear = !capability.Seekable()
 	}

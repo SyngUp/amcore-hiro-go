@@ -30,7 +30,7 @@ func (c Chain) Reset() {
 
 type processing struct {
 	processor Processor
-	scratch   [transitionBlock * channels]float32
+	scratch   [transitionBlock * MaxChannels]float32
 }
 
 // SetProcessor replaces this player's DSP. Nil bypasses all processing.
@@ -50,13 +50,15 @@ func (v *voice) process(out []float32, master float64) (int, bool) {
 	if v.fx == nil {
 		return v.play(out, master)
 	}
+	oc := outChannels
 	frames := 0
 	for len(out) > 0 {
-		buf := v.fx.scratch[:min(len(out), len(v.fx.scratch))]
+		limit := min(len(out), transitionBlock*oc)
+		buf := v.fx.scratch[:limit]
 		clear(buf)
 		n, more := v.play(buf, master)
 		if n > 0 {
-			pcm := buf[:n*channels]
+			pcm := buf[:n*oc]
 			v.fx.processor.Process(pcm, sampleRate)
 			for i, s := range pcm {
 				if !math.IsNaN(float64(s)) && !math.IsInf(float64(s), 0) {
@@ -66,7 +68,7 @@ func (v *voice) process(out []float32, master float64) (int, bool) {
 			frames += n
 			out = out[len(pcm):]
 		}
-		if !more || n*channels < len(buf) {
+		if !more || n*oc < len(buf) {
 			return frames, more
 		}
 	}
@@ -120,7 +122,7 @@ type equalizer struct {
 }
 type biquad struct {
 	b0, b1, b2, a1, a2 float64
-	z1, z2             [2]float64
+	z1, z2             [MaxChannels]float64
 }
 
 // Peaking EQ from the W3C Audio EQ Cookbook, normalized by a0.
@@ -142,8 +144,9 @@ func (p *equalizer) Process(samples []float32, rate int) {
 		}
 		p.rate = rate
 	}
+	oc := outChannels
 	for i, s := range samples {
-		ch := i % channels
+		ch := i % oc
 		x := float64(s) * p.preamp
 		for j := range p.filters {
 			f := &p.filters[j]

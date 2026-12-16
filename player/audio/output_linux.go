@@ -44,6 +44,48 @@ type paSampleSpec struct {
 	channels uint8
 }
 
+// paChannelMap mirrors PulseAudio's pa_channel_map (pulse/channelmap.h).
+type paChannelMap struct {
+	channels  uint8
+	positions [32]int32
+}
+
+const (
+	paChanFrontLeft  = 1
+	paChanFrontRight = 2
+	paChanFrontCtr   = 3
+	paChanRearLeft   = 5
+	paChanRearRight  = 6
+	paChanLFE        = 7
+	paChanSideLeft   = 10
+	paChanSideRight  = 11
+)
+
+func pulseChannelMap(ch int) *paChannelMap {
+	switch ch {
+	case 6:
+		// SMPTE 5.1: L, R, C, LFE, Ls, Rs (matches Apple Music 5.1(side)).
+		return &paChannelMap{
+			channels: 6,
+			positions: [32]int32{
+				paChanFrontLeft, paChanFrontRight, paChanFrontCtr,
+				paChanLFE, paChanSideLeft, paChanSideRight,
+			},
+		}
+	case 8:
+		// SMPTE 7.1: L, R, C, LFE, BL, BR, SL, SR.
+		return &paChannelMap{
+			channels: 8,
+			positions: [32]int32{
+				paChanFrontLeft, paChanFrontRight, paChanFrontCtr, paChanLFE,
+				paChanRearLeft, paChanRearRight, paChanSideLeft, paChanSideRight,
+			},
+		}
+	default:
+		return nil
+	}
+}
+
 type paBufferAttr struct {
 	maxLength, tLength, preBuf, minReq, fragSize uint32
 }
@@ -70,15 +112,19 @@ func appName() string {
 }
 
 func openDevice(ahead time.Duration, rate int) (device, int, error) {
+	return openDeviceChannels(ahead, rate, channels)
+}
+
+func openDeviceChannels(ahead time.Duration, rate, ch int) (device, int, error) {
 	perWrite := rate / 100 // 10 ms
 	if ahead >= 160*time.Millisecond {
 		perWrite = rate / 25 // 40 ms for playback latency
 	}
-	d, perr := openPulse(ahead, rate, perWrite)
+	d, perr := openPulse(ahead, rate, perWrite, ch)
 	if perr == nil {
 		return d, perWrite, nil
 	}
-	d, aerr := openALSA(ahead, rate)
+	d, aerr := openALSA(ahead, rate, ch)
 	if aerr == nil {
 		return d, perWrite, nil
 	}
@@ -89,7 +135,7 @@ type pulseDevice struct{ s uintptr }
 
 func (d *pulseDevice) smoothClock() bool { return true }
 
-func openPulse(ahead time.Duration, rate, perWrite int) (device, error) {
+func openPulse(ahead time.Duration, rate, perWrite, ch int) (device, error) {
 	pulseLoad.Do(func() {
 		lib, err := purego.Dlopen("libpulse-simple.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
 		if err != nil {
@@ -104,19 +150,23 @@ func openPulse(ahead time.Duration, rate, perWrite int) (device, error) {
 	if pulseErr != nil {
 		return nil, pulseErr
 	}
-	spec := paSampleSpec{format: paSampleFloat32LE, rate: uint32(rate), channels: channels}
+	spec := paSampleSpec{format: paSampleFloat32LE, rate: uint32(rate), channels: uint8(ch)}
 	// ahead, asking for more every 10 ms.
-	const frame = channels * 4
+	frame := int64(ch * 4)
 	attr := paBufferAttr{
 		maxLength: ^uint32(0),
 		tLength:   uint32(int64(ahead) * int64(rate) / int64(time.Second) * frame),
 		preBuf:    ^uint32(0),
-		minReq:    uint32(perWrite) * frame,
+		minReq:    uint32(int64(perWrite) * frame),
 		fragSize:  ^uint32(0),
+	}
+	var chmapPtr unsafe.Pointer
+	if cm := pulseChannelMap(ch); cm != nil {
+		chmapPtr = unsafe.Pointer(cm)
 	}
 	var code int32
 	name := appName()
-	s := paSimpleNew(nil, cstr(name), paStreamPlayback, nil, cstr(name), &spec, nil, unsafe.Pointer(&attr), &code)
+	s := paSimpleNew(nil, cstr(name), paStreamPlayback, nil, cstr(name), &spec, chmapPtr, unsafe.Pointer(&attr), &code)
 	if s == 0 {
 		return nil, fmt.Errorf("audio: PulseAudio: %s", paStrerror(code))
 	}
@@ -137,6 +187,7 @@ type alsaDevice struct {
 	pcm        uintptr
 	format     pcmFormat
 	rate, bits int
+	ch         int
 	buffer     []byte
 }
 
@@ -159,7 +210,7 @@ func loadALSA() error {
 	})
 	return alsaErr
 }
-func openALSA(ahead time.Duration, rate int) (device, error) {
+func openALSA(ahead time.Duration, rate, ch int) (device, error) {
 	if err := loadALSA(); err != nil {
 		return nil, err
 	}
@@ -167,11 +218,11 @@ func openALSA(ahead time.Duration, rate int) (device, error) {
 	if e := sndPcmOpen(&pcm, cstr("default"), sndPcmStreamPlayback, 0); e < 0 {
 		return nil, fmt.Errorf("audio: ALSA: %s", sndStrerror(e))
 	}
-	if e := sndPcmSetParams(pcm, sndPcmFormatFloatLE, sndPcmAccessRWInterleaved, channels, uint32(rate), 1, uint32(ahead.Microseconds())); e < 0 {
+	if e := sndPcmSetParams(pcm, sndPcmFormatFloatLE, sndPcmAccessRWInterleaved, uint32(ch), uint32(rate), 1, uint32(ahead.Microseconds())); e < 0 {
 		sndPcmClose(pcm)
 		return nil, fmt.Errorf("audio: ALSA: %s", sndStrerror(e))
 	}
-	return &alsaDevice{pcm: pcm}, nil
+	return &alsaDevice{pcm: pcm, ch: ch}, nil
 }
 
 func (d *alsaDevice) write(samples []float32) error {
@@ -185,7 +236,11 @@ func (d *alsaDevice) write(samples []float32) error {
 		d.buffer = d.format.encode(d.buffer, samples)
 		raw = d.buffer
 	}
-	width := d.format.width() * channels
+	ch := d.ch
+	if ch == 0 {
+		ch = channels
+	}
+	width := d.format.width() * ch
 	for len(raw) > 0 {
 		n := sndPcmWritei(d.pcm, unsafe.Pointer(&raw[0]), uintptr(len(raw)/width))
 		if n < 0 {

@@ -34,19 +34,23 @@ import (
 	"time"
 )
 
-// The output's format: stereo, at the sample rate of the newest player
-// playing, so that music reaches the system as it was recorded, a Hi-Res
-// Lossless song's 96 kHz as 96 kHz. Every other player is resampled to it.
-const channels = 2
+// The output's default channel count (stereo) and maximum discrete channel
+// count (7.1 surround). The output follows the newest playing voice's sample
+// rate and channel count (2, 6, or 8), falling back to stereo if the audio
+// device rejects multichannel opens.
+const (
+	channels    = 2
+	MaxChannels = 8
+)
 
 // defaultRate is the output's rate before anything played.
 const defaultRate = 48000
 
-// The output's rate, and the frames its ramps take, 5 ms of it, under mu:
-// the device open runs at it.
+// The output's format and ramp length (5 ms), under mu: the device open runs at it.
 var (
-	sampleRate = defaultRate
-	rampFrames = defaultRate / 200
+	sampleRate  = defaultRate
+	outChannels = channels
+	rampFrames  = defaultRate / 200
 )
 
 // The rates the output opens at. A player's beyond them plays resampled.
@@ -67,7 +71,7 @@ type Decoder interface {
 	// SampleRate returns the frames per second.
 	SampleRate() int
 	// Channels returns the samples per frame: 1 for mono, 2 for stereo
-	// (left, right); later channels of more are not played.
+	// (left, right), or up to MaxChannels (e.g. 6 for SMPTE 5.1, 8 for 7.1).
 	Channels() int
 	// Read decodes the next samples into buf, a whole number of frames,
 	// and returns how many it wrote, with io.EOF at the end.
@@ -178,7 +182,7 @@ func ReadSound(d Decoder) (*Sound, error) {
 	if ch < 1 || d.SampleRate() <= 0 {
 		return nil, errors.New("audio: decoder of no channels or sample rate")
 	}
-	keep := min(ch, 2)
+	keep := min(ch, MaxChannels)
 	var samples []float32
 	if n := d.Len(); n > 0 {
 		samples = make([]float32, 0, n*int64(keep))
@@ -203,12 +207,12 @@ func ReadSound(d Decoder) (*Sound, error) {
 	return &Sound{samples: samples, channels: keep, rate: d.SampleRate()}, nil
 }
 
-// NewSound returns a sound of samples, interleaved frames of 1 (mono) or 2
-// (stereo) channels at sampleRate frames per second, as an app generates
-// them. The sound keeps samples: don't change them afterwards.
+// NewSound returns a sound of samples, interleaved frames of 1 to MaxChannels
+// channels at sampleRate frames per second, as an app generates them.
+// The sound keeps samples: don't change them afterwards.
 func NewSound(sampleRate, channels int, samples []float32) *Sound {
-	if channels != 1 && channels != 2 {
-		panic("audio: NewSound takes 1 or 2 channels")
+	if channels < 1 || channels > MaxChannels {
+		panic("audio: NewSound takes 1 to MaxChannels channels")
 	}
 	if sampleRate <= 0 {
 		panic("audio: NewSound takes a positive sample rate")
@@ -260,7 +264,7 @@ type closingDecoder struct {
 func NewPlayer(d Decoder) *Player {
 	// A fragmented decoder can revise Len while reading the final fragment.
 	// Snapshot all metadata before the decode goroutine owns the decoder.
-	rate, ch, length := d.SampleRate(), min(d.Channels(), 2), d.Len()
+	rate, ch, length := d.SampleRate(), min(max(d.Channels(), 1), MaxChannels), d.Len()
 	s := newStream(d)
 	p := newPlayer(s, rate, ch, length)
 	// A player dropped while paused would leave its decoder waiting; one
@@ -297,7 +301,7 @@ type Player struct {
 }
 
 func newPlayer(src source, rate, ch int, length int64) *Player {
-	v := &voice{src: src, rate: float64(rate), mono: ch == 1, length: length, volume: 1, speed: 1}
+	v := &voice{src: src, rate: float64(rate), ch: max(ch, 1), length: length, volume: 1, speed: 1}
 	v.reset(0)
 	return &Player{v}
 }

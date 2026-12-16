@@ -44,7 +44,7 @@ func (d *alsaDevice) holds() (int64, bool) {
 	return n, false
 }
 
-func openHardware(id string, ahead time.Duration, rate, bits int) (device, error) {
+func openHardware(id string, ahead time.Duration, rate, bits, ch int) (device, error) {
 	if err := loadALSA(); err != nil {
 		return nil, err
 	}
@@ -78,16 +78,16 @@ func openHardware(id string, ahead time.Duration, rate, bits int) (device, error
 		if testFormat(pcm, params, format) < 0 {
 			continue
 		}
-		if sndPcmSetParams(pcm, format, sndPcmAccessRWInterleaved, channels, uint32(rate), 0, uint32(ahead.Microseconds())) < 0 {
+		if sndPcmSetParams(pcm, format, sndPcmAccessRWInterleaved, uint32(ch), uint32(rate), 0, uint32(ahead.Microseconds())) < 0 {
 			continue
 		}
-		var hz, ch uint32
+		var hz, gotCh uint32
 		var got, dir int32
-		if paramsCurrent(pcm, params) < 0 || getChannels(params, &ch) < 0 || getRate(params, &hz, &dir) < 0 || getFormat(params, &got) < 0 ||
-			int(hz) != rate || dir != 0 || ch != channels || got != format {
+		if paramsCurrent(pcm, params) < 0 || getChannels(params, &gotCh) < 0 || getRate(params, &hz, &dir) < 0 || getFormat(params, &got) < 0 ||
+			int(hz) != rate || dir != 0 || int(gotCh) != ch || got != format {
 			return nil, fmt.Errorf("%w: ALSA changed the requested PCM format", ErrDevice)
 		}
-		d := &alsaDevice{pcm: pcm, format: f, rate: rate, bits: bits}
+		d := &alsaDevice{pcm: pcm, format: f, rate: rate, bits: bits, ch: ch}
 		pcm = 0
 		return d, nil
 	}

@@ -97,11 +97,15 @@ func wideString(p *uint16) string {
 }
 
 func openNamedDevice(r route, ahead time.Duration, rate int) (device, int, error) {
+	return openNamedDeviceChannels(r, ahead, rate, channels)
+}
+
+func openNamedDeviceChannels(r route, ahead time.Duration, rate, ch int) (device, int, error) {
 	id, ok := strings.CutPrefix(r.id, "wasapi:")
 	if !ok || id == "" {
 		return nil, 0, ErrDevice
 	}
-	return openWASAPI(ahead, rate, id, r.bits)
+	return openWASAPI(ahead, rate, ch, id, r.bits)
 }
 
 // Exclusive streams use timer-driven padding, with no shared-mode SRC or

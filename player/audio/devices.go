@@ -36,6 +36,7 @@ type OutputStatus struct {
 	Backend      string `json:"backend"`
 	Format       string `json:"format"`
 	SampleRate   int    `json:"sampleRate"`
+	Channels     int    `json:"channels,omitempty"`
 	HardwareRate int    `json:"hardwareRate,omitempty"`
 	BitDepth     int    `json:"bitDepth,omitempty"`
 	Exclusive    bool   `json:"exclusive"`
@@ -62,14 +63,15 @@ type routeChange struct {
 
 var (
 	// Protected by mu. Only the output goroutine calls a native open or close.
-	selected     route
-	pending      *routeChange
-	status       OutputStatus
-	previous     route
-	openNamed    = openNamedDevice
-	switchGate   = make(chan struct{}, 1)
-	ErrExclusive = errors.New("audio: exclusive output requires one unprocessed stereo player at the exact device format")
-	ErrDevice    = errors.New("audio: output device unavailable")
+	selected          route
+	pending           *routeChange
+	status            OutputStatus
+	previous          route
+	openNamed         = openNamedDevice
+	openNamedChannels = openNamedDeviceChannels
+	switchGate        = make(chan struct{}, 1)
+	ErrExclusive      = errors.New("audio: exclusive output requires one unprocessed stereo player at the exact device format")
+	ErrDevice         = errors.New("audio: output device unavailable")
 )
 
 // Status describes the last known state of the process output.
@@ -185,7 +187,7 @@ func (o *Output) Bind(p *Player, bits int) {
 }
 
 func (v *voice) exact(r route) bool {
-	return v.owner == r.owner && !v.mono && v.bits == r.bits && int(v.rate) == r.rate && v.pan == 0 && v.speed == 1 && v.volume == 1 && v.fx == nil && v.st == nil
+	return v.owner == r.owner && v.ch == channels && v.bits == r.bits && int(v.rate) == r.rate && v.pan == 0 && v.speed == 1 && v.volume == 1 && v.fx == nil && v.st == nil
 }
 
 func outputPlan() (route, *routeChange) {
@@ -197,14 +199,27 @@ func outputPlan() (route, *routeChange) {
 	return selected, nil
 }
 
-func openRoute(r route, lat time.Duration, rate int) (device, int, error) {
+func openRoute(r route, lat time.Duration, rate, ch int) (device, int, error) {
 	if r.id == "" {
-		return openOutput(lat, rate)
+		if ch == channels {
+			return openOutput(lat, rate)
+		}
+		return openOutputChannels(lat, rate, ch)
 	}
 	mu.Lock()
 	opener := openNamed
+	openerCh := openNamedChannels
 	mu.Unlock()
-	d, n, err := opener(r, lat, rate)
+	var (
+		d   device
+		n   int
+		err error
+	)
+	if ch == channels {
+		d, n, err = opener(r, lat, rate)
+	} else {
+		d, n, err = openerCh(r, lat, rate, ch)
+	}
 	if err == nil && r.owner != nil {
 		rep, ok := d.(deviceReporter)
 		if !ok {
@@ -222,7 +237,7 @@ func openRoute(r route, lat time.Duration, rate int) (device, int, error) {
 
 // commitRoute runs on the native output thread. Rejection leaves selected
 // unchanged so the next iteration opens the previous device.
-func commitRoute(r route, job *routeChange, d device, rate int, err error) bool {
+func commitRoute(r route, job *routeChange, d device, rate, ch int, err error) bool {
 	info := OutputStatus{DeviceID: r.id}
 	if err == nil {
 		if rep, ok := d.(deviceReporter); ok {
@@ -230,7 +245,7 @@ func commitRoute(r route, job *routeChange, d device, rate int, err error) bool 
 		} else {
 			info.Format = "float32"
 		}
-		info.DeviceID, info.SampleRate, info.Active = r.id, rate, true
+		info.DeviceID, info.SampleRate, info.Channels, info.Active = r.id, rate, ch, true
 
 	}
 	mu.Lock()

@@ -41,7 +41,20 @@ const (
 	kAudioFormatLinearPCM   = 0x6C70636D // 'lpcm'
 	kAudioFormatFlagIsFloat = 1
 	aqMinFrames             = 512
+
+	kAudioQueuePropertyChannelLayout = 0x6171636C // 'aqcl'
+	// CoreAudioTypes AudioChannelLayoutTag constants matching SMPTE order:
+	// WAVE_5_1_B: L, R, C, LFE, Rls, Rrs  ((187<<16)|6)
+	// WAVE_7_1:   L, R, C, LFE, Rls, Rrs, Ls, Rs ((189<<16)|8)
+	kAudioChannelLayoutTagWAVE51B = (187 << 16) | 6
+	kAudioChannelLayoutTagWAVE71  = (189 << 16) | 8
 )
+
+type audioChannelLayout struct {
+	channelLayoutTag          uint32
+	channelBitmap             uint32
+	numberChannelDescriptions uint32
+}
 
 // aqBufferFrames picks the per-buffer frame count for AudioQueue.
 // LatencyInteractive (~40 ms) keeps ~10 ms buffers for responsive starts;
@@ -125,6 +138,7 @@ type aqDevice struct {
 	bufs      []*audioQueueBuffer
 	bufFrames int
 	buffers   int
+	ch        int
 	queued    int // buffers enqueued before the queue started
 	started   bool
 	timer     *time.Timer
@@ -206,10 +220,14 @@ func (d *aqDevice) measure() {
 }
 
 func openDevice(ahead time.Duration, rate int) (device, int, error) {
-	return openQueue(ahead, rate, outputDevice(), false)
+	return openQueue(ahead, rate, channels, outputDevice(), false)
 }
 
-func openQueue(ahead time.Duration, rate int, id uint32, pinned bool) (device, int, error) {
+func openDeviceChannels(ahead time.Duration, rate, ch int) (device, int, error) {
+	return openQueue(ahead, rate, ch, outputDevice(), false)
+}
+
+func openQueue(ahead time.Duration, rate, ch int, id uint32, pinned bool) (device, int, error) {
 	if err := loadAudioToolbox(); err != nil {
 		return nil, 0, err
 	}
@@ -218,10 +236,10 @@ func openQueue(ahead time.Duration, rate int, id uint32, pinned bool) (device, i
 		sampleRate:       float64(rate),
 		formatID:         kAudioFormatLinearPCM,
 		formatFlags:      kAudioFormatFlagIsFloat,
-		bytesPerPacket:   channels * 4,
+		bytesPerPacket:   uint32(ch * 4),
 		framesPerPacket:  1,
-		bytesPerFrame:    channels * 4,
-		channelsPerFrame: channels,
+		bytesPerFrame:    uint32(ch * 4),
+		channelsPerFrame: uint32(ch),
 		bitsPerChannel:   32,
 	}
 	bufFrames := aqBufferFrames(ahead, rate)
@@ -235,6 +253,7 @@ func openQueue(ahead time.Duration, rate int, id uint32, pinned bool) (device, i
 		bufs:         make([]*audioQueueBuffer, 0, n),
 		bufFrames:    bufFrames,
 		buffers:      n,
+		ch:           ch,
 		rate:         rate,
 		settle:       max(2, int(80*time.Millisecond/bufDur)),
 		measuresNeed: max(5, int(160*time.Millisecond/bufDur)),
@@ -246,6 +265,17 @@ func openQueue(ahead time.Duration, rate int, id uint32, pinned bool) (device, i
 	}
 	if st := audioQueueNewOutput(&desc, aqCallback, 0, 0, 0, 0, &d.q); st != 0 {
 		return nil, 0, fmt.Errorf("audio: AudioQueueNewOutput failed (OSStatus %d)", st)
+	}
+	if ch == 6 || ch == 8 {
+		tag := uint32(kAudioChannelLayoutTagWAVE51B)
+		if ch == 8 {
+			tag = kAudioChannelLayoutTagWAVE71
+		}
+		layout := audioChannelLayout{channelLayoutTag: tag}
+		if st := audioQueueSetProperty(d.q, kAudioQueuePropertyChannelLayout, unsafe.Pointer(&layout), uint32(unsafe.Sizeof(layout))); st != 0 {
+			audioQueueDispose(d.q, true)
+			return nil, 0, fmt.Errorf("audio: AudioQueueSetProperty(ChannelLayout) failed (OSStatus %d)", st)
+		}
 	}
 	if pinned {
 		uid := deviceStringRef(id, caUID)
@@ -262,7 +292,7 @@ func openQueue(ahead time.Duration, rate int, id uint32, pinned bool) (device, i
 	}
 	for range n {
 		var b *audioQueueBuffer
-		if st := audioQueueAllocateBuffer(d.q, uint32(bufFrames)*channels*4, &b); st != 0 {
+		if st := audioQueueAllocateBuffer(d.q, uint32(bufFrames*ch*4), &b); st != 0 {
 			audioQueueDispose(d.q, true)
 			return nil, 0, fmt.Errorf("audio: AudioQueueAllocateBuffer failed (OSStatus %d)", st)
 		}
@@ -292,7 +322,11 @@ func (d *aqDevice) write(samples []float32) error {
 	if st := audioQueueEnqueueBuffer(d.q, b, 0, 0); st != 0 {
 		return fmt.Errorf("audio: AudioQueueEnqueueBuffer failed (OSStatus %d)", st)
 	}
-	d.sent += int64(len(samples) / channels)
+	ch := d.ch
+	if ch == 0 {
+		ch = channels
+	}
+	d.sent += int64(len(samples) / ch)
 	if d.started && !d.sure {
 		d.measure()
 	}

@@ -59,9 +59,10 @@ const idleClose = 5 * time.Second
 const deviceCheck = time.Second
 
 var (
-	openOutput    = openDevice // tests replace them
-	restoreDevice = restoreDeviceRate
-	currentDevice = outputDevice
+	openOutput         = openDevice // tests replace them
+	openOutputChannels = openDeviceChannels
+	restoreDevice      = restoreDeviceRate
+	currentDevice      = outputDevice
 	// parkFor is the clock a device holding nothing waits by.
 	parkFor = func(d time.Duration) <-chan time.Time { return time.After(d) }
 	// standIn is the device that plays nothing in place of one that
@@ -105,16 +106,17 @@ const (
 // setting of its device, under mu.
 var reopens int
 
-// mixFor mixes into buf for an output open at latency lat and rate, the
+// mixFor mixes into buf for an output open at latency lat, rate, and ch the
 // gen-th time it was told to open, and reports whether anything plays; it
 // mixes nothing, and says why, once the output is to open again.
-func mixFor(buf []float32, lat Latency, rate, gen int) (busy bool, why reopen) {
+func mixFor(buf []float32, lat Latency, rate, ch, gen int) (busy bool, why reopen) {
 	mu.Lock()
 	defer mu.Unlock()
 	if testMode || latency != lat || reopens != gen {
 		return false, stop
 	}
-	if wantedRate() != rate {
+	wr, wch := wantedFormat()
+	if wr != rate || wch != ch {
 		return false, rateChanged
 	}
 	return mixLocked(buf), mixing
@@ -145,12 +147,16 @@ func takeFlush() bool {
 }
 
 // parkedFor says what a device holding nothing does next, open at latency
-// lat and rate the gen-th time: wait, while no player plays, or open
+// lat, rate, and ch the gen-th time: wait, while no player plays, or open
 // again, as mixFor would have it; else it mixes on.
-func parkedFor(lat Latency, rate, gen int) (wait, reopen bool) {
+func parkedFor(lat Latency, rate, ch, gen int) (wait, reopen bool) {
 	mu.Lock()
 	defer mu.Unlock()
 	if testMode || latency != lat || reopens != gen {
+		return false, true
+	}
+	wr, wch := wantedFormat()
+	if wr != rate || wch != ch {
 		return false, true
 	}
 	for _, v := range voices {
@@ -161,12 +167,13 @@ func parkedFor(lat Latency, rate, gen int) (wait, reopen bool) {
 	return true, false
 }
 
-// outputRate returns the rate for the output to open at, and how many
-// times it was told to open again.
-func outputRate() (rate, gen int) {
+// outputFormat returns the (rate, channels) for the output to open at, and how
+// many times it was told to open again.
+func outputFormat() (rate, ch, gen int) {
 	mu.Lock()
 	defer mu.Unlock()
-	return wantedRate(), reopens
+	r, c := wantedFormat()
+	return r, c, reopens
 }
 
 // run opens the device while anything plays, and mixes into it.
@@ -188,15 +195,19 @@ func run() {
 		// one that won't run at the music's rate plays it resampled, at
 		// the rate it ran at before.
 		lat := outputLatency()
-		rate, gen := outputRate()
+		rate, reqCh, gen := outputFormat()
 		route, change := outputPlan()
 		if route.rate != 0 {
 			rate = route.rate
+		}
+		if route.owner != nil {
+			reqCh = channels
 		}
 		if change != nil {
 			failed = nil
 		}
 		opened := rate
+		openedCh := reqCh
 		// Capture the default before opening it. A change between the
 		// backend's device selection and return must trigger a reopen too.
 		seen := uint32(0)
@@ -210,11 +221,22 @@ func run() {
 		)
 		if failed != nil {
 			err, failed = failed, nil
-		} else if dev, n, err = openRoute(route, lat.ahead(), rate); err != nil && route.owner == nil && err != errUnsupported && rate != defaultRate {
-			opened = defaultRate
-			dev, n, err = openRoute(route, lat.ahead(), opened)
+		} else {
+			dev, n, err = openRoute(route, lat.ahead(), rate, reqCh)
+			if err != nil && route.owner == nil && err != errUnsupported {
+				// If multichannel open fails (e.g. 2ch-only headphones/DAC),
+				// fall back to stereo so the mixer folds 5.1/7.1 cleanly.
+				if reqCh > channels {
+					openedCh = channels
+					dev, n, err = openRoute(route, lat.ahead(), rate, openedCh)
+				}
+				if err != nil && rate != defaultRate {
+					opened = defaultRate
+					dev, n, err = openRoute(route, lat.ahead(), opened, openedCh)
+				}
+			}
 		}
-		if !commitRoute(route, change, dev, opened, err) {
+		if !commitRoute(route, change, dev, opened, openedCh, err) {
 			if dev != nil {
 				dev.close()
 			}
@@ -229,12 +251,15 @@ func run() {
 			}
 			continue
 		}
-		setRate(opened)
 		if err != nil {
+			openedCh = channels
+			setFormat(opened, openedCh)
 			setErr(err)
 			dev, n = standIn(err != errUnsupported, opened), nullFrames(opened)
 			// It holds nothing: what it takes is heard as it takes it.
 			setHeld(0, false)
+		} else {
+			setFormat(opened, openedCh)
 		}
 		// What the device holds, as it says, or else as it was asked to;
 		// one not sure yet is asked again as it plays.
@@ -255,7 +280,7 @@ func run() {
 		} else {
 			setHeld(0, false)
 		}
-		buf := make([]float32, n*channels)
+		buf := make([]float32, n*openedCh)
 		// written is the frames the device took, for one that fails.
 		real, written := err == nil, int64(0)
 		idle, idled, checked := time.Duration(0), false, time.Duration(0)
@@ -280,7 +305,7 @@ func run() {
 			if parked {
 				// Until something plays, or the device has been idle
 				// for as long as it stays open.
-				if wait, reopen := parkedFor(lat, rate, gen); reopen {
+				if wait, reopen := parkedFor(lat, rate, reqCh, gen); reopen {
 					break
 				} else if wait {
 					start := time.Now()
@@ -301,7 +326,7 @@ func run() {
 				}
 				parked = false
 			}
-			busy, why := mixFor(buf, lat, rate, gen)
+			busy, why := mixFor(buf, lat, rate, reqCh, gen)
 			if why == rateChanged {
 				// What the device holds of the song before, and its fading
 				// out if it was stopped for this one, is heard before the

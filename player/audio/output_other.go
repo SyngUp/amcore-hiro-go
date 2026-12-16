@@ -5,6 +5,9 @@ package audio
 import "time"
 
 func openDevice(ahead time.Duration, rate int) (device, int, error) { return nil, 0, errUnsupported }
+func openDeviceChannels(ahead time.Duration, rate, ch int) (device, int, error) {
+	return nil, 0, errUnsupported
+}
 
 // restoreDeviceRate does nothing: only macOS sets the device's rate.
 func restoreDeviceRate() {}

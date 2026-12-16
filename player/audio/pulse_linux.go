@@ -102,6 +102,7 @@ func loadNativePulse() error {
 type nativePulse struct {
 	loop, c, s uintptr
 	sink       string
+	ch         int
 }
 
 func (p *nativePulse) close() {
@@ -178,8 +179,8 @@ func pulseDevices(ctx context.Context) ([]Device, error) {
 	return list, nil
 }
 
-func openPulseSink(sink string, ahead time.Duration, rate, n int) (device, error) {
-	p := &nativePulse{sink: sink}
+func openPulseSink(sink string, ahead time.Duration, rate, n, ch int) (device, error) {
+	p := &nativePulse{sink: sink, ch: ch}
 	success := false
 	defer func() {
 		if !success {
@@ -190,12 +191,17 @@ func openPulseSink(sink string, ahead time.Duration, rate, n int) (device, error
 	if err := p.connect(context.Background(), until); err != nil {
 		return nil, err
 	}
-	spec := paSampleSpec{format: paSampleFloat32LE, rate: uint32(rate), channels: channels}
-	p.s = paNewStream(p.c, appName(), &spec, 0)
+	spec := paSampleSpec{format: paSampleFloat32LE, rate: uint32(rate), channels: uint8(ch)}
+	var chmapPtr uintptr
+	if cm := pulseChannelMap(ch); cm != nil {
+		chmapPtr = uintptr(unsafe.Pointer(cm))
+	}
+	p.s = paNewStream(p.c, appName(), &spec, chmapPtr)
 	if p.s == 0 {
 		return nil, ErrDevice
 	}
-	attr := paBufferAttr{maxLength: ^uint32(0), tLength: uint32(int64(ahead)*int64(rate)/int64(time.Second)) * 8, preBuf: ^uint32(0), minReq: uint32(n) * 8, fragSize: ^uint32(0)}
+	frameBytes := uint32(ch * 4)
+	attr := paBufferAttr{maxLength: ^uint32(0), tLength: uint32(int64(ahead)*int64(rate)/int64(time.Second)) * frameBytes, preBuf: ^uint32(0), minReq: uint32(n) * frameBytes, fragSize: ^uint32(0)}
 	const dontMove = 0x0200
 	if paPlay(p.s, sink, &attr, dontMove, 0, 0) < 0 {
 		return nil, ErrDevice
@@ -225,7 +231,12 @@ func (p *nativePulse) write(samples []float32) error {
 		if size == ^uintptr(0) {
 			return ErrDevice
 		}
-		n := min(len(samples), int(size/8)*channels)
+		ch := p.ch
+		if ch == 0 {
+			ch = channels
+		}
+		frameBytes := uintptr(ch * 4)
+		n := min(len(samples), int(size/frameBytes)*ch)
 		if n == 0 {
 			continue
 		}

@@ -22,32 +22,66 @@ var (
 	mixFrames   int64
 )
 
-// wanted is the rate the output was last to run at, under mu.
-var wanted = defaultRate
+// wanted is the rate and channel count the output was last to run at, under mu.
+var (
+	wanted   = defaultRate
+	wantedCh = channels
+)
+
+// outputChannels returns the target output channel count for this voice:
+// 6 for SMPTE 5.1, 8 for SMPTE 7.1, and stereo (2) for mono, stereo, or
+// non-standard channel counts.
+func (v *voice) outputChannels() int {
+	switch v.ch {
+	case 6:
+		return 6
+	case 8:
+		return 8
+	default:
+		return channels
+	}
+}
 
 // wantedRate returns the rate the output is to run at: the newest voice
 // playing's, within the rates it opens at, or, with none playing, the one
 // it was to run at before, so that a pause doesn't open it again. That is
 // not always the rate it runs at: a device may have refused it. Under mu.
 func wantedRate() int {
+	r, _ := wantedFormat()
+	return r
+}
+
+// wantedChannels returns the channel count (2, 6, or 8) the output is to open
+// at for the newest playing voice. Under mu.
+func wantedChannels() int {
+	_, ch := wantedFormat()
+	return ch
+}
+
+// wantedFormat returns the (rate, channels) pair for the output to open at. Under mu.
+func wantedFormat() (int, int) {
 	if selected.rate > 0 {
-		return selected.rate
+		return selected.rate, channels
 	}
 	for i := len(voices) - 1; i >= 0; i-- {
 		if v := voices[i]; v.playing && !v.closed {
 			wanted = v.outputRate()
+			wantedCh = v.outputChannels()
 			break
 		}
 	}
-	return wanted
+	return wanted, wantedCh
 }
 
-// setRate tells the mixer the device open runs at rate.
-func setRate(rate int) {
+// setFormat tells the mixer the device open runs at (rate, ch).
+func setFormat(rate, ch int) {
 	mu.Lock()
 	defer mu.Unlock()
 	if !testMode {
-		sampleRate, rampFrames = rate, max(rate/200, 1)
+		if ch < 1 || ch > MaxChannels {
+			ch = channels
+		}
+		sampleRate, outChannels, rampFrames = rate, ch, max(rate/200, 1)
 	}
 }
 
@@ -162,7 +196,7 @@ type voice struct {
 	fx     *processing
 	src    source
 	rate   float64
-	mono   bool
+	ch     int   // source channel count: 1..MaxChannels
 	length int64 // frames, or -1
 
 	playing bool // as the API sees it
@@ -186,7 +220,7 @@ type voice struct {
 
 	// The four source frames the output is interpolated between, the
 	// second at idx, and how far the output is past it.
-	hist  [4][2]float32
+	hist  [4][MaxChannels]float32
 	idx   int64
 	phase float64
 	end   int64 // the frame after the last, once the source ended, or -1
@@ -230,7 +264,7 @@ func (v *voice) reset(f int64) {
 	if v.fx != nil {
 		v.fx.processor.Reset()
 	}
-	v.hist = [4][2]float32{}
+	v.hist = [4][MaxChannels]float32{}
 	// Three frames come in before the first output: the second is f.
 	v.idx = f - 3
 	v.phase = 3
@@ -255,13 +289,12 @@ func (v *voice) at() float64 {
 	return float64(v.idx) + v.phase
 }
 
+func (v *voice) mono() bool { return v.ch == 1 }
+
 // stretch gives the voice a stretcher, which goes on from the frames it
 // holds, as its player starts to preserve pitch.
 func (v *voice) stretch() {
-	ch := 2
-	if v.mono {
-		ch = 1
-	}
+	ch := v.ch
 	st := newStretcher(int(v.rate), ch)
 	// The frame coming in next is at idx+3, and the second of hist at idx.
 	st.reset(v.idx+3, true)
@@ -349,14 +382,11 @@ func (v *voice) close() {
 // next shifts in the source's next frame, and reports false while a stream
 // has none decoded yet.
 func (v *voice) next() bool {
-	ch := 2
-	if v.mono {
-		ch = 1
-	}
+	ch := v.ch
 	if v.inPos >= v.inLen {
 		if v.end >= 0 {
 			// Past the end, silence.
-			v.shift(0, 0)
+			v.shiftZero()
 			if v.st != nil {
 				v.st.push(v.st.next)
 			}
@@ -379,29 +409,43 @@ func (v *voice) next() bool {
 			}
 			// The frame coming in would be at idx+3.
 			v.end = v.idx + 3
-			v.shift(0, 0)
+			v.shiftZero()
 			if v.st != nil {
 				v.st.push(v.st.next)
 			}
 			return true
 		}
 	}
-	l := v.in[v.inPos]
-	r := l
-	if !v.mono {
-		r = v.in[v.inPos+1]
+	var frame [MaxChannels]float32
+	if ch == 1 {
+		s := v.in[v.inPos]
+		frame[0], frame[1] = s, s
+	} else {
+		copy(frame[:ch], v.in[v.inPos:v.inPos+ch])
 	}
 	if st := v.st; st != nil {
 		st.push(st.tag0 + float64(v.inPos/ch)*st.tagStep)
 	}
 	v.inPos += ch
-	v.shift(l, r)
+	v.shiftFrame(frame)
 	return true
 }
 
 func (v *voice) shift(l, r float32) {
 	v.hist[0], v.hist[1], v.hist[2] = v.hist[1], v.hist[2], v.hist[3]
-	v.hist[3] = [2]float32{l, r}
+	v.hist[3] = [MaxChannels]float32{l, r}
+	v.idx++
+}
+
+func (v *voice) shiftZero() {
+	v.hist[0], v.hist[1], v.hist[2] = v.hist[1], v.hist[2], v.hist[3]
+	v.hist[3] = [MaxChannels]float32{}
+	v.idx++
+}
+
+func (v *voice) shiftFrame(frame [MaxChannels]float32) {
+	v.hist[0], v.hist[1], v.hist[2] = v.hist[1], v.hist[2], v.hist[3]
+	v.hist[3] = frame
 	v.idx++
 }
 
@@ -412,7 +456,7 @@ func (v *voice) gains(master float64) [4]float32 {
 	if !v.playing {
 		g = 0
 	}
-	if v.mono {
+	if v.mono() {
 		// Equal power, the middle as decoded.
 		x := (v.pan + 1) / 2 * math.Pi / 2
 		return [4]float32{float32(g * math.Sqrt2 * math.Cos(x)), 0, 0, float32(g * math.Sqrt2 * math.Sin(x))}
@@ -487,14 +531,185 @@ func (v *voice) play(out []float32, master float64) (int, bool) {
 		// Stretched to the speed already.
 		step = v.rate / float64(sampleRate)
 	}
+	if outChannels != channels || v.ch > channels {
+		if step == 1 && v.ch == outChannels && v.st == nil && v.end < 0 &&
+			v.rampLeft == 0 && v.fadeFrames == 0 && v.playing &&
+			v.gain[1] == 0 && v.gain[2] == 0 && v.gain[0] == v.gain[3] && v.phase == 1 {
+			return v.playMulti1x1(out)
+		}
+		return v.playMultiSlow(out, step)
+	}
 	// Fast path for the common 1:1 stereo case: unity step, no resampling,
 	// no pan cross-mix, no active gain ramp or fade-in.
-	if step == 1 && !v.mono && v.st == nil && v.end < 0 &&
+	if step == 1 && !v.mono() && v.st == nil && v.end < 0 &&
 		v.rampLeft == 0 && v.fadeFrames == 0 && v.playing &&
 		v.gain[1] == 0 && v.gain[2] == 0 && v.phase == 1 {
 		return v.playStereo1x1(out)
 	}
 	return v.playSlow(out, step)
+}
+
+func (v *voice) playMulti1x1(out []float32) (int, bool) {
+	ch := v.ch
+	g := v.gain[0]
+	i := 0
+	for i < len(out) {
+		avail := (v.inLen - v.inPos) / ch
+		if avail == 0 {
+			wantSamples := len(out) - i
+			readCap := min(wantSamples, 2048*ch)
+			if cap(v.in) < readCap {
+				v.in = make([]float32, readCap)
+			} else {
+				v.in = v.in[:readCap]
+			}
+			n, ended := v.src.read(v.in)
+			v.inPos, v.inLen = 0, n*ch
+			if n == 0 {
+				if !ended {
+					return i / ch, true
+				}
+				v.end = v.idx + 3
+				v.shiftZero()
+				v.phase = 0
+				rem, ok := v.playMultiSlow(out[i:], 1)
+				return i/ch + rem, ok
+			}
+			avail = n
+		}
+		want := (len(out) - i) / ch
+		m := min(want, avail)
+		if m < 4 {
+			rem, ok := v.playMultiSlow(out[i:], 1)
+			return i/ch + rem, ok
+		}
+		in := v.in[v.inPos : v.inPos+m*ch]
+		dst := out[i : i+m*ch]
+
+		for c := range ch {
+			dst[c] += v.hist[2][c] * g
+			dst[ch+c] += v.hist[3][c] * g
+		}
+		body := (m - 2) * ch
+		for k := 0; k < body; k++ {
+			dst[k+2*ch] += in[k] * g
+		}
+		tail := (m - 4) * ch
+		for hIdx := range 4 {
+			copy(v.hist[hIdx][:ch], in[tail+hIdx*ch:tail+(hIdx+1)*ch])
+		}
+		v.inPos += m * ch
+		v.idx += int64(m)
+		i += m * ch
+	}
+	return len(out) / ch, true
+}
+
+func (v *voice) playMultiSlow(out []float32, step float64) (int, bool) {
+	oc := outChannels
+	sc := v.ch
+	const (
+		cMix = float32(0.70710678)
+		sMix = float32(0.70710678)
+		n51  = float32(1.0 / (1.0 + 0.70710678 + 0.70710678))
+		n71  = float32(1.0 / (1.0 + 0.70710678 + 0.70710678 + 0.70710678))
+	)
+	for i := 0; i < len(out); i += oc {
+		for v.phase >= 1 {
+			if !v.next() {
+				return i / oc, true
+			}
+			v.phase--
+		}
+		if v.ended() {
+			v.atEnd = v.atEnd || v.playing
+			v.playing = false
+			return i / oc, false
+		}
+		if v.rampLeft > 0 {
+			for k := range v.gain {
+				v.gain[k] += v.step[k]
+			}
+			v.rampLeft--
+			if v.rampLeft == 0 {
+				v.gain = v.target
+			}
+		} else if !v.playing {
+			v.fadePos, v.fadeFrames = 0, 0
+			return i / oc, false
+		}
+		fade := float32(1)
+		if v.fadeFrames > 0 {
+			fade = float32(0.5 - 0.5*math.Cos(math.Pi*float64(v.fadePos)/float64(v.fadeFrames)))
+			v.fadePos++
+			if v.fadePos >= v.fadeFrames {
+				v.fadePos, v.fadeFrames = 0, 0
+			}
+		}
+
+		var s [MaxChannels]float32
+		t := float32(v.phase)
+		h := &v.hist
+		if t == 0 {
+			for c := range sc {
+				s[c] = h[1][c]
+			}
+		} else {
+			for c := range sc {
+				s[c] = catmullRom(t, h[0][c], h[1][c], h[2][c], h[3][c])
+			}
+		}
+
+		switch {
+		case sc == oc:
+			// Exact discrete multichannel pass-through (e.g. 5.1 -> 5.1, 7.1 -> 7.1).
+			g := 0.5 * (v.gain[0] + v.gain[3]) * fade
+			for c := range oc {
+				out[i+c] += s[c] * g
+			}
+		case sc <= 2 && oc >= 2:
+			// Mono or stereo voice mixed into front L/R of a multichannel output.
+			l, r := s[0], s[1]
+			if sc == 1 {
+				r = l
+			}
+			out[i] += (l*v.gain[0] + r*v.gain[2]) * fade
+			out[i+1] += (l*v.gain[1] + r*v.gain[3]) * fade
+		case sc == 6 && oc == 8:
+			// SMPTE 5.1 (L,R,C,LFE,Ls,Rs) -> SMPTE 7.1 (L,R,C,LFE,BL,BR,SL,SR).
+			g := 0.5 * (v.gain[0] + v.gain[3]) * fade
+			out[i+0] += s[0] * g
+			out[i+1] += s[1] * g
+			out[i+2] += s[2] * g
+			out[i+3] += s[3] * g
+			out[i+6] += s[4] * g
+			out[i+7] += s[5] * g
+		case oc == 2 && sc == 6:
+			// SMPTE 5.1 (L,R,C,LFE,Ls,Rs) fallback Lo/Ro folddown for 2ch hardware.
+			lo := (s[0] + cMix*s[2] + sMix*s[4]) * n51
+			ro := (s[1] + cMix*s[2] + sMix*s[5]) * n51
+			out[i] += (lo*v.gain[0] + ro*v.gain[2]) * fade
+			out[i+1] += (lo*v.gain[1] + ro*v.gain[3]) * fade
+		case oc == 2 && sc == 8:
+			// SMPTE 7.1 (L,R,C,LFE,BL,BR,SL,SR) fallback Lo/Ro folddown for 2ch hardware.
+			lo := (s[0] + cMix*s[2] + sMix*s[4] + sMix*s[6]) * n71
+			ro := (s[1] + cMix*s[2] + sMix*s[5] + sMix*s[7]) * n71
+			out[i] += (lo*v.gain[0] + ro*v.gain[2]) * fade
+			out[i+1] += (lo*v.gain[1] + ro*v.gain[3]) * fade
+		case oc == 2:
+			// Non-5.1/7.1 multichannel fallback to stereo: play front L/R.
+			out[i] += (s[0]*v.gain[0] + s[1]*v.gain[2]) * fade
+			out[i+1] += (s[0]*v.gain[1] + s[1]*v.gain[3]) * fade
+		default:
+			// Generic N -> M routing (copy common prefix channels).
+			g := 0.5 * (v.gain[0] + v.gain[3]) * fade
+			for c := range min(sc, oc) {
+				out[i+c] += s[c] * g
+			}
+		}
+		v.phase += step
+	}
+	return len(out) / oc, true
 }
 
 func (v *voice) playStereo1x1(out []float32) (int, bool) {
@@ -547,10 +762,10 @@ func (v *voice) playStereo1x1(out []float32) (int, bool) {
 		}
 
 		tail := (m - 4) * 2
-		v.hist[0] = [2]float32{in[tail], in[tail+1]}
-		v.hist[1] = [2]float32{in[tail+2], in[tail+3]}
-		v.hist[2] = [2]float32{in[tail+4], in[tail+5]}
-		v.hist[3] = [2]float32{in[tail+6], in[tail+7]}
+		v.hist[0][0], v.hist[0][1] = in[tail], in[tail+1]
+		v.hist[1][0], v.hist[1][1] = in[tail+2], in[tail+3]
+		v.hist[2][0], v.hist[2][1] = in[tail+4], in[tail+5]
+		v.hist[3][0], v.hist[3][1] = in[tail+6], in[tail+7]
 		v.inPos += m * 2
 		v.idx += int64(m)
 		i += m * 2
@@ -683,7 +898,7 @@ func mixVoices(out []float32, fading bool) bool {
 	}
 	clear(voices[n:])
 	voices = voices[:n]
-	f := int64(len(out) / channels)
+	f := int64(len(out) / outChannels)
 	mixed += f
 	unheard = min(unheard+f, held)
 	if smoothClock {

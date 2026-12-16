@@ -61,6 +61,14 @@ const (
 	waveFormatExtensibleTag       = 0xfffe
 	speakerFrontLeft              = 0x1
 	speakerFrontRight             = 0x2
+	speakerFrontCenter            = 0x4
+	speakerLowFrequency           = 0x8
+	speakerBackLeft               = 0x10
+	speakerBackRight              = 0x20
+	speakerSideLeft               = 0x200
+	speakerSideRight              = 0x400
+	speaker51Surround             = speakerFrontLeft | speakerFrontRight | speakerFrontCenter | speakerLowFrequency | speakerSideLeft | speakerSideRight
+	speaker71Surround             = speakerFrontLeft | speakerFrontRight | speakerFrontCenter | speakerLowFrequency | speakerBackLeft | speakerBackRight | speakerSideLeft | speakerSideRight
 	audclntShareModeShared        = 0
 	audclntShareModeExclusive     = 1
 	audclntBufferSizeNotAligned   = 0x88890019
@@ -102,7 +110,7 @@ func release(obj uintptr) {
 
 type wasapiDevice struct {
 	pinned                     bool
-	rate, bits                 int
+	rate, bits, ch             int
 	format                     pcmFormat
 	buffer                     []byte
 	enumerator, client, render uintptr
@@ -135,10 +143,25 @@ func endpointID(dev uintptr) (string, error) {
 }
 
 func openDevice(ahead time.Duration, rate int) (device, int, error) {
-	return openWASAPI(ahead, rate, "", 0)
+	return openWASAPI(ahead, rate, channels, "", 0)
 }
 
-func openWASAPI(ahead time.Duration, rate int, id string, bits int) (device, int, error) {
+func openDeviceChannels(ahead time.Duration, rate, ch int) (device, int, error) {
+	return openWASAPI(ahead, rate, ch, "", 0)
+}
+
+func wasapiChannelMask(ch int) uint32 {
+	switch ch {
+	case 6:
+		return speaker51Surround
+	case 8:
+		return speaker71Surround
+	default:
+		return speakerFrontLeft | speakerFrontRight
+	}
+}
+
+func openWASAPI(ahead time.Duration, rate, ch int, id string, bits int) (device, int, error) {
 	if !comInitialized {
 		// S_FALSE, already initialized, succeeds as well.
 		if hr, _, _ := procCoInitializeEx.Call(0, coinitMultithreaded); failed(hr) {
@@ -146,7 +169,10 @@ func openWASAPI(ahead time.Duration, rate int, id string, bits int) (device, int
 		}
 		comInitialized = true
 	}
-	d := &wasapiDevice{id: id, pinned: id != "", rate: rate, bits: bits}
+	if ch <= 0 {
+		ch = channels
+	}
+	d := &wasapiDevice{id: id, pinned: id != "", rate: rate, bits: bits, ch: ch}
 	if err := d.open(ahead, rate); err != nil {
 		d.close()
 		return nil, 0, err
@@ -183,16 +209,20 @@ func (d *wasapiDevice) open(ahead time.Duration, rate int) error {
 	if err := d.activateClient(dev); err != nil {
 		return err
 	}
+	ch := d.ch
+	if ch <= 0 {
+		ch = channels
+	}
 	f := waveFormatExtensible{
 		formatTag:      waveFormatExtensibleTag,
-		channels:       channels,
+		channels:       uint16(ch),
 		samplesPerSec:  uint32(rate),
-		avgBytesPerSec: uint32(rate * channels * 4),
-		blockAlign:     channels * 4,
+		avgBytesPerSec: uint32(rate * ch * 4),
+		blockAlign:     uint16(ch * 4),
 		bitsPerSample:  32,
 		size:           22,
 		validBits:      32,
-		channelMask:    speakerFrontLeft | speakerFrontRight,
+		channelMask:    wasapiChannelMask(ch),
 		subFormat:      ksDataFormatSubtypeFloat,
 	}
 	// ahead, converted to the device's format by WASAPI's resampler.
@@ -272,7 +302,11 @@ func (d *wasapiDevice) initializeClient(dev, mode, flags, duration uintptr, form
 }
 
 func (d *wasapiDevice) write(samples []float32) error {
-	n := uint32(len(samples) / channels)
+	ch := d.ch
+	if ch <= 0 {
+		ch = channels
+	}
+	n := uint32(len(samples) / ch)
 	deadline := time.Now().Add(time.Second)
 	for {
 		var padding uint32

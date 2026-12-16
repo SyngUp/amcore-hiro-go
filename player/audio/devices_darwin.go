@@ -120,6 +120,10 @@ func listDevices(ctx context.Context) ([]Device, error) {
 }
 
 func openNamedDevice(r route, ahead time.Duration, rate int) (device, int, error) {
+	return openNamedDeviceChannels(r, ahead, rate, channels)
+}
+
+func openNamedDeviceChannels(r route, ahead time.Duration, rate, ch int) (device, int, error) {
 	if r.owner != nil {
 		return nil, 0, ErrExclusive
 	}
@@ -133,7 +137,7 @@ func openNamedDevice(r route, ahead time.Duration, rate int) (device, int, error
 	}
 	for _, id := range ids {
 		if deviceString(id, caUID) == uid {
-			return openQueue(ahead, rate, id, true)
+			return openQueue(ahead, rate, ch, id, true)
 		}
 	}
 	return nil, 0, ErrDevice
