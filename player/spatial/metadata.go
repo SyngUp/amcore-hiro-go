@@ -63,7 +63,7 @@ type Metadata struct {
 type Row struct {
 	Bands, Points       int
 	Sparse, Fine, Steep bool
-	Offset              [2]int // first affected QMF slot for each steep transition
+	Offset              [2]int // one-based first QMF slot for each steep transition
 }
 
 // Update contains target properties for all objects. Start is the offset

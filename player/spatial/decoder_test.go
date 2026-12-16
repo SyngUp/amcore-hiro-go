@@ -116,9 +116,11 @@ func TestDataPoints(t *testing.T) {
 	}{
 		{Row{Points: 1}, 11, 1.5}, {Row{Points: 1}, 23, 2},
 		{Row{Points: 2}, 5, 1.5}, {Row{Points: 2}, 11, 2}, {Row{Points: 2}, 17, 3}, {Row{Points: 2}, 23, 4},
-		{Row{Points: 1, Steep: true, Offset: [2]int{6}}, 5, 1},
+		{Row{Points: 1, Steep: true, Offset: [2]int{6}}, 4, 1},
+		{Row{Points: 1, Steep: true, Offset: [2]int{6}}, 5, 2},
 		{Row{Points: 2, Steep: true, Offset: [2]int{6, 12}}, 6, 2},
-		{Row{Points: 2, Steep: true, Offset: [2]int{6, 12}}, 12, 4},
+		{Row{Points: 2, Steep: true, Offset: [2]int{6, 12}}, 10, 2},
+		{Row{Points: 2, Steep: true, Offset: [2]int{6, 12}}, 11, 4},
 	} {
 		a, b, tau := coefficients(&tt.r, tt.ts, &prev, &p)
 		v := a[0][0]
@@ -127,6 +129,40 @@ func TestDataPoints(t *testing.T) {
 		}
 		if v != tt.want {
 			t.Errorf("slot %d: got %f want %f", tt.ts, v, tt.want)
+		}
+	}
+}
+
+func TestSteepFirstAndLastSlot(t *testing.T) {
+	// One dense row, two data points at the outermost coded positions.
+	var w writer
+	w.put(0, 12)
+	w.put(128, 8)
+	w.put(1, 10)
+	w.put(0b10000011, 8)
+	w.put(0, 5)
+	w.put(23, 5)
+	for value := 1; value <= 2; value++ {
+		for range 5 {
+			w.symbol(denseCoarse, value)
+		}
+	}
+	var m Metadata
+	var p parameters
+	if err := parseMetadata(testAux(objectPayload(0, 0, 0), w.buf), &m, &p); err != nil {
+		t.Fatal(err)
+	}
+	if m.Row[0].Offset != [2]int{1, 24} {
+		t.Fatal(m.Row[0])
+	}
+	for ts := range slots {
+		want := float32(820.0 / 4096)
+		if ts == slots-1 {
+			want *= 2
+		}
+		a, b, _ := coefficients(&m.Row[0], ts, &matrix{}, &p[0])
+		if a[0][0] != want || b != nil {
+			t.Fatalf("coded slot %d: %g, want %g", ts, a[0][0], want)
 		}
 	}
 }

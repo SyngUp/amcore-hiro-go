@@ -293,10 +293,14 @@ func (r *reconstructor) process(m *Metadata, p *parameters, pcm [][]float32, lfe
 // matrix, and the last slot of each interval reaches its target exactly.
 func coefficients(row *Row, ts int, prev *matrix, points *[2]matrix) (*matrix, *matrix, float32) {
 	if row.Steep {
-		if ts < row.Offset[0] {
+		// Compare like slot numbers. Section 6.3.4.4 adds one to the
+		// coded position. Pseudocode 6 compares against zero-based ts,
+		// which would put a change at position 23 beyond the last slot.
+		// Both joc-core and OpenJOC switch on the specified slot.
+		if ts+1 < row.Offset[0] {
 			return prev, nil, 0
 		}
-		if row.Points == 2 && ts >= row.Offset[1] {
+		if row.Points == 2 && ts+1 >= row.Offset[1] {
 			return &points[1], nil, 0
 		}
 		return &points[0], nil, 0
