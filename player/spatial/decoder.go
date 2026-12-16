@@ -296,7 +296,7 @@ func coefficients(row *Row, ts int, prev *matrix, points *[2]matrix) (*matrix, *
 		// Compare like slot numbers. Section 6.3.4.4 adds one to the
 		// coded position. Pseudocode 6 compares against zero-based ts,
 		// which would put a change at position 23 beyond the last slot.
-		// Both joc-core and OpenJOC switch on the specified slot.
+		// joc-core and OpenJOC's single-precision mode switch here.
 		if ts+1 < row.Offset[0] {
 			return prev, nil, 0
 		}

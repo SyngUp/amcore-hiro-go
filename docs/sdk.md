@@ -133,7 +133,9 @@ For full scheduling control start with a standalone engine instead. Neither path
 
 ## Quality and diagnostics
 
-`playback.Request` accepts a catalog song, library song, upload or live station. Standard tiers are `efficient`, `high`, `lossless` and `hires`. The stereo Atmos renderings are requested with `atmos-headphones` or `atmos-speakers`. Use `playback.Ask` for a separate stereo fallback tier.
+`playback.Request` accepts a catalog song, library song, upload or live station. Standard tiers are `efficient`, `high`, `lossless` and `hires`. The stereo Atmos renderings are requested with `atmos-headphones` or `atmos-speakers`. Use `playback.Ask` for a separate stereo fallback tier. Select `ec3` for native E-AC-3. Its default playback uses the discrete core.
+
+For local object rendering, pass `player.WithSpatial(spatial.Binaural)` or a speaker layout to `player.New`. It requests EC-3 by default. An explicit quality selection takes precedence. A standalone engine uses `player.WithSpatialOutput` and leaves rendition selection to the host. Check `SignalPath().Decoded.Spatial`, `SpatialFallback` and the active output mask before reporting a format to users. See [spatial playback](spatial.md) for the supported streams and the difference between local binaural rendering and the service's two-channel AAC.
 
 | Quality policy | Selection |
 | --- | --- |
@@ -205,6 +207,8 @@ Enumerate with `player.OutputDevices(ctx)` and pass a returned ID to `Engine.Set
 
 `SignalPath()` separates the advertised source, decoded format, mixer clock, backend format and hardware rate. A zero hardware rate means unknown. `Cached` distinguishes an offline hit from a fresh transfer. `BitPerfectRequested` records intent and `BitPerfect` requires an active, verified direct route. This describes the application's PCM output boundary. Later hardware processing is outside the measurement.
 
-Direct output requires verified 16- or 24-bit stereo ALAC, unity gain, normal speed and no pan, EQ, Sound Check, processing, resampling or crossfade. Adjacent tracks may join only with matching decoded formats. Different formats require a new activation. Treat `player.ErrBitPerfect` as a failed request and let the user choose whether to return to shared mode.
+Direct output requires verified 16- or 24-bit stereo ALAC or FLAC, unity gain, normal speed and no pan, EQ, Sound Check, processing, resampling or crossfade. Adjacent tracks may join only with matching decoded formats. Different formats require a new activation. Treat `player.ErrBitPerfect` as a failed request and let the user choose whether to return to shared mode.
 
-In shared mode `Engine.SetDSP` accepts a parametric `audio.Equalizer` with up to 32 bands and a per-voice `NewProcessor` factory. Each voice owns its filter state, including during a crossfade. Processors run after resampling on interleaved stereo samples. They must never block, retain a buffer or call into the player. A zero `DSPConfig` restores bypass.
+In shared mode `Engine.SetDSP` accepts a parametric `audio.Equalizer` with up to 32 bands and a per-voice `NewProcessor` factory. Each voice owns its filter state, including during a crossfade. Processors run after resampling. Stereo uses `Process`. Multichannel output calls `audio.LayoutProcessor.ProcessLayout` with interleaved samples in speaker-mask order and bypasses stereo-only processors. Processors must never block, retain a buffer or call into the player. A zero `DSPConfig` restores bypass.
+
+For a short-lived command, call `audio.WaitForOutput(ctx)` after natural completion and before closing the engine. The end callback runs when the mixer finishes, while samples may still be queued at the device. Gapless handoffs can proceed on the mixer clock without waiting.
