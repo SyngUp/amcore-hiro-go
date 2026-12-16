@@ -89,11 +89,14 @@ stage /player "$player_version"
 check_consumer() {
   local dir=$1
   local modules=("$module")
-  go -C "$dir" mod edit "-require=$module@$root_version"
+  local targets=("$module@$root_version")
   if grep -Fq "$module/player " "$dir/go.mod"; then
-    go -C "$dir" mod edit "-require=$module/player@$player_version"
     modules+=("$module/player")
+    targets+=("$module/player@$player_version")
   fi
+  # Resolve candidate modules and any newly introduced/bumped transitive deps
+  # (as a real downstream upgrade via `go get` does) before -mod=readonly checks.
+  go -C "$dir" get "${targets[@]}"
   go -C "$dir" mod download "${modules[@]}"
   for name in "${modules[@]}"; do
     local expected=$root_version

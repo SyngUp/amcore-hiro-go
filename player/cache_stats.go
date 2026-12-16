@@ -3,6 +3,7 @@ package player
 import (
 	"context"
 	"encoding/hex"
+	"slices"
 	"strings"
 
 	"github.com/SyngUp/amcore-hiro-go/cache"
@@ -17,7 +18,7 @@ func audioCacheFile(name string) bool {
 		return false
 	}
 	quality, ext, _ := strings.Cut(rest, ".")
-	return (ext == "m4a" || ext == "json") && keepable(quality, "m4a")
+	return (slices.Contains(songTypes, ext) || ext == "json") && keepable(quality, "m4a")
 }
 
 // CacheStats counts completed tracks and sidecars, excluding active parts.

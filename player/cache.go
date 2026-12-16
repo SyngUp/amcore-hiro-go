@@ -55,7 +55,7 @@ func cacheKey(id, quality string) string {
 }
 
 // songTypes are the types of song the engine knows, which name their files.
-var songTypes = []string{"m4a"}
+var songTypes = []string{"m4a", "flac"}
 
 // keepable reports whether a song of quality and type ext may be kept: they
 // name its file, so only those known, which keep it in the cache's folder.
@@ -224,9 +224,7 @@ func (c *Cache) keep(id, ask string, st *StreamInfo, part string, n int64) (stri
 		return part, false
 	}
 	kept := *st
-	if kept.Type == "" {
-		kept.Type = "m4a"
-	}
+	kept.Type = normalizeStreamType(kept.Type)
 	kept.Size = n
 	// The URL is of no use once it's here, and a source may sign it.
 	kept.URL, kept.RequestedQuality, kept.FallbackReason = "", "", ""
