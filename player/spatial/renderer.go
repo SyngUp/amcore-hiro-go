@@ -43,8 +43,14 @@ type event struct {
 const poseRampSamples = 256 // ~5.3 ms @ 48 kHz for smooth continuous head turns
 
 // NewRenderer creates a speaker renderer or a 48 kHz virtual 7.1.4 headphone
-// renderer. The latter uses measured SADIE II KEMAR impulse responses.
+// renderer using the default SADIE II KEMAR (D2) dry HRIRs.
 func NewRenderer(layout Layout, sampleRate int) (*Renderer, error) {
+	return NewRendererWithOptions(layout, sampleRate, BinauralOptions{})
+}
+
+// NewRendererWithOptions creates a speaker or configured binaural renderer.
+// For non-binaural layouts opts is ignored.
+func NewRendererWithOptions(layout Layout, sampleRate int, opts BinauralOptions) (*Renderer, error) {
 	if layout.Channels() == 0 || sampleRate <= 0 {
 		return nil, unsupported("layout %q at %d Hz", layout, sampleRate)
 	}
@@ -53,11 +59,29 @@ func NewRenderer(layout Layout, sampleRate int) (*Renderer, error) {
 		if sampleRate != 48000 {
 			return nil, unsupported("headphone IRs require 48000 Hz, got %d", sampleRate)
 		}
-		r.ears = newBinaural()
+		ears, err := newBinaural(opts)
+		if err != nil {
+			return nil, err
+		}
+		r.ears = ears
 		r.speakers = Surround714
 	}
 	r.labels = r.speakers.labels()
 	return r, nil
+}
+
+// SetHeadModel hot-swaps the active SADIE II head model on a binaural renderer
+// without resetting audio history.
+func (r *Renderer) SetHeadModel(head string) error {
+	if r.ears == nil {
+		return unsupported("head model requires binaural output")
+	}
+	h, err := loadHeadFilterBank(head)
+	if err != nil {
+		return err
+	}
+	r.ears.h = h
+	return nil
 }
 
 // Reset clears queued updates, ramps and filter history, preserving the pose.
@@ -101,7 +125,7 @@ func (r *rotation) set(o Orientation) error {
 // Stream compensates this delay and trims MP4 priming separately.
 func (r *Renderer) Latency() int {
 	if r.ears != nil {
-		return earDelay
+		return r.ears.latency()
 	}
 	return 0
 }
@@ -131,7 +155,7 @@ func (r *Renderer) Render(f *Frame, dst []float32) error {
 			return invalid("object update timing")
 		}
 	}
-	var tail [2 * (taps - 1)]float32
+	var tail [2 * (taps - 1 + dynLookahead)]float32
 	var carry int
 	if f.Discontinuity {
 		if r.ears != nil && (r.started || r.count > 0) {

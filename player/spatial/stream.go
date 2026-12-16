@@ -30,20 +30,31 @@ type Stream struct {
 // track. It validates the actual first pair of JOC and OAMD payloads, even
 // when the sample entry has lost its optional dec3 extension.
 func OpenMP4(r io.ReadSeeker, layout Layout) (*Stream, error) {
+	return OpenMP4WithOptions(r, layout, BinauralOptions{})
+}
+
+// OpenMP4WithOptions is like OpenMP4, configuring binaural head model, room
+// externalization, and optional dynamics when layout is Binaural.
+func OpenMP4WithOptions(r io.ReadSeeker, layout Layout, opts BinauralOptions) (*Stream, error) {
 	md, err := eac3.OpenMP4(r, eac3.MP4Options{})
 	if err != nil {
 		return nil, err
 	}
-	return NewStream(md, layout)
+	return NewStreamWithOptions(md, layout, opts)
 }
 
 // NewStream takes over the packet cursor of an existing discrete MP4 decoder,
 // resets it to the start and uses its DRC, dither and edit-list settings.
 func NewStream(md *eac3.MP4Decoder, layout Layout) (*Stream, error) {
+	return NewStreamWithOptions(md, layout, BinauralOptions{})
+}
+
+// NewStreamWithOptions is like NewStream with custom BinauralOptions.
+func NewStreamWithOptions(md *eac3.MP4Decoder, layout Layout, opts BinauralOptions) (*Stream, error) {
 	if md == nil || md.Codec() != "ec-3" {
 		return nil, ErrNoJOC
 	}
-	out, err := NewRenderer(layout, md.SampleRate())
+	out, err := NewRendererWithOptions(layout, md.SampleRate(), opts)
 	if err != nil {
 		return nil, err
 	}

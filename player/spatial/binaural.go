@@ -1,12 +1,6 @@
 package spatial
 
-import (
-	_ "embed"
-	"encoding/binary"
-	"io"
-	"math"
-	"sync"
-)
+import "io"
 
 const (
 	taps       = 256
@@ -14,38 +8,15 @@ const (
 	earDelay   = 108 // nominal frontal arrival, preserving interaural delay
 )
 
-//go:embed hrir/d2.f32
-var impulseData []byte
-
 // Indices into WAVE-order 7.1.4. The LFE does not represent a direction.
 var virtualSpeakers = [...]int{0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11}
 
 type filterBank [len(virtualSpeakers)][2][partitions][subbands + 1]complex64
 
-var impulses = sync.OnceValue(func() *filterBank {
-	if len(impulseData) != len(virtualSpeakers)*2*taps*4 {
-		panic("spatial: invalid embedded HRIR dimensions")
-	}
-	h := new(filterBank)
-	at := 0
-	for ch := range h {
-		for ear := range h[ch] {
-			for p := range partitions {
-				var f spectrum
-				for i := range subbands {
-					f[i] = complex(math.Float32frombits(binary.LittleEndian.Uint32(impulseData[at:])), 0)
-					at += 4
-				}
-				f.transform()
-				copy(h[ch][ear][p][:], f[:])
-			}
-		}
-	}
-	return h
-})
-
 type binaural struct {
 	h       *filterBank
+	room    *binauralRoom
+	dyn     *binauralDynamics
 	virtual [Samples * maxSpeakers]float32
 	hist    [len(virtualSpeakers)][partitions][subbands + 1]complex64
 	overlap [2]block
@@ -54,18 +25,64 @@ type binaural struct {
 	lfePos  int
 }
 
-func newBinaural() *binaural { return &binaural{h: impulses()} }
-func (b *binaural) reset()   { *b = binaural{h: b.h} }
+func newBinaural(opts BinauralOptions) (*binaural, error) {
+	norm, err := opts.Validate()
+	if err != nil {
+		return nil, err
+	}
+	var h *filterBank
+	if len(norm.CustomIR) > 0 {
+		h = compileFilterBankFloats(norm.CustomIR)
+	} else {
+		h, err = loadHeadFilterBank(norm.Head)
+		if err != nil {
+			return nil, err
+		}
+	}
+	b := &binaural{
+		h:    h,
+		room: newBinauralRoom(norm.Room),
+	}
+	if norm.Dynamics {
+		b.dyn = newBinauralDynamics()
+	}
+	return b, nil
+}
+
+func (b *binaural) reset() {
+	h, room, dyn := b.h, b.room, b.dyn
+	*b = binaural{h: h, room: room, dyn: dyn}
+	room.reset()
+	dyn.reset()
+}
+
+func (b *binaural) latency() int {
+	n := earDelay
+	if b.dyn != nil {
+		n += dynLookahead
+	}
+	return n
+}
 
 // Uniform partitioned convolution. Share each input transform across both
 // ears, accumulate the positive half spectrum, and transform once per ear.
 func (b *binaural) process(src, dst []float32) {
-	for len(dst) >= subbands*2 {
+	frames := min(len(src)/maxSpeakers, len(dst)/2)
+	frames -= frames % subbands
+	if frames <= 0 {
+		return
+	}
+	if b.room != nil {
+		b.room.injectEarly(src[:frames*maxSpeakers], frames)
+	}
+	out := dst[:frames*2]
+	curSrc, curDst := src[:frames*maxSpeakers], out
+	for len(curDst) >= subbands*2 {
 		var sum [2]spectrum
 		for ch, index := range virtualSpeakers {
 			var f spectrum
 			for j := range subbands {
-				f[j] = complex(src[j*maxSpeakers+index], 0)
+				f[j] = complex(curSrc[j*maxSpeakers+index], 0)
 			}
 			f.transform()
 			copy(b.hist[ch][b.pos][:], f[:])
@@ -89,7 +106,7 @@ func (b *binaural) process(src, dst []float32) {
 			}
 			f.transform()
 			for j := range subbands {
-				dst[2*j+ear] = real(f[j])/fftSize + b.overlap[ear][j]
+				curDst[2*j+ear] = real(f[j])/fftSize + b.overlap[ear][j]
 				b.overlap[ear][j] = real(f[j+subbands]) / fftSize
 			}
 		}
@@ -97,32 +114,48 @@ func (b *binaural) process(src, dst []float32) {
 			// LFE is already low-passed. Center it and delay it to match the
 			// virtual center. Leave headroom for summing correlated directions.
 			low := b.lfe[b.lfePos] * .5
-			b.lfe[b.lfePos] = src[j*maxSpeakers+3]
+			b.lfe[b.lfePos] = curSrc[j*maxSpeakers+3]
 			b.lfePos = (b.lfePos + 1) % earDelay
-			dst[j*2] = (dst[j*2] + low) * .70710678
-			dst[j*2+1] = (dst[j*2+1] + low) * .70710678
+			curDst[j*2] = (curDst[j*2] + low) * .70710678
+			curDst[j*2+1] = (curDst[j*2+1] + low) * .70710678
 		}
-		src = src[subbands*maxSpeakers:]
-		dst = dst[subbands*2:]
+		curSrc = curSrc[subbands*maxSpeakers:]
+		curDst = curDst[subbands*2:]
+	}
+	if b.room != nil {
+		b.room.addLate(out)
+	}
+	if b.dyn != nil {
+		b.dyn.process(out)
 	}
 }
 
-// Drain writes the unclipped convolution tail to dst after the final Render.
-// It returns the number of interleaved float values, not frame count.
-// Speaker layouts have no tail. Repeated calls return zero.
+// Drain writes the remaining headphone convolution (and dynamics lookahead, if
+// enabled) tail to dst after the final Render. It returns the number of
+// interleaved float values, not frame count. Speaker layouts have no tail.
+// Repeated calls return zero.
 func (r *Renderer) Drain(dst []float32) (int, error) {
 	// A first update scheduled past EOF still accounts for the latency
 	// of the silent input already processed by the headphone filter bank.
 	if r.ears == nil || !r.started && r.count == 0 {
 		return 0, nil
 	}
-	const n = 2 * (taps - 1)
+	extra := 0
+	if r.ears.dyn != nil {
+		extra = dynLookahead
+	}
+	n := 2 * (taps - 1 + extra)
 	if len(dst) < n {
 		return 0, io.ErrShortBuffer
 	}
-	var tail [2 * taps]float32
-	clear(r.ears.virtual[:taps*maxSpeakers])
-	r.ears.process(r.ears.virtual[:taps*maxSpeakers], tail[:])
+	drainFrames := taps
+	if extra > 0 {
+		// Round up to a multiple of subbands (64) to flush lookahead cleanly.
+		drainFrames = ((taps + extra + subbands - 1) / subbands) * subbands
+	}
+	var tail [2 * (taps + 2*subbands)]float32
+	clear(r.ears.virtual[:drainFrames*maxSpeakers])
+	r.ears.process(r.ears.virtual[:drainFrames*maxSpeakers], tail[:2*drainFrames])
 	copy(dst, tail[:n])
 	r.Reset()
 	return n, nil
