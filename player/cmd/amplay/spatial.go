@@ -1,0 +1,158 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"io"
+	"os"
+
+	"github.com/SyngUp/amcore-hiro-go/eac3"
+	"github.com/SyngUp/amcore-hiro-go/player/spatial"
+)
+
+// These commands operate only on local, already playable MP4s. They never
+// open an SDK session, a playback cache or an audio device.
+func localSpatial(ctx context.Context, command string, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet(command, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var dst, layout string
+	var positions bool
+	if command == "render" {
+		fs.StringVar(&layout, "layout", string(spatial.Binaural), "output layout")
+		fs.StringVar(&dst, "out", "", "new WAV file")
+	} else {
+		fs.BoolVar(&positions, "positions", false, "one JSON record per OAMD update")
+	}
+	var path string
+	err := fs.Parse(args)
+	if err == nil && fs.NArg() > 0 {
+		path = fs.Arg(0)
+		err = fs.Parse(fs.Args()[1:])
+	}
+	if errors.Is(err, flag.ErrHelp) {
+		return err
+	}
+	l := spatial.Layout(layout)
+	if err != nil || path == "" || fs.NArg() != 0 || command == "render" && (dst == "" || l.Channels() == 0) {
+		return errUsage
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	enc := json.NewEncoder(out)
+	if command == "inspect" {
+		return inspect(ctx, f, enc, positions)
+	}
+	s, err := spatial.OpenMP4(f, l)
+	if err != nil {
+		return err
+	}
+	w, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	n, err := s.WriteWAV(ctx, w)
+	if err = errors.Join(err, w.Close()); err != nil {
+		return errors.Join(err, os.Remove(dst))
+	}
+	return enc.Encode(struct {
+		Layout      spatial.Layout
+		Speakers    []string
+		SampleRate  int
+		Frames      int64
+		ChannelMask uint32
+	}{l, l.Speakers(), s.SampleRate(), n, s.ChannelMask()})
+}
+
+type spatialSummary struct {
+	SampleRate, CoreChannels                   int
+	Priming, Frames                            int64
+	ComplexityIndex                            uint8
+	AccessUnits, Updates                       int
+	Downmix, Objects, Dynamic, Bands           map[int]int
+	SparseRows, MissingCodecData, ReservedWarp int
+}
+
+type position struct {
+	Bed           string `json:",omitempty"`
+	Active        bool
+	X, Y, Z, Gain float32
+}
+
+type movement struct {
+	Sample         int64 // untrimmed access-unit time less edit-list priming
+	Ramp, Sequence int
+	Objects        []position
+}
+
+func inspect(ctx context.Context, f io.ReadSeeker, enc *json.Encoder, positions bool) error {
+	d, err := eac3.OpenMP4(f, eac3.MP4Options{})
+	if err != nil {
+		return err
+	}
+	summary := spatialSummary{
+		SampleRate: d.SampleRate(), CoreChannels: d.Channels(), Priming: d.Priming(),
+		ComplexityIndex: d.Config().JOCComplexityIndex,
+		Downmix:         make(map[int]int), Objects: make(map[int]int), Dynamic: make(map[int]int), Bands: make(map[int]int),
+	}
+	at := -d.Priming()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		_, n, err := d.NextAccessUnit()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		m, err := spatial.ParseMetadata(d.Decoder().AuxData())
+		if err != nil {
+			return err
+		}
+		summary.AccessUnits++
+		summary.Updates += m.Updates
+		summary.Downmix[m.Downmix]++
+		summary.Objects[m.Objects]++
+		summary.Dynamic[m.Dynamic]++
+		if m.MissingCodecData {
+			summary.MissingCodecData++
+		}
+		if m.Trim.Warp > 1 {
+			summary.ReservedWarp++
+		}
+		for _, row := range m.Row[:m.Rows] {
+			if row.Points != 0 {
+				summary.Bands[row.Bands]++
+			}
+			if row.Sparse {
+				summary.SparseRows++
+			}
+		}
+		if positions {
+			for _, u := range m.Update[:m.Updates] {
+				var slots [spatial.MaxObjects]position
+				for j, o := range u.Object[:m.Objects] {
+					slots[j] = position{m.Bed[j], o.Active, o.X, o.Y, o.Z, o.Gain}
+				}
+				if err := enc.Encode(movement{at + int64(u.Start), u.Ramp, m.Sequence, slots[:m.Objects]}); err != nil {
+					return err
+				}
+			}
+		}
+		at += int64(n)
+	}
+	if positions {
+		return nil
+	}
+	summary.Frames = d.Len()
+	return enc.Encode(summary)
+}

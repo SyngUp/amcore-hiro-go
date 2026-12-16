@@ -20,14 +20,18 @@ import (
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/amsdk"
+	"github.com/SyngUp/amcore-hiro-go/eac3"
 	"github.com/SyngUp/amcore-hiro-go/playback"
 	"github.com/SyngUp/amcore-hiro-go/player"
 	"github.com/SyngUp/amcore-hiro-go/player/audio"
+	"github.com/SyngUp/amcore-hiro-go/player/spatial"
 )
 
 const usage = `amplay — Apple Music audio
 
   amplay devices
+  amplay inspect <local.m4a> [--positions]
+  amplay render <local.m4a> --out <new.wav> [--layout binaural|5.1|7.1|5.1.2|7.1.4]
   amplay play <song-id> [options]
   amplay play --playlist <id> [options]
 
@@ -75,6 +79,20 @@ func diagnostic(err error) string {
 		return playback.Diagnose(err).Code
 	case errors.Is(err, audio.ErrDevice):
 		return "audio output unavailable"
+	case errors.Is(err, spatial.ErrNoJOC), errors.Is(err, eac3.ErrNoDolbyTrack):
+		return "no EC-3 JOC track found"
+	case errors.Is(err, spatial.ErrInvalid):
+		return "invalid spatial metadata"
+	case errors.Is(err, spatial.ErrUnsupported):
+		return "unsupported spatial profile or output layout"
+	case errors.Is(err, spatial.ErrWAVTooLarge):
+		return spatial.ErrWAVTooLarge.Error()
+	case errors.Is(err, os.ErrExist):
+		return "output file already exists"
+	case errors.Is(err, os.ErrNotExist):
+		return "file or directory not found"
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return "incomplete input"
 	case errors.Is(err, errNoSongs):
 		return errNoSongs.Error()
 	case errors.Is(err, errStalled):
@@ -112,6 +130,8 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
 		return enc.Encode(devices)
+	case "inspect", "render":
+		return localSpatial(ctx, args[0], args[1:], out)
 	case "play":
 		opts, err := parsePlay(args[1:])
 		if err != nil {
