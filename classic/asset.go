@@ -8,9 +8,17 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strconv"
 	"strings"
+)
+
+var (
+	// ErrNoAudioAssets reports that no Classic audio (.m4p) assets were present.
+	ErrNoAudioAssets = errors.New("classic: dispatch response contains no Classic audio assets")
+	// ErrBitRateLimit reports that Classic audio assets exist, but all exceed the requested max bitrate.
+	ErrBitRateLimit = errors.New("classic: audio assets exceed requested max bitrate")
 )
 
 // SinfEntry pairs a numeric sinf track ID with its raw sinf2 bytes.
@@ -94,10 +102,8 @@ var (
 		"480p":  {"480p", "720x480"},
 		"sdmv":  {"sd", "640x480"},
 	}
+	audioFlavorOrder = []string{"hq", "plus", "lwhq", "aac", "lw", "lq", "slw"}
 )
-
-// IsVMAvailable reports whether pure-Go Classic key derivation is available.
-func isVMAvailable() bool { return true }
 
 // IsVideo reports whether a carries a video stream (music-video or m4v).
 func (a ClassicAsset) IsVideo() bool {
@@ -106,6 +112,73 @@ func (a ClassicAsset) IsVideo() bool {
 	flavor := strings.ToLower(strings.TrimSpace(a.Flavor))
 	_, knownFlavor := videoFlavorMeta[flavor]
 	return ext == "m4v" || strings.Contains(kind, "video") || knownFlavor
+}
+
+// IsAudio reports whether a is a Classic audio-only asset.
+func (a ClassicAsset) IsAudio() bool { return !a.IsVideo() }
+
+// BitRate returns the advertised audio bitrate in bits per second, or 0 when
+// the dispatch metadata omits bitRate. Apple Store asset metadata reports
+// bitRate in kbps (for example 256 or 192), which is normalized to bits/s.
+func (a ClassicAsset) BitRate() int {
+	if a.Metadata == nil {
+		return 0
+	}
+	raw := anyToInt64(a.Metadata["bitRate"])
+	if raw <= 0 {
+		return 0
+	}
+	if raw < 10000 {
+		return int(raw * 1000)
+	}
+	return int(raw)
+}
+
+// SampleRate returns the advertised sample rate in Hz, or 0 when absent.
+func (a ClassicAsset) SampleRate() int {
+	if a.Metadata == nil {
+		return 0
+	}
+	sr := anyToInt64(a.Metadata["sampleRate"])
+	if sr <= 0 {
+		return 0
+	}
+	return int(sr)
+}
+
+// DurationMS returns the advertised duration in milliseconds, or 0 when absent.
+func (a ClassicAsset) DurationMS() int {
+	if a.Metadata == nil {
+		return 0
+	}
+	ms := anyToInt64(a.Metadata["duration"])
+	if ms <= 0 {
+		return 0
+	}
+	return int(ms)
+}
+
+// Title returns the advertised track title from asset metadata, or "" when absent.
+func (a ClassicAsset) Title() string {
+	if a.Metadata == nil {
+		return ""
+	}
+	for _, k := range []string{"itemName", "songName", "name", "title"} {
+		if s, ok := a.Metadata[k].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	return ""
+}
+
+func audioFlavorRank(flavor string) int {
+	f := strings.ToLower(strings.TrimSpace(flavor))
+	for i, want := range audioFlavorOrder {
+		if f == want {
+			return i
+		}
+	}
+	return len(audioFlavorOrder)
 }
 
 // NormalizeVideoQuality normalizes a user-supplied video quality string to a canonical tier.
@@ -172,11 +245,6 @@ func resolveSinfTracks(entries []SinfEntry, isVideo bool) []resolvedSinf {
 		fallback = append(fallback, resolvedSinf{id: e.ID, track: track, raw: e.Sinf2})
 	}
 	return fallback
-}
-
-// DeriveAssetKeys derives AES-128 keys/IVs for every track declared in sinfs.
-func deriveAssetKeys(sinfs []SinfEntry, isVideo, includeSubtitles bool) (map[string]TrackKeyMaterial, error) {
-	return DeriveAssetKeysWithContext(sinfs, isVideo, includeSubtitles, nil)
 }
 
 // DeriveAssetKeysWithContext derives track keys using an optional instance-scoped seed context.
@@ -340,22 +408,78 @@ func selectClassicAsset(assets []ClassicAsset, videoQuality string, preferVideo 
 			return best, nil
 		}
 	}
-	byFlavor := make(map[string]ClassicAsset, len(assets))
-	for _, a := range assets {
-		byFlavor[strings.ToLower(a.Flavor)] = a
+	candidates := assets
+	if !preferVideo {
+		var audioOnly []ClassicAsset
+		for _, a := range assets {
+			if a.IsAudio() {
+				audioOnly = append(audioOnly, a)
+			}
+		}
+		if len(audioOnly) > 0 {
+			candidates = audioOnly
+		}
 	}
-	for _, want := range []string{"hq", "plus", "aac", "lq"} {
+	byFlavor := make(map[string]ClassicAsset, len(candidates))
+	for _, a := range candidates {
+		key := strings.ToLower(strings.TrimSpace(a.Flavor))
+		if prev, exists := byFlavor[key]; !exists || a.BitRate() > prev.BitRate() || (a.BitRate() == prev.BitRate() && a.FileSize > prev.FileSize) {
+			byFlavor[key] = a
+		}
+	}
+	for _, want := range audioFlavorOrder {
 		if a, ok := byFlavor[want]; ok {
 			return a, nil
 		}
 	}
-	best := assets[0]
-	for _, a := range assets[1:] {
-		if a.FileSize > best.FileSize {
+	best := candidates[0]
+	for _, a := range candidates[1:] {
+		if a.BitRate() > best.BitRate() || (a.BitRate() == best.BitRate() && a.FileSize > best.FileSize) {
 			best = a
 		}
 	}
 	return best, nil
+}
+
+// OrderClassicAudioAssets filters assets to Classic audio entries and orders
+// them from highest quality to lowest (bitrate desc, flavor rank, file size desc).
+// When maxBitRate > 0 (in bits/s), assets without a positive advertised bitrate
+// or exceeding maxBitRate are excluded, returning [ErrBitRateLimit] if audio
+// assets exist but none fit within maxBitRate.
+func OrderClassicAudioAssets(assets []ClassicAsset, maxBitRate int) ([]ClassicAsset, error) {
+	var audio []ClassicAsset
+	for _, a := range assets {
+		if a.IsAudio() && strings.TrimSpace(a.URL) != "" && len(a.Sinfs) > 0 {
+			audio = append(audio, a)
+		}
+	}
+	if len(audio) == 0 {
+		return nil, ErrNoAudioAssets
+	}
+	if maxBitRate > 0 {
+		filtered := make([]ClassicAsset, 0, len(audio))
+		for _, a := range audio {
+			if br := a.BitRate(); br > 0 && br <= maxBitRate {
+				filtered = append(filtered, a)
+			}
+		}
+		if len(filtered) == 0 {
+			return nil, ErrBitRateLimit
+		}
+		audio = filtered
+	}
+	sort.SliceStable(audio, func(i, j int) bool {
+		bi, bj := audio[i].BitRate(), audio[j].BitRate()
+		if bi != bj {
+			return bi > bj
+		}
+		ri, rj := audioFlavorRank(audio[i].Flavor), audioFlavorRank(audio[j].Flavor)
+		if ri != rj {
+			return ri < rj
+		}
+		return audio[i].FileSize > audio[j].FileSize
+	})
+	return audio, nil
 }
 
 // OrderClassicAssets returns assets in key-derivation fallback order (primary first).
@@ -398,13 +522,15 @@ func VerifyClassicChunks(data []byte, chunks *ChunksInfo, expectedMD5 string, ex
 	}
 	if chunks != nil {
 		if chunks.ChunkSize > 0 && len(chunks.Hashes) > 0 {
+			chunkSize := int64(chunks.ChunkSize)
+			totalLen := int64(len(data))
 			for idx, expectedHash := range chunks.Hashes {
-				start := idx * chunks.ChunkSize
-				if start >= len(data) {
+				start := int64(idx) * chunkSize
+				if start >= totalLen {
 					report.Errors = append(report.Errors, fmt.Sprintf("missing chunk %d at offset %d", idx, start))
 					break
 				}
-				end := min(start+chunks.ChunkSize, len(data))
+				end := min(start+chunkSize, totalLen)
 				sum := md5.Sum(data[start:end])
 				actual := hex.EncodeToString(sum[:])
 				want := strings.ToLower(strings.TrimSpace(expectedHash))
@@ -414,9 +540,9 @@ func VerifyClassicChunks(data []byte, chunks *ChunksInfo, expectedMD5 string, ex
 				}
 				report.ChunksChecked++
 			}
-			covered := int64(len(chunks.Hashes)) * int64(chunks.ChunkSize)
-			if covered > 0 && int64(len(data)) > covered {
-				msg := fmt.Sprintf("chunks metadata covers %d of %d bytes (%d trailing bytes unverified by chunk hashes)", covered, len(data), int64(len(data))-covered)
+			covered := int64(len(chunks.Hashes)) * chunkSize
+			if covered > 0 && totalLen > covered {
+				msg := fmt.Sprintf("chunks metadata covers %d of %d bytes (%d trailing bytes unverified by chunk hashes)", covered, len(data), totalLen-covered)
 				report.Warnings = append(report.Warnings, msg)
 				if cleanMD5 == "" && expectedSize <= 0 {
 					report.Errors = append(report.Errors, msg)
@@ -428,6 +554,110 @@ func VerifyClassicChunks(data []byte, chunks *ChunksInfo, expectedMD5 string, ex
 	}
 	report.OK = len(report.Errors) == 0
 	return report
+}
+
+// VerifyClassicReader streams r to verify file size, whole-file MD5, and
+// per-chunk MD5 hashes with O(1) memory, matching [VerifyClassicChunks].
+func VerifyClassicReader(r io.Reader, chunks *ChunksInfo, expectedMD5 string, expectedSize int64) (ChunkVerificationReport, error) {
+	report := ChunkVerificationReport{ExpectedSize: expectedSize}
+	cleanMD5 := strings.ToLower(strings.TrimSpace(expectedMD5))
+	var wholeHash = md5.New()
+	checkChunks := chunks != nil && chunks.ChunkSize > 0 && len(chunks.Hashes) > 0
+	if chunks != nil && !checkChunks {
+		report.Warnings = append(report.Warnings, "chunks metadata incomplete; skipped chunk hash check")
+	}
+
+	var (
+		chunkHash    = md5.New()
+		chunkIdx     int
+		chunkFilled  int
+		chunkFailed  bool
+		chunkSize    int
+		buf          [32 << 10]byte
+		totalWritten int64
+	)
+	if checkChunks {
+		chunkSize = chunks.ChunkSize
+	}
+
+	finishChunk := func() {
+		if !checkChunks || chunkFailed || chunkFilled == 0 || chunkIdx >= len(chunks.Hashes) {
+			return
+		}
+		actual := hex.EncodeToString(chunkHash.Sum(nil))
+		want := strings.ToLower(strings.TrimSpace(chunks.Hashes[chunkIdx]))
+		if actual != want {
+			report.Errors = append(report.Errors, fmt.Sprintf("chunk %d MD5 mismatch: expected %s, got %s", chunkIdx, want, actual))
+			chunkFailed = true
+			return
+		}
+		report.ChunksChecked++
+		chunkIdx++
+		chunkFilled = 0
+		chunkHash.Reset()
+	}
+
+	for {
+		n, err := r.Read(buf[:])
+		if n > 0 {
+			slice := buf[:n]
+			totalWritten += int64(n)
+			if cleanMD5 != "" {
+				_, _ = wholeHash.Write(slice)
+			}
+			if checkChunks && !chunkFailed {
+				for len(slice) > 0 && chunkIdx < len(chunks.Hashes) {
+					take := min(len(slice), chunkSize-chunkFilled)
+					_, _ = chunkHash.Write(slice[:take])
+					chunkFilled += take
+					slice = slice[take:]
+					if chunkFilled == chunkSize {
+						finishChunk()
+						if chunkFailed {
+							break
+						}
+					}
+				}
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return report, err
+		}
+	}
+
+	report.ActualSize = totalWritten
+	if expectedSize > 0 && totalWritten != expectedSize {
+		report.Errors = append(report.Errors, fmt.Sprintf("file size mismatch: expected %d bytes, got %d", expectedSize, totalWritten))
+	}
+	if cleanMD5 != "" {
+		actual := hex.EncodeToString(wholeHash.Sum(nil))
+		report.MD5Checked = true
+		if actual != cleanMD5 {
+			report.Errors = append(report.Errors, fmt.Sprintf("MD5 mismatch: expected %s, got %s", cleanMD5, actual))
+		}
+	}
+	if checkChunks && !chunkFailed {
+		if chunkFilled > 0 {
+			finishChunk()
+		}
+		if !chunkFailed && chunkIdx < len(chunks.Hashes) {
+			report.Errors = append(report.Errors, fmt.Sprintf("missing chunk %d at offset %d", chunkIdx, int64(chunkIdx)*int64(chunkSize)))
+		} else if !chunkFailed {
+			covered := int64(len(chunks.Hashes)) * int64(chunkSize)
+			if covered > 0 && totalWritten > covered {
+				msg := fmt.Sprintf("chunks metadata covers %d of %d bytes (%d trailing bytes unverified by chunk hashes)", covered, totalWritten, totalWritten-covered)
+				report.Warnings = append(report.Warnings, msg)
+				if cleanMD5 == "" && expectedSize <= 0 {
+					report.Errors = append(report.Errors, msg)
+				}
+			}
+		}
+	}
+	report.OK = len(report.Errors) == 0
+	return report, nil
 }
 
 // DescribeClassicAsset returns a structured summary of asset.

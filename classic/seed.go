@@ -11,7 +11,10 @@ import (
 	"sync"
 )
 
-const descriptorMetaMask uint64 = 0x3A2623BB4DD32B71
+const (
+	descriptorMetaMask uint64 = 0x3A2623BB4DD32B71
+	maxSeedCacheSize          = 1024
+)
 
 // AccountMaterial holds direct IC-Info.sids snapshot inputs.
 type AccountMaterial struct {
@@ -30,7 +33,7 @@ type SeedAccountFields struct {
 // SeedContextOptions configures NewClassicSeedContext.
 type SeedContextOptions struct {
 	AccountMaterial *AccountMaterial
-	accountFields   *SeedAccountFields
+	AccountFields   *SeedAccountFields
 	FallbackSeed    []byte
 }
 
@@ -85,8 +88,8 @@ func NewClassicSeedContext(opts SeedContextOptions) (*ClassicSeedContext, error)
 		}
 		c.material = m
 	}
-	if opts.accountFields != nil {
-		f, err := validateAccountFields(opts.accountFields.X16, opts.accountFields.Context384, opts.accountFields.Mid60)
+	if opts.AccountFields != nil {
+		f, err := validateAccountFields(opts.AccountFields.X16, opts.AccountFields.Context384, opts.AccountFields.Mid60)
 		if err != nil {
 			return nil, err
 		}
@@ -227,7 +230,7 @@ func (c *ClassicSeedContext) ResolveSeed(sinf2 []byte) ([]byte, error) {
 			return nil, err
 		}
 		c.mu.Lock()
-		if c.cache == nil {
+		if c.cache == nil || len(c.cache) >= maxSeedCacheSize {
 			c.cache = map[string][]byte{}
 		}
 		c.cache[key] = copyBytes(seed)
@@ -269,7 +272,7 @@ func (c *ClassicSeedContext) ResolveSeed(sinf2 []byte) ([]byte, error) {
 			return nil, err
 		}
 		c.mu.Lock()
-		if c.cache == nil {
+		if c.cache == nil || len(c.cache) >= maxSeedCacheSize {
 			c.cache = map[string][]byte{}
 		}
 		c.cache[key] = copyBytes(seed)

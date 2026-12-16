@@ -1,8 +1,10 @@
 package classic
 
 import (
+	"bytes"
 	"crypto/md5"
 	"encoding/hex"
+	"errors"
 	"testing"
 )
 
@@ -82,5 +84,54 @@ func TestClassicAssetExtractionSelectionAndChunks(t *testing.T) {
 	partialFail := VerifyClassicChunks(payload, &ChunksInfo{ChunkSize: 100, Hashes: []string{hex.EncodeToString(h0[:])}}, "", 0)
 	if partialFail.OK || len(partialFail.Errors) == 0 {
 		t.Fatalf("expected failure when trailing bytes uncovered and no md5/size: %+v", partialFail)
+	}
+}
+
+func TestOrderClassicAudioAssetsAndVerifyReader(t *testing.T) {
+	t.Parallel()
+	assets := []ClassicAsset{
+		{Flavor: "1080p", URL: "https://cdn.example/v.m4v", FileExtension: "m4v", Kind: "music-video", FileSize: 9000, Sinfs: []SinfEntry{{ID: 1, Sinf2: []byte{1}}}},
+		{Flavor: "SLW", URL: "https://cdn.example/slw.m4p", FileExtension: "m4p", Kind: "song", FileSize: 1400, Sinfs: []SinfEntry{{ID: 1, Sinf2: []byte{1}}}, Metadata: map[string]any{"bitRate": 64, "sampleRate": 44100, "duration": 200000, "itemName": "Song A"}},
+		{Flavor: "LW", URL: "https://cdn.example/lw.m4p", FileExtension: "m4p", Kind: "song", FileSize: 2800, Sinfs: []SinfEntry{{ID: 1, Sinf2: []byte{1}}}, Metadata: map[string]any{"bitRate": 128, "sampleRate": 44100}},
+		{Flavor: "LWHQ", URL: "https://cdn.example/lwhq.m4p", FileExtension: "m4p", Kind: "song", FileSize: 5500, Sinfs: []SinfEntry{{ID: 1, Sinf2: []byte{1}}}, Metadata: map[string]any{"bitRate": 256, "sampleRate": 44100}},
+		{Flavor: "HQ", URL: "https://cdn.example/hq.m4p", FileExtension: "m4p", Kind: "song", FileSize: 5600, Sinfs: []SinfEntry{{ID: 1, Sinf2: []byte{1}}}, Metadata: map[string]any{"bitRate": 256, "sampleRate": 44100}},
+	}
+	ordered, err := OrderClassicAudioAssets(assets, 0)
+	if err != nil {
+		t.Fatalf("OrderClassicAudioAssets: %v", err)
+	}
+	if len(ordered) != 4 || ordered[0].Flavor != "HQ" || ordered[1].Flavor != "LWHQ" || ordered[2].Flavor != "LW" || ordered[3].Flavor != "SLW" {
+		t.Fatalf("unexpected audio order: %+v", ordered)
+	}
+	if ordered[0].BitRate() != 256000 || ordered[0].SampleRate() != 44100 || ordered[3].DurationMS() != 200000 || ordered[3].Title() != "Song A" {
+		t.Fatalf("unexpected metadata accessors: hq=(%d,%d) slw=(%d,%q)", ordered[0].BitRate(), ordered[0].SampleRate(), ordered[3].DurationMS(), ordered[3].Title())
+	}
+	capped, err := OrderClassicAudioAssets(assets, 128000)
+	if err != nil || len(capped) != 2 || capped[0].Flavor != "LW" || capped[1].Flavor != "SLW" {
+		t.Fatalf("capped(128k) = %+v, err=%v", capped, err)
+	}
+	if _, err := OrderClassicAudioAssets(assets, 32000); !errors.Is(err, ErrBitRateLimit) {
+		t.Fatalf("capped(32k) err = %v, want ErrBitRateLimit", err)
+	}
+	if _, err := OrderClassicAudioAssets(assets[:1], 0); !errors.Is(err, ErrNoAudioAssets) {
+		t.Fatalf("video-only err = %v, want ErrNoAudioAssets", err)
+	}
+
+	// VerifyClassicReader must match VerifyClassicChunks across clean, mismatch, and trailing-byte cases.
+	payload := bytes.Repeat([]byte{0x5A, 0xA5, 0x11, 0x22}, 65) // 260 bytes
+	h0 := md5.Sum(payload[:100])
+	h1 := md5.Sum(payload[100:200])
+	h2 := md5.Sum(payload[200:])
+	hAll := md5.Sum(payload)
+	chunks := &ChunksInfo{ChunkSize: 100, Hashes: []string{hex.EncodeToString(h0[:]), hex.EncodeToString(h1[:]), hex.EncodeToString(h2[:])}}
+	rep, err := VerifyClassicReader(bytes.NewReader(payload), chunks, hex.EncodeToString(hAll[:]), int64(len(payload)))
+	if err != nil || !rep.OK || rep.ChunksChecked != 3 || !rep.MD5Checked || rep.ActualSize != 260 {
+		t.Fatalf("VerifyClassicReader clean = %+v err=%v", rep, err)
+	}
+	badPayload := bytes.Clone(payload)
+	badPayload[150] ^= 0xFF
+	badRep, err := VerifyClassicReader(bytes.NewReader(badPayload), chunks, hex.EncodeToString(hAll[:]), int64(len(payload)))
+	if err != nil || badRep.OK || len(badRep.Errors) < 2 {
+		t.Fatalf("VerifyClassicReader mismatch = %+v err=%v", badRep, err)
 	}
 }

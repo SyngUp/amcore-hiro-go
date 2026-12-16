@@ -61,7 +61,7 @@ func TestSBSyncParity(t *testing.T) {
 		t.Fatalf("708B packet SHA-256 = %x, want %s", sum, wantSHA)
 	}
 
-	dec, err := decryptSBSync(pkt, dsid, mid18)
+	dec, err := DecryptSBSync(pkt, dsid, mid18)
 	if err != nil {
 		t.Fatalf("Decrypt: %v", err)
 	}
@@ -89,7 +89,7 @@ func TestSBSyncDynamicRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
 	}
-	dec, err := decryptSBSync(pkt, dsid, mid18)
+	dec, err := DecryptSBSync(pkt, dsid, mid18)
 	if err != nil {
 		t.Fatalf("Decrypt: %v", err)
 	}

@@ -396,10 +396,6 @@ func DecryptSBSync(pkt []byte, dsid uint64, machineID18 []byte) (*DecodedSBSyncP
 	}, nil
 }
 
-func decryptSBSync(pkt []byte, dsid uint64, machineID18 []byte) (*DecodedSBSyncPacket, error) {
-	return DecryptSBSync(pkt, dsid, machineID18)
-}
-
 func parsePlaintext(plain []byte, bootstrap bool) ([]decodedSBSyncTLV, error) {
 	wantLen := PlaintextLen
 	if bootstrap {
@@ -447,8 +443,4 @@ func parsePlaintext(plain []byte, bootstrap bool) ([]decodedSBSyncTLV, error) {
 		return nil, fmt.Errorf("sbsync: trailing bytes at offset %d", off)
 	}
 	return out, nil
-}
-
-func parsePlaintext672(plain []byte) ([]decodedSBSyncTLV, error) {
-	return parsePlaintext(plain, false)
 }
