@@ -28,17 +28,44 @@ type Decoder struct {
 func (d *Decoder) Reset() { *d = Decoder{} }
 
 // Decode accepts an already decoded 1536-sample E-AC-3 access unit with
-// discrete output enabled. It returns nil, nil for the first unit. Call Flush
+// discrete output enabled. Call core.SetDecodeDependent(true) before the
+// first access unit to include custom D0 layouts such as 5.X + 2.
+// Decode returns nil, nil for the first unit. Call Flush
 // once at EOF to recover the last frame. Failed parses leave history intact.
 func (d *Decoder) Decode(core *eac3.Decoder) (*Frame, error) {
-	if core == nil || core.Header().Sync.Bsid < eac3.MinEAC3BSID {
+	if core == nil || core.Header().Sync.Bsid < eac3.MinEAC3BSID && core.Dependent() == nil {
 		return nil, ErrNoJOC
 	}
-	var channels [maxInputs][]float32
-	var lfe []float32
-	n := 0
+	var src downmix
+	if err := src.mapPlanes(core); err != nil {
+		return nil, err
+	}
+	if dep := core.Dependent(); dep != nil {
+		if err := src.mapPlanes(dep); err != nil {
+			return nil, err
+		}
+	}
+	n := 5
+	if src.pair != "" {
+		n = 7
+	}
+	return d.decode(core.AuxData(), src.channels[:n], src.lfe, src.pair)
+}
+
+// TS 102 366 E.2.8.2. A dependent may both replace existing channels and
+// add new ones. Follow the coded order, even for the non-adjacent L/R pair.
+type downmix struct {
+	channels [maxInputs][]float32
+	lfe      []float32
+	pair     string
+}
+
+func (s *downmix) mapPlanes(core *eac3.Decoder) error {
+	if h := core.Header(); h.Chanmape {
+		return s.customMap(h.Chanmap, core)
+	}
 	for i, c := range core.OutputLayout() {
-		j := 0
+		var j int
 		switch c {
 		case eac3.ChannelLeft:
 			j = 0
@@ -51,19 +78,54 @@ func (d *Decoder) Decode(core *eac3.Decoder) (*Frame, error) {
 		case eac3.ChannelRightSurround, eac3.ChannelSideRight:
 			j = 4
 		case eac3.ChannelBackLeft:
-			j = 5
+			j, s.pair = 5, "back"
 		case eac3.ChannelBackRight:
-			j = 6
+			j, s.pair = 6, "back"
 		case eac3.ChannelLFE:
-			lfe = core.Samples(i)
+			s.lfe = core.Samples(i)
 			continue
 		default:
-			return nil, unsupported("core channel %v", c)
+			return unsupported("core channel %v", c)
 		}
-		channels[j] = core.Samples(i)
-		n = max(n, j+1)
+		s.channels[j] = core.Samples(i)
 	}
-	return d.decode(core.AuxData(), channels[:n], lfe, true)
+	return nil
+}
+
+// Table E.1.4 is MSB first. Vhl/Vhr supply Tfl/Tfr in the 5.X + 2
+// downmix. Neither these nor the rear pair are interchangeable with sides.
+func (s *downmix) customMap(mask uint16, dep *eac3.Decoder) error {
+	const rear, height = 0x0200, 0x0010
+	if mask & ^uint16(0xF800|rear|height|1) != 0 || mask&rear != 0 && mask&height != 0 {
+		return unsupported("dependent channel map %#04x", mask)
+	}
+	i := 0
+	put := func(dst *[]float32) {
+		if i < dep.OutputChannels() {
+			*dst = dep.Samples(i)
+		}
+		i++
+	}
+	for k, ch := range [...]int{0, 2, 1, 3, 4} {
+		if mask&(0x8000>>k) != 0 {
+			put(&s.channels[ch])
+		}
+	}
+	if mask&(rear|height) != 0 {
+		s.pair = "back"
+		if mask&height != 0 {
+			s.pair = "front height"
+		}
+		put(&s.channels[5])
+		put(&s.channels[6])
+	}
+	if mask&1 != 0 {
+		put(&s.lfe)
+	}
+	if i != dep.OutputChannels() {
+		return invalid("dependent map %#04x names %d of %d channels", mask, i, dep.OutputChannels())
+	}
+	return nil
 }
 
 // DecodePCM accepts planar PCM from an external core decoder. Supply L, R,
@@ -71,16 +133,16 @@ func (d *Decoder) Decode(core *eac3.Decoder) (*Frame, error) {
 // Pass nil for an absent LFE. All planes must have Samples values. aux is
 // the assembled EMDF data for this same unit. Timing is as for Decode.
 func (d *Decoder) DecodePCM(aux []byte, channels [][]float32, lfe []float32) (*Frame, error) {
-	return d.decode(aux, channels, lfe, false)
+	return d.decode(aux, channels, lfe, "")
 }
 
-func (d *Decoder) decode(aux []byte, channels [][]float32, lfe []float32, core bool) (*Frame, error) {
+func (d *Decoder) decode(aux []byte, channels [][]float32, lfe []float32, pair string) (*Frame, error) {
 	var m Metadata
 	if err := parseMetadata(aux, &m, &d.params); err != nil {
 		return nil, err
 	}
-	if core && (m.Downmix == 2 || m.Downmix == 4) {
-		return nil, unsupported("a front height pair is required, got a horizontal core")
+	if pair != "" && (pair == "front height") != (m.Downmix == 2 || m.Downmix == 4) {
+		return nil, unsupported("core has %s pair for downmix %d", pair, m.Downmix)
 	}
 	if len(channels) != m.Inputs || (m.LFE >= 0) != (lfe != nil) {
 		return nil, unsupported("core does not match downmix %d and LFE assignment", m.Downmix)

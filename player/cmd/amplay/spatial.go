@@ -99,6 +99,7 @@ func inspect(ctx context.Context, f io.ReadSeeker, enc *json.Encoder, positions 
 	if err != nil {
 		return err
 	}
+	d.Decoder().SetDecodeDependent(true)
 	summary := spatialSummary{
 		SampleRate: d.SampleRate(), CoreChannels: d.Channels(), Priming: d.Priming(),
 		ComplexityIndex: d.Config().JOCComplexityIndex,
@@ -119,6 +120,12 @@ func inspect(ctx context.Context, f io.ReadSeeker, enc *json.Encoder, positions 
 		m, err := spatial.ParseMetadata(d.Decoder().AuxData())
 		if err != nil {
 			return err
+		}
+		if summary.AccessUnits == 0 {
+			summary.CoreChannels = m.Inputs
+			if m.LFE >= 0 {
+				summary.CoreChannels++
+			}
 		}
 		summary.AccessUnits++
 		summary.Updates += m.Updates

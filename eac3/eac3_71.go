@@ -1,5 +1,7 @@
 package eac3
 
+import "fmt"
+
 // E-AC-3 7.1 through a dependent substream (clause E.1.2).
 //
 // A 7.1 programme is not one syncframe. It is an independent substream carrying
@@ -23,6 +25,26 @@ package eac3
 // side left (bit 12) and side right (bit 11), plus the back pair (bit 9). See
 // the custom channel map, table E.5.
 const eac3Chanmap71 = 0x1A00
+
+var errDependentLayout = fmt.Errorf("ac3: expected a discrete I0 programme with at most one synchronous D0: %w", ErrUnsupportedEAC3)
+
+// SetDecodeDependent requests the first dependent substream in coded order
+// even when its custom channel map cannot be represented by OutputLayout.
+// This is for discrete I0 or I0+D0 programmes (TS 103 420 annex E.3). Extra
+// dependents, downmixing a dependent programme or misaligned frames fail
+// explicitly in this mode. The normal 5.1 and 7.1 output policies are unchanged.
+func (d *Decoder) SetDecodeDependent(on bool) { d.decodeD0 = on }
+
+// Dependent returns a read-only view of the D0 substream decoded for this
+// access unit, or nil. Its Samples are in coded order. Interpret a custom
+// Header().Chanmap before using them (TS 102 366 table E.1.4). The view is
+// valid until the next DecodeFrame or Reset on the parent.
+func (d *Decoder) Dependent() *Decoder {
+	if d.haveD0 {
+		return d.dep
+	}
+	return nil
+}
 
 // decodeDependent71 is called after the independent substream of an E-AC-3
 // frame is decoded, with full the buffer that began with it. If a dependent
@@ -64,11 +86,14 @@ func (d *Decoder) decodeDependent71(full []byte) error {
 	// the dependent substream but keeps the 5.1 core, the way a decoder that
 	// does not reach for those channels would.
 	d.auSize = d.h.Sync.FrameSize + dh.Sync.FrameSize
-	if !is71Extension(&d.h, dh) {
+	d.coded71 = is71Extension(&d.h, dh)
+	if !d.coded71 && !d.decodeD0 {
 		d.depSkipped = true
 		return nil
 	}
-	d.coded71 = true
+	if d.decodeD0 && (dh.Sync.SampleRate != d.h.Sync.SampleRate || dh.Sync.Samples() != d.nsamp) {
+		return errDependentLayout
+	}
 	// A downmix folds the core, which is already a complete 5.1 mix of the
 	// programme - it is what a 5.1 decoder plays. The side and back channels
 	// have nowhere to go in it, so the dependent is stepped over undecoded, and
@@ -87,7 +112,12 @@ func (d *Decoder) decodeDependent71(full []byte) error {
 	if err := d.dep.DecodeFrame(rest[:dh.Sync.FrameSize]); err != nil {
 		return err
 	}
+	d.haveD0 = true
+	if !d.coded71 {
+		return nil
+	}
 	if d.dep.OutputChannels() != 4 {
+		d.haveD0 = false
 		d.coded71, d.depSkipped = false, true
 		return nil // not the four side/back channels we mapped; keep 5.1
 	}

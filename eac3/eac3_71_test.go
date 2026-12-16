@@ -75,11 +75,11 @@ func TestAuxDataFollowsMergedSubstream(t *testing.T) {
 	d.dep = NewDecoder()
 	d.auxData = []byte{1}
 	d.dep.auxData = []byte{2}
-	d.output71 = true
+	d.output71, d.haveD0 = true, true
 	if got := d.AuxData(); len(got) != 1 || got[0] != 2 {
 		t.Fatalf("7.1 metadata %x", got)
 	}
-	d.output71 = false
+	d.output71, d.haveD0 = false, false
 	if got := d.AuxData(); len(got) != 1 || got[0] != 1 {
 		t.Fatalf("stale dependent metadata %x", got)
 	}

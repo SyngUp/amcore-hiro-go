@@ -50,21 +50,7 @@ func ToneMP4(t testing.TB, prime, padding int) []byte {
 				aux := testAux(objectPayload((seq*11)%62, (seq*7)%62, seq%16), jocPayload(3, seq, seq%5))
 				copy(packet[size-4-len(aux):], aux)
 				be.PutUint16(packet[size-4:], uint16(len(aux)<<5|2))
-				var crc uint16
-				for _, v := range packet[2 : size-2] {
-					crc ^= uint16(v) << 8
-					for range 8 {
-						if crc&0x8000 != 0 {
-							crc = crc<<1 ^ 0x8005
-						} else {
-							crc <<= 1
-						}
-					}
-				}
-				be.PutUint16(packet[size-2:], crc)
-				if err := eac3.CheckCRC(packet); err != nil {
-					t.Fatal(err)
-				}
+				sealPacket(t, packet)
 				seq++
 				out = append(out, packet...)
 			}
@@ -204,5 +190,24 @@ func TestStreamRejectsTruncatedPacket(t *testing.T) {
 			}
 			break
 		}
+	}
+}
+
+func sealPacket(t testing.TB, packet []byte) {
+	t.Helper()
+	var crc uint16
+	for _, v := range packet[2 : len(packet)-2] {
+		crc ^= uint16(v) << 8
+		for range 8 {
+			if crc&0x8000 != 0 {
+				crc = crc<<1 ^ 0x8005
+			} else {
+				crc <<= 1
+			}
+		}
+	}
+	binary.BigEndian.PutUint16(packet[len(packet)-2:], crc)
+	if err := eac3.CheckCRC(packet); err != nil {
+		t.Fatal(err)
 	}
 }

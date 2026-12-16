@@ -180,8 +180,8 @@ func (h *Header) parseEAC3BSI(r *bitReader, have int) error {
 		}
 	}
 
-	// A dependent substream says which channels it carries. This decoder does
-	// not decode dependent substreams, but it has to be able to walk past one.
+	// A reused header must not retain a previous dependent channel map.
+	h.Chanmape, h.Chanmap = false, 0
 	if h.Sync.Strmtyp == StrmtypDependent {
 		h.Chanmape = r.Bool()
 		if h.Chanmape {

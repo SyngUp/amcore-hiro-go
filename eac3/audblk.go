@@ -216,6 +216,8 @@ type Decoder struct {
 	// caller advances past the pair. See eac3_71.go.
 	dep      *Decoder
 	depHdr   Header // the dependent substream's header, reused so a merge allocates nothing
+	decodeD0 bool   // opt into discrete D0 planes for non-7.1 custom maps
+	haveD0   bool
 	output71 bool
 	auSize   int
 
@@ -263,6 +265,7 @@ func NewDecoder() *Decoder {
 // frame's first 256 samples per channel missing the half of the signal that
 // lived in the frame before it.
 func (d *Decoder) Reset() {
+	d.haveD0 = false
 	d.delay = [MaxChannels][windowLen / 2]float32{}
 	// The enhanced band structures cross frames the way the filter bank's
 	// carry over does, so a seek drops them too. A frame that needed them -
@@ -349,6 +352,7 @@ func (d *Decoder) DecodeFrame(frame []byte) error {
 // decodeFrame is DecodeFrame, saying why it failed as well as that it did.
 func (d *Decoder) decodeFrame(frame []byte) (failure, error) {
 	d.output71, d.coded71, d.depSkipped = false, false, false
+	d.haveD0 = false
 	if err := ParseHeader(frame, &d.h); err != nil {
 		return headerFailure(err), err
 	}
@@ -427,6 +431,9 @@ func (d *Decoder) decodeFrame(frame []byte) (failure, error) {
 		return failDependent, err
 	}
 	d.spanSubstreams(full)
+	if d.decodeD0 && d.depSkipped {
+		return failDependent, errDependentLayout
+	}
 	return failNone, nil
 }
 

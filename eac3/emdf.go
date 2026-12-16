@@ -16,10 +16,11 @@ const EMDFSyncWord uint16 = 0x5838
 
 // AuxData returns the concatenated skip-field and trailing auxiliary data of
 // the last decoded substream in the access unit. For a merged 7.1 programme
-// this is the dependent substream (ETSI TS 103 420 clause 8.2). The bytes
+// or an explicit SetDecodeDependent request this is D0 when present
+// (ETSI TS 103 420 clause 8.2). The bytes
 // remain valid until the next DecodeFrame call.
 func (d *Decoder) AuxData() []byte {
-	if d.output71 {
+	if d.haveD0 {
 		return d.dep.auxData
 	}
 	return d.auxData

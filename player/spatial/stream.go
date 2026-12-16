@@ -47,6 +47,7 @@ func NewStream(md *eac3.MP4Decoder, layout Layout) (*Stream, error) {
 	if err != nil {
 		return nil, err
 	}
+	md.Decoder().SetDecodeDependent(true)
 	s := &Stream{core: md, out: out}
 	if err := s.SetPosition(0); err != nil {
 		return nil, err
@@ -101,9 +102,12 @@ func (s *Stream) SetPosition(frame int64) error {
 }
 
 func (s *Stream) decode() (*Frame, error) {
-	_, n, err := s.core.NextAccessUnit()
+	packet, n, err := s.core.NextAccessUnit()
 	if err != nil {
 		return nil, err
+	}
+	if len(packet) != s.core.Decoder().AccessUnitSize() {
+		return nil, invalid("incomplete or extra substream in MP4 sample")
 	}
 	if n != Samples {
 		return nil, unsupported("JOC access unit with %d samples", n)
