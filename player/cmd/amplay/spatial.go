@@ -77,7 +77,7 @@ type spatialSummary struct {
 	SampleRate, CoreChannels                      int
 	Priming, Frames                               int64
 	ComplexityIndex                               uint8
-	AccessUnits, Updates                          int
+	AccessUnits, Updates, SequenceBreaks          int
 	Downmix, Objects, Dynamic, Bands              map[int]int
 	FineRows, SparseRows, SteepRows, TwoPointRows int
 	MinClipGain, MaxClipGain                      float32
@@ -108,6 +108,7 @@ func inspect(ctx context.Context, f io.ReadSeeker, enc *json.Encoder, positions 
 		Downmix:         make(map[int]int), Objects: make(map[int]int), Dynamic: make(map[int]int), Bands: make(map[int]int),
 	}
 	at := -d.Priming()
+	var sequence int
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -129,7 +130,11 @@ func inspect(ctx context.Context, f io.ReadSeeker, enc *json.Encoder, positions 
 			if m.LFE >= 0 {
 				summary.CoreChannels++
 			}
+		} else if m.Sequence != sequence%1023+1 {
+			// A zero restarts the sequence. The normal wrap is 1023 to 1.
+			summary.SequenceBreaks++
 		}
+		sequence = m.Sequence
 		summary.MinClipGain = min(summary.MinClipGain, m.ClipGain)
 		summary.MaxClipGain = max(summary.MaxClipGain, m.ClipGain)
 		summary.AccessUnits++

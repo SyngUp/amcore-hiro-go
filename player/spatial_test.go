@@ -35,7 +35,12 @@ func TestSpatialSelectionAndOrdinaryFallback(t *testing.T) {
 		if h.Format.Spatial != "" || h.Format.ChannelMask != 0 {
 			t.Fatal("source fallback mislabeled", h.Format)
 		}
-		h.Close()
+		if _, err := p.Engine().Activate(h, ActivationRequest{Paused: true}); err != nil {
+			t.Fatal(err)
+		}
+		if path := p.Engine().SignalPath(); path.SpatialRequested == "" || !path.SpatialFallback || path.Decoded.Spatial != "" {
+			t.Fatal("source fallback missing from signal path", path)
+		}
 		p.Close()
 	}
 	if p, err := New(newSongSession(t), WithSpatial("bad-layout")); p != nil || !errors.Is(err, spatial.ErrUnsupported) {

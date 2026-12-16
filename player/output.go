@@ -8,6 +8,7 @@ import (
 
 	"github.com/SyngUp/amcore-hiro-go/playback"
 	"github.com/SyngUp/amcore-hiro-go/player/audio"
+	"github.com/SyngUp/amcore-hiro-go/player/spatial"
 )
 
 // engineOutput lets the engine negotiate a process route independently of
@@ -152,23 +153,27 @@ func (e *Engine) prepareOutputLocked(h *TrackHandle) error {
 // decoder clock and the device's native format. Unknown values stay zero.
 // No temporary URLs, authorization headers or account identities are included.
 type SignalPath struct {
-	Cached              bool                    `json:"cached,omitempty"`
-	TrackID             string                  `json:"trackId,omitempty"`
-	RequestedQuality    string                  `json:"requestedQuality,omitempty"`
-	Quality             string                  `json:"quality,omitempty"`
-	FallbackReason      playback.FallbackReason `json:"fallbackReason,omitempty"`
-	Source              Format                  `json:"source"`
-	Decoded             Format                  `json:"decoded"`
-	PCM                 string                  `json:"pcm,omitempty"`
-	Verified            bool                    `json:"verified"`
-	Output              audio.OutputStatus      `json:"output"`
-	SoundCheck          bool                    `json:"soundCheck"`
-	Gain                float64                 `json:"gain"`
-	Speed               float64                 `json:"speed"`
-	DSP                 bool                    `json:"dsp"`
-	Resampled           bool                    `json:"resampled"`
-	BitPerfectRequested bool                    `json:"bitPerfectRequested"`
-	BitPerfect          bool                    `json:"bitPerfect"`
+	Cached           bool                    `json:"cached,omitempty"`
+	TrackID          string                  `json:"trackId,omitempty"`
+	RequestedQuality string                  `json:"requestedQuality,omitempty"`
+	Quality          string                  `json:"quality,omitempty"`
+	FallbackReason   playback.FallbackReason `json:"fallbackReason,omitempty"`
+	SpatialRequested spatial.Layout          `json:"spatialRequested,omitempty"`
+	// SpatialFallback covers a different source rendition or an active
+	// output with a different speaker map, even at the same channel count.
+	SpatialFallback     bool               `json:"spatialFallback,omitempty"`
+	Source              Format             `json:"source"`
+	Decoded             Format             `json:"decoded"`
+	PCM                 string             `json:"pcm,omitempty"`
+	Verified            bool               `json:"verified"`
+	Output              audio.OutputStatus `json:"output"`
+	SoundCheck          bool               `json:"soundCheck"`
+	Gain                float64            `json:"gain"`
+	Speed               float64            `json:"speed"`
+	DSP                 bool               `json:"dsp"`
+	Resampled           bool               `json:"resampled"`
+	BitPerfectRequested bool               `json:"bitPerfectRequested"`
+	BitPerfect          bool               `json:"bitPerfect"`
 }
 
 // SignalPath reports the current audio chain, including the distinction
@@ -177,6 +182,7 @@ func (e *Engine) SignalPath() SignalPath {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	path := SignalPath{Output: audio.Status(), SoundCheck: e.soundCheck, DSP: e.dsp.active(), BitPerfectRequested: e.directID != ""}
+	path.SpatialRequested = e.spatialLayout
 	h := e.cur
 	if h == nil {
 		return path
@@ -189,6 +195,9 @@ func (e *Engine) SignalPath() SignalPath {
 	}
 	path.Gain, path.Speed = h.Player.Volume(), h.Player.Speed()
 	out := path.Output
+	if l := path.SpatialRequested; l != "" {
+		path.SpatialFallback = path.Decoded.Spatial != l || out.Active && out.ChannelMask != l.ChannelMask()
+	}
 	path.Resampled = out.Active && (out.SampleRate != path.Decoded.SampleRate || out.HardwareRate > 0 && out.HardwareRate != out.SampleRate || path.Speed != 1)
 	path.BitPerfect = path.BitPerfectRequested && out.BitPerfect && out.Active && e.output.OwnsExclusive() &&
 		e.playing && h.directEligible() && !path.Resampled && path.Gain == 1 && !path.DSP && !path.SoundCheck
