@@ -57,7 +57,11 @@ func wait(ctx context.Context, p observer, outputErr func() error, limit time.Du
 		case outputErr() != nil:
 			return audio.ErrDevice
 		case st.Ended:
-			return nil
+			// The mix callback can run a full device buffer ahead. Let the
+			// output catch up only at natural EOF, never on an explicit stop.
+			drain, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			return audio.WaitForOutput(drain)
 		}
 		if !st.Loading && st.Index != index {
 			index, last = st.Index, 0

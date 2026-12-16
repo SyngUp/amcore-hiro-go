@@ -84,6 +84,36 @@ func Status() OutputStatus {
 	return status
 }
 
+// WaitForOutput waits for the playback clock to reach the last frame mixed
+// at the time of the call. The clock uses the device's estimated buffering,
+// just like Player.Position. Call it before exiting after natural playback
+// completion. End callbacks run on the mix timeline so gapless handoffs can
+// still be scheduled ahead. This does not stop or flush any other voice.
+func WaitForOutput(ctx context.Context) error {
+	mu.Lock()
+	target := mixed
+	mu.Unlock()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		mu.Lock()
+		left, rate, active := target-heard(), sampleRate, status.Active
+		mu.Unlock()
+		if err := Err(); err != nil {
+			return errors.Join(ErrDevice, err)
+		}
+		if !active || left <= 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(max(time.Millisecond, frames(left, rate))):
+		}
+	}
+}
+
 // Select changes the shared output. A failed or canceled change restores
 // the previous route and resumes at the last heard frame.
 func (o *Output) Select(ctx context.Context, id string) error {
