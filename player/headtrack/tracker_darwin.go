@@ -18,29 +18,29 @@ var (
 	cmErr   error
 	cmClass objc.Class
 
-	selAlloc              objc.SEL
-	selInit               objc.SEL
-	selRelease            objc.SEL
-	selAuthStatus         objc.SEL
-	selIsAvailable        objc.SEL
-	selStartUpdates       objc.SEL
-	selStopUpdates        objc.SEL
-	selSetMaxConcurrent   objc.SEL
-	selTimestamp          objc.SEL
-	selSensorLocation     objc.SEL
-	selAttitude           objc.SEL
-	selQuaternion         objc.SEL
-	selLocalizedDesc      objc.SEL
-	selUTF8String         objc.SEL
-	selMainBundle         objc.SEL
-	selInfoDict           objc.SEL
-	selObjectForKey       objc.SEL
-	selStringWithUTF8     objc.SEL
-	selLength             objc.SEL
-	clsNSOperationQueue   objc.Class
-	clsNSBundle           objc.Class
-	clsNSString           objc.Class
-	motionUsageKeyNS      objc.ID
+	selAlloc            objc.SEL
+	selInit             objc.SEL
+	selRelease          objc.SEL
+	selAuthStatus       objc.SEL
+	selIsAvailable      objc.SEL
+	selStartUpdates     objc.SEL
+	selStopUpdates      objc.SEL
+	selSetMaxConcurrent objc.SEL
+	selTimestamp        objc.SEL
+	selSensorLocation   objc.SEL
+	selAttitude         objc.SEL
+	selQuaternion       objc.SEL
+	selLocalizedDesc    objc.SEL
+	selUTF8String       objc.SEL
+	selMainBundle       objc.SEL
+	selInfoDict         objc.SEL
+	selObjectForKey     objc.SEL
+	selStringWithUTF8   objc.SEL
+	selLength           objc.SEL
+	clsNSOperationQueue objc.Class
+	clsNSBundle         objc.Class
+	clsNSString         objc.Class
+	motionUsageKeyNS    objc.ID
 )
 
 func loadCoreMotion() error {
