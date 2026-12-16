@@ -26,7 +26,8 @@ func (l speakerLayout) height() bool  { return l == layout512 || l == layout714 
 // ChannelMask returns a decoder's WAVEFORMATEXTENSIBLE mask, or zero for a
 // decoder without an explicit mapping. A decoder can implement ChannelMask()
 // uint32 in addition to Decoder. The default order for 6, 8 and 12 channels
-// is 5.1(side), 7.1 and 7.1.4. A top-front 5.1.2 source must specify 0x560f.
+// is 5.1(side), 7.1 and 7.1.4. Both standard top-front 5.1.2 masks
+// (0x560f with sides, 0x503f with backs) keep heights in the last pair.
 func ChannelMask(d Decoder) uint32 {
 	if m, ok := d.(interface{ ChannelMask() uint32 }); ok {
 		return m.ChannelMask()
@@ -39,7 +40,9 @@ func layoutFor(ch int, mask uint32) speakerLayout {
 	case 6:
 		return layout51
 	case 8:
-		if mask == uint32(layout512) {
+		// Like 5.1(back), 5.1.2(back) has a single surround pair in
+		// slots 4 and 5. Route it to our side surrounds.
+		if mask == uint32(layout512) || mask == 0x503f {
 			return layout512
 		}
 		return layout71

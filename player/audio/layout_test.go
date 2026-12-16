@@ -8,8 +8,10 @@ import (
 )
 
 func TestHeightLayoutsFromWAV(t *testing.T) {
-	for _, layout := range []speakerLayout{layout71, layout512, layout714} {
-		ch := layout.channels()
+	for _, tc := range []struct{ source, want speakerLayout }{
+		{layout71, layout71}, {layout512, layout512}, {0x503f, layout512}, {layout714, layout714},
+	} {
+		ch := tc.source.channels()
 		wav := make([]byte, 68+ch*4)
 		le := binary.LittleEndian
 		copy(wav, "RIFF")
@@ -22,7 +24,7 @@ func TestHeightLayoutsFromWAV(t *testing.T) {
 		le.PutUint16(wav[34:], 32)
 		le.PutUint16(wav[36:], 22)
 		le.PutUint16(wav[38:], 32)
-		le.PutUint32(wav[40:], uint32(layout))
+		le.PutUint32(wav[40:], uint32(tc.source))
 		le.PutUint16(wav[44:], 3)
 		copy(wav[60:], "data")
 		le.PutUint32(wav[64:], uint32(4*ch))
@@ -30,7 +32,7 @@ func TestHeightLayoutsFromWAV(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ChannelMask(d) != uint32(layout) {
+		if ChannelMask(d) != uint32(tc.source) {
 			t.Fatal("dropped mask")
 		}
 		s, err := ReadSound(d)
@@ -38,8 +40,8 @@ func TestHeightLayoutsFromWAV(t *testing.T) {
 			t.Fatal(err)
 		}
 		p := s.NewPlayer()
-		if p.v.layout != layout {
-			t.Fatalf("layout %x, want %x", p.v.layout, layout)
+		if p.v.layout != tc.want {
+			t.Fatalf("source %x: layout %x, want %x", tc.source, p.v.layout, tc.want)
 		}
 		p.Close()
 	}
