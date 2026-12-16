@@ -120,10 +120,10 @@ func listDevices(ctx context.Context) ([]Device, error) {
 }
 
 func openNamedDevice(r route, ahead time.Duration, rate int) (device, int, error) {
-	return openNamedDeviceChannels(r, ahead, rate, channels)
+	return openNamedDeviceChannels(r, ahead, rate, stereoLayout)
 }
 
-func openNamedDeviceChannels(r route, ahead time.Duration, rate, ch int) (device, int, error) {
+func openNamedDeviceChannels(r route, ahead time.Duration, rate int, layout speakerLayout) (device, int, error) {
 	if r.owner != nil {
 		return nil, 0, ErrExclusive
 	}
@@ -137,7 +137,7 @@ func openNamedDeviceChannels(r route, ahead time.Duration, rate, ch int) (device
 	}
 	for _, id := range ids {
 		if deviceString(id, caUID) == uid {
-			return openQueue(ahead, rate, ch, id, true)
+			return openQueue(ahead, rate, layout, id, true)
 		}
 	}
 	return nil, 0, ErrDevice
@@ -149,4 +149,63 @@ func (d *aqDevice) outputStatus() OutputStatus {
 		info.HardwareRate = int(nominalRate(d.id))
 	}
 	return info
+}
+
+// heightMapping checks the output device's preferred layout. An ordinary
+// eight-channel device must never receive 5.1.2 by channel count alone.
+func heightMapping(id uint32, want speakerLayout) (audioChannelLayout, bool) {
+	const preferred = 0x73726e64 // kAudioDevicePropertyPreferredChannelLayout ('srnd')
+	var layout audioChannelLayout
+	if loadCoreAudio() != nil {
+		return layout, false
+	}
+	addr := &audioObjectPropertyAddress{preferred, kAudioObjectPropertyScopeOutput, 0}
+	// AudioChannelLayout header followed by AudioChannelDescriptions
+	// (a label, flags and three float coordinates per speaker).
+	var raw [3 + 5*64]uint32
+	n := uint32(unsafe.Sizeof(raw))
+	if audioObjectGetPropertyData(id, addr, 0, 0, &n, unsafe.Pointer(&raw[0])) != 0 || n < 12 {
+		return layout, false
+	}
+	var have speakerLayout
+	switch raw[0] {
+	case kAudioChannelLayoutTagAtmos512:
+		// Apple's native two-overhead tag locates the pair at top middle.
+		layout.channelLayoutTag = raw[0]
+		return layout, want == layout512
+	case kAudioChannelLayoutTagAtmos714:
+		if want == layout714 {
+			layout.channelLayoutTag = raw[0]
+			return layout, true
+		}
+		have = layout714
+	case kAudioChannelLayoutTagBitmap:
+		have = speakerLayout(raw[1])
+	case 0: // kAudioChannelLayoutTag_UseChannelDescriptions
+		if raw[2] > (n-12)/20 || raw[2] > 64 {
+			return layout, false
+		}
+		for i := range raw[2] {
+			label := raw[3+i*5]
+			switch label {
+			case 33, 34: // RearSurround (CoreAudio's LeftSurround is side)
+				have |= 0x200 << (label - 33)
+			case 52, 54: // LeftTopRear, RightTopRear
+				have |= 0x8000 << (label - 52)
+			default:
+				if label >= 1 && label <= 18 {
+					have |= 1 << (label - 1)
+				}
+			}
+		}
+		// A single pair of Ls/Rs labels denotes the 5.1 surrounds.
+		if want == layout512 && have&0x30 == 0x30 {
+			have |= 0x600
+		}
+	default:
+		return layout, false
+	}
+	layout.channelLayoutTag = kAudioChannelLayoutTagBitmap
+	layout.channelBitmap = uint32(want)
+	return layout, have&want == want
 }

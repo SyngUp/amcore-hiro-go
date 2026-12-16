@@ -18,6 +18,7 @@ type wavDecoder struct {
 	br       io.Reader
 	rate     int
 	channels int
+	mask     uint32
 	bits     int
 	float    bool
 	start    int64 // the data's offset
@@ -62,6 +63,7 @@ func newWAV(r io.ReadSeeker) (*wavDecoder, error) {
 			d.bits = int(binary.LittleEndian.Uint16(b[14:]))
 			if tag == 0xfffe && size >= 40 {
 				// WAVE_FORMAT_EXTENSIBLE: the tag starts the sub-format.
+				d.mask = binary.LittleEndian.Uint32(b[20:])
 				tag = binary.LittleEndian.Uint16(b[24:])
 			}
 			switch {
@@ -97,10 +99,11 @@ func newWAV(r io.ReadSeeker) (*wavDecoder, error) {
 	}
 }
 
-func (d *wavDecoder) frameBytes() int { return d.channels * d.bits / 8 }
-func (d *wavDecoder) SampleRate() int { return d.rate }
-func (d *wavDecoder) Channels() int   { return d.channels }
-func (d *wavDecoder) Len() int64      { return d.length }
+func (d *wavDecoder) frameBytes() int     { return d.channels * d.bits / 8 }
+func (d *wavDecoder) SampleRate() int     { return d.rate }
+func (d *wavDecoder) ChannelMask() uint32 { return d.mask }
+func (d *wavDecoder) Channels() int       { return d.channels }
+func (d *wavDecoder) Len() int64          { return d.length }
 
 func (d *wavDecoder) Read(dst []float32) (int, error) {
 	fb := d.frameBytes()

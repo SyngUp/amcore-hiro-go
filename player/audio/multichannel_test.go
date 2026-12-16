@@ -12,11 +12,11 @@ func setupChannels(t *testing.T, ch int) {
 	t.Helper()
 	setup(t)
 	mu.Lock()
-	outChannels = ch
+	outChannels, outLayout = ch, layoutFor(ch, 0)
 	mu.Unlock()
 	t.Cleanup(func() {
 		mu.Lock()
-		outChannels = channels
+		outChannels, outLayout = channels, stereoLayout
 		mu.Unlock()
 	})
 }
@@ -181,8 +181,8 @@ func TestMultichannelOutputDeviceFallback(t *testing.T) {
 			v.close()
 		}
 		voices = nil
-		outChannels = channels
-		wantedCh = channels
+		outChannels, outLayout = channels, stereoLayout
+		wantedLayout = stereoLayout
 		wanted = defaultRate
 		testMode = origTest
 		mu.Unlock()
@@ -196,8 +196,8 @@ func TestMultichannelOutputDeviceFallback(t *testing.T) {
 		v.close()
 	}
 	voices = nil
-	outChannels = channels
-	wantedCh = channels
+	outChannels, outLayout = channels, stereoLayout
+	wantedLayout = stereoLayout
 	wanted = defaultRate
 	reopens++
 	mu.Unlock()
@@ -216,7 +216,8 @@ func TestMultichannelOutputDeviceFallback(t *testing.T) {
 		openMu.Unlock()
 		return d, rate / 100, nil
 	}
-	openOutputChannels = func(_ time.Duration, rate, ch int) (device, int, error) {
+	openOutputChannels = func(_ time.Duration, rate int, layout speakerLayout) (device, int, error) {
+		ch := layout.channels()
 		openMu.Lock()
 		triedCh = append(triedCh, ch)
 		rej := reject6ch

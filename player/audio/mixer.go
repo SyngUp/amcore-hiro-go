@@ -22,25 +22,12 @@ var (
 	mixFrames   int64
 )
 
-// wanted is the rate and channel count the output was last to run at, under mu.
+// The most recently requested output, under mu. Remember its layout
+// across pauses even when the open device could only accept stereo.
 var (
-	wanted   = defaultRate
-	wantedCh = channels
+	wanted       = defaultRate
+	wantedLayout = stereoLayout
 )
-
-// outputChannels returns the target output channel count for this voice:
-// 6 for SMPTE 5.1, 8 for SMPTE 7.1, and stereo (2) for mono, stereo, or
-// non-standard channel counts.
-func (v *voice) outputChannels() int {
-	switch v.ch {
-	case 6:
-		return 6
-	case 8:
-		return 8
-	default:
-		return channels
-	}
-}
 
 // wantedRate returns the rate the output is to run at: the newest voice
 // playing's, within the rates it opens at, or, with none playing, the one
@@ -51,37 +38,26 @@ func wantedRate() int {
 	return r
 }
 
-// wantedChannels returns the channel count (2, 6, or 8) the output is to open
-// at for the newest playing voice. Under mu.
-func wantedChannels() int {
-	_, ch := wantedFormat()
-	return ch
-}
-
-// wantedFormat returns the (rate, channels) pair for the output to open at. Under mu.
-func wantedFormat() (int, int) {
+// wantedFormat returns the requested rate and speaker layout. Under mu.
+func wantedFormat() (int, speakerLayout) {
 	if selected.rate > 0 {
-		return selected.rate, channels
+		return selected.rate, stereoLayout
 	}
 	for i := len(voices) - 1; i >= 0; i-- {
 		if v := voices[i]; v.playing && !v.closed {
-			wanted = v.outputRate()
-			wantedCh = v.outputChannels()
+			wanted, wantedLayout = v.outputRate(), v.layout
 			break
 		}
 	}
-	return wanted, wantedCh
+	return wanted, wantedLayout
 }
 
-// setFormat tells the mixer the device open runs at (rate, ch).
-func setFormat(rate, ch int) {
+func setFormat(rate int, layout speakerLayout) {
 	mu.Lock()
 	defer mu.Unlock()
 	if !testMode {
-		if ch < 1 || ch > MaxChannels {
-			ch = channels
-		}
-		sampleRate, outChannels, rampFrames = rate, ch, max(rate/200, 1)
+		sampleRate, rampFrames = rate, max(rate/200, 1)
+		outChannels, outLayout = layout.channels(), layout
 	}
 }
 
@@ -196,7 +172,8 @@ type voice struct {
 	fx     *processing
 	src    source
 	rate   float64
-	ch     int   // source channel count: 1..MaxChannels
+	ch     int // source channel count: 1..MaxChannels
+	layout speakerLayout
 	length int64 // frames, or -1
 
 	playing bool // as the API sees it
@@ -532,7 +509,7 @@ func (v *voice) play(out []float32, master float64) (int, bool) {
 		step = v.rate / float64(sampleRate)
 	}
 	if outChannels != channels || v.ch > channels {
-		if step == 1 && v.ch == outChannels && v.st == nil && v.end < 0 &&
+		if step == 1 && v.ch == outChannels && v.layout == outLayout && v.st == nil && v.end < 0 &&
 			v.rampLeft == 0 && v.fadeFrames == 0 && v.playing &&
 			v.gain[1] == 0 && v.gain[2] == 0 && v.gain[0] == v.gain[3] && v.phase == 1 {
 			return v.playMulti1x1(out)
@@ -608,12 +585,10 @@ func (v *voice) playMulti1x1(out []float32) (int, bool) {
 func (v *voice) playMultiSlow(out []float32, step float64) (int, bool) {
 	oc := outChannels
 	sc := v.ch
-	const (
-		cMix = float32(0.70710678)
-		sMix = float32(0.70710678)
-		n51  = float32(1.0 / (1.0 + 0.70710678 + 0.70710678))
-		n71  = float32(1.0 / (1.0 + 0.70710678 + 0.70710678 + 0.70710678))
-	)
+	var routes [MaxChannels]speakerRoute
+	if sc > channels && oc > channels && v.layout != outLayout {
+		routes = speakerRoutes(v.layout, outLayout)
+	}
 	for i := 0; i < len(out); i += oc {
 		for v.phase >= 1 {
 			if !v.next() {
@@ -661,7 +636,7 @@ func (v *voice) playMultiSlow(out []float32, step float64) (int, bool) {
 		}
 
 		switch {
-		case sc == oc:
+		case sc == oc && v.layout == outLayout:
 			// Exact discrete multichannel pass-through (e.g. 5.1 -> 5.1, 7.1 -> 7.1).
 			g := 0.5 * (v.gain[0] + v.gain[3]) * fade
 			for c := range oc {
@@ -675,29 +650,24 @@ func (v *voice) playMultiSlow(out []float32, step float64) (int, bool) {
 			}
 			out[i] += (l*v.gain[0] + r*v.gain[2]) * fade
 			out[i+1] += (l*v.gain[1] + r*v.gain[3]) * fade
-		case sc == 6 && oc == 8:
-			// SMPTE 5.1 (L,R,C,LFE,Ls,Rs) -> SMPTE 7.1 (L,R,C,LFE,BL,BR,SL,SR).
+		case oc == channels && (sc == 6 || sc == 8 || sc == 12):
+			// Lo/Ro with headroom for all non-LFE pairs, including heights.
+			const mix = float32(.70710678)
+			lo, ro := s[0]+mix*s[2], s[1]+mix*s[2]
+			for j := 4; j < sc; j += 2 {
+				lo += mix * s[j]
+				ro += mix * s[j+1]
+			}
+			norm := 1 / (1 + mix*float32(sc/2-1))
+			out[i] += (lo*v.gain[0] + ro*v.gain[2]) * fade * norm
+			out[i+1] += (lo*v.gain[1] + ro*v.gain[3]) * fade * norm
+		case sc == 6 || sc == 8 || sc == 12:
 			g := 0.5 * (v.gain[0] + v.gain[3]) * fade
-			out[i+0] += s[0] * g
-			out[i+1] += s[1] * g
-			out[i+2] += s[2] * g
-			out[i+3] += s[3] * g
-			out[i+6] += s[4] * g
-			out[i+7] += s[5] * g
-		case oc == 2 && sc == 6:
-			// SMPTE 5.1 (L,R,C,LFE,Ls,Rs) fallback Lo/Ro folddown for 2ch hardware.
-			lo := (s[0] + cMix*s[2] + sMix*s[4]) * n51
-			ro := (s[1] + cMix*s[2] + sMix*s[5]) * n51
-			out[i] += (lo*v.gain[0] + ro*v.gain[2]) * fade
-			out[i+1] += (lo*v.gain[1] + ro*v.gain[3]) * fade
-		case oc == 2 && sc == 8:
-			// SMPTE 7.1 (L,R,C,LFE,BL,BR,SL,SR) fallback Lo/Ro folddown for 2ch hardware.
-			lo := (s[0] + cMix*s[2] + sMix*s[4] + sMix*s[6]) * n71
-			ro := (s[1] + cMix*s[2] + sMix*s[5] + sMix*s[7]) * n71
-			out[i] += (lo*v.gain[0] + ro*v.gain[2]) * fade
-			out[i+1] += (lo*v.gain[1] + ro*v.gain[3]) * fade
+			for c, r := range routes[:sc] {
+				out[i+r.index] += s[c] * g * r.gain
+			}
 		case oc == 2:
-			// Non-5.1/7.1 multichannel fallback to stereo: play front L/R.
+			// Unknown multichannel order. Play front L/R.
 			out[i] += (s[0]*v.gain[0] + s[1]*v.gain[2]) * fade
 			out[i+1] += (s[0]*v.gain[1] + s[1]*v.gain[3]) * fade
 		default:

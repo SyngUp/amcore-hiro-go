@@ -44,7 +44,8 @@ func (d *alsaDevice) holds() (int64, bool) {
 	return n, false
 }
 
-func openHardware(id string, ahead time.Duration, rate, bits, ch int) (device, error) {
+func openHardware(id string, ahead time.Duration, rate, bits int, layout speakerLayout) (device, error) {
+	ch := layout.channels()
 	if err := loadALSA(); err != nil {
 		return nil, err
 	}
@@ -87,9 +88,38 @@ func openHardware(id string, ahead time.Duration, rate, bits, ch int) (device, e
 			int(hz) != rate || dir != 0 || int(gotCh) != ch || got != format {
 			return nil, fmt.Errorf("%w: ALSA changed the requested PCM format", ErrDevice)
 		}
+		if err := setALSALayout(pcm, layout); err != nil {
+			return nil, err
+		}
 		d := &alsaDevice{pcm: pcm, format: f, rate: rate, bits: bits, ch: ch}
 		pcm = 0
 		return d, nil
 	}
-	return nil, fmt.Errorf("%w: unsupported ALSA stereo format for %d-bit audio at %d Hz", ErrDevice, bits, rate)
+	return nil, fmt.Errorf("%w: unsupported ALSA format for %d-bit audio at %d Hz", ErrDevice, bits, rate)
+}
+
+// snd_pcm_chmap_t, with entries from enum snd_pcm_chmap_position in pcm.h.
+type alsaChannelMap struct {
+	channels  uint32
+	positions [MaxChannels]uint32
+}
+
+func setALSALayout(pcm uintptr, layout speakerLayout) error {
+	if !layout.height() {
+		return nil
+	}
+	// Without a channel map eight channels can mean a horizontal 7.1
+	// device. Refuse ambiguous height opens and let the mixer fold down.
+	positions := [18]uint32{0: 3, 1: 4, 2: 7, 3: 8, 4: 5, 5: 6, 9: 9, 10: 10, 12: 22, 14: 23, 15: 25, 17: 26}
+	var m alsaChannelMap
+	for i, pos := range positions {
+		if layout&(1<<i) != 0 {
+			m.positions[m.channels] = pos
+			m.channels++
+		}
+	}
+	if sndPcmSetChmap == nil || sndPcmSetChmap(pcm, &m) < 0 {
+		return errSpeakerLayout
+	}
+	return nil
 }

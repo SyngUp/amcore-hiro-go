@@ -8,14 +8,15 @@ import (
 )
 
 // Device identifies a process-local route. An empty ID follows the system
-// default. SampleRate is zero where the backend cannot report it.
+// default. SampleRate and the WAVE speaker mask are zero where unknown.
 type Device struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	Backend    string `json:"backend"`
-	Default    bool   `json:"default,omitempty"`
-	SampleRate int    `json:"sampleRate,omitempty"`
-	Exclusive  bool   `json:"exclusive,omitempty"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Backend     string `json:"backend"`
+	Default     bool   `json:"default,omitempty"`
+	SampleRate  int    `json:"sampleRate,omitempty"`
+	Exclusive   bool   `json:"exclusive,omitempty"`
+	ChannelMask uint32 `json:"channelMask,omitempty"`
 }
 
 // Devices returns available outputs without changing any system settings.
@@ -30,13 +31,15 @@ func Devices(ctx context.Context) ([]Device, error) {
 
 // OutputStatus distinguishes the mixer clock from a verified device rate.
 // BitPerfect describes an exclusive PCM route. The source codec is checked
-// separately by the high-level engine.
+// separately by the high-level engine. Channels and ChannelMask describe
+// the negotiated mixer output, before external system processing.
 type OutputStatus struct {
 	DeviceID     string `json:"deviceId"`
 	Backend      string `json:"backend"`
 	Format       string `json:"format"`
 	SampleRate   int    `json:"sampleRate"`
 	Channels     int    `json:"channels,omitempty"`
+	ChannelMask  uint32 `json:"channelMask,omitempty"`
 	HardwareRate int    `json:"hardwareRate,omitempty"`
 	BitDepth     int    `json:"bitDepth,omitempty"`
 	Exclusive    bool   `json:"exclusive"`
@@ -199,12 +202,12 @@ func outputPlan() (route, *routeChange) {
 	return selected, nil
 }
 
-func openRoute(r route, lat time.Duration, rate, ch int) (device, int, error) {
+func openRoute(r route, lat time.Duration, rate int, layout speakerLayout) (device, int, error) {
 	if r.id == "" {
-		if ch == channels {
+		if layout == stereoLayout {
 			return openOutput(lat, rate)
 		}
-		return openOutputChannels(lat, rate, ch)
+		return openOutputChannels(lat, rate, layout)
 	}
 	mu.Lock()
 	opener := openNamed
@@ -215,10 +218,10 @@ func openRoute(r route, lat time.Duration, rate, ch int) (device, int, error) {
 		n   int
 		err error
 	)
-	if ch == channels {
+	if layout == stereoLayout {
 		d, n, err = opener(r, lat, rate)
 	} else {
-		d, n, err = openerCh(r, lat, rate, ch)
+		d, n, err = openerCh(r, lat, rate, layout)
 	}
 	if err == nil && r.owner != nil {
 		rep, ok := d.(deviceReporter)
@@ -237,7 +240,7 @@ func openRoute(r route, lat time.Duration, rate, ch int) (device, int, error) {
 
 // commitRoute runs on the native output thread. Rejection leaves selected
 // unchanged so the next iteration opens the previous device.
-func commitRoute(r route, job *routeChange, d device, rate, ch int, err error) bool {
+func commitRoute(r route, job *routeChange, d device, rate int, layout speakerLayout, err error) bool {
 	info := OutputStatus{DeviceID: r.id}
 	if err == nil {
 		if rep, ok := d.(deviceReporter); ok {
@@ -245,8 +248,8 @@ func commitRoute(r route, job *routeChange, d device, rate, ch int, err error) b
 		} else {
 			info.Format = "float32"
 		}
-		info.DeviceID, info.SampleRate, info.Channels, info.Active = r.id, rate, ch, true
-
+		info.DeviceID, info.SampleRate, info.Active = r.id, rate, true
+		info.Channels, info.ChannelMask = layout.channels(), uint32(layout)
 	}
 	mu.Lock()
 	defer mu.Unlock()

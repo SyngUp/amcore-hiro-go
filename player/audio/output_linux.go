@@ -31,6 +31,7 @@ var (
 	alsaErr  error
 
 	sndPcmOpen      func(pcm *uintptr, name *byte, stream int32, mode int32) int32
+	sndPcmSetChmap  func(uintptr, *alsaChannelMap) int32
 	sndPcmSetParams func(pcm uintptr, format, access int32, channels, rate uint32, softResample int32, latency uint32) int32
 	sndPcmWritei    func(pcm uintptr, buf unsafe.Pointer, frames uintptr) int
 	sndPcmRecover   func(pcm uintptr, err int32, silent int32) int32
@@ -61,29 +62,42 @@ const (
 	paChanSideRight  = 11
 )
 
-func pulseChannelMap(ch int) *paChannelMap {
-	switch ch {
-	case 6:
-		// SMPTE 5.1: L, R, C, LFE, Ls, Rs (matches Apple Music 5.1(side)).
-		return &paChannelMap{
-			channels: 6,
-			positions: [32]int32{
-				paChanFrontLeft, paChanFrontRight, paChanFrontCtr,
-				paChanLFE, paChanSideLeft, paChanSideRight,
-			},
+// Indexed by WAVE mask bit. PulseAudio calls back speakers "rear" and
+// exposes height positions after the 32 auxiliary channel slots.
+var pulsePositions = [18]int32{
+	0: paChanFrontLeft, 1: paChanFrontRight, 2: paChanFrontCtr, 3: paChanLFE,
+	4: paChanRearLeft, 5: paChanRearRight, 9: paChanSideLeft, 10: paChanSideRight,
+	12: 45, 14: 46, 15: 48, 17: 49,
+}
+
+func (m *paChannelMap) mask() uint32 {
+	var mask uint32
+	if int(m.channels) > len(m.positions) {
+		return 0
+	}
+	for _, position := range m.positions[:m.channels] {
+		for bit, pos := range pulsePositions {
+			if pos != 0 && pos == position {
+				mask |= 1 << bit
+				break
+			}
 		}
-	case 8:
-		// SMPTE 7.1: L, R, C, LFE, BL, BR, SL, SR.
-		return &paChannelMap{
-			channels: 8,
-			positions: [32]int32{
-				paChanFrontLeft, paChanFrontRight, paChanFrontCtr, paChanLFE,
-				paChanRearLeft, paChanRearRight, paChanSideLeft, paChanSideRight,
-			},
-		}
-	default:
+	}
+	return mask
+}
+
+func pulseChannelMap(layout speakerLayout) *paChannelMap {
+	if layout == stereoLayout {
 		return nil
 	}
+	m := new(paChannelMap)
+	for i, pos := range pulsePositions {
+		if layout&(1<<i) != 0 {
+			m.positions[m.channels] = pos
+			m.channels++
+		}
+	}
+	return m
 }
 
 type paBufferAttr struct {
@@ -112,19 +126,22 @@ func appName() string {
 }
 
 func openDevice(ahead time.Duration, rate int) (device, int, error) {
-	return openDeviceChannels(ahead, rate, channels)
+	return openDeviceChannels(ahead, rate, stereoLayout)
 }
 
-func openDeviceChannels(ahead time.Duration, rate, ch int) (device, int, error) {
+func openDeviceChannels(ahead time.Duration, rate int, layout speakerLayout) (device, int, error) {
 	perWrite := rate / 100 // 10 ms
 	if ahead >= 160*time.Millisecond {
 		perWrite = rate / 25 // 40 ms for playback latency
 	}
-	d, perr := openPulse(ahead, rate, perWrite, ch)
+	d, perr := openPulse(ahead, rate, perWrite, layout)
 	if perr == nil {
 		return d, perWrite, nil
 	}
-	d, aerr := openALSA(ahead, rate, ch)
+	if errors.Is(perr, errSpeakerLayout) {
+		return nil, 0, perr
+	}
+	d, aerr := openALSA(ahead, rate, layout)
 	if aerr == nil {
 		return d, perWrite, nil
 	}
@@ -135,7 +152,11 @@ type pulseDevice struct{ s uintptr }
 
 func (d *pulseDevice) smoothClock() bool { return true }
 
-func openPulse(ahead time.Duration, rate, perWrite, ch int) (device, error) {
+func openPulse(ahead time.Duration, rate, perWrite int, layout speakerLayout) (device, error) {
+	if layout.height() {
+		return openPulseSink("", ahead, rate, perWrite, layout)
+	}
+	ch := layout.channels()
 	pulseLoad.Do(func() {
 		lib, err := purego.Dlopen("libpulse-simple.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
 		if err != nil {
@@ -161,7 +182,7 @@ func openPulse(ahead time.Duration, rate, perWrite, ch int) (device, error) {
 		fragSize:  ^uint32(0),
 	}
 	var chmapPtr unsafe.Pointer
-	if cm := pulseChannelMap(ch); cm != nil {
+	if cm := pulseChannelMap(layout); cm != nil {
 		chmapPtr = unsafe.Pointer(cm)
 	}
 	var code int32
@@ -202,6 +223,9 @@ func loadALSA() error {
 		}
 		purego.RegisterLibFunc(&sndPcmOpen, lib, "snd_pcm_open")
 		purego.RegisterLibFunc(&sndPcmSetParams, lib, "snd_pcm_set_params")
+		if sym, err := purego.Dlsym(lib, "snd_pcm_set_chmap"); err == nil {
+			purego.RegisterFunc(&sndPcmSetChmap, sym)
+		}
 		purego.RegisterLibFunc(&sndPcmWritei, lib, "snd_pcm_writei")
 		purego.RegisterLibFunc(&sndPcmRecover, lib, "snd_pcm_recover")
 		purego.RegisterLibFunc(&sndPcmClose, lib, "snd_pcm_close")
@@ -210,7 +234,8 @@ func loadALSA() error {
 	})
 	return alsaErr
 }
-func openALSA(ahead time.Duration, rate, ch int) (device, error) {
+func openALSA(ahead time.Duration, rate int, layout speakerLayout) (device, error) {
+	ch := layout.channels()
 	if err := loadALSA(); err != nil {
 		return nil, err
 	}
@@ -221,6 +246,10 @@ func openALSA(ahead time.Duration, rate, ch int) (device, error) {
 	if e := sndPcmSetParams(pcm, sndPcmFormatFloatLE, sndPcmAccessRWInterleaved, uint32(ch), uint32(rate), 1, uint32(ahead.Microseconds())); e < 0 {
 		sndPcmClose(pcm)
 		return nil, fmt.Errorf("audio: ALSA: %s", sndStrerror(e))
+	}
+	if err := setALSALayout(pcm, layout); err != nil {
+		sndPcmClose(pcm)
+		return nil, err
 	}
 	return &alsaDevice{pcm: pcm, ch: ch}, nil
 }

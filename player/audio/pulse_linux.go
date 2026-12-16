@@ -28,8 +28,8 @@ var (
 	paSinks                      func(uintptr, uintptr, uintptr) uintptr
 	paOperationState             func(uintptr) int32
 	paOperationUnref             func(uintptr)
-	paNewStream                  func(uintptr, string, *paSampleSpec, uintptr) uintptr
-	paPlay                       func(uintptr, string, *paBufferAttr, uint32, uintptr, uintptr) int32
+	paNewStream                  func(uintptr, string, *paSampleSpec, *paChannelMap) uintptr
+	paPlay                       func(uintptr, *byte, *paBufferAttr, uint32, uintptr, uintptr) int32
 	paStreamState                func(uintptr) int32
 	paStreamSink                 func(uintptr) string
 	paWritable                   func(uintptr) uintptr
@@ -45,6 +45,7 @@ type sinkHeader struct {
 	_           uint32 // pa_sink_info.index
 	description *byte
 	spec        paSampleSpec
+	positions   paChannelMap
 }
 
 func pulseString(b *byte) string {
@@ -92,7 +93,7 @@ func loadNativePulse() error {
 			}
 			if value, ok := enumerations.Load(c); ok {
 				list := value.(*[]Device)
-				*list = append(*list, Device{ID: "pulse:" + pulseString(info.name), Name: pulseString(info.description), Backend: "pulse", SampleRate: int(info.spec.rate)})
+				*list = append(*list, Device{ID: "pulse:" + pulseString(info.name), Name: pulseString(info.description), Backend: "pulse", SampleRate: int(info.spec.rate), ChannelMask: info.positions.mask()})
 			}
 		})
 	})
@@ -160,6 +161,10 @@ func pulseDevices(ctx context.Context) ([]Device, error) {
 	if err := p.connect(ctx, until); err != nil {
 		return nil, err
 	}
+	return p.devices(ctx, until)
+}
+
+func (p *nativePulse) devices(ctx context.Context, until time.Time) ([]Device, error) {
 	var list []Device
 	enumerations.Store(p.c, &list)
 	defer enumerations.Delete(p.c)
@@ -179,7 +184,8 @@ func pulseDevices(ctx context.Context) ([]Device, error) {
 	return list, nil
 }
 
-func openPulseSink(sink string, ahead time.Duration, rate, n, ch int) (device, error) {
+func openPulseSink(sink string, ahead time.Duration, rate, n int, layout speakerLayout) (device, error) {
+	ch := layout.channels()
 	p := &nativePulse{sink: sink, ch: ch}
 	success := false
 	defer func() {
@@ -192,18 +198,26 @@ func openPulseSink(sink string, ahead time.Duration, rate, n, ch int) (device, e
 		return nil, err
 	}
 	spec := paSampleSpec{format: paSampleFloat32LE, rate: uint32(rate), channels: uint8(ch)}
-	var chmapPtr uintptr
-	if cm := pulseChannelMap(ch); cm != nil {
-		chmapPtr = uintptr(unsafe.Pointer(cm))
-	}
-	p.s = paNewStream(p.c, appName(), &spec, chmapPtr)
+	p.s = paNewStream(p.c, appName(), &spec, pulseChannelMap(layout))
 	if p.s == 0 {
 		return nil, ErrDevice
 	}
 	frameBytes := uint32(ch * 4)
 	attr := paBufferAttr{maxLength: ^uint32(0), tLength: uint32(int64(ahead)*int64(rate)/int64(time.Second)) * frameBytes, preBuf: ^uint32(0), minReq: uint32(n) * frameBytes, fragSize: ^uint32(0)}
-	const dontMove = 0x0200
-	if paPlay(p.s, sink, &attr, dontMove, 0, 0) < 0 {
+	const (
+		dontMove = 0x0200
+		noRemix  = 0x0020
+	)
+	var target *byte
+	var flags uint32
+	if sink != "" {
+		target = cstr(sink)
+		flags |= dontMove
+	}
+	if layout.height() {
+		flags |= noRemix
+	}
+	if paPlay(p.s, target, &attr, flags, 0, 0) < 0 {
 		return nil, ErrDevice
 	}
 	for paStreamState(p.s) != 2 {
@@ -211,8 +225,27 @@ func openPulseSink(sink string, ahead time.Duration, rate, n, ch int) (device, e
 			return nil, err
 		}
 	}
-	if paStreamSink(p.s) != sink {
+	p.sink = paStreamSink(p.s)
+	if sink != "" && p.sink != sink {
 		return nil, fmt.Errorf("%w: PulseAudio redirected the selected sink", ErrDevice)
+	}
+	if layout.height() {
+		// An accepted stream does not establish what the destination can
+		// reproduce. Check the actual sink before submitting any samples.
+		devices, err := p.devices(context.Background(), until)
+		if err != nil {
+			return nil, err
+		}
+		var mask speakerLayout
+		for _, d := range devices {
+			if d.ID == "pulse:"+p.sink {
+				mask = speakerLayout(d.ChannelMask)
+				break
+			}
+		}
+		if mask&layout != layout {
+			return nil, errSpeakerLayout
+		}
 	}
 	success = true
 	return p, nil
