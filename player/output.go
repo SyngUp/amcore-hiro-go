@@ -24,13 +24,13 @@ type engineOutput interface {
 
 // OutputOptions selects the shared process output by stable device ID.
 // The empty ID follows the system default. BitPerfect requires a named
-// exclusive device and verified stereo ALAC at 16 or 24 bits.
+// exclusive device and verified stereo ALAC or FLAC at 16 or 24 bits.
 type OutputOptions struct {
 	DeviceID   string `json:"deviceId"`
 	BitPerfect bool   `json:"bitPerfect"`
 }
 
-var ErrBitPerfect = errors.New("player: bit-perfect requires exact stereo ALAC, unity gain, no DSP and an exclusive PCM device")
+var ErrBitPerfect = errors.New("player: bit-perfect requires exact stereo ALAC or FLAC, unity gain, no DSP and an exclusive PCM device")
 
 // OutputDevices enumerates available endpoints without changing the OS default.
 func OutputDevices(ctx context.Context) ([]audio.Device, error) { return audio.Devices(ctx) }
