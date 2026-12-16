@@ -837,41 +837,9 @@ func (c *StoreClient) LoadBag(ctx context.Context) (map[string]any, error) {
 }
 
 // LoadBagWithHeaders fetches and caches Apple's Store URL bag, attaching optional
-// extraHeaders on the bag GET request when the cache is cold.
+// extraHeaders on the bag GET request when the cache is cold, and deduplicating
+// concurrent cold-start requests via singleflight.
 func (c *StoreClient) LoadBagWithHeaders(ctx context.Context, extraHeaders map[string]string) (map[string]any, error) {
-	if len(extraHeaders) == 0 {
-		c.mu.Lock()
-		if c.bag != nil {
-			b := c.bag
-			c.mu.Unlock()
-			return b, nil
-		}
-		c.mu.Unlock()
-		return c.bagFlight.Do(ctx, struct{}{}, func(shared context.Context) (map[string]any, error) {
-			c.mu.Lock()
-			cached := c.bag
-			c.mu.Unlock()
-			if cached != nil {
-				return cached, nil
-			}
-			fetchCtx, cancel := context.WithTimeout(shared, 30*time.Second)
-			defer cancel()
-			doc, err := c.fetchBag(fetchCtx)
-			if err != nil {
-				return nil, err
-			}
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			if err := fetchCtx.Err(); err != nil {
-				return nil, err
-			}
-			c.bag = doc
-			if sf := storefrontFromBag(doc); sf != "" {
-				c.storefront = sf
-			}
-			return doc, nil
-		})
-	}
 	c.mu.Lock()
 	if c.bag != nil {
 		b := c.bag
@@ -879,19 +847,37 @@ func (c *StoreClient) LoadBagWithHeaders(ctx context.Context, extraHeaders map[s
 		return b, nil
 	}
 	c.mu.Unlock()
-	fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	doc, err := c.fetchBagWithHeaders(fetchCtx, extraHeaders)
-	if err != nil {
-		return nil, err
+	var hdrCopy map[string]string
+	if len(extraHeaders) > 0 {
+		hdrCopy = make(map[string]string, len(extraHeaders))
+		for k, v := range extraHeaders {
+			hdrCopy[k] = v
+		}
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.bag = doc
-	if sf := storefrontFromBag(doc); sf != "" {
-		c.storefront = sf
-	}
-	return doc, nil
+	return c.bagFlight.Do(ctx, struct{}{}, func(shared context.Context) (map[string]any, error) {
+		c.mu.Lock()
+		cached := c.bag
+		c.mu.Unlock()
+		if cached != nil {
+			return cached, nil
+		}
+		fetchCtx, cancel := context.WithTimeout(shared, 30*time.Second)
+		defer cancel()
+		doc, err := c.fetchBagWithHeaders(fetchCtx, hdrCopy)
+		if err != nil {
+			return nil, err
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if err := fetchCtx.Err(); err != nil {
+			return nil, err
+		}
+		c.bag = doc
+		if sf := storefrontFromBag(doc); sf != "" {
+			c.storefront = sf
+		}
+		return doc, nil
+	})
 }
 
 // BagRequestURL returns the Store URL bag endpoint augmented with the JSON and

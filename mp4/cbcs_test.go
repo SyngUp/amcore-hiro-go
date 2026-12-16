@@ -293,3 +293,57 @@ func TestWalkRawBoxesHandlesUint64OverflowAndDecryptSegmentNoDataOffset(t *testi
 		t.Fatalf("decrypted payload = %x, want %x", out[len(moof)+8:], plain)
 	}
 }
+
+func TestDecryptSegmentMultiTrafBaseDataOffsetAndOrphanMoof(t *testing.T) {
+	mkBox := func(typ string, payload []byte) []byte {
+		out := make([]byte, 8+len(payload))
+		binary.BigEndian.PutUint32(out[0:4], uint32(len(out)))
+		copy(out[4:8], typ)
+		copy(out[8:], payload)
+		return out
+	}
+	// Two trafs, each with explicit tfhd.base_data_offset pointing to distinct 16-byte samples in mdat.
+	mfhd := mkBox("mfhd", []byte{0, 0, 0, 0, 0, 0, 0, 1})
+	// Build placeholder trafs to measure moof size (base_data_offset=0x000001 | default_sample_size=0x000010).
+	mkTraf := func(trackID uint32, baseOff uint64) []byte {
+		tfhdPayload := make([]byte, 4+4+8+4)
+		binary.BigEndian.PutUint32(tfhdPayload[0:4], 0x000011)
+		binary.BigEndian.PutUint32(tfhdPayload[4:8], trackID)
+		binary.BigEndian.PutUint64(tfhdPayload[8:16], baseOff)
+		binary.BigEndian.PutUint32(tfhdPayload[16:20], 16)
+		tfhd := mkBox("tfhd", tfhdPayload)
+		trun := mkBox("trun", []byte{0, 0, 0, 0, 0, 0, 0, 1})
+		return mkBox("traf", append(tfhd, trun...))
+	}
+	dummyMoof := mkBox("moof", append(mfhd, append(mkTraf(1, 0), mkTraf(2, 0)...)...))
+	mdatPayloadStart := uint64(len(dummyMoof) + 8)
+	moof := mkBox("moof", append(mfhd, append(mkTraf(1, mdatPayloadStart), mkTraf(2, mdatPayloadStart+16)...)...))
+	s1 := bytes.Repeat([]byte{0x01}, 16)
+	s2 := bytes.Repeat([]byte{0x02}, 16)
+	mdat := mkBox("mdat", append(bytes.Clone(s1), s2...))
+	seg := append(bytes.Clone(moof), mdat...)
+
+	var seen []byte
+	rec := SampleDecrypterFunc(func(sample []byte, _ SampleEncryption) error {
+		seen = append(seen, sample[0])
+		return nil
+	})
+	if _, err := DecryptSegment(seg, InitEncryption{Scheme: "cbcs", DefaultConstantIV: make([]byte, 16)}, rec); err != nil {
+		t.Fatalf("DecryptSegment multi-traf: %v", err)
+	}
+	if !bytes.Equal(seen, []byte{1, 2}) {
+		t.Fatalf("multi-traf decrypted sample markers = %v, want [1 2]", seen)
+	}
+
+	// Trailing orphan moof without matching mdat must return an error.
+	withTrailing := append(bytes.Clone(seg), moof...)
+	if _, err := DecryptSegment(withTrailing, InitEncryption{Scheme: "cbcs", DefaultConstantIV: make([]byte, 16)}, rec); err == nil {
+		t.Fatal("expected error for trailing orphan moof without mdat")
+	}
+
+	// Back-to-back moof without intervening mdat must return an error.
+	doubleMoof := append(bytes.Clone(moof), seg...)
+	if _, err := DecryptSegment(doubleMoof, InitEncryption{Scheme: "cbcs", DefaultConstantIV: make([]byte, 16)}, rec); err == nil {
+		t.Fatal("expected error for consecutive moof without mdat")
+	}
+}

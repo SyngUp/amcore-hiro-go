@@ -358,6 +358,13 @@ func TestNativeClassicFallbackAndBootstrapHLS(t *testing.T) {
 	if _, err := native(t.Context(), nc, "123", "aac", File{Path: t.TempDir() + "/out.m4a"}); err != nil || c.web != 1 {
 		t.Fatalf("web fallback: web=%d err=%v", c.web, err)
 	}
+	// When Classic fails and no HLS/WebPlayback fallback succeeds, preserve the Classic root cause.
+	cFail := &classicReviewClient{nativeTestClient: &nativeTestClient{Client: srv.Client()}, seed: seed,
+		first: &amcore.DispatchResult{ClassicAssets: bad}, second: &amcore.DispatchResult{ClassicAssets: bad}}
+	_, err := native(t.Context(), cFail, "123", "alac", File{Path: filepath.Join(t.TempDir(), "out.m4v")})
+	if err == nil || !strings.Contains(err.Error(), "sinf2") {
+		t.Fatalf("expected classic sinf2 root cause in error, got %v", err)
+	}
 }
 
 func TestFetchClassicAssetPreservesCooldown(t *testing.T) {

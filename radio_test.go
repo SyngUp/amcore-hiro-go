@@ -8,12 +8,17 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"math/big"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
+	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
 
 func TestNormalizeStationID(t *testing.T) {
@@ -298,5 +303,131 @@ video_1080.m3u8
 	if err != nil || !resolved.IsVideo || !resolved.IsDualTrack || !resolved.Geoblocked ||
 		!strings.HasSuffix(resolved.MediaURL, "/video_1080.m3u8") || !strings.HasSuffix(resolved.AudioURL, "/audio.m3u8") {
 		t.Fatalf("ResolveRadioPlaylist = %+v, %v", resolved, err)
+	}
+}
+
+func TestRadioKeyWithOptionsClonesQueryParamsOnCancel(t *testing.T) {
+	certDER := makeSelfSignedDERCert(t)
+	certStarted := make(chan struct{})
+	releaseCert := make(chan struct{})
+	postDone := make(chan map[string]any, 1)
+
+	cl := testLeaseClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cert.der":
+			close(certStarted)
+			<-releaseCert
+			_, _ = w.Write(certDER)
+		case "/v1/hls/streaming-key-delivery":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			postDone <- body
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	mgr := &Manager{
+		accounts: []*managedAccount{
+			{name: "default", region: "us", client: cl},
+		},
+		keys:    NewKeyStore("", 16),
+		flights: make(map[string]*keyFlight),
+	}
+	params := map[string]any{"token": "initial", "nested": map[string]any{"k": "v1"}}
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = mgr.RadioKeyWithOptions(ctx, "default", "skd://hls/1", "https://static.apple.com/cert.der", RadioKeyOptions{
+			KeyServerURL:             "https://play.itunes.apple.com/v1/hls/streaming-key-delivery",
+			KeyServerQueryParameters: params,
+		})
+	}()
+	<-certStarted
+	cancel()
+	wg.Wait()
+	// Mutating caller's map after cancellation must not race or affect the detached flight.
+	params["token"] = "mutated"
+	params["nested"].(map[string]any)["k"] = "v2"
+	close(releaseCert)
+
+	body := <-postDone
+	sr, _ := body["streaming-request"].(map[string]any)
+	keys, _ := sr["streaming-keys"].([]any)
+	if len(keys) != 1 {
+		t.Fatalf("unexpected streaming-keys: %+v", body)
+	}
+	entry, _ := keys[0].(map[string]any)
+	if entry["token"] != "initial" || entry["nested"].(map[string]any)["k"] != "v1" {
+		t.Fatalf("detached flight observed caller mutation: %+v", entry)
+	}
+}
+
+func TestFetchRadioKeyPreservesCooldownAndTopLevelSessionFailure(t *testing.T) {
+	certDER := makeSelfSignedDERCert(t)
+	noRetryCtx := schedule.WithMaxRetries(context.Background(), 0)
+
+	cl429 := testLeaseClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	_, err := cl429.FetchRadioKeyWithOptions(noRetryCtx, "skd://hls/1", certDER, RadioKeyOptions{
+		KeyServerURL: "https://play.itunes.apple.com/v1/hls/streaming-key-delivery",
+	})
+	if st, ok := mediahttp.Cooldown(err); !ok || st.StatusCode != http.StatusTooManyRequests || st.RetryAfter != 60*time.Second {
+		t.Fatalf("expected 429 cooldown RetryAfter=60s, got (%+v, %v) err=%v", st, ok, err)
+	}
+
+	cl5002 := testLeaseClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"errorCode":5002}`))
+	})
+	_, err = cl5002.FetchRadioKeyWithOptions(noRetryCtx, "skd://hls/1", certDER, RadioKeyOptions{
+		KeyServerURL: "https://play.itunes.apple.com/v1/hls/streaming-key-delivery",
+	})
+	if !errors.Is(err, ErrSessionExpired) {
+		t.Fatalf("expected ErrSessionExpired for top-level errorCode=5002, got %v", err)
+	}
+}
+
+func TestResolveRadioPlaylistMixedAudioRedirectAndOversize(t *testing.T) {
+	cl := testLeaseClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/mixed/master.m3u8":
+			_, _ = w.Write([]byte(`#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.640028",AUDIO="audio-stereo-256"
+video.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=256000,CODECS="mp4a.40.2",AUDIO="audio-stereo-256"
+audio.m3u8
+`))
+		case "/live":
+			http.Redirect(w, r, "https://example.org/cdn/master.m3u8", http.StatusFound)
+		case "/cdn/master.m3u8":
+			_, _ = w.Write([]byte(`#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=256000,CODECS="mp4a.40.2",AUDIO="audio-stereo-256"
+audio.m3u8
+`))
+		case "/huge.m3u8":
+			_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=64000,CODECS=\"mp4a.40.2\",AUDIO=\"audio-stereo-64\"\nlow.m3u8\n"))
+			_, _ = w.Write([]byte(strings.Repeat("#padding\n", (maxRadioResponseBytes/9)+10)))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	mixed, err := cl.ResolveRadioPlaylist(context.Background(), "https://example.org/mixed/master.m3u8", "aac", "best", false)
+	if err != nil || mixed.IsVideo || !strings.HasSuffix(mixed.MediaURL, "/audio.m3u8") {
+		t.Fatalf("mixed preferVideo=false = %+v, %v; want audio.m3u8", mixed, err)
+	}
+
+	redir, err := cl.ResolveRadioPlaylist(context.Background(), "https://example.org/live", "aac", "best", false)
+	if err != nil || redir.MediaURL != "https://example.org/cdn/audio.m3u8" || redir.HLSURL != "https://example.org/live" {
+		t.Fatalf("redirect resolve = %+v, %v; want MediaURL=https://example.org/cdn/audio.m3u8", redir, err)
+	}
+
+	if _, err := cl.ResolveRadioPlaylist(context.Background(), "https://example.org/huge.m3u8", "aac", "best", false); err == nil {
+		t.Fatal("expected error for oversized radio playlist")
 	}
 }

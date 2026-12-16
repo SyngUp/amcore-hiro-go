@@ -21,10 +21,13 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/internal/plist"
+	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
 
 const (
@@ -396,10 +399,12 @@ func parseGSASessionPlist(clear []byte) (map[string]any, error) {
 // WindowsGrandSlamClient performs GrandSlam SRP-6a and 2FA authentication
 // using a Windows platform=2 Anisette DeviceProfile.
 type WindowsGrandSlamClient struct {
-	http    *http.Client
-	profile *DeviceProfile
-	nowFn   func() time.Time
-	URLs    map[string]string
+	http         *http.Client
+	profile      *DeviceProfile
+	nowFn        func() time.Time
+	mu           sync.RWMutex
+	lookupFlight schedule.FlightGroup[struct{}, map[string]string]
+	URLs         map[string]string
 }
 
 // NewWindowsGrandSlamClient creates a WindowsGrandSlamClient bound to a 208B Windows profile.
@@ -413,16 +418,38 @@ func NewWindowsGrandSlamClient(hc *http.Client, profile *DeviceProfile, urls map
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	copied := make(map[string]string, len(urls))
-	for k, v := range urls {
-		copied[k] = v
-	}
 	return &WindowsGrandSlamClient{
 		http:    hc,
 		profile: profile,
 		nowFn:   nowFn,
-		URLs:    copied,
+		URLs:    cloneStringMap(urls),
 	}, nil
+}
+
+func cloneStringMap(m map[string]string) map[string]string {
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func (c *WindowsGrandSlamClient) urlFor(key string) string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.URLs[key]
+}
+
+func (c *WindowsGrandSlamClient) urlsSnapshot() map[string]string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return cloneStringMap(c.URLs)
+}
+
+func (c *WindowsGrandSlamClient) hasURLs() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.URLs) > 0
 }
 
 // Headers returns fresh Windows GrandSlam authentication headers for the current clock instant.
@@ -456,18 +483,32 @@ func (c *WindowsGrandSlamClient) Headers() (map[string]string, error) {
 	return anisette, nil
 }
 
-// Lookup fetches and caches the GrandSlam URL bag dictionary.
+// Lookup fetches and caches the GrandSlam URL bag dictionary, deduplicating
+// concurrent lookups and returning an independent copy.
 func (c *WindowsGrandSlamClient) Lookup(ctx context.Context) (map[string]string, error) {
-	hdrs, err := c.Headers()
+	urls, err := c.lookupFlight.Do(ctx, struct{}{}, func(shared context.Context) (map[string]string, error) {
+		hdrs, err := c.Headers()
+		if err != nil {
+			return nil, err
+		}
+		fetchCtx, cancel := context.WithTimeout(shared, 30*time.Second)
+		defer cancel()
+		fetched, err := LookupGSAURLs(fetchCtx, c.http, hdrs)
+		if err != nil {
+			return nil, err
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if err := fetchCtx.Err(); err != nil {
+			return nil, err
+		}
+		c.URLs = cloneStringMap(fetched)
+		return fetched, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	urls, err := LookupGSAURLs(ctx, c.http, hdrs)
-	if err != nil {
-		return nil, err
-	}
-	c.URLs = urls
-	return urls, nil
+	return cloneStringMap(urls), nil
 }
 
 func gsaClientData(headers map[string]string) map[string]any {
@@ -707,7 +748,7 @@ func (c *WindowsGrandSlamClient) triggerTrustedDevice(ctx context.Context, compl
 	if trustedDeviceCodeAlreadySent(complete, session) {
 		return true, nil
 	}
-	target := c.URLs["trustedDeviceSecondaryAuth"]
+	target := c.urlFor("trustedDeviceSecondaryAuth")
 	if target == "" {
 		return false, errors.New("auth: URL bag has no trustedDeviceSecondaryAuth entry")
 	}
@@ -727,7 +768,7 @@ func (c *WindowsGrandSlamClient) triggerTrustedDevice(ctx context.Context, compl
 
 // SubmitTrustedDeviceCode submits a 6-digit trusted-device 2FA code to GrandSlam.
 func (c *WindowsGrandSlamClient) SubmitTrustedDeviceCode(ctx context.Context, session map[string]any, code string) error {
-	target := c.URLs["validateCode"]
+	target := c.urlFor("validateCode")
 	if target == "" {
 		return errors.New("auth: URL bag has no validateCode entry")
 	}
@@ -780,7 +821,7 @@ func (c *WindowsGrandSlamClient) verifyTwoFactor(
 		return errors.New("auth: the account requires SMS verification; choose the SMS method")
 	}
 	if useSMS {
-		secURL := c.URLs["secondaryAuth"]
+		secURL := c.urlFor("secondaryAuth")
 		if secURL == "" {
 			return errors.New("auth: URL bag has no secondaryAuth entry")
 		}
@@ -805,7 +846,7 @@ func (c *WindowsGrandSlamClient) verifyTwoFactor(
 				ADSID:         stringField(session, "adsid"),
 				Status:        st,
 				Session:       session,
-				URLs:          c.URLs,
+				URLs:          c.urlsSnapshot(),
 				TrustedPhones: choices,
 			}
 		}
@@ -868,7 +909,7 @@ func (c *WindowsGrandSlamClient) verifyTwoFactor(
 			ADSID:       stringField(session, "adsid"),
 			Status:      st,
 			Session:     session,
-			URLs:        c.URLs,
+			URLs:        c.urlsSnapshot(),
 		}
 	}
 	if _, err := c.triggerTrustedDevice(ctx, complete, session, token); err != nil {
@@ -893,12 +934,12 @@ func (c *WindowsGrandSlamClient) Login(
 	if email == "" || password == "" {
 		return nil, errors.New("auth: account name and password are required")
 	}
-	if len(c.URLs) == 0 {
+	if !c.hasURLs() {
 		if _, err := c.Lookup(ctx); err != nil {
 			return nil, err
 		}
 	}
-	service := c.URLs["gsService"]
+	service := c.urlFor("gsService")
 	if service == "" {
 		return nil, errors.New("auth: URL bag has no gsService entry")
 	}
@@ -1597,19 +1638,20 @@ func EstablishWindowsPlaybackContext(
 		if dispatchURL == "" {
 			dispatchURL = defaultPlayDispatchURL
 		}
-		status, _, respBody, rerr := RequestWindowsStore(ctx, storeClient, session, windowsProfile, http.MethodPost, dispatchURL, body, trackHdrs, !opts.NoSign, opts.TZOffset, opts.AcceptLanguage, now)
+		status, respHdr, respBody, rerr := RequestWindowsStore(ctx, storeClient, session, windowsProfile, http.MethodPost, dispatchURL, body, trackHdrs, !opts.NoSign, opts.TZOffset, opts.AcceptLanguage, now)
 		if rerr != nil {
 			return nil, rerr
 		}
-		if status == http.StatusOK {
-			trackDoc, derr := decodeWindowsPlaybackResponse(respBody)
-			if derr != nil {
-				return nil, derr
-			}
-			activeDoc = trackDoc
-			if trackURL, terr := fairplay.DispatchPlaylistURL(trackDoc); terr == nil {
-				playlistURL = trackURL
-			}
+		if status != http.StatusOK {
+			return nil, windowsHTTPStatusError("Windows subPlaybackDispatch track fallback", status, respHdr, respBody)
+		}
+		trackDoc, derr := decodeWindowsPlaybackResponse(respBody)
+		if derr != nil {
+			return nil, derr
+		}
+		activeDoc = trackDoc
+		if trackURL, terr := fairplay.DispatchPlaylistURL(trackDoc); terr == nil {
+			playlistURL = trackURL
 		}
 	}
 	out.DispatchDocument = activeDoc
@@ -1807,14 +1849,52 @@ func RequestWindowsSubPlaybackDispatch(
 	if dispatchURL == "" {
 		dispatchURL = defaultPlayDispatchURL
 	}
-	status, _, respBody, err := RequestWindowsStore(ctx, storeClient, session, windowsProfile, http.MethodPost, dispatchURL, body, extra, sign, tzOffset, acceptLanguage, now)
+	status, respHdr, respBody, err := RequestWindowsStore(ctx, storeClient, session, windowsProfile, http.MethodPost, dispatchURL, body, extra, sign, tzOffset, acceptLanguage, now)
 	if err != nil {
 		return nil, err
 	}
 	if status != http.StatusOK {
-		return nil, fmt.Errorf("auth: Windows subPlaybackDispatch HTTP %d", status)
+		return nil, windowsHTTPStatusError("Windows subPlaybackDispatch", status, respHdr, respBody)
 	}
 	return decodePlistOrJSON(respBody)
+}
+
+type windowsStatusError struct {
+	op         string
+	status     int
+	retryAfter time.Duration
+	sessionErr error
+}
+
+func windowsHTTPStatusError(op string, status int, hdr http.Header, body []byte) error {
+	var doc map[string]any
+	if len(body) > 0 {
+		doc, _ = decodeWindowsPlaybackResponse(body)
+	}
+	e := &windowsStatusError{op: op, status: status}
+	if status == http.StatusTooManyRequests || (hdr != nil && hdr.Get("Retry-After") != "") {
+		e.retryAfter = ampapi.DefaultRetryDelay(hdr)
+	}
+	if sf := ClassifySessionFailure(status, doc); sf != nil {
+		e.sessionErr = fmt.Errorf("%w: %s %s", ErrSessionExpired, op, sf.Reason)
+	}
+	return e
+}
+
+func (e *windowsStatusError) Error() string {
+	if e.sessionErr != nil {
+		return e.sessionErr.Error()
+	}
+	return fmt.Sprintf("auth: %s HTTP %d", e.op, e.status)
+}
+
+func (e *windowsStatusError) Unwrap() []error {
+	var errs []error
+	if e.sessionErr != nil {
+		errs = append(errs, e.sessionErr)
+	}
+	errs = append(errs, ampapi.RequestError{StatusCode: e.status, RetryAfter: e.retryAfter})
+	return errs
 }
 
 // RequestWindowsFPSLicense sends a FairPlay /fps license request over a Windows

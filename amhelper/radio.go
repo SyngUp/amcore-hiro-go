@@ -29,7 +29,16 @@ type RadioEngine interface {
 	RadioKey(ctx context.Context, selector, keyURI, certURL, keyServerURL, event string) (*fairplay.Key, error)
 }
 
-var _ RadioEngine = (*amcore.Manager)(nil)
+// RadioKeyOptionsEngine is an optional extension of [RadioEngine] that accepts
+// full [amcore.RadioKeyOptions] (including StationID and KeyServerQueryParameters).
+type RadioKeyOptionsEngine interface {
+	RadioKeyWithOptions(ctx context.Context, selector, keyURI, certURL string, opts amcore.RadioKeyOptions) (*fairplay.Key, error)
+}
+
+var (
+	_ RadioEngine           = (*amcore.Manager)(nil)
+	_ RadioKeyOptionsEngine = (*amcore.Manager)(nil)
+)
 
 // RadioStreamOptions configures [StreamRadio].
 type RadioStreamOptions struct {
@@ -275,7 +284,16 @@ func StreamRadio(
 					kerr  error
 				)
 				if amcore.IsRadioKeyURI(keyURI) || (asset.KeyServerURL != "" && asset.KeyServerURL != amcore.RadioFPSURL && strings.HasPrefix(keyURI, "skd://")) {
-					fpKey, kerr = eng.RadioKey(ctx, opts.Selector, keyURI, asset.CertURL, asset.KeyServerURL, opts.Event)
+					if ext, ok := eng.(RadioKeyOptionsEngine); ok {
+						fpKey, kerr = ext.RadioKeyWithOptions(ctx, opts.Selector, keyURI, asset.CertURL, amcore.RadioKeyOptions{
+							KeyServerURL:             asset.KeyServerURL,
+							Event:                    opts.Event,
+							StationID:                info.StationID,
+							KeyServerQueryParameters: asset.KeyServerQueryParameters,
+						})
+					} else {
+						fpKey, kerr = eng.RadioKey(ctx, opts.Selector, keyURI, asset.CertURL, asset.KeyServerURL, opts.Event)
+					}
 				} else if fp, ok := eng.(FairPlayEngine); ok {
 					fpKey, kerr = fp.Key(ctx, info.StationID, keyURI)
 				} else {

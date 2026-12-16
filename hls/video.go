@@ -685,11 +685,12 @@ func (m *MasterPlaylist) ByQuality(quality string, alacMax int) (VideoVariant, b
 	if m == nil {
 		return VideoVariant{}, false
 	}
-	q := strings.ToLower(strings.TrimSpace(quality))
-	if IsAudioGroupQuality(q) {
-		v, err := m.SelectAudioGroup(q)
+	trimmed := strings.TrimSpace(quality)
+	if IsAudioGroupQuality(trimmed) {
+		v, err := m.SelectAudioGroup(trimmed)
 		return v, err == nil
 	}
+	q := strings.ToLower(trimmed)
 	if q == "auto" {
 		for _, cand := range []string{"hi-res", "alac", "atmos", "ac3", "aac"} {
 			if v, ok := m.ByQuality(cand, alacMax); ok {
@@ -722,9 +723,28 @@ func (m *MasterPlaylist) ByQuality(quality string, alacMax int) (VideoVariant, b
 			}
 			list = append(list, v)
 		}
-		return pickMax(list, func(v VideoVariant) int {
-			return v.SampleRate()*1000000 + v.BitDepth()*1000 + v.Bandwidth/1000
-		})
+		if len(list) == 0 {
+			return VideoVariant{}, false
+		}
+		best := list[0]
+		for _, v := range list[1:] {
+			if vsr, bsr := v.SampleRate(), best.SampleRate(); vsr != bsr {
+				if vsr > bsr {
+					best = v
+				}
+				continue
+			}
+			if vbd, bbd := v.BitDepth(), best.BitDepth(); vbd != bbd {
+				if vbd > bbd {
+					best = v
+				}
+				continue
+			}
+			if v.Bandwidth > best.Bandwidth {
+				best = v
+			}
+		}
+		return best, true
 	case "atmos":
 		var list []VideoVariant
 		for _, v := range m.Variants {

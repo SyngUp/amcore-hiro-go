@@ -476,6 +476,40 @@ func PatchCodecBoxes(buf []byte) map[string]int {
 	return PatchClassicCodecBoxes(buf, nil)
 }
 
+func classifyClassicTrackProtection(buf []byte, tr classicTrack) (encrypted bool, err error) {
+	stsd, ok := findRawBox(buf, tr.stbl.payload, tr.stbl.end, "stsd")
+	if !ok || stsd.payload+8 > stsd.end {
+		return false, nil
+	}
+	entryCount := int(binary.BigEndian.Uint32(buf[stsd.payload+4 : stsd.payload+8]))
+	var sawEncrypted, sawClear bool
+	seen := 0
+	for _, e := range iterRawBoxes(buf, stsd.payload+8, stsd.end) {
+		if seen >= entryCount {
+			break
+		}
+		seen++
+		entryEncrypted := e.typ == "drms" || e.typ == "drmi" || e.typ == "p608"
+		if !entryEncrypted {
+			for _, c := range classicSampleEntryChildren(buf, tr.handler, e.payload, e.end) {
+				if c.typ == "sinf" {
+					entryEncrypted = true
+					break
+				}
+			}
+		}
+		if entryEncrypted {
+			sawEncrypted = true
+		} else {
+			sawClear = true
+		}
+	}
+	if sawEncrypted && sawClear {
+		return false, fmt.Errorf("classic: track %q mixes encrypted and clear sample entries in stsd", tr.handler)
+	}
+	return sawEncrypted, nil
+}
+
 // DecryptMP4 decrypts a non-fragmented Classic MP4/M4V/M4P container across
 // audio, video, and subtitle tracks.
 func DecryptMP4(data []byte, keysByTrack map[string]TrackKey, patchBoxes bool) ([]byte, *DecryptStats, error) {
@@ -490,7 +524,14 @@ func DecryptMP4(data []byte, keysByTrack map[string]TrackKey, patchBoxes bool) (
 		handler := TrackHandlers[trackName]
 		var matching []classicTrack
 		for _, tr := range tracks {
-			if tr.handler == handler {
+			if tr.handler != handler {
+				continue
+			}
+			encTrack, perr := classifyClassicTrackProtection(buf, tr)
+			if perr != nil {
+				return nil, nil, perr
+			}
+			if encTrack {
 				matching = append(matching, tr)
 			}
 		}

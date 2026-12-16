@@ -64,6 +64,7 @@ func native(ctx context.Context, c nativeClient, adamID, quality string, dst Fil
 	var title string
 	var prefetched *amcore.DispatchResult
 	var prefetchedErr error
+	var classicFallbackErr error
 	var classicClient classicTrackClient
 	if cc, ok := c.(classicTrackClient); ok {
 		classicClient = cc
@@ -83,6 +84,7 @@ func native(ctx context.Context, c nativeClient, adamID, quality string, dst Fil
 				if handled {
 					return res, classicErr
 				}
+				classicFallbackErr = classicErr
 				if prefetched == nil || prefetched.MasterURL == "" {
 					prefetched = nil
 					prefetchedErr = fairplay.ErrNoHLSPlaylist
@@ -122,6 +124,9 @@ func native(ctx context.Context, c nativeClient, adamID, quality string, dst Fil
 		},
 	})
 	if err != nil {
+		if classicFallbackErr != nil {
+			return nil, fmt.Errorf("download: classic path failed (%w); fallback select %s stream: %w", classicFallbackErr, quality, err)
+		}
 		return nil, fmt.Errorf("download: select %s stream: %w", quality, err)
 	}
 	keySource, err := nativeKeySource(ctx, c, adamID, sel)

@@ -9,14 +9,20 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/internal/plist"
 )
 
@@ -461,4 +467,225 @@ func TestDecryptGSASessionBlobRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected adsid: %+v", doc)
 	}
 	_ = time.Now()
+}
+
+type rewriteHostTransport struct {
+	base   http.RoundTripper
+	target *url.URL
+}
+
+func (r *rewriteHostTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.URL.Scheme = r.target.Scheme
+	clone.URL.Host = r.target.Host
+	return r.base.RoundTrip(clone)
+}
+
+func TestWindowsGrandSlamClientConcurrentLookupNoRace(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		time.Sleep(15 * time.Millisecond)
+		body, _ := plist.MarshalXML(map[string]any{
+			"urls": map[string]any{"gsService": "https://gsa.apple.com/grandslam/GsService2"},
+		})
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+	target, _ := url.Parse(srv.URL)
+	hc := &http.Client{Transport: &rewriteHostTransport{base: srv.Client().Transport, target: target}}
+	winProf := &DeviceProfile{
+		State: StateBody{
+			Profile:       ProfileGrandSlam,
+			ProfileData:   make([]byte, 60),
+			Secondary:     make([]byte, WindowsSecondarySize),
+			EncryptedSeed: make([]byte, 32),
+			ExtraData:     make([]byte, 8),
+		},
+		DeviceID:      "11223344-5566-7788-99AA-BBCCDDEEFF00",
+		LocalUserHash: "LUHASH",
+		RoutingInfo:   "17106176",
+		PlatformName:  "windows",
+	}
+	cli, err := NewWindowsGrandSlamClient(hc, winProf, nil, func() time.Time { return time.Unix(1743703500, 0).UTC() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			urls, err := cli.Lookup(context.Background())
+			if err != nil {
+				errs <- err
+				return
+			}
+			// Mutate returned copy to verify isolation.
+			urls["gsService"] = "mutated"
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent Lookup error: %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected singleflight to coalesce 4 lookups into 1 HTTP call, got %d", hits.Load())
+	}
+	if got := cli.urlFor("gsService"); got != "https://gsa.apple.com/grandslam/GsService2" {
+		t.Fatalf("cached gsService mutated to %q", got)
+	}
+}
+
+func TestEstablishWindowsPlaybackContextFallbackPropagatesHTTPErrors(t *testing.T) {
+	guid, err := fairplay.BuildGUID("0123456789abcdef", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	storeProf := &DeviceProfile{
+		AndroidID: "0123456789abcdef",
+		GUID:      guid,
+		State: StateBody{
+			Profile:       ProfileStore,
+			ProfileData:   make([]byte, 60),
+			Secondary:     make([]byte, 272),
+			EncryptedSeed: make([]byte, 32),
+			ExtraData:     make([]byte, 8),
+		},
+	}
+	winProf := &DeviceProfile{
+		State: StateBody{
+			Profile:       ProfileGrandSlam,
+			ProfileData:   make([]byte, 60),
+			Secondary:     make([]byte, WindowsSecondarySize),
+			EncryptedSeed: make([]byte, 32),
+			ExtraData:     make([]byte, 8),
+		},
+		DeviceID:      "11223344-5566-7788-99AA-BBCCDDEEFF00",
+		LocalUserHash: "LUHASH",
+		RoutingInfo:   "17106176",
+		PlatformName:  "windows",
+	}
+	sess := &StoreSession{DSID: "123456789", GUID: guid, PasswordToken: "ptok", Storefront: "143441-1,29"}
+
+	for _, tc := range []struct {
+		name       string
+		status     int
+		retryAfter string
+		wantExp    bool
+	}{
+		{"401", http.StatusUnauthorized, "", true},
+		{"429", http.StatusTooManyRequests, "15", false},
+		{"503", http.StatusServiceUnavailable, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"leaseDurationInSeconds":300}`))
+					return
+				}
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
+				}
+				w.WriteHeader(tc.status)
+			}))
+			defer srv.Close()
+
+			sc, err := NewStoreClientWithOptions(srv.Client(), storeProf, StoreClientOptions{Protocol: "windows"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = EstablishWindowsPlaybackContext(context.Background(), sc, sess, winProf, storeProf, "12345", WindowsPlaybackOptions{
+				GUID:              guid,
+				DispatchURL:       srv.URL + "/dispatch",
+				NoSign:            true,
+				SkipFetchPlaylist: true,
+			})
+			if err == nil {
+				t.Fatalf("fallback HTTP %d returned nil error", tc.status)
+			}
+			if tc.wantExp && !errors.Is(err, ErrSessionExpired) {
+				t.Fatalf("HTTP 401 error %v does not wrap ErrSessionExpired", err)
+			}
+			var reqErr ampapi.RequestError
+			if !errors.As(err, &reqErr) || reqErr.StatusCode != tc.status {
+				t.Fatalf("error %v missing ampapi.RequestError status %d (got %+v)", err, tc.status, reqErr)
+			}
+			if tc.retryAfter == "15" && reqErr.RetryAfter != 15*time.Second {
+				t.Fatalf("RetryAfter = %v, want 15s", reqErr.RetryAfter)
+			}
+		})
+	}
+}
+
+func TestStoreClientLoadBagWithHeadersSingleflightAndCancel(t *testing.T) {
+	storeProf := &DeviceProfile{
+		AndroidID: "0123456789abcdef",
+		State: StateBody{
+			Profile:       ProfileStore,
+			ProfileData:   make([]byte, 60),
+			Secondary:     make([]byte, 272),
+			EncryptedSeed: make([]byte, 32),
+			ExtraData:     make([]byte, 8),
+		},
+	}
+
+	// Concurrent cold calls with headers must coalesce via bagFlight.
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		time.Sleep(20 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"urlBag":{"storefront":"143462-1,31"}}`))
+	}))
+	defer srv.Close()
+	sc, err := NewStoreClientWithOptions(srv.Client(), storeProf, StoreClientOptions{BagURL: srv.URL + "/bag?format=json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := sc.LoadBagWithHeaders(context.Background(), map[string]string{"X-Test": "1"}); err != nil {
+				t.Errorf("LoadBagWithHeaders: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if hits.Load() != 1 {
+		t.Fatalf("expected 1 coalesced bag request, got %d", hits.Load())
+	}
+
+	// Canceled caller must not publish a cold bag after returning ctx.Err().
+	started := make(chan struct{})
+	release := make(chan struct{})
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"urlBag":{"storefront":"143462-1,31"}}`))
+	}))
+	defer srv2.Close()
+	sc2, err := NewStoreClientWithOptions(srv2.Client(), storeProf, StoreClientOptions{BagURL: srv2.URL + "/bag?format=json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := sc2.LoadBagWithHeaders(ctx, map[string]string{"X-Test": "1"})
+		done <- err
+	}()
+	<-started
+	cancel()
+	close(release)
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled LoadBagWithHeaders err = %v, want context.Canceled", err)
+	}
 }

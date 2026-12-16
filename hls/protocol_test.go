@@ -198,3 +198,28 @@ video.m3u8
 		t.Fatalf("SelectAudioFor = %+v, ok=%v; want audio-stereo-128", rend, ok)
 	}
 }
+
+func TestByQualityPreservesExplicitGroupCaseAndALACRanking(t *testing.T) {
+	const master = `#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=64000,CODECS="mp4a.40.5",AUDIO="audio-HE-stereo-64"
+he64.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1500000,CODECS="alac",AUDIO="audio-alac-stereo-48000-24"
+alac48.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3500000,CODECS="alac",AUDIO="audio-alac-stereo-96000-24"
+alac96.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=7000000,CODECS="alac",AUDIO="audio-alac-stereo-192000-24"
+alac192.m3u8
+`
+	mp, err := ParseMasterPlaylist(master, "https://example.com/master.m3u8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	he, ok := mp.ByQuality("audio-HE-stereo-64", 192000)
+	if !ok || he.Audio != "audio-HE-stereo-64" {
+		t.Fatalf("ByQuality(audio-HE-stereo-64) = %+v, ok=%v", he, ok)
+	}
+	hi, ok := mp.ByQuality("alac", 192000)
+	if !ok || hi.SampleRate() != 192000 {
+		t.Fatalf("ByQuality(alac) = %+v, ok=%v; want 192000 Hz", hi, ok)
+	}
+}

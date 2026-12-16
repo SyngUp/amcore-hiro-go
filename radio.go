@@ -1003,6 +1003,9 @@ func (c *Client) fetchRadioCertificate(ctx context.Context, certURL string) ([]b
 }
 
 func extractRadioLicenseCKC(rawDoc map[string]any, fmtKind string, httpStatus int) ([]byte, error) {
+	if sf := account.ClassifySessionFailure(httpStatus, rawDoc); sf != nil {
+		return nil, fmt.Errorf("%w: radio streaming-key-delivery %s", ErrSessionExpired, sf.Reason)
+	}
 	var entry map[string]any
 	switch fmtKind {
 	case RadioLicenseFormatStreaming:
@@ -1021,14 +1024,14 @@ func extractRadioLicenseCKC(rawDoc map[string]any, fmtKind string, httpStatus in
 	if entry == nil {
 		return nil, errors.New("amcore: radio streaming-key-delivery returned no license entry")
 	}
+	if sf := account.ClassifySessionFailure(httpStatus, entry); sf != nil {
+		return nil, fmt.Errorf("%w: radio streaming-key-delivery %s", ErrSessionExpired, sf.Reason)
+	}
 	if st, ok := entry["status"]; ok && st != nil {
 		if b, isBool := st.(bool); isBool {
 			return nil, fmt.Errorf("amcore: radio streaming-key-delivery rejected SPC (status=%v)", b)
 		}
 		if f, ok := st.(float64); ok && int(f) != 0 {
-			if sf := account.ClassifySessionFailure(httpStatus, entry); sf != nil {
-				return nil, fmt.Errorf("%w: radio streaming-key-delivery %s", ErrSessionExpired, sf.Reason)
-			}
 			return nil, fmt.Errorf("amcore: radio streaming-key-delivery rejected SPC (status=%d errorCode=%v)", int(f), entry["errorCode"])
 		}
 	}
@@ -1081,7 +1084,7 @@ func (c *Client) FetchRadioKeyWithOptions(ctx context.Context, keyURI string, ce
 	if err != nil {
 		return nil, err
 	}
-	status, _, respBody, err := c.doStoreRequest(
+	status, respHdr, respBody, err := c.doStoreRequest(
 		ctx,
 		http.MethodPost,
 		keyServerURL,
@@ -1099,7 +1102,7 @@ func (c *Client) FetchRadioKeyWithOptions(ctx context.Context, keyURI string, ce
 		if sf := account.ClassifySessionFailure(status, nil); sf != nil {
 			return nil, fmt.Errorf("%w: radio streaming-key-delivery %s", ErrSessionExpired, sf.Reason)
 		}
-		return nil, fmt.Errorf("amcore: radio streaming-key-delivery HTTP %d", status)
+		return nil, newStoreStatusError("radio streaming-key-delivery", status, respHdr)
 	}
 	var rawDoc map[string]any
 	if err := json.Unmarshal(bytes.TrimSpace(respBody), &rawDoc); err != nil {
@@ -1163,37 +1166,46 @@ func (c *Client) ResolveRadioPlaylist(ctx context.Context, hlsURL, audioCodec, v
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("amcore: radio playlist HTTP %d", resp.StatusCode)
 	}
+	if len(raw) > maxRadioResponseBytes {
+		return nil, fmt.Errorf("amcore: radio playlist exceeded %d bytes", maxRadioResponseBytes)
+	}
+	baseURL := hlsURL
+	if resp.Request != nil && resp.Request.URL != nil {
+		baseURL = resp.Request.URL.String()
+	}
 	text := string(raw)
 
 	if !hls.IsMasterPlaylist(text) {
-		pl, err := hls.ParseMediaPlaylist(text, hlsURL)
+		pl, err := hls.ParseMediaPlaylist(text, baseURL)
 		if err != nil {
 			return nil, fmt.Errorf("amcore: parse direct radio media playlist: %w", err)
 		}
 		return &ResolvedRadioStream{
 			HLSURL:         hlsURL,
-			MediaURL:       hlsURL,
+			MediaURL:       baseURL,
 			IsVideo:        preferVideo,
 			IsDirectMedia:  true,
-			Geoblocked:     IsGeoblockedRadioURL(hlsURL),
+			Geoblocked:     IsGeoblockedRadioURL(baseURL),
 			DirectPlaylist: &pl,
 		}, nil
 	}
 
-	master, err := hls.ParseMasterPlaylist(text, hlsURL)
+	master, err := hls.ParseMasterPlaylist(text, baseURL)
 	if err != nil {
 		return nil, fmt.Errorf("amcore: parse radio master playlist: %w", err)
 	}
 	var videoVars []hls.VideoVariant
-	var nonVideoCount int
+	var nonVideoVars []hls.VideoVariant
+	videoURIs := make(map[string]struct{})
 	for _, v := range master.Variants {
 		if v.IsVideo() {
 			videoVars = append(videoVars, v)
+			videoURIs[v.URI] = struct{}{}
 		} else {
-			nonVideoCount++
+			nonVideoVars = append(nonVideoVars, v)
 		}
 	}
-	if len(videoVars) > 0 && (preferVideo || nonVideoCount == 0) {
+	if len(videoVars) > 0 && (preferVideo || len(nonVideoVars) == 0) {
 		tier := strings.ToLower(strings.TrimSpace(videoQuality))
 		switch tier {
 		case "hdmv":
@@ -1226,9 +1238,19 @@ func (c *Client) ResolveRadioPlaylist(ctx context.Context, hlsURL, audioCodec, v
 		return out, nil
 	}
 
-	audioVars := hls.ParseAudioMaster(text, hlsURL)
+	rawAudioVars := hls.ParseAudioMaster(text, baseURL)
+	audioVars := make([]hls.AudioVariant, 0, len(rawAudioVars))
+	for _, av := range rawAudioVars {
+		if _, isVid := videoURIs[av.URI]; isVid {
+			continue
+		}
+		audioVars = append(audioVars, av)
+	}
 	if len(audioVars) == 0 {
 		chosen := master.Variants[0]
+		if len(nonVideoVars) > 0 {
+			chosen = nonVideoVars[0]
+		}
 		return &ResolvedRadioStream{
 			HLSURL:               hlsURL,
 			MediaURL:             chosen.URI,
@@ -1333,7 +1355,8 @@ func (m *Manager) radioKeyWithOptions(ctx context.Context, selector, keyURI, cer
 	if k, ok := keys.Get(keyURI); ok {
 		return k, nil
 	}
-	opts.KeyServerURL = keyServerURL
+	optsSnapshot := cloneRadioKeyOptions(opts)
+	optsSnapshot.KeyServerURL = keyServerURL
 	regionOnly := false
 	if strings.TrimSpace(selector) == "" {
 		selector, regionOnly = selectorFromContext(ctx)
@@ -1375,7 +1398,7 @@ func (m *Manager) radioKeyWithOptions(ctx context.Context, selector, keyURI, cer
 			if cerr != nil {
 				return nil, cerr
 			}
-			return a.client.FetchRadioKeyWithOptions(attemptCtx, keyURI, certDER, opts)
+			return a.client.FetchRadioKeyWithOptions(attemptCtx, keyURI, certDER, optsSnapshot)
 		})
 		if ferr == nil {
 			f.key = km.Key
@@ -1394,5 +1417,39 @@ func (m *Manager) radioKeyWithOptions(ctx context.Context, selector, keyURI, cer
 		return f.key, f.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	}
+}
+
+func cloneRadioKeyOptions(opts RadioKeyOptions) RadioKeyOptions {
+	if len(opts.KeyServerQueryParameters) == 0 {
+		opts.KeyServerQueryParameters = nil
+		return opts
+	}
+	cloned := make(map[string]any, len(opts.KeyServerQueryParameters))
+	for k, v := range opts.KeyServerQueryParameters {
+		cloned[k] = cloneRadioQueryValue(v)
+	}
+	opts.KeyServerQueryParameters = cloned
+	return opts
+}
+
+func cloneRadioQueryValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = cloneRadioQueryValue(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, val := range x {
+			out[i] = cloneRadioQueryValue(val)
+		}
+		return out
+	case []byte:
+		return bytes.Clone(x)
+	default:
+		return v
 	}
 }

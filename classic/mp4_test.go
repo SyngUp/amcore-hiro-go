@@ -268,3 +268,52 @@ func TestIterRawBoxesHandlesUint64Overflow(t *testing.T) {
 		t.Fatalf("iterRawBoxes returned %d boxes on invalid largesize", len(got))
 	}
 }
+
+func TestDecryptMP4PreservesClearTrackAndRejectsMixedSTSD(t *testing.T) {
+	ka, iva := rampBytes(16), rampBytes(16)
+	aud0 := bytes.Repeat([]byte("ENCRYPTED_AUDIO!"), 2)
+	clearSample := bytes.Repeat([]byte("CLEAR_AUDIO_DATA"), 2)
+	enc := buildClassicMP4Test(t, nil, nil, nil, [][]byte{aud0}, ka, iva, nil, nil, nil, false, "", [][]byte{clearSample})
+
+	// Convert the second audio track into a clear mp4a track (no drms, no sinf) with plaintext sample.
+	spans, err := ListTrackSamples(enc, "soun")
+	if err != nil || len(spans) != 2 {
+		t.Fatalf("spans = %+v, %v", spans, err)
+	}
+	copy(enc[spans[1].Offset:spans[1].Offset+spans[1].Size], clearSample)
+	firstDrms := bytes.Index(enc, []byte("drms"))
+	secondDrms := firstDrms + 4 + bytes.Index(enc[firstDrms+4:], []byte("drms"))
+	copy(enc[secondDrms:secondDrms+4], "mp4a")
+	secondSinf := secondDrms + bytes.Index(enc[secondDrms:], []byte("sinf"))
+	copy(enc[secondSinf:secondSinf+4], "free")
+
+	pt, stats, err := DecryptMP4(enc, map[string]TrackKey{"audio": {Key: ka, IV: iva}}, true)
+	if err != nil {
+		t.Fatalf("DecryptMP4 mixed tracks: %v", err)
+	}
+	if stats.TracksDecrypted["audio"] != 1 {
+		t.Fatalf("TracksDecrypted = %+v, want audio=1", stats.TracksDecrypted)
+	}
+	if !bytes.Equal(pt[spans[0].Offset:spans[0].Offset+spans[0].Size], aud0) {
+		t.Fatal("encrypted track 0 not decrypted cleanly")
+	}
+	if !bytes.Equal(pt[spans[1].Offset:spans[1].Offset+spans[1].Size], clearSample) {
+		t.Fatal("clear track 1 was corrupted during decryption")
+	}
+
+	// Mixed encrypted + clear sample entries inside a single track's stsd must be rejected.
+	mixedSTSD := make([]byte, 8)
+	binary.BigEndian.PutUint32(mixedSTSD[4:8], 2)
+	e1 := makeTestBox("drms", make([]byte, 8))
+	e2 := makeTestBox("mp4a", make([]byte, 8))
+	stsd := makeTestBox("stsd", append(mixedSTSD, append(e1, e2...)...))
+	hdlrP := make([]byte, 16)
+	copy(hdlrP[8:12], "soun")
+	stbl := makeTestBox("stbl", stsd)
+	minf := makeTestBox("minf", stbl)
+	mdia := makeTestBox("mdia", append(makeTestBox("hdlr", hdlrP), minf...))
+	moov := makeTestBox("moov", makeTestBox("trak", mdia))
+	if _, _, err := DecryptMP4(moov, map[string]TrackKey{"audio": {Key: ka, IV: iva}}, true); err == nil {
+		t.Fatal("expected error for mixed encrypted/clear sample entries in single stsd")
+	}
+}

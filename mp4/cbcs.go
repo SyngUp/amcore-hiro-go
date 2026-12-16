@@ -171,6 +171,9 @@ func DecryptSegment(segment []byte, encInfo InitEncryption, dec SampleDecrypter)
 		boxEnd := offset + hdr.Size
 		switch hdr.Name {
 		case "moof":
+			if moof != nil {
+				return nil, fmt.Errorf("mp4: moof at %d missing matching mdat before next moof at %d", moofStart, offset)
+			}
 			box, err := mp4ff.DecodeBox(offset, bytes.NewReader(out[offset:boxEnd]))
 			if err != nil {
 				return nil, fmt.Errorf("mp4: decode moof at %d: %w", offset, err)
@@ -190,22 +193,51 @@ func DecryptSegment(segment []byte, encInfo InitEncryption, dec SampleDecrypter)
 			if err := parseMoofSenc(moof, encInfo); err != nil {
 				return nil, err
 			}
+			mdatPayloadStart := int64(offset + uint64(hdr.Hdrlen))
 			mdatPayload := out[offset+uint64(hdr.Hdrlen) : boxEnd]
 			sampleBuf = sampleBuf[:0]
-			for _, traf := range moof.Trafs {
+			var prevTrafEnd int64
+			for trafIdx, traf := range moof.Trafs {
 				var defaultSampleSize uint32
-				if traf.Tfhd != nil && traf.Tfhd.HasDefaultSampleSize() {
-					defaultSampleSize = traf.Tfhd.DefaultSampleSize
+				hasBaseDataOffset := false
+				defaultBaseIsMoof := false
+				var baseDataOffset uint64
+				if traf.Tfhd != nil {
+					if traf.Tfhd.HasDefaultSampleSize() {
+						defaultSampleSize = traf.Tfhd.DefaultSampleSize
+					}
+					hasBaseDataOffset = traf.Tfhd.HasBaseDataOffset()
+					if hasBaseDataOffset {
+						baseDataOffset = traf.Tfhd.BaseDataOffset
+					}
+					defaultBaseIsMoof = traf.Tfhd.Flags&0x020000 != 0
 				}
+				var baseAbs int64
 				var cursor int64
+				switch {
+				case hasBaseDataOffset:
+					if baseDataOffset > uint64(len(out)) {
+						return nil, fmt.Errorf("mp4: tfhd base data offset out of range (%d)", baseDataOffset)
+					}
+					baseAbs = int64(baseDataOffset)
+					cursor = baseAbs - mdatPayloadStart
+				case defaultBaseIsMoof:
+					baseAbs = int64(moofStart)
+					cursor = prevTrafEnd
+				case trafIdx == 0:
+					baseAbs = int64(moofStart)
+					cursor = 0
+				default:
+					baseAbs = mdatPayloadStart + prevTrafEnd
+					cursor = prevTrafEnd
+				}
 				for _, trun := range traf.Truns {
 					if trun.HasDataOffset() {
-						// trun.DataOffset is relative to the moof start.
-						absOff := int64(moofStart) + int64(trun.DataOffset)
-						cursor = absOff - int64(offset+uint64(hdr.Hdrlen))
-						if cursor < 0 {
-							return nil, fmt.Errorf("mp4: trun data offset points before mdat payload (%d)", cursor)
-						}
+						absOff := baseAbs + int64(trun.DataOffset)
+						cursor = absOff - mdatPayloadStart
+					}
+					if cursor < 0 || cursor > int64(len(mdatPayload)) {
+						return nil, fmt.Errorf("mp4: trun data offset outside mdat payload (%d)", cursor)
 					}
 					for _, s := range trun.Samples {
 						sz := s.Size
@@ -220,6 +252,7 @@ func DecryptSegment(segment []byte, encInfo InitEncryption, dec SampleDecrypter)
 						cursor = end
 					}
 				}
+				prevTrafEnd = cursor
 			}
 			encs, encrypted, err := extractFragmentEncryption(moof, len(sampleBuf), encInfo, encsBuf)
 			if err != nil {
@@ -240,6 +273,9 @@ func DecryptSegment(segment []byte, encInfo InitEncryption, dec SampleDecrypter)
 			moof = nil
 		}
 		offset = boxEnd
+	}
+	if moof != nil {
+		return nil, fmt.Errorf("mp4: trailing moof at %d missing matching mdat", moofStart)
 	}
 	if fragCount == 0 {
 		return nil, errors.New("mp4: segment needs both moof and mdat")
