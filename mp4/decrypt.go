@@ -1312,9 +1312,10 @@ func DecryptSamples(dec SampleDecrypter, samples [][]byte, encs []SampleEncrypti
 }
 
 // parseMoofSenc parses unread senc boxes in moof using encInfo's default
-// per-sample IV size.
+// per-sample IV size (including CBCS video tracks whose senc carries
+// per-sample subsamples with ivSize == 0).
 func parseMoofSenc(moof *mp4ff.MoofBox, encInfo InitEncryption) error {
-	if moof == nil || (encInfo.Scheme != "cenc" && encInfo.DefaultPerSampleIVSize == 0) {
+	if moof == nil {
 		return nil
 	}
 	for _, traf := range moof.Trafs {
@@ -1340,16 +1341,23 @@ func extractFragmentEncryption(moof *mp4ff.MoofBox, sampleCount int, encInfo Ini
 		if traf.Senc == nil {
 			continue
 		}
-		if len(traf.Senc.IVs) == 0 && encInfo.Scheme != "cenc" {
+		n := len(traf.Senc.IVs)
+		if len(traf.Senc.SubSamples) > n {
+			n = len(traf.Senc.SubSamples)
+		}
+		if n == 0 && encInfo.Scheme != "cenc" {
 			continue
 		}
 		sawSenc = true
-		for i, iv := range traf.Senc.IVs {
-			e := SampleEncryption{IV: iv}
+		for i := 0; i < n; i++ {
+			var e SampleEncryption
+			if i < len(traf.Senc.IVs) {
+				e.IV = traf.Senc.IVs[i]
+			}
 			if len(e.IV) == 0 && len(encInfo.DefaultConstantIV) > 0 {
 				e.IV = encInfo.DefaultConstantIV
 			}
-			if len(traf.Senc.SubSamples) > i {
+			if i < len(traf.Senc.SubSamples) {
 				e.SubSamples = traf.Senc.SubSamples[i]
 			}
 			encs = append(encs, e)

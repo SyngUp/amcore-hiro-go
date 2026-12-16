@@ -1,6 +1,7 @@
 package account
 
 import (
+	"encoding/binary"
 	"errors"
 	"sync"
 )
@@ -17,6 +18,14 @@ func (r *paramReader) readByte() (byte, error) {
 	b := r.data[r.cursor]
 	r.cursor++
 	return b, nil
+}
+
+func (r *paramReader) readWord() (uint32, error) {
+	b, err := r.read(4)
+	if err != nil {
+		return 0, err
+	}
+	return binary.BigEndian.Uint32(b), nil
 }
 
 func (r *paramReader) read(n int) ([]byte, error) {
@@ -44,8 +53,16 @@ type seedCipherParams struct {
 	iv  [16]byte
 }
 
+type mixedKeyParams struct {
+	sources       [16][3]byte
+	offsets       [16]byte
+	mappedSources [8]byte
+}
+
 type adiStateParams struct {
-	seedCipher seedCipherParams
+	seedCipher      seedCipherParams
+	secondaryCipher secondaryCipherParams
+	mixedKey        mixedKeyParams
 }
 
 type adiStoreParams struct {
@@ -95,6 +112,16 @@ func initADIParams() {
 		siv, _ := r.read(16)
 		copy(cachedState.seedCipher.key[:], sk)
 		copy(cachedState.seedCipher.iv[:], siv)
+		stateSec, _ := readSecondaryCipher(r)
+		cachedState.secondaryCipher = stateSec
+		for i := 0; i < 16; i++ {
+			src, _ := r.read(3)
+			copy(cachedState.mixedKey.sources[i][:], src)
+		}
+		offs, _ := r.read(16)
+		copy(cachedState.mixedKey.offsets[:], offs)
+		mapped, _ := r.read(8)
+		copy(cachedState.mixedKey.mappedSources[:], mapped)
 
 		rs := &paramReader{data: adiParamStoreData[:]}
 		sec, _ := readSecondaryCipher(rs)

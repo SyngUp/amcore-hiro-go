@@ -88,6 +88,8 @@ type ByteRange struct {
 type Segment struct {
 	URI             string
 	KeyURI          string
+	KeyIV           string
+	KeyMethod       string
 	MapURI          string
 	MapRange        *ByteRange
 	ByteRange       *ByteRange
@@ -95,6 +97,18 @@ type Segment struct {
 	MediaSequence   int64
 	ProgramDateTime string
 	Discontinuity   bool
+}
+
+// IsMasterPlaylist reports whether body looks like an HLS master playlist
+// (declaring #EXT-X-STREAM-INF or #EXT-X-MEDIA tags).
+func IsMasterPlaylist(body string) bool {
+	for _, line := range strings.Split(body, "\n") {
+		s := strings.TrimSpace(line)
+		if strings.HasPrefix(s, "#EXT-X-STREAM-INF:") || strings.HasPrefix(s, "#EXT-X-MEDIA:") {
+			return true
+		}
+	}
+	return false
 }
 
 // ParseAttrs parses an HLS attribute list (key=value pairs separated by commas).

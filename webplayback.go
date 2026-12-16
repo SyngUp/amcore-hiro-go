@@ -24,6 +24,10 @@ func IsWebPlaybackKeyURI(keyURI string) bool {
 }
 
 func (c *Client) fetchWebPlaybackKey(ctx context.Context, adamID, keyURI string) (*KeyMaterial, error) {
+	return c.fetchWebPlaybackKeyWithOptions(ctx, adamID, keyURI, FetchKeyOptions{})
+}
+
+func (c *Client) fetchWebPlaybackKeyWithOptions(ctx context.Context, adamID, keyURI string, opts FetchKeyOptions) (*KeyMaterial, error) {
 	adamID = strings.TrimSpace(adamID)
 	if adamID == "" {
 		return nil, errors.New("amcore: empty adamID for webPlayback FairPlay key")
@@ -35,9 +39,11 @@ func (c *Client) fetchWebPlaybackKey(ctx context.Context, adamID, keyURI string)
 	var numericAdam uint64
 	numericAdam, _ = strconv.ParseUint(adamID, 10, 64)
 	art, err := fairplay.BuildSPC(fairplay.SPCRequest{
-		CertDER: certDER,
-		KeyURI:  keyURI,
-		AdamID:  numericAdam,
+		CertDER:          certDER,
+		KeyURI:           keyURI,
+		AdamID:           numericAdam,
+		TLLVOptions:      opts.TLLVOptions,
+		ContainerVersion: opts.SPCVersion,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("amcore: build webPlayback SPC: %w", err)

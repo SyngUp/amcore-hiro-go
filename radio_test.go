@@ -106,7 +106,7 @@ func TestRadioStationPlayAssetCertAndKeyRequestValidation(t *testing.T) {
 						map[string]any{
 							"url":                       "https://stream.example.com/live/master.m3u8",
 							"keyServerUrl":              RadioFPSURL,
-							"fairPlayKeyCertificateUrl": "https://certs.example.com/fps.cer",
+							"fairPlayKeyCertificateUrl": "https://certs.apple.com/fps.cer",
 						},
 					},
 				},
@@ -150,7 +150,7 @@ func TestRadioStationPlayAssetCertAndKeyRequestValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RadioPlayAsset: %v", err)
 	}
-	if asset.KeyServerURL != RadioFPSURL || asset.CertURL != "https://certs.example.com/fps.cer" {
+	if asset.KeyServerURL != RadioFPSURL || asset.CertURL != "https://certs.apple.com/fps.cer" {
 		t.Fatalf("unexpected radio asset: %+v", asset)
 	}
 
@@ -183,5 +183,120 @@ func TestRadioStationPlayAssetCertAndKeyRequestValidation(t *testing.T) {
 	if gotKeyPayload["uri"] != "skd://linear/k1" || gotKeyPayload["key-system"] != RadioKeySystem ||
 		gotKeyPayload["event"] != RadioDefaultEvent || gotKeyPayload["challenge"] == "" {
 		t.Fatalf("unexpected radio key payload: %+v", gotKeyPayload)
+	}
+}
+
+func TestRadioStationClassificationNextTracksAndMultiEndpointLicenses(t *testing.T) {
+	if st, v := ClassifyStation(&RadioStationInfo{IsLive: true, MediaKind: "video"}); st != StationTypeLive || !v {
+		t.Fatalf("live video = (%q, %v)", st, v)
+	}
+	if st, v := ClassifyStation(&RadioStationInfo{StreamingRadioSubType: "Episode", PlayParams: map[string]any{"mediaType": float64(1)}}); st != StationTypeEpisode || !v {
+		t.Fatalf("episode video = (%q, %v)", st, v)
+	}
+	if st, v := ClassifyStation(&RadioStationInfo{Kind: "editorial", PlayParams: map[string]any{"format": "tracks"}}); st != StationTypeTracks || v {
+		t.Fatalf("tracks = (%q, %v)", st, v)
+	}
+	if st, v := ClassifyStation(&RadioStationInfo{PlayParams: map[string]any{"format": "stream"}}); st != StationTypeStream || v {
+		t.Fatalf("stream = (%q, %v)", st, v)
+	}
+
+	if !IsAllowedRadioKeyServer("https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense") {
+		t.Fatal("expected acquireWebPlaybackLicense allowed")
+	}
+	if !IsAllowedRadioKeyServer("https://play.itunes.apple.com/WebObjects/MZPlay.woa/podcast/hls/license/streaming/start") {
+		t.Fatal("expected podcast license allowed")
+	}
+	if IsAllowedRadioKeyServer("https://play.itunes.apple.com/WebObjects/../v1/radio/streaming-key-delivery") {
+		t.Fatal("expected traversal rejected")
+	}
+	if IsAllowedRadioCertURL("https://evil.example/cert.cer") || !IsAllowedRadioCertURL("https://is1-ssl.mzstatic.com/cert.cer") {
+		t.Fatal("unexpected cert allowlist result")
+	}
+	if !IsGeoblockedRadioURL("https://events.applemusic.com/nogeo/master.m3u8") || IsGeoblockedRadioURL("https://events.applemusic.com/live/master.m3u8") {
+		t.Fatal("unexpected geoblock detection")
+	}
+	iv, err := ParseRadioHexIV("0x1a2b")
+	if err != nil || len(iv) != 16 || iv[14] != 0x1a || iv[15] != 0x2b {
+		t.Fatalf("ParseRadioHexIV = %x, %v", iv, err)
+	}
+
+	streamingPayload, err := BuildRadioLicensePayload([]byte("SPC"), "skd://itunes.apple.com/P1/s1/e1", RadioKeyOptions{
+		KeyServerURL:             "https://play.itunes.apple.com/v1/hls/streaming-key-delivery",
+		KeyServerQueryParameters: map[string]any{"extra": "val"},
+	})
+	if err != nil {
+		t.Fatalf("streaming payload: %v", err)
+	}
+	if !strings.Contains(string(streamingPayload), `"streaming-request"`) || !strings.Contains(string(streamingPayload), `"extra":"val"`) {
+		t.Fatalf("unexpected streaming payload: %s", streamingPayload)
+	}
+	podcastPayload, err := BuildRadioLicensePayload([]byte("SPC"), "skd://itunes.apple.com/P1/s1/e1", RadioKeyOptions{
+		KeyServerURL: "https://play.itunes.apple.com/WebObjects/MZPlay.woa/podcast/hls/license/streaming/start",
+		StationID:    "ra.12345",
+	})
+	if err != nil || !strings.Contains(string(podcastPayload), `"license-requests"`) || !strings.Contains(string(podcastPayload), `"adam-id":"ra.12345"`) {
+		t.Fatalf("unexpected podcast payload: %s, %v", podcastPayload, err)
+	}
+
+	var nextTracksCalls int
+	cl := testLeaseClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/me/stations/next-tracks/ra.999":
+			nextTracksCalls++
+			w.Header().Set("Content-Type", "application/json")
+			if nextTracksCalls == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": []any{
+						map[string]any{"id": "101", "type": "songs", "attributes": map[string]any{"name": "Track A", "artistName": "Artist A"}},
+						map[string]any{"id": "102", "type": "songs", "attributes": map[string]any{"name": "Track B", "artistName": "Artist B"}},
+					},
+				})
+			} else {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": []any{
+						map[string]any{"id": "102", "type": "songs", "attributes": map[string]any{"name": "Track B", "artistName": "Artist B"}},
+						map[string]any{"id": "103", "type": "songs", "attributes": map[string]any{"name": "Track C", "artistName": "Artist C"}},
+					},
+				})
+			}
+		case r.URL.Path == "/v1/play/assets":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": map[string]any{
+					"assets": []any{
+						map[string]any{
+							"url": "https://events.applemusic.com/nogeo/master.m3u8",
+						},
+					},
+				},
+			})
+		case r.URL.Path == "/nogeo/master.m3u8":
+			_, _ = w.Write([]byte(`#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-aac-256",NAME="Main",DEFAULT=YES,URI="audio.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,CODECS="avc1.640028",AUDIO="audio-aac-256"
+video_1080.m3u8
+`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	cl.tokMu.Lock()
+	cl.cacheMediaToken("TEST_MUT", time.Now())
+	cl.apiToken = "TEST_API_JWT"
+	cl.apiTokenExp = float64(time.Now().Add(time.Hour).Unix())
+	cl.tokMu.Unlock()
+
+	tracks, err := cl.RadioStationNextTracks(context.Background(), "ra.999", 3)
+	if err != nil || len(tracks) != 3 || tracks[0].ID != "101" || tracks[2].ID != "103" {
+		t.Fatalf("RadioStationNextTracks = %+v, %v", tracks, err)
+	}
+	clearAsset, err := cl.RadioPlayAsset(context.Background(), map[string]any{"id": "ra.free", "hasDrm": false})
+	if err != nil || clearAsset.HasDRM || clearAsset.KeyServerURL != "" {
+		t.Fatalf("clear radio asset = %+v, %v", clearAsset, err)
+	}
+	resolved, err := cl.ResolveRadioPlaylist(context.Background(), clearAsset.HLSURL, "auto", "1080p", true)
+	if err != nil || !resolved.IsVideo || !resolved.IsDualTrack || !resolved.Geoblocked ||
+		!strings.HasSuffix(resolved.MediaURL, "/video_1080.m3u8") || !strings.HasSuffix(resolved.AudioURL, "/audio.m3u8") {
+		t.Fatalf("ResolveRadioPlaylist = %+v, %v", resolved, err)
 	}
 }

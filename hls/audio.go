@@ -2,9 +2,12 @@ package hls
 
 import (
 	"bufio"
+	"fmt"
+	"math"
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -26,7 +29,119 @@ type SelectOptions struct {
 	MaxBitRate    int // Maximum advertised bit rate in bits/s, zero for unlimited
 }
 
-var alacGroupPattern = regexp.MustCompile(`^audio-alac-(?:stereo|mono)-(\d{5,6})-(\d{2})$`)
+var alacGroupPattern = regexp.MustCompile(`(?i)^audio-alac-(?:stereo-)?([0-9]+(?:[.][0-9]+)?)-(16|20|24|32)$`)
+
+// ParseALACAudioGroup parses an audio-alac-* HLS group into (sampleRate, bitDepth).
+// It accepts kHz tokens (44/44.1/48/96) as well as fully spelled rates (44100).
+func ParseALACAudioGroup(group string) (sampleRate, bitDepth int, ok bool) {
+	m := alacGroupPattern.FindStringSubmatch(strings.TrimSpace(group))
+	if len(m) != 3 {
+		return 0, 0, false
+	}
+	number, err := strconv.ParseFloat(m[1], 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	if number == 44 {
+		number = 44.1
+	}
+	if number < 1000 {
+		sampleRate = int(math.Round(number * 1000))
+	} else {
+		sampleRate = int(number)
+	}
+	if sampleRate < 8000 || sampleRate > 384000 {
+		return 0, 0, false
+	}
+	bitDepth, err = strconv.Atoi(m[2])
+	if err != nil {
+		return 0, 0, false
+	}
+	return sampleRate, bitDepth, true
+}
+
+var audioGroupKeywordTokens = map[string]bool{
+	"alac": true, "aac": true, "he": true, "he2": true, "heaac": true,
+	"atmos": true, "ac3": true, "ec3": true, "eac3": true, "mp3": true,
+	"opus": true, "flac": true, "lpcm": true, "pcm": true, "dolby": true,
+	"mono": true, "stereo": true, "binaural": true, "2ch": true, "6ch": true,
+	"8ch": true, "5.1": true, "7.1": true,
+}
+
+var audioDepthTokens = map[float64]bool{16: true, 20: true, 24: true, 32: true}
+var audioKhzTokens = map[float64]bool{32: true, 44: true, 44.1: true, 48: true, 88: true, 96: true, 176: true, 192: true}
+
+// ValidateAudioGroupName validates an HLS audio-* GROUP-ID.
+func ValidateAudioGroupName(group string) (string, error) {
+	name := strings.TrimSpace(group)
+	if name == "" {
+		return "", fmt.Errorf("hls: empty audio group name")
+	}
+	low := strings.ToLower(name)
+	if !strings.HasPrefix(low, "audio-") {
+		return "", fmt.Errorf("hls: audio group name must start with \"audio-\": %q", name)
+	}
+	if strings.HasPrefix(low, "audio-alac") {
+		if _, _, ok := ParseALACAudioGroup(name); !ok {
+			return "", fmt.Errorf("hls: invalid ALAC audio group %q", name)
+		}
+		return name, nil
+	}
+	body := name[len("audio-"):]
+	tokens := strings.Split(body, "-")
+	if body == "" {
+		return "", fmt.Errorf("hls: invalid audio group syntax %q", name)
+	}
+	for _, tok := range tokens {
+		if tok == "" {
+			return "", fmt.Errorf("hls: invalid audio group syntax %q", name)
+		}
+	}
+	sawNumeric, sawRate := false, false
+	for i, tok := range tokens {
+		if audioGroupKeywordTokens[strings.ToLower(tok)] {
+			continue
+		}
+		number, err := strconv.ParseFloat(tok, 64)
+		if err != nil {
+			return "", fmt.Errorf("hls: unknown audio group token %q in %q", tok, name)
+		}
+		sawNumeric = true
+		if sawRate && audioDepthTokens[number] {
+			continue
+		}
+		if number >= 1000 {
+			if number < 8000 || number > 384000 {
+				return "", fmt.Errorf("hls: audio group sample rate out of range in %q", name)
+			}
+			sawRate = true
+			continue
+		}
+		if audioKhzTokens[number] {
+			hasLaterDepth := false
+			for _, later := range tokens[i+1:] {
+				if v, err := strconv.ParseFloat(later, 64); err == nil && audioDepthTokens[v] {
+					hasLaterDepth = true
+					break
+				}
+			}
+			if hasLaterDepth {
+				sawRate = true
+				continue
+			}
+		}
+		if sawRate {
+			return "", fmt.Errorf("hls: audio group bit depth must be 16/20/24/32 in %q", name)
+		}
+		if number < 8 || number > 1536 {
+			return "", fmt.Errorf("hls: audio group bitrate out of range in %q", name)
+		}
+	}
+	if !sawNumeric {
+		return "", fmt.Errorf("hls: audio group name must carry a rate/bitrate/depth token: %q", name)
+	}
+	return name, nil
+}
 
 // codecGroupPatterns maps canonical audio codec names to ordered slices of
 // matching Apple Music AUDIO group-ID patterns. Earlier patterns take priority
@@ -35,7 +150,7 @@ var alacGroupPattern = regexp.MustCompile(`^audio-alac-(?:stereo|mono)-(\d{5,6})
 // back to HE-AAC spatial groups when full-rate spatial groups are absent).
 var codecGroupPatterns = map[string][]*regexp.Regexp{
 	CodecALAC: {
-		regexp.MustCompile(`^audio-alac-(?:stereo|mono)-\d{5,6}-\d{2}$`),
+		alacGroupPattern,
 	},
 	CodecAAC: {
 		regexp.MustCompile(`^audio-(?:stereo|mono)-\d{2,3}$`),
@@ -122,12 +237,12 @@ func ParseAudioMaster(body, baseURL string) []AudioVariant {
 			sampleRate := atoi(firstNonEmpty(extras["SAMPLE-RATE"], extras["sample_rate"], pending["SAMPLE-RATE"]))
 			bitDepth := atoi(firstNonEmpty(extras["BIT-DEPTH"], extras["bit_depth"], pending["BIT-DEPTH"]))
 			if sampleRate == 0 || bitDepth == 0 {
-				if m := alacGroupPattern.FindStringSubmatch(audio); len(m) == 3 {
+				if sr, bd, ok := ParseALACAudioGroup(audio); ok {
 					if sampleRate == 0 {
-						sampleRate = atoi(m[1])
+						sampleRate = sr
 					}
 					if bitDepth == 0 {
-						bitDepth = atoi(m[2])
+						bitDepth = bd
 					}
 				}
 			}
@@ -181,6 +296,14 @@ func SelectAudioVariant(variants []AudioVariant, codec string, opts SelectOption
 				continue
 			}
 			if canonical == CodecALAC {
+				if sr, bd, ok := ParseALACAudioGroup(v.Audio); ok {
+					if v.SampleRate == 0 {
+						v.SampleRate = sr
+					}
+					if v.BitDepth == 0 {
+						v.BitDepth = bd
+					}
+				}
 				if opts.MaxSampleRate > 0 && v.SampleRate > opts.MaxSampleRate {
 					continue
 				}

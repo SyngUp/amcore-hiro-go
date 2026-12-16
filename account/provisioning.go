@@ -13,8 +13,13 @@ import (
 const (
 	provStateSize    = 384
 	provStorePktLen  = 260
+	provGSAPktLen    = 276
 	provChallengeMin = 324
 	provPTMMarker    = uint32(0xED9281D8)
+
+	PlatformMac     uint32 = 1
+	PlatformWindows uint32 = 2
+	PlatformAndroid uint32 = 4
 )
 
 // bodyEntropy carries the 84 random bytes embedded in a provisioning start body.
@@ -677,6 +682,232 @@ func (s *storeProvisioningSession) Finish(ptm, trustKey []byte) (StateBody, erro
 		Profile:       ProfileStore,
 		ProfileData:   append([]byte(nil), s.startBody[72:132]...),
 		Secondary:     append([]byte(nil), payload[4:276]...),
+		EncryptedSeed: append([]byte(nil), s.startBody[4:36]...),
+		ExtraData:     make([]byte, 8),
+	}
+	if err := sb.Validate(); err != nil {
+		return StateBody{}, err
+	}
+	return sb, nil
+}
+
+func gsaSecondarySizeForPlatform(platform uint32) (int, bool) {
+	switch platform {
+	case PlatformMac:
+		return 400, true
+	case PlatformWindows:
+		return WindowsSecondarySize, true
+	case PlatformAndroid:
+		return 384, true
+	default:
+		return 0, false
+	}
+}
+
+func verifyChallenge(spim, authKey []byte) bool {
+	if len(spim) != 347 {
+		return false
+	}
+	if binary.BigEndian.Uint32(spim[0:4]) != 4 ||
+		binary.BigEndian.Uint32(spim[4:8]) != 240 ||
+		binary.BigEndian.Uint32(spim[264:268]) != 52 ||
+		binary.BigEndian.Uint32(spim[268:272]) != 4 ||
+		binary.BigEndian.Uint32(spim[320:324]) != provPTMMarker {
+		return false
+	}
+	sum := sha1.Sum(spim[4:324])
+	tag, err := transformEndDigest(sum[:], authKey)
+	if err != nil || len(tag) != 20 {
+		return false
+	}
+	return subtle.ConstantTimeCompare(tag, spim[324:344]) == 1
+}
+
+// grandSlamProvisioningSession manages the StartProvisioning -> EndProvisioning
+// handshake to build a GrandSlam (Mac/Windows/Android) ADI StateBody (276-byte CPIM).
+type grandSlamProvisioningSession struct {
+	challenge []byte
+	platform  uint32
+	startBody []byte
+	packet    []byte
+}
+
+func newGrandSlamProvisioningSession(challenge, selectorRandom, hwHash []byte, entropy bodyEntropy, nonce []byte, unixSeconds, platform uint32) (*grandSlamProvisioningSession, error) {
+	if _, ok := gsaSecondarySizeForPlatform(platform); !ok {
+		return nil, fmt.Errorf("auth: unsupported GrandSlam provisioning platform %d", platform)
+	}
+	if len(nonce) != 16 || len(hwHash) != 20 {
+		return nil, errors.New("auth: nonce must be 16B and hardware_hash 20B")
+	}
+	if len(entropy.SessionRandom) != 32 || len(entropy.FirstNonce) != 20 || len(entropy.SecondNonce) != 20 || len(entropy.Padding) != 12 {
+		return nil, errors.New("auth: invalid bodyEntropy lengths")
+	}
+	end, err := parseProvEndParams()
+	if err != nil {
+		return nil, err
+	}
+	if !verifyChallenge(challenge, end.authKey[:]) {
+		return nil, errors.New("auth: SPIM challenge framing or authentication is invalid")
+	}
+
+	start, err := parseProvStartParams()
+	if err != nil {
+		return nil, err
+	}
+	sourceKey := adiParamRequestData[988:1004]
+	sourceIV := adiParamRequestData[1004:1020]
+	selected, err := takeSelectorEntropy(selectorRandom)
+	if err != nil {
+		return nil, err
+	}
+	zeroMask := make([]byte, 16)
+	selIn, err := encryptProvInput(selected, sourceKey, sourceIV, zeroMask)
+	if err != nil {
+		return nil, err
+	}
+	for i := range selIn {
+		selIn[i] ^= start.selector.inputMask[i%16]
+	}
+
+	encMat, err := encryptProvInput(selIn, start.selector.key[:], start.selector.iv[:], start.selector.inputMask[:])
+	if err != nil {
+		return nil, err
+	}
+	hwDigest, err := makeProvisioningHardwareDigest(hwHash, start.hardware[:256])
+	if err != nil {
+		return nil, err
+	}
+	hwEnc, err := aesBlockEncrypt(start.hardware[256:272], hwDigest[:16])
+	if err != nil {
+		return nil, err
+	}
+	hwTag := make([]byte, 20)
+	copy(hwTag[:16], hwEnc)
+	copy(hwTag[16:20], hwDigest[16:20])
+
+	startBody := make([]byte, 160)
+	binary.BigEndian.PutUint32(startBody[0:4], 32)
+	copy(startBody[4:36], encMat)
+	binary.BigEndian.PutUint32(startBody[36:40], 32)
+	copy(startBody[40:72], entropy.SessionRandom)
+	copy(startBody[72:92], hwTag)
+	copy(startBody[92:112], entropy.FirstNonce)
+	copy(startBody[112:132], entropy.SecondNonce)
+	binary.BigEndian.PutUint64(startBody[132:140], 0xFFFFFFFFFFFFFFFE) // dsid = -2
+	binary.BigEndian.PutUint32(startBody[140:144], unixSeconds)
+	binary.BigEndian.PutUint32(startBody[144:148], platform)
+	copy(startBody[148:160], entropy.Padding)
+
+	material, err := decodeSPIMMaterial(challenge[8:248], start.spim)
+	if err != nil {
+		return nil, err
+	}
+	respKey, err := decodeResponseKey(material, start.responseKey)
+	if err != nil {
+		return nil, err
+	}
+	prev := append([]byte(nil), nonce...)
+	ct := make([]byte, 160)
+	for off := 0; off < 160; off += 16 {
+		blk := make([]byte, 16)
+		for i := 0; i < 16; i++ {
+			blk[i] = prev[i] ^ startBody[off+i]
+		}
+		enc, err := aesBlockEncrypt(respKey, blk)
+		if err != nil {
+			return nil, err
+		}
+		prev = enc
+		copy(ct[off:off+16], prev)
+	}
+	digParam, err := aesBlockDecrypt(start.digestKey[:], challenge[248:264])
+	if err != nil {
+		return nil, err
+	}
+	h := sha256.New()
+	h.Write(ct)
+	h.Write(digParam)
+	h.Write(start.hashSuffix[:])
+	tag := h.Sum(nil)
+
+	pkt := make([]byte, provGSAPktLen)
+	pkt[3] = 5
+	copy(pkt[4:20], nonce)
+	pkt[23] = 160
+	copy(pkt[24:184], ct)
+	copy(pkt[184:216], tag)
+	copy(pkt[216:276], challenge[264:324])
+
+	return &grandSlamProvisioningSession{
+		challenge: append([]byte(nil), challenge...),
+		platform:  platform,
+		startBody: startBody,
+		packet:    pkt,
+	}, nil
+}
+
+func (s *grandSlamProvisioningSession) Request() []byte {
+	return append([]byte(nil), s.packet...)
+}
+
+func (s *grandSlamProvisioningSession) Finish(ptm, trustKey []byte) (StateBody, error) {
+	if len(trustKey) != 16 {
+		return StateBody{}, errors.New("auth: trust key must be 16 bytes")
+	}
+	end, err := parseProvEndParams()
+	if err != nil {
+		return StateBody{}, err
+	}
+	if !verifyEndPacket(ptm, end.authKey[:]) {
+		return StateBody{}, errors.New("auth: PTM packet framing or authentication is invalid")
+	}
+	material, err := decodeSPIMMaterial(s.challenge[8:248], end.spim)
+	if err != nil {
+		return StateBody{}, err
+	}
+	respKey, err := decodeResponseKey(material, end.responseKey)
+	if err != nil {
+		return StateBody{}, err
+	}
+	inter, err := aesBlockEncrypt(respKey, trustKey)
+	if err != nil {
+		return StateBody{}, err
+	}
+	payloadKey, err := aesBlockEncrypt(end.keyDerivationKey[:], inter)
+	if err != nil {
+		return StateBody{}, err
+	}
+	size := len(ptm) - 55
+	payload := make([]byte, size)
+	prev := ptm[4:20]
+	for off := 0; off < size; off += 16 {
+		blk := ptm[24+off : 24+off+16]
+		pt, err := aesBlockDecrypt(payloadKey, blk)
+		if err != nil {
+			return StateBody{}, err
+		}
+		n := min(16, size-off)
+		for i := 0; i < n; i++ {
+			payload[off+i] = pt[i] ^ prev[i]
+		}
+		prev = blk
+	}
+	platform := binary.BigEndian.Uint32(s.startBody[144:148])
+	secSize, ok := gsaSecondarySizeForPlatform(platform)
+	if !ok || len(payload) != secSize+48 {
+		return StateBody{}, fmt.Errorf("auth: unsupported GrandSlam provisioning payload length %d", len(payload))
+	}
+	if int(binary.BigEndian.Uint32(payload[0:4])) != secSize ||
+		binary.BigEndian.Uint32(payload[secSize+4:secSize+8]) != 32 {
+		return StateBody{}, errors.New("auth: unsupported GrandSlam provisioning payload fields")
+	}
+	if subtle.ConstantTimeCompare(s.startBody[40:72], payload[secSize+8:secSize+40]) != 1 {
+		return StateBody{}, errors.New("auth: GrandSlam response belongs to a different start session")
+	}
+	sb := StateBody{
+		Profile:       ProfileGrandSlam,
+		ProfileData:   append([]byte(nil), s.startBody[72:132]...),
+		Secondary:     append([]byte(nil), payload[4:4+secSize]...),
 		EncryptedSeed: append([]byte(nil), s.startBody[4:36]...),
 		ExtraData:     make([]byte, 8),
 	}

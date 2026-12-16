@@ -274,7 +274,7 @@ func StreamRadio(
 					fpKey *fairplay.Key
 					kerr  error
 				)
-				if amcore.IsRadioKeyURI(keyURI) {
+				if amcore.IsRadioKeyURI(keyURI) || (asset.KeyServerURL != "" && asset.KeyServerURL != amcore.RadioFPSURL && strings.HasPrefix(keyURI, "skd://")) {
 					fpKey, kerr = eng.RadioKey(ctx, opts.Selector, keyURI, asset.CertURL, asset.KeyServerURL, opts.Event)
 				} else if fp, ok := eng.(FairPlayEngine); ok {
 					fpKey, kerr = fp.Key(ctx, info.StationID, keyURI)

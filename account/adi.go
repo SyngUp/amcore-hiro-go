@@ -13,7 +13,8 @@ import (
 )
 
 const (
-	ProfileStore uint64 = 0xFFFFFFFFFFFFFFFF
+	ProfileStore     uint64 = 0xFFFFFFFFFFFFFFFF
+	ProfileGrandSlam uint64 = 0xFFFFFFFFFFFFFFFE
 )
 
 var (
@@ -87,6 +88,10 @@ func (s StateBody) Validate() error {
 	case ProfileStore:
 		if len(s.Secondary) != 272 {
 			return fmt.Errorf("auth: store profile requires 272-byte secondary, got %d", len(s.Secondary))
+		}
+	case ProfileGrandSlam:
+		if len(s.Secondary) != 208 && len(s.Secondary) != 384 && len(s.Secondary) != 400 {
+			return fmt.Errorf("auth: grandslam profile requires 208, 384, or 400-byte secondary, got %d", len(s.Secondary))
 		}
 	default:
 		return fmt.Errorf("auth: unsupported ADI profile 0x%x", s.Profile)
@@ -234,9 +239,24 @@ func timeCounter(unixSeconds int64) (uint32, error) {
 
 // storeOTPHeader encodes a 16-byte Store OTP payload into the X-Apple-AMD header value.
 func storeOTPHeader(payload []byte) string {
-	buf := make([]byte, 0, 24)
-	buf = append(buf, 0, 0, 0, 4, 0, 0, 0, 16)
+	return encodeOTPHeader(payload, false, 1)
+}
+
+// encodeOTPHeader wraps a 16-byte OTP payload into a Store (X-Apple-AMD) or
+// GrandSlam (X-Apple-I-MD) base64 header envelope.
+func encodeOTPHeader(payload []byte, grandslam bool, platform byte) string {
+	ver := byte(4)
+	capLen := 24
+	if grandslam {
+		ver = 5
+		capLen = 28
+	}
+	buf := make([]byte, 0, capLen)
+	buf = append(buf, 0, 0, 0, ver, 0, 0, 0, 16)
 	buf = append(buf, payload...)
+	if grandslam {
+		buf = append(buf, 0, 0, 0, platform)
+	}
 	return base64.StdEncoding.EncodeToString(buf)
 }
 

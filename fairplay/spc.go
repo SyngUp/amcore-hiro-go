@@ -3,6 +3,7 @@ package fairplay
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -20,6 +21,10 @@ type SPCRequest struct {
 	SPCK    []byte
 	DataIV  []byte
 	Config  string
+
+	// Optional Kotone 0.2.0 TLLV alignment options and container version (0 or 2 -> SPC v2, 3 -> SPC v3).
+	TLLVOptions      *SPCTLLVOptions
+	ContainerVersion uint32
 
 	// Optional overrides for testing/deterministic builds.
 	R2                    []byte
@@ -182,16 +187,46 @@ func BuildSPC(req SPCRequest) (*SPCArtifact, error) {
 		return nil, err
 	}
 
-	spcBytes, err := buildSPCContainer(tllvBytes, req.CertDER, spck, dataIV)
-	if err != nil {
-		return nil, err
+	if req.TLLVOptions != nil {
+		tllvBytes, err = TransformTLLVStream(tllvBytes, *req.TLLVOptions, r)
+		if err != nil {
+			return nil, err
+		}
 	}
-	parsed, err := parseSPCContainer(spcBytes, req.CertDER, spck, nil)
-	if err != nil {
-		return nil, fmt.Errorf("kotone: container self-check failed: %w", err)
+
+	version := req.ContainerVersion
+	if version == 0 {
+		version = SPCv2Version
 	}
-	if !bytes.Equal(parsed.PlaintextTLLV, tllvBytes) {
-		return nil, errors.New("kotone: SPC AES-128-CBC round-trip mismatch")
+	if version != SPCv2Version && version != SPCv3Version {
+		return nil, fmt.Errorf("kotone: unsupported SPC container version %d", version)
+	}
+
+	var spcBytes []byte
+	if version == SPCv3Version {
+		spcBytes, _, _, err = BuildSPCV3Container(tllvBytes, req.CertDER, spck, nil)
+		if err != nil {
+			return nil, err
+		}
+		parsedV3, err := ParseSPCV3Container(spcBytes, req.CertDER, spck, nil)
+		if err != nil {
+			return nil, fmt.Errorf("kotone: SPC v3 container self-check failed: %w", err)
+		}
+		if !parsedV3.Valid || !bytes.Equal(parsedV3.PlaintextTLLV, tllvBytes) {
+			return nil, errors.New("kotone: SPC v3 AES-128-CBC/CMAC round-trip mismatch")
+		}
+	} else {
+		spcBytes, err = buildSPCContainer(tllvBytes, req.CertDER, spck, dataIV)
+		if err != nil {
+			return nil, err
+		}
+		parsed, err := parseSPCContainer(spcBytes, req.CertDER, spck, nil)
+		if err != nil {
+			return nil, fmt.Errorf("kotone: container self-check failed: %w", err)
+		}
+		if !bytes.Equal(parsed.PlaintextTLLV, tllvBytes) {
+			return nil, errors.New("kotone: SPC AES-128-CBC round-trip mismatch")
+		}
 	}
 
 	materials, err := parseSPCMaterials(spcBytes, spck)
@@ -205,20 +240,38 @@ func BuildSPC(req SPCRequest) (*SPCArtifact, error) {
 	}, nil
 }
 
-// parseSPCMaterials extracts session materials needed to unwrap a CKC from an SPC and its SPCK.
+// parseSPCMaterials extracts session materials needed to unwrap a CKC from an SPC v2 or v3 and its SPCK/masterKey.
 func parseSPCMaterials(spcBytes, spck []byte) (SPCMaterials, error) {
 	if len(spck) != lenSPCK {
 		return SPCMaterials{}, fmt.Errorf("kotone: spck must be 16 bytes, got %d", len(spck))
 	}
-	parsed, err := parseSPCContainer(spcBytes, nil, spck, nil)
+	var (
+		plainTLLV []byte
+		dataIV    []byte
+	)
+	if len(spcBytes) >= 4 && binary.BigEndian.Uint32(spcBytes[0:4]) == SPCv3Version {
+		parsedV3, err := ParseSPCV3Container(spcBytes, nil, spck, nil)
+		if err != nil {
+			return SPCMaterials{}, err
+		}
+		if !parsedV3.Valid || len(parsedV3.PlaintextTLLV) == 0 {
+			return SPCMaterials{}, errors.New("kotone: SPC v3 failed validation")
+		}
+		plainTLLV = parsedV3.PlaintextTLLV
+		dataIV = parsedV3.DataIV
+	} else {
+		parsed, err := parseSPCContainer(spcBytes, nil, spck, nil)
+		if err != nil {
+			return SPCMaterials{}, err
+		}
+		plainTLLV = parsed.PlaintextTLLV
+		dataIV = parsed.DataIV
+	}
+	blocks, err := parseTLLVStream(plainTLLV)
 	if err != nil {
 		return SPCMaterials{}, err
 	}
-	blocks, err := parseTLLVStream(parsed.PlaintextTLLV)
-	if err != nil {
-		return SPCMaterials{}, err
-	}
-	sem := make(map[uint64][]byte, 19)
+	sem := make(map[uint64][]byte, 24)
 	for _, b := range blocks {
 		if b.IsSemantic {
 			sem[b.Tag] = b.Value
@@ -240,7 +293,7 @@ func parseSPCMaterials(spcBytes, spck []byte) (SPCMaterials, error) {
 	}
 	return SPCMaterials{
 		SPCK:             append([]byte(nil), spck...),
-		DataIV:           parsed.DataIV,
+		DataIV:           dataIV,
 		AntiReplaySeed:   antiReplay,
 		R2:               r2,
 		DASk:             dec.DASk,

@@ -31,7 +31,52 @@ const (
 	DefaultAgent      = "Music/6.0 Android/14 model/Pixel 8 build/1447 (dt:66)"
 	DefaultStorefront = "143441-1,29"
 	androidControlUA  = "AppleMusic/6.0"
+	controlAgent      = "akd/1.0"
+	macClientInfo     = "<MacBookPro18,3> <macOS;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
 )
+
+// ClientEnvironment holds the matched (UserAgent, ClientInfo, AppName) tuple
+// for a given Apple platform name.
+type ClientEnvironment struct {
+	UserAgent  string
+	ClientInfo string
+	AppName    string
+}
+
+// ClientEnvironmentFor returns the GrandSlam client environment matched to platformName.
+func ClientEnvironmentFor(platformName string) ClientEnvironment {
+	switch strings.ToLower(strings.TrimSpace(platformName)) {
+	case "iphone":
+		return ClientEnvironment{
+			UserAgent:  "akd/1.0",
+			ClientInfo: "<iPhone15,2> <iPhone OS;17.4;21E219> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+			AppName:    "akd",
+		}
+	case "windows":
+		return ClientEnvironment{
+			UserAgent:  "iCloud/7.4",
+			ClientInfo: "<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKitWin/1 (com.apple.iCloud/1)>",
+			AppName:    "Setup",
+		}
+	case "android":
+		return ClientEnvironment{
+			UserAgent:  "AppleMusic/4.9.6",
+			ClientInfo: "<Pixel 8> <Android;14;UQ1A.240205.004> <com.apple.AuthKit/1 (com.apple.android.music/4.9.6)>",
+			AppName:    "Music",
+		}
+	default:
+		return ClientEnvironment{
+			UserAgent:  controlAgent,
+			ClientInfo: macClientInfo,
+			AppName:    "akd",
+		}
+	}
+}
+
+// ClientEnvironment returns the platform-matched GrandSlam client environment for p.
+func (p *DeviceProfile) ClientEnvironment() ClientEnvironment {
+	return ClientEnvironmentFor(p.PlatformName)
+}
 
 // DeviceProfile represents a provisioned Apple device profile (Hiro device.json compatible).
 type DeviceProfile struct {
@@ -65,7 +110,7 @@ func (p *DeviceProfile) UserAgent() string {
 	if isAndroid {
 		return fairplay.AndroidUserAgent(p.AndroidID)
 	}
-	return DefaultAgent
+	return p.ClientEnvironment().UserAgent
 }
 
 type deviceProfileJSON struct {
@@ -107,28 +152,34 @@ func (p *DeviceProfile) StoreDeviceID() (string, error) {
 	return fairplay.DeviceIDFromAndroidID(p.AndroidID), nil
 }
 
-// DeviceKey extracts the 16-byte AES device key from a Store DeviceProfile.
+// DeviceKey extracts the 16-byte AES device key from a Store or GrandSlam DeviceProfile.
 func (p *DeviceProfile) DeviceKey() ([]byte, error) {
-	if p.State.Profile != ProfileStore {
-		return nil, fmt.Errorf("auth: unsupported ADI profile 0x%x (store profile required)", p.State.Profile)
+	if p.State.Profile == ProfileStore {
+		dec, err := decodeStoreSecondary(p.State.Secondary)
+		if err != nil {
+			return nil, err
+		}
+		return decodeStoreDeviceKey(dec)
 	}
-	dec, err := decodeStoreSecondary(p.State.Secondary)
-	if err != nil {
-		return nil, err
+	switch len(p.State.Secondary) {
+	case 384:
+		return decodeAndroidDeviceKey(p.State.Secondary)
+	case 400:
+		return decodeMacDeviceKey(p.State.Secondary)
+	case 208:
+		return decodeWindowsDeviceKey(p.State.Secondary)
+	default:
+		return nil, fmt.Errorf("auth: device key decoding is not implemented for a %d-byte GSA profile", len(p.State.Secondary))
 	}
-	return decodeStoreDeviceKey(dec)
 }
 
-// MachineIDHeader returns the base64-encoded 60-byte profile_data (X-Apple-AMD-M).
+// MachineIDHeader returns the base64-encoded 60-byte profile_data (X-Apple-AMD-M / X-Apple-I-MD-M).
 func (p *DeviceProfile) MachineIDHeader() string {
 	return machineIDHeader(p.State.ProfileData)
 }
 
-// OTPHeader computes the X-Apple-AMD header at unixSeconds for a Store DeviceProfile.
+// OTPHeader computes the X-Apple-AMD (Store) or X-Apple-I-MD (GrandSlam) header at unixSeconds.
 func (p *DeviceProfile) OTPHeader(unixSeconds int64) (string, error) {
-	if p.State.Profile != ProfileStore {
-		return "", fmt.Errorf("auth: unsupported ADI profile 0x%x (store profile required)", p.State.Profile)
-	}
 	seed, err := p.State.Seed()
 	if err != nil {
 		return "", err
@@ -141,11 +192,70 @@ func (p *DeviceProfile) OTPHeader(unixSeconds int64) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	payload, err := generateStoreOTP(seed, cnt, dk)
-	if err != nil {
-		return "", err
+	if p.State.Profile == ProfileStore {
+		payload, err := generateStoreOTP(seed, cnt, dk)
+		if err != nil {
+			return "", err
+		}
+		return encodeOTPHeader(payload, false, 1), nil
 	}
-	return storeOTPHeader(payload), nil
+	switch len(p.State.Secondary) {
+	case 400:
+		payload, err := generateMacOTP(seed, cnt, dk)
+		if err != nil {
+			return "", err
+		}
+		return encodeOTPHeader(payload, true, 1), nil
+	case 208:
+		payload, err := generateWindowsOTP(seed, cnt, dk)
+		if err != nil {
+			return "", err
+		}
+		return encodeOTPHeader(payload, true, byte(PlatformWindows)), nil
+	default:
+		payload, err := generateAndroidOTP(seed, cnt, dk)
+		if err != nil {
+			return "", err
+		}
+		grandslam := p.State.Profile != ProfileStore
+		var platform byte = 1
+		if len(p.State.Secondary) == 384 {
+			platform = byte(PlatformAndroid)
+		}
+		return encodeOTPHeader(payload, grandslam, platform), nil
+	}
+}
+
+// AnisetteHeaders builds the GrandSlam anisette header bundle (X-Apple-I-MD*) for a GrandSlam DeviceProfile.
+func (p *DeviceProfile) AnisetteHeaders(unixSeconds int64) (map[string]string, error) {
+	if p.State.Profile != ProfileGrandSlam {
+		return nil, errors.New("auth: AnisetteHeaders requires a GrandSlam ADI profile")
+	}
+	otp, err := p.OTPHeader(unixSeconds)
+	if err != nil {
+		return nil, err
+	}
+	env := p.ClientEnvironment()
+	headers := map[string]string{
+		"X-Apple-I-MD":            otp,
+		"X-Apple-I-MD-M":          p.MachineIDHeader(),
+		"X-Apple-I-Client-Time":   time.Unix(unixSeconds, 0).UTC().Format("2006-01-02T15:04:05Z"),
+		"X-Apple-I-TimeZone":      "UTC",
+		"X-Apple-Locale":          "en_US",
+		"X-MMe-Client-Info":       env.ClientInfo,
+		"X-Apple-Client-App-Name": env.AppName,
+		"User-Agent":              env.UserAgent,
+	}
+	if p.RoutingInfo != "" {
+		headers["X-Apple-I-MD-RINFO"] = p.RoutingInfo
+	}
+	if p.DeviceID != "" {
+		headers["X-Mme-Device-Id"] = p.DeviceID
+	}
+	if p.LocalUserHash != "" {
+		headers["X-Apple-I-MD-LU"] = p.LocalUserHash
+	}
+	return headers, nil
 }
 
 // MarshalJSON encodes DeviceProfile in Hiro device.json format.
@@ -774,5 +884,230 @@ func finishStoreSession(
 		LocalUserHash: localUserHash,
 		PlatformName:  "store",
 		Agent:         agent,
+	}, nil
+}
+
+// WindowsProvisionOptions customizes ProvisionWindowsDevice. All fields are optional.
+type WindowsProvisionOptions struct {
+	DeviceID      string
+	LocalUserHash string
+	Hardware      []byte
+	MachineGUID   string
+	Storefront    string
+	Now           time.Time
+	StartURL      string
+	FinishURL     string
+	StartHeaders  map[string]string
+}
+
+func randomUUIDv4Upper() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return strings.ToUpper(fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])), nil
+}
+
+// ProvisionWindowsDevice provisions a fresh Windows GrandSlam ADI device profile
+// (platform=2, 208-byte secondary).
+func ProvisionWindowsDevice(ctx context.Context, hc *http.Client, opts WindowsProvisionOptions) (*DeviceProfile, error) {
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	storefront := opts.Storefront
+	if storefront == "" {
+		storefront = DefaultStorefront
+	}
+	deviceID := strings.ToUpper(strings.TrimSpace(opts.DeviceID))
+	if deviceID == "" {
+		var err error
+		deviceID, err = randomUUIDv4Upper()
+		if err != nil {
+			return nil, err
+		}
+	}
+	luHash := strings.ToUpper(strings.TrimSpace(opts.LocalUserHash))
+	if luHash == "" {
+		var raw [32]byte
+		if _, err := rand.Read(raw[:]); err != nil {
+			return nil, err
+		}
+		luHash = strings.ToUpper(hex.EncodeToString(raw[:]))
+	}
+	hw := opts.Hardware
+	if len(hw) == 0 {
+		sum := sha1.Sum([]byte("hiro:win-hardware:v1:" + deviceID))
+		hw = sum[:]
+	}
+	if len(hw) != 20 {
+		return nil, fmt.Errorf("auth: windows hardware hash must be 20 bytes, got %d", len(hw))
+	}
+	machineGUID := strings.TrimSpace(opts.MachineGUID)
+	if machineGUID == "" {
+		var err error
+		machineGUID, err = WindowsMachineGUID(hw)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	env := ClientEnvironmentFor("windows")
+	control := map[string]string{
+		"User-Agent":              env.UserAgent,
+		"Content-Type":            "application/x-www-form-urlencoded",
+		"X-Mme-Device-Id":         deviceID,
+		"X-Apple-I-MD-LU":         luHash,
+		"X-MMe-Client-Info":       env.ClientInfo,
+		"X-Apple-Client-App-Name": env.AppName,
+		"X-Apple-I-Client-Time":   now.Format("2006-01-02T15:04:05Z"),
+		"X-Apple-I-TimeZone":      "UTC",
+		"X-Apple-Locale":          "en_US",
+	}
+	for k, v := range opts.StartHeaders {
+		control[k] = v
+	}
+
+	startURL := strings.TrimSpace(opts.StartURL)
+	finishURL := strings.TrimSpace(opts.FinishURL)
+	if startURL == "" || finishURL == "" {
+		status, _, body, err := doHTTP(ctx, hc, http.MethodGet, GSALookupURL, control, nil)
+		if err != nil {
+			return nil, fmt.Errorf("auth: windows GSA lookup: %w", err)
+		}
+		if status != http.StatusOK {
+			return nil, fmt.Errorf("auth: windows GSA lookup failed (HTTP %d)", status)
+		}
+		lookup, err := decodePlistOrJSON(body)
+		if err != nil {
+			return nil, fmt.Errorf("auth: decode windows GSA lookup: %w", err)
+		}
+		urls, _ := lookup["urls"].(map[string]any)
+		if startURL == "" {
+			startURL, _ = urls["midStartProvisioning"].(string)
+		}
+		if finishURL == "" {
+			finishURL, _ = urls["midFinishProvisioning"].(string)
+		}
+	}
+	if startURL == "" || finishURL == "" {
+		return nil, errors.New("auth: windows provisioning endpoints are missing")
+	}
+
+	emptyReq, err := plist.MarshalXML(map[string]any{
+		"Header":  map[string]any{},
+		"Request": map[string]any{},
+	})
+	if err != nil {
+		return nil, err
+	}
+	status, _, body, err := doHTTP(ctx, hc, http.MethodPost, startURL, control, emptyReq)
+	if err != nil {
+		return nil, fmt.Errorf("auth: windows start provisioning: %w", err)
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("auth: windows start provisioning failed (HTTP %d)", status)
+	}
+	startDoc, err := decodePlistOrJSON(body)
+	if err != nil {
+		return nil, fmt.Errorf("auth: decode windows start provisioning: %w", err)
+	}
+	started, _ := startDoc["Response"].(map[string]any)
+	if started == nil {
+		return nil, errors.New("auth: windows start provisioning missing Response")
+	}
+	if st, ok := started["Status"].(map[string]any); ok {
+		if ec := cleanCode(st["ec"]); ec != "" && ec != "0" {
+			return nil, fmt.Errorf("auth: windows start provisioning rejected (ec=%s)", ec)
+		}
+	}
+	spim, err := extractBytesField(started, "spim")
+	if err != nil {
+		return nil, err
+	}
+
+	var selRand [64]byte
+	var sessRand [32]byte
+	var n1, n2 [20]byte
+	var pad [12]byte
+	var nonce [16]byte
+	for _, b := range [][]byte{selRand[:], sessRand[:], n1[:], n2[:], pad[:], nonce[:]} {
+		if _, err := rand.Read(b); err != nil {
+			return nil, err
+		}
+	}
+	sess, err := newGrandSlamProvisioningSession(spim, selRand[:], hw, bodyEntropy{
+		SessionRandom: sessRand[:],
+		FirstNonce:    n1[:],
+		SecondNonce:   n2[:],
+		Padding:       pad[:],
+	}, nonce[:], uint32(now.Unix()), PlatformWindows)
+	if err != nil {
+		return nil, err
+	}
+
+	finishReq, err := plist.MarshalXML(map[string]any{
+		"Header": map[string]any{},
+		"Request": map[string]any{
+			"cpim": base64.StdEncoding.EncodeToString(sess.Request()),
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	status, _, body, err = doHTTP(ctx, hc, http.MethodPost, finishURL, control, finishReq)
+	if err != nil {
+		return nil, fmt.Errorf("auth: windows finish provisioning: %w", err)
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("auth: windows finish provisioning failed (HTTP %d)", status)
+	}
+	finishDoc, err := decodePlistOrJSON(body)
+	if err != nil {
+		return nil, fmt.Errorf("auth: decode windows finish provisioning: %w", err)
+	}
+	finished, _ := finishDoc["Response"].(map[string]any)
+	if finished == nil {
+		return nil, errors.New("auth: windows finish provisioning missing Response")
+	}
+	if st, ok := finished["Status"].(map[string]any); ok {
+		if ec := cleanCode(st["ec"]); ec != "" && ec != "0" {
+			return nil, fmt.Errorf("auth: windows finish provisioning rejected (ec=%s)", ec)
+		}
+	}
+	trustKey, err := extractBytesField(finished, "tk")
+	if err != nil {
+		return nil, err
+	}
+	ptm, err := extractBytesField(finished, "ptm")
+	if err != nil {
+		return nil, err
+	}
+	if len(trustKey) != 16 {
+		return nil, errors.New("auth: trust key must be 16 bytes")
+	}
+	routingInfo := strings.TrimSpace(stringField(finished, "X-Apple-I-MD-RINFO"))
+	if routingInfo == "" {
+		return nil, errors.New("auth: windows finish provisioning missing X-Apple-I-MD-RINFO")
+	}
+	state, err := sess.Finish(ptm, trustKey)
+	if err != nil {
+		return nil, err
+	}
+	return &DeviceProfile{
+		AndroidID:     "",
+		GUID:          machineGUID,
+		State:         state,
+		Storefront:    storefront,
+		StoreGUID:     "",
+		DeviceID:      deviceID,
+		LocalUserHash: luHash,
+		RoutingInfo:   routingInfo,
+		PlatformName:  "windows",
 	}, nil
 }
