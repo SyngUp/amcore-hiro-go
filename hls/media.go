@@ -49,7 +49,7 @@ func isFairPlayKey(attrs map[string]string) bool {
 		return false
 	}
 	method := attrs["METHOD"]
-	if method != "" && !strings.EqualFold(method, "SAMPLE-AES") {
+	if method != "" && !strings.EqualFold(method, "SAMPLE-AES") && !strings.EqualFold(method, "SAMPLE-AES-CTR") {
 		return false
 	}
 	return true
@@ -71,6 +71,8 @@ func ParseMediaPlaylist(body, baseURL string) (MediaPlaylist, error) {
 	}
 
 	var currentKey string
+	var currentKeyIV string
+	var currentKeyMethod string
 	var currentMapURI string
 	var currentMapRange *ByteRange
 	var pendingDur float64
@@ -104,11 +106,15 @@ func ParseMediaPlaylist(body, baseURL string) (MediaPlaylist, error) {
 			attrs := ParseAttrs(strings.TrimPrefix(line, "#EXT-X-KEY:"))
 			if strings.EqualFold(attrs["METHOD"], "NONE") {
 				currentKey = ""
+				currentKeyIV = ""
+				currentKeyMethod = ""
 				continue
 			}
 			if isFairPlayKey(attrs) {
 				uri := attrs["URI"]
 				currentKey = uri
+				currentKeyIV = attrs["IV"]
+				currentKeyMethod = attrs["METHOD"]
 				if !slices.Contains(out.Keys, uri) {
 					out.Keys = append(out.Keys, uri)
 				}
@@ -154,6 +160,8 @@ func ParseMediaPlaylist(body, baseURL string) (MediaPlaylist, error) {
 			out.Segments = append(out.Segments, Segment{
 				URI:             segURI,
 				KeyURI:          currentKey,
+				KeyIV:           currentKeyIV,
+				KeyMethod:       currentKeyMethod,
 				MapURI:          currentMapURI,
 				MapRange:        currentMapRange,
 				ByteRange:       pendingRange,

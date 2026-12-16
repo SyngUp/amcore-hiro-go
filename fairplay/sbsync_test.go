@@ -97,3 +97,54 @@ func TestSBSyncDynamicRoundTrip(t *testing.T) {
 		t.Fatalf("dynamic roundtrip failed")
 	}
 }
+
+func TestSBSyncBootstrapGolden(t *testing.T) {
+	dec := func(s string) []byte { b, _ := hex.DecodeString(s); return b }
+	pads := make([][]byte, 14)
+	for i, s := range []string{
+		"b3bf17e2880a79be5513853b",
+		"a072da805346696b",
+		"79d1ad4abfd05877765c00b3",
+		"ac38cbe524a8aef45d0a4716",
+		"b33d90f52daa9600a6e52596",
+		"ef4b2fcb99483f56",
+		"ed228f00",
+		"fc7debe09d3fa05ab048d8bf",
+		"bb41cb9704d2edac23b9d8f074716749",
+		"3e5a5a42d57609b6205a7215008cc0aa",
+		"c084f81812df68fac97ad4a75695e2",
+		"b8f5e39a204a5431",
+		"095b32d56bbf7003cd0d43e7ec0ffb34",
+		"7dec91f7a5370abd22bb41a3",
+	} {
+		pads[i] = dec(s)
+	}
+	pkt, err := GenerateSBSync(8535518152350292711, SyncTypeTrack, dec("688bd5d7ee9faa0f75d861dacc597a7475b952619ef6f1ef1b92392a9f034bdc73191eecaaf565a956c4c7adbe0ddadf87b9abc7141c4b7a053be5e5"), dec("5a775c7a14b088ec4f84110593938b5df8bc"), &SBSyncOptions{
+		Context: dec("3e1428d58de50ce7a4a7c7f1"), Timestamp: 218632771, Nonce4: dec("ce9e9d8b"), TLV8: dec("803dd2dc064e1d78ea53abb120e895ec171f29741819b7230695c547f457dd3401973f022c284adeb5b9a71248dabd71"), TLVPads: pads, Bootstrap: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(pkt)
+	if hex.EncodeToString(sum[:]) != "f2bdff841779a81162678a19e669fa2802a531f353c45d267bbb0cce591743e3" {
+		t.Fatalf("bootstrap packet SHA = %x", sum)
+	}
+	decoded, err := DecryptSBSync(pkt, 8535518152350292711, dec("5a775c7a14b088ec4f84110593938b5df8bc"))
+	if err != nil || !decoded.MACOK || !decoded.HeaderOK || !decoded.Bootstrap || len(decoded.Plaintext) != 592 || len(decoded.TLVs) != 14 {
+		t.Fatalf("bootstrap decode failed: %+v %v", decoded, err)
+	}
+	psum := sha256.Sum256(decoded.Plaintext)
+	if hex.EncodeToString(psum[:]) != "31082aed46e629e67605bb90cb30d091a7f4b3c5b52789f08ee50ac03860699f" {
+		t.Fatalf("bootstrap plaintext SHA = %x", psum)
+	}
+	for _, tv := range decoded.TLVs {
+		if !tv.TagOK || !tv.PlenOK || !tv.VlenDefaultOK {
+			t.Fatalf("TLV %d flags tag=%v plen=%v vlen=%v", tv.Index, tv.TagOK, tv.PlenOK, tv.VlenDefaultOK)
+		}
+	}
+	bad := append([]byte(nil), pkt...)
+	bad[len(bad)-1] ^= 1
+	if d, err := DecryptSBSync(bad, 8535518152350292711, dec("5a775c7a14b088ec4f84110593938b5df8bc")); err != nil || d.MACOK {
+		t.Fatalf("tampered bootstrap MAC accepted: %+v %v", d, err)
+	}
+}

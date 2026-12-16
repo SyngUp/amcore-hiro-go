@@ -701,12 +701,24 @@ func signSAPRequest(sessionKey, nonce, sessionBlob, body []byte) ([]byte, error)
 // openSAPSession fetches the SAP setup certificate from bag, runs the handshake,
 // and returns a ready SAPSession.
 func openSAPSession(ctx context.Context, hc *http.Client, bag map[string]any, commonHeaders map[string]string, platform string) (*SAPSession, error) {
+	return openSAPSessionWithDeviceType(ctx, hc, bag, commonHeaders, platform, 66)
+}
+
+func openSAPSessionWithDeviceType(ctx context.Context, hc *http.Client, bag map[string]any, commonHeaders map[string]string, platform string, deviceType uint32) (*SAPSession, error) {
 	if platform == "" {
 		platform = "android"
 	}
-	contentType := "application/x-apple-plist"
-	if platform == "macos" {
+	var contentType string
+	switch platform {
+	case "android":
+		contentType = "application/x-apple-plist"
+	case "macos", "windows":
 		contentType = "application/x-plist"
+	default:
+		return nil, fmt.Errorf("auth: unsupported SAP platform %q", platform)
+	}
+	if deviceType == 0 {
+		deviceType = 66
 	}
 	certURL, _ := bag["sign-sap-setup-cert"].(string)
 	setupURL, _ := bag["sign-sap-setup"].(string)
@@ -738,7 +750,7 @@ func openSAPSession(ctx context.Context, hc *http.Client, bag map[string]any, co
 		return nil, err
 	}
 
-	sess, err := newSAPSession(certRaw, nil, 66)
+	sess, err := newSAPSession(certRaw, nil, deviceType)
 	if err != nil {
 		return nil, err
 	}

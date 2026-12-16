@@ -1,0 +1,1014 @@
+package fairplay
+
+import (
+	"bytes"
+	"crypto/aes"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha1"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+)
+
+// SPC v3 container and Kotone 0.2.0 TLLV client profile constants.
+const (
+	spcv3Version         uint32 = 3
+	spcv3Reserved        uint32 = 0
+	spcv3HeaderLen              = 328
+	spcv3IntegrityTagLen        = 16
+	spcv3MinLen                 = spcv3HeaderLen + spcv3IntegrityTagLen
+	spcv3WrappedKeyLen          = 256
+	spcv3CertHashLen            = 32
+
+	extDeviceAuthVersion            uint32 = 2
+	extDeviceAuthBodyLen                   = 80
+	extDeviceAuthTotalLen                  = 88
+	extDeviceAuthNonceLen                  = 16
+	extDeviceAuthCertSHA1Len               = 20
+	extDeviceAuthSessionMaterialLen        = 32
+	extDeviceAuthFlags              uint32 = 0x14080100
+	extDeviceAuthType               uint32 = 4
+	extDeviceAuthTypeMacOS          uint32 = 2
+
+	macOSDeviceIdentityLen = 36
+	macOSPlatformExtLen    = 8
+	appleSiliconChipIDLen  = 28
+	skr1v3MaxLen           = 256
+	skr1v3StdLen           = 96
+	r2v3MaxLen             = 64
+	r2v3StdLen             = 21
+
+	securityLevelAudio    uint64 = 0x17D99D574EED567D
+	securityLevelBaseline uint64 = 0x32F0004966A5C4F8
+	securityLevelMain     uint64 = 0x4E7FD92421D588B4
+
+	capabilitiesBaseline uint64 = 0x5F
+	capabilitiesMain     uint64 = 0x7F
+
+	deviceTypeAndroid uint64 = 0x61F568A4799CEF9B
+	deviceTypeMac     uint64 = 0x358C41B1EC78F599
+	deviceTypeIOS     uint64 = 0x8551FD5E31F479B3
+	deviceTypeTV      uint64 = 0xC1500767C86C1FAE
+	deviceTypeWindows uint64 = 0xFFFFFFFFF1832AC9
+
+	keyFormatV1EncryptedCK        uint64 = 0x58B38165AF0E3D5A
+	keyFormatExtendedAlt          uint64 = 0xC548FE97476B5220
+	keyFormatVideoExtended        uint64 = 0x657F8B8DA628EF83
+	keyFormatV1EncryptedCKWindows uint64 = 0xFFFFFFFFAF0E3D5A
+	keyFormatExtendedAltWindows   uint64 = 0x00000000476B5220
+	keyFormatVideoExtendedWindows uint64 = 0xFFFFFFFFA628EF83
+
+	streamingIndicatorDefault   uint64 = 0xABB0256A31843974
+	streamingIndicatorAlt       uint64 = 0xB25E8ADBEE01F4D5
+	streamingIndicatorAirPlay   uint64 = streamingIndicatorDefault
+	streamingIndicatorAVAdapter uint64 = streamingIndicatorAlt
+
+	windowsExtContextMagic uint32 = 0x87E5AC08
+)
+
+var (
+	spcv3ProtocolVersionUUID = [16]byte{0x66, 0x44, 0xff, 0x2b, 0xa8, 0x7c, 0x99, 0xb6, 0xff, 0x96, 0x55, 0x27, 0x0c, 0xd0, 0x68, 0xa6}
+	spcv3EncryptionKeySeed   = [16]byte{0x70, 0xd1, 0xe6, 0xc3, 0x4f, 0x07, 0xe8, 0x49, 0xb3, 0xa6, 0x24, 0x34, 0x0f, 0x4f, 0x17, 0x6d}
+	spcv3IntegrityKeySeed    = [16]byte{0x96, 0xd3, 0x43, 0x5f, 0x6e, 0xf0, 0x8d, 0x7d, 0x12, 0x1f, 0xa8, 0x6b, 0x25, 0x3e, 0x4a, 0xc9}
+	spcv3EncryptionIVSeed    = [16]byte{0xc1, 0x1b, 0x3e, 0xd1, 0xa3, 0x80, 0x3f, 0x4e, 0x13, 0x22, 0xa0, 0x88, 0x03, 0x14, 0x5a, 0xc6}
+	skr1v3VersionUUID        = [16]byte{0x6d, 0xe8, 0x4b, 0x4d, 0xcb, 0xe4, 0x28, 0xb1, 0xc3, 0xd5, 0xa6, 0xcc, 0x0d, 0xcf, 0xaa, 0x34}
+
+	defaultSupportedKeyFormats = []uint64{
+		keyFormatV1EncryptedCK,
+		keyFormatExtendedAlt,
+		keyFormatVideoExtended,
+	}
+	windowsSupportedKeyFormats = []uint64{
+		keyFormatV1EncryptedCKWindows,
+		keyFormatExtendedAltWindows,
+		keyFormatVideoExtendedWindows,
+	}
+	macOSProtocolVersionsSupported   = []uint32{1, 2, 4}
+	windowsProtocolVersionsSupported = []uint32{1, 2, 4}
+)
+
+// ---- SPC v3 key derivation, AES-128-CMAC (RFC 4493), and container ----
+
+// DeriveSPCV3Keys derives (encryptionKey, encryptionIV, integrityKey) from a 16-byte SPC v3 master key.
+func deriveSPCV3Keys(masterKey []byte) (encKey, encIV, intKey []byte, err error) {
+	if len(masterKey) != 16 {
+		return nil, nil, nil, fmt.Errorf("kotone: masterKey must be 16 bytes, got %d", len(masterKey))
+	}
+	blk, err := aes.NewCipher(masterKey)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	encKey = make([]byte, 16)
+	encIV = make([]byte, 16)
+	intKey = make([]byte, 16)
+	blk.Encrypt(encKey, spcv3EncryptionKeySeed[:])
+	blk.Encrypt(encIV, spcv3EncryptionIVSeed[:])
+	blk.Encrypt(intKey, spcv3IntegrityKeySeed[:])
+	return encKey, encIV, intKey, nil
+}
+
+func cmacLeftShiftOne(in [16]byte) (out [16]byte) {
+	var carry byte
+	for i := 15; i >= 0; i-- {
+		out[i] = (in[i] << 1) | carry
+		carry = in[i] >> 7
+	}
+	return out
+}
+
+// ComputeSPCV3CMAC computes the RFC 4493 16-byte AES-128-CMAC tag over data.
+func computeSPCV3CMAC(integrityKey, data []byte) ([]byte, error) {
+	if len(integrityKey) != 16 {
+		return nil, fmt.Errorf("kotone: integrityKey must be 16 bytes, got %d", len(integrityKey))
+	}
+	blk, err := aes.NewCipher(integrityKey)
+	if err != nil {
+		return nil, err
+	}
+	var zero, l [16]byte
+	blk.Encrypt(l[:], zero[:])
+	k1 := cmacLeftShiftOne(l)
+	if l[0]&0x80 != 0 {
+		k1[15] ^= 0x87
+	}
+	k2 := cmacLeftShiftOne(k1)
+	if k1[0]&0x80 != 0 {
+		k2[15] ^= 0x87
+	}
+
+	n := (len(data) + 15) / 16
+	complete := len(data) > 0 && len(data)%16 == 0
+	if n == 0 {
+		n = 1
+		complete = false
+	}
+
+	var last [16]byte
+	if complete {
+		copy(last[:], data[(n-1)*16:])
+		for i := 0; i < 16; i++ {
+			last[i] ^= k1[i]
+		}
+	} else {
+		rem := data[(n-1)*16:]
+		copy(last[:], rem)
+		last[len(rem)] = 0x80
+		for i := 0; i < 16; i++ {
+			last[i] ^= k2[i]
+		}
+	}
+
+	var x, y [16]byte
+	for i := 0; i < n-1; i++ {
+		chunk := data[i*16 : (i+1)*16]
+		for j := 0; j < 16; j++ {
+			y[j] = x[j] ^ chunk[j]
+		}
+		blk.Encrypt(x[:], y[:])
+	}
+	for j := 0; j < 16; j++ {
+		y[j] = x[j] ^ last[j]
+	}
+	out := make([]byte, 16)
+	blk.Encrypt(out, y[:])
+	return out, nil
+}
+
+// BuildSPCV3Container wraps a 16-byte-aligned TLLV stream into an SPC v3 container.
+func buildSPCV3Container(plaintextTLLV, certDER, masterKey, protocolVersionUUID []byte) (spcBytes, mk, encIV []byte, err error) {
+	if len(plaintextTLLV) == 0 || len(plaintextTLLV)%16 != 0 {
+		return nil, nil, nil, fmt.Errorf("kotone: SPC v3 plaintext TLLV must be non-empty and 16-byte aligned, got %d", len(plaintextTLLV))
+	}
+	uuidBytes := spcv3ProtocolVersionUUID[:]
+	if len(protocolVersionUUID) > 0 {
+		if len(protocolVersionUUID) != 16 {
+			return nil, nil, nil, fmt.Errorf("kotone: protocolVersionUUID must be 16 bytes, got %d", len(protocolVersionUUID))
+		}
+		uuidBytes = protocolVersionUUID
+	}
+	if len(masterKey) == 0 {
+		mk, err = fillRandom(rand.Reader, 16)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	} else {
+		if len(masterKey) != 16 {
+			return nil, nil, nil, fmt.Errorf("kotone: masterKey must be 16 bytes, got %d", len(masterKey))
+		}
+		mk = append([]byte(nil), masterKey...)
+	}
+	leaf, err := SelectLeafCert(certDER)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	wrapped, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, leaf.PublicKey, mk, nil)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if len(wrapped) != spcv3WrappedKeyLen {
+		return nil, nil, nil, fmt.Errorf("kotone: wrapped master key must be 256 bytes, got %d", len(wrapped))
+	}
+	certHash256 := sha256.Sum256(leaf.DER)
+	encKey, encIV, intKey, err := deriveSPCV3Keys(mk)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	encPayload, err := aesCBCEncrypt(encKey, encIV, plaintextTLLV)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var lenField [16]byte
+	binary.BigEndian.PutUint32(lenField[12:16], uint32(len(encPayload)))
+
+	cmacIn := make([]byte, 0, spcv3WrappedKeyLen+spcv3CertHashLen+16+len(encPayload))
+	cmacIn = append(cmacIn, wrapped...)
+	cmacIn = append(cmacIn, certHash256[:]...)
+	cmacIn = append(cmacIn, lenField[:]...)
+	cmacIn = append(cmacIn, encPayload...)
+	tag, err := computeSPCV3CMAC(intKey, cmacIn)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	raw := make([]byte, 0, 8+16+len(cmacIn)+spcv3IntegrityTagLen)
+	var hdr8 [8]byte
+	binary.BigEndian.PutUint32(hdr8[0:4], spcv3Version)
+	binary.BigEndian.PutUint32(hdr8[4:8], spcv3Reserved)
+	raw = append(raw, hdr8[:]...)
+	raw = append(raw, uuidBytes...)
+	raw = append(raw, cmacIn...)
+	raw = append(raw, tag...)
+	return raw, mk, encIV, nil
+}
+
+// ParsedSPCV3 holds the decoded fields and verification status of an SPC v3 message.
+type parsedSPCV3 struct {
+	Valid               bool
+	Version             uint32
+	Reserved            uint32
+	ProtocolVersionUUID []byte
+	WrappedKey          []byte
+	CertHash256         []byte
+	PayloadLength       uint32
+	IntegrityTag        []byte
+	MasterKey           []byte
+	EncryptionKey       []byte
+	DataIV              []byte
+	IntegrityKey        []byte
+	PlaintextTLLV       []byte
+	Checks              map[string]bool
+}
+
+// ParseSPCV3Container parses and validates an SPC v3 container, optionally verifying
+// CMAC and decrypting its plaintext TLLV payload when masterKey or privKey is supplied.
+func parseSPCV3Container(spcBytes, expectedCertDER, masterKey []byte, privKey *rsa.PrivateKey) (*parsedSPCV3, error) {
+	checks := make(map[string]bool)
+	if len(spcBytes) < spcv3MinLen {
+		checks["min_length"] = false
+		return &parsedSPCV3{Valid: false, Checks: checks}, nil
+	}
+	checks["min_length"] = true
+
+	ver := binary.BigEndian.Uint32(spcBytes[0:4])
+	res := binary.BigEndian.Uint32(spcBytes[4:8])
+	protoUUID := append([]byte(nil), spcBytes[8:24]...)
+	wrapped := append([]byte(nil), spcBytes[24:280]...)
+	certHash256 := append([]byte(nil), spcBytes[280:312]...)
+	resPad := spcBytes[312:324]
+	payloadLen := binary.BigEndian.Uint32(spcBytes[324:328])
+	expectedTotal := spcv3HeaderLen + int(payloadLen) + spcv3IntegrityTagLen
+
+	checks["version_is_3"] = ver == spcv3Version
+	checks["reserved_zero"] = res == spcv3Reserved
+	checks["protocol_version_uuid"] = bytes.Equal(protoUUID, spcv3ProtocolVersionUUID[:])
+	checks["reserved_pad_zero"] = bytes.Equal(resPad, make([]byte, 12))
+	checks["payload_aligned_16"] = payloadLen > 0 && payloadLen%16 == 0
+	checks["length_matches"] = len(spcBytes) == expectedTotal
+
+	if len(expectedCertDER) > 0 {
+		leaf, err := SelectLeafCert(expectedCertDER)
+		if err != nil {
+			return nil, err
+		}
+		wantHash := sha256.Sum256(leaf.DER)
+		checks["cert_hash_matches"] = subtle.ConstantTimeCompare(certHash256, wantHash[:]) == 1
+	}
+
+	var encPayload, tag []byte
+	if checks["length_matches"] {
+		encPayload = spcBytes[spcv3HeaderLen : spcv3HeaderLen+int(payloadLen)]
+		tag = append([]byte(nil), spcBytes[spcv3HeaderLen+int(payloadLen):]...)
+	}
+
+	var mkResolved []byte
+	if len(masterKey) > 0 {
+		if len(masterKey) != 16 {
+			return nil, fmt.Errorf("kotone: masterKey must be 16 bytes, got %d", len(masterKey))
+		}
+		mkResolved = append([]byte(nil), masterKey...)
+	} else if privKey != nil && checks["length_matches"] {
+		dec, err := rsa.DecryptOAEP(sha256.New(), rand.Reader, privKey, wrapped, nil)
+		if err == nil && len(dec) >= 16 {
+			mkResolved = append([]byte(nil), dec[:16]...)
+			checks["rsa_decrypt_ok"] = true
+		} else {
+			checks["rsa_decrypt_ok"] = false
+		}
+	}
+
+	var encKey, encIV, intKey, plain []byte
+	if len(mkResolved) == 16 && checks["length_matches"] && checks["payload_aligned_16"] {
+		var err error
+		encKey, encIV, intKey, err = deriveSPCV3Keys(mkResolved)
+		if err != nil {
+			return nil, err
+		}
+		calcCMAC, err := computeSPCV3CMAC(intKey, spcBytes[24:spcv3HeaderLen+int(payloadLen)])
+		if err != nil {
+			return nil, err
+		}
+		checks["cmac_valid"] = subtle.ConstantTimeCompare(calcCMAC, tag) == 1
+		if checks["cmac_valid"] {
+			plain, err = aesCBCDecrypt(encKey, encIV, encPayload)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	valid := true
+	for _, ok := range checks {
+		if !ok {
+			valid = false
+			break
+		}
+	}
+	return &parsedSPCV3{
+		Valid:               valid,
+		Version:             ver,
+		Reserved:            res,
+		ProtocolVersionUUID: protoUUID,
+		WrappedKey:          wrapped,
+		CertHash256:         certHash256,
+		PayloadLength:       payloadLen,
+		IntegrityTag:        tag,
+		MasterKey:           mkResolved,
+		EncryptionKey:       encKey,
+		DataIV:              encIV,
+		IntegrityKey:        intKey,
+		PlaintextTLLV:       plain,
+		Checks:              checks,
+	}, nil
+}
+
+// ---- ExtDeviceAuthBlock and macOS DeviceIdentity codecs ----
+
+// EncodeExtDeviceAuthValue encodes an 8-byte header (version, len(body)) + body.
+func encodeExtDeviceAuthValue(body []byte, version uint32) ([]byte, error) {
+	if len(body) == 0 {
+		return nil, errors.New("kotone: ext_device_auth body must not be empty")
+	}
+	if version == 0 {
+		version = extDeviceAuthVersion
+	}
+	out := make([]byte, 8+len(body))
+	binary.BigEndian.PutUint32(out[0:4], version)
+	binary.BigEndian.PutUint32(out[4:8], uint32(len(body)))
+	copy(out[8:], body)
+	return out, nil
+}
+
+// ExtDeviceAuthOptions configures EncodeExtDeviceAuthPlaintext / EncodeExtDeviceAuthBlock.
+type extDeviceAuthOptions struct {
+	CertSHA1        []byte
+	CertDER         []byte
+	Nonce           []byte
+	SessionMaterial []byte
+	PlaintextBody   []byte
+	Flags           uint32 // 0 -> ExtDeviceAuthFlags
+	AuthType        uint32 // 0 -> ExtDeviceAuthType
+	Version         uint32 // 0 -> ExtDeviceAuthVersion
+}
+
+// DecodedExtDeviceAuth holds the decrypted fields of an 88-byte ExtDeviceAuthBlock.
+type decodedExtDeviceAuth struct {
+	Version            uint32
+	BodyLen            uint32
+	Nonce              []byte
+	Flags              uint32
+	AuthType           uint32
+	CertSHA1           []byte
+	SessionMaterialLen uint32
+	SessionMaterial    []byte
+	PlaintextBody      []byte
+}
+
+// EncodeExtDeviceAuthPlaintext builds the 80-byte plaintext body of an ExtDeviceAuthBlock.
+func encodeExtDeviceAuthPlaintext(opts extDeviceAuthOptions) ([]byte, error) {
+	nonce := opts.Nonce
+	if len(nonce) == 0 {
+		var err error
+		nonce, err = fillRandom(rand.Reader, extDeviceAuthNonceLen)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(nonce) != extDeviceAuthNonceLen {
+		return nil, fmt.Errorf("kotone: nonce must be %d bytes, got %d", extDeviceAuthNonceLen, len(nonce))
+	}
+
+	var digest []byte
+	if len(opts.CertSHA1) > 0 {
+		if len(opts.CertSHA1) != extDeviceAuthCertSHA1Len {
+			return nil, fmt.Errorf("kotone: cert_sha1 must be %d bytes, got %d", extDeviceAuthCertSHA1Len, len(opts.CertSHA1))
+		}
+		digest = opts.CertSHA1
+	} else if len(opts.CertDER) > 0 {
+		if leaf, err := SelectLeafCert(opts.CertDER); err == nil {
+			digest = leaf.SHA1[:]
+		} else {
+			certs, _, derr := splitDERCerts(opts.CertDER)
+			if derr != nil || len(certs) == 0 {
+				return nil, err
+			}
+			sum := sha1.Sum(certs[0])
+			digest = sum[:]
+		}
+	} else {
+		return nil, errors.New("kotone: either CertSHA1 or CertDER is required for ExtDeviceAuthBlock")
+	}
+
+	mat := opts.SessionMaterial
+	if len(mat) == 0 {
+		var err error
+		mat, err = fillRandom(rand.Reader, extDeviceAuthSessionMaterialLen)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(mat) != extDeviceAuthSessionMaterialLen {
+		return nil, fmt.Errorf("kotone: session_material must be %d bytes, got %d", extDeviceAuthSessionMaterialLen, len(mat))
+	}
+
+	flags := opts.Flags
+	if flags == 0 {
+		flags = extDeviceAuthFlags
+	}
+	authType := opts.AuthType
+	if authType == 0 {
+		authType = extDeviceAuthType
+	}
+
+	out := make([]byte, extDeviceAuthBodyLen)
+	copy(out[0:16], nonce)
+	binary.BigEndian.PutUint32(out[16:20], flags)
+	binary.BigEndian.PutUint32(out[20:24], authType)
+	copy(out[24:44], digest)
+	binary.BigEndian.PutUint32(out[44:48], uint32(len(mat)))
+	copy(out[48:80], mat)
+	return out, nil
+}
+
+// EncodeExtDeviceAuthBlock encodes an 88-byte ExtDeviceAuthBlock (header + AES-128-CBC body).
+func encodeExtDeviceAuthBlock(opts extDeviceAuthOptions) ([]byte, error) {
+	var bodyPlain []byte
+	var err error
+	if len(opts.PlaintextBody) > 0 {
+		if len(opts.PlaintextBody) != extDeviceAuthBodyLen {
+			return nil, fmt.Errorf("kotone: plaintext_body must be %d bytes, got %d", extDeviceAuthBodyLen, len(opts.PlaintextBody))
+		}
+		bodyPlain = opts.PlaintextBody
+	} else {
+		bodyPlain, err = encodeExtDeviceAuthPlaintext(opts)
+		if err != nil {
+			return nil, err
+		}
+	}
+	enc, err := aesCBCEncrypt(extAuthKey[:], extAuthIV[:], bodyPlain)
+	if err != nil {
+		return nil, err
+	}
+	return encodeExtDeviceAuthValue(enc, opts.Version)
+}
+
+// DecodeExtDeviceAuthBlock decrypts and parses an 88-byte ExtDeviceAuthBlock.
+func decodeExtDeviceAuthBlock(raw []byte) (*decodedExtDeviceAuth, error) {
+	if len(raw) != extDeviceAuthTotalLen {
+		return nil, fmt.Errorf("kotone: ExtDeviceAuthBlock must be 88 bytes, got %d", len(raw))
+	}
+	ver := binary.BigEndian.Uint32(raw[0:4])
+	bodyLen := binary.BigEndian.Uint32(raw[4:8])
+	if bodyLen != extDeviceAuthBodyLen {
+		return nil, fmt.Errorf("kotone: ExtDeviceAuthBlock body length must be 80 bytes, got %d", bodyLen)
+	}
+	plain, err := aesCBCDecrypt(extAuthKey[:], extAuthIV[:], raw[8:])
+	if err != nil {
+		return nil, err
+	}
+	return &decodedExtDeviceAuth{
+		Version:            ver,
+		BodyLen:            bodyLen,
+		Nonce:              append([]byte(nil), plain[0:16]...),
+		Flags:              binary.BigEndian.Uint32(plain[16:20]),
+		AuthType:           binary.BigEndian.Uint32(plain[20:24]),
+		CertSHA1:           append([]byte(nil), plain[24:44]...),
+		SessionMaterialLen: binary.BigEndian.Uint32(plain[44:48]),
+		SessionMaterial:    append([]byte(nil), plain[48:80]...),
+		PlaintextBody:      plain,
+	}, nil
+}
+
+// DecodedMacOSDeviceIdentity holds the fields of a 36-byte compact macOS DeviceIdentity TLLV.
+type decodedMacOSDeviceIdentity struct {
+	Version         uint32
+	Flags           uint32
+	PlatformUUID    []byte
+	PlatformUUIDStr string
+	Reserved        [2]uint32
+	OSVersion       uint32
+}
+
+// EncodeMacOSDeviceIdentityValue encodes the 36-byte compact macOS DeviceIdentity TLLV value.
+func encodeMacOSDeviceIdentityValue(platformUUID []byte, version, flags, osVersion uint32) ([]byte, error) {
+	if len(platformUUID) != 16 {
+		return nil, fmt.Errorf("kotone: platform_uuid must be 16 bytes, got %d", len(platformUUID))
+	}
+	if version == 0 {
+		version = 1
+	}
+	out := make([]byte, macOSDeviceIdentityLen)
+	binary.BigEndian.PutUint32(out[0:4], version)
+	binary.BigEndian.PutUint32(out[4:8], flags)
+	copy(out[8:24], platformUUID)
+	binary.BigEndian.PutUint32(out[32:36], osVersion)
+	return out, nil
+}
+
+// EncodeMacOSDeviceIdentityFromUUID parses a canonical IOPlatformUUID string and encodes it.
+func encodeMacOSDeviceIdentityFromUUID(ioPlatformUUID string, version, flags, osVersion uint32) ([]byte, error) {
+	clean := strings.ReplaceAll(strings.TrimSpace(ioPlatformUUID), "-", "")
+	if len(clean) != 32 {
+		return nil, errors.New("kotone: io_platform_uuid must be a valid UUID string")
+	}
+	raw, err := hex.DecodeString(clean)
+	if err != nil || len(raw) != 16 {
+		return nil, errors.New("kotone: io_platform_uuid must be a valid UUID string")
+	}
+	return encodeMacOSDeviceIdentityValue(raw, version, flags, osVersion)
+}
+
+// DecodeMacOSDeviceIdentityValue decodes a 36-byte compact macOS DeviceIdentity TLLV value.
+func decodeMacOSDeviceIdentityValue(raw []byte) (*decodedMacOSDeviceIdentity, error) {
+	if len(raw) != macOSDeviceIdentityLen {
+		return nil, fmt.Errorf("kotone: device_identity must be 36 bytes, got %d", len(raw))
+	}
+	u := raw[8:24]
+	uuidStr := strings.ToUpper(fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		u[0:4], u[4:6], u[6:8], u[8:10], u[10:16]))
+	return &decodedMacOSDeviceIdentity{
+		Version:         binary.BigEndian.Uint32(raw[0:4]),
+		Flags:           binary.BigEndian.Uint32(raw[4:8]),
+		PlatformUUID:    append([]byte(nil), u...),
+		PlatformUUIDStr: uuidStr,
+		Reserved:        [2]uint32{binary.BigEndian.Uint32(raw[24:28]), binary.BigEndian.Uint32(raw[28:32])},
+		OSVersion:       binary.BigEndian.Uint32(raw[32:36]),
+	}, nil
+}
+
+// EncodeWindowsExtContextValue encodes a Windows extension context (0xc7c67fdbaf10fb7e) TLLV value.
+func encodeWindowsExtContextValue(valueU64 uint64, magic, reserved uint32, trailing []byte) []byte {
+	if magic == 0 {
+		magic = windowsExtContextMagic
+	}
+	out := make([]byte, 20+len(trailing))
+	binary.BigEndian.PutUint32(out[0:4], magic)
+	binary.BigEndian.PutUint32(out[4:8], reserved)
+	binary.BigEndian.PutUint64(out[8:16], valueU64)
+	binary.BigEndian.PutUint32(out[16:20], uint32(len(trailing)))
+	copy(out[20:], trailing)
+	return out
+}
+
+// ---- Configurable SPC TLLV Options ----
+
+// SPCTLLVOptions configures SPC TLLV field alignment matching Kotone 0.2.0 client profiles.
+type spcTLLVOptions struct {
+	SecurityLevel             uint64
+	SecurityLevelKDL          uint32
+	CapabilitiesLow           uint64
+	CapabilitiesHigh          uint64
+	ProtocolVersionUsed       uint32
+	ProtocolVersionsSupported []uint32
+	SupportedKeyFormats       []uint64
+	DeviceType                *uint64
+	DeviceOSVersion           uint32
+	DeviceClass               uint32
+	KextDenyListVersion       *uint32
+	StreamingIndicator        *uint64
+	WindowsExtFlags           *uint32
+	WindowsExtContext         []byte
+	ExtDeviceAuth             []byte
+	DeviceIdentity            []byte
+	R2V3                      []byte
+	SKR1V3                    []byte
+	MacOSPlatformExt          []byte
+	AppleSiliconAttestation   []byte
+	AppleSiliconChipID        []byte
+}
+
+func u64Ptr(v uint64) *uint64 { return &v }
+func u32Ptr(v uint32) *uint32 { return &v }
+
+// ReferenceClientTLLVOptions returns options aligned with the reference macOS/Main client profile.
+func referenceClientTLLVOptions() spcTLLVOptions {
+	return spcTLLVOptions{
+		SecurityLevel:             securityLevelMain,
+		CapabilitiesLow:           capabilitiesMain,
+		ProtocolVersionUsed:       1,
+		ProtocolVersionsSupported: []uint32{1, 2},
+		SupportedKeyFormats:       append([]uint64(nil), defaultSupportedKeyFormats...),
+		DeviceType:                u64Ptr(deviceTypeMac),
+		DeviceOSVersion:           0x000F0000,
+		DeviceClass:               1,
+	}
+}
+
+// WindowsClientTLLVOptions returns options aligned with the Windows desktop client SPC profile.
+func windowsClientTLLVOptions() spcTLLVOptions {
+	return spcTLLVOptions{
+		SecurityLevel:             securityLevelMain,
+		CapabilitiesLow:           capabilitiesMain,
+		ProtocolVersionUsed:       1,
+		ProtocolVersionsSupported: append([]uint32(nil), windowsProtocolVersionsSupported...),
+		SupportedKeyFormats:       append([]uint64(nil), windowsSupportedKeyFormats...),
+		DeviceType:                u64Ptr(deviceTypeWindows),
+		DeviceOSVersion:           0,
+		DeviceClass:               1,
+		WindowsExtFlags:           u32Ptr(0),
+	}
+}
+
+// WindowsV3VideoTLLVOptions returns Windows Main/4K options for SPC v3 video requests.
+func windowsV3VideoTLLVOptions(protocolVersionUsed uint32, extDeviceAuth, deviceIdentity, r2V3, skR1V3, windowsExtContext []byte) spcTLLVOptions {
+	if protocolVersionUsed == 0 {
+		protocolVersionUsed = 2
+	}
+	opts := windowsClientTLLVOptions()
+	opts.ProtocolVersionUsed = protocolVersionUsed
+	opts.ExtDeviceAuth = extDeviceAuth
+	opts.DeviceIdentity = deviceIdentity
+	opts.R2V3 = r2V3
+	opts.SKR1V3 = skR1V3
+	opts.WindowsExtContext = windowsExtContext
+	return opts
+}
+
+// MacOSClientTLLVOptions returns options aligned with the macOS desktop client SPC profile.
+func macOSClientTLLVOptions(mainProfile bool) spcTLLVOptions {
+	sec := securityLevelBaseline
+	capLow := capabilitiesBaseline
+	if mainProfile {
+		sec = securityLevelMain
+		capLow = capabilitiesMain
+	}
+	return spcTLLVOptions{
+		SecurityLevel:             sec,
+		CapabilitiesLow:           capLow,
+		ProtocolVersionUsed:       1,
+		ProtocolVersionsSupported: append([]uint32(nil), macOSProtocolVersionsSupported...),
+		SupportedKeyFormats:       append([]uint64(nil), defaultSupportedKeyFormats...),
+		DeviceType:                u64Ptr(deviceTypeMac),
+		DeviceOSVersion:           0x001A0703,
+		DeviceClass:               1,
+		KextDenyListVersion:       u32Ptr(0),
+	}
+}
+
+// BaselineTLLVOptions returns Baseline options matching legacy SPC v2 defaults.
+func baselineTLLVOptions() spcTLLVOptions {
+	return spcTLLVOptions{
+		SecurityLevel:             securityLevelBaseline,
+		CapabilitiesLow:           capabilitiesBaseline,
+		ProtocolVersionUsed:       1,
+		ProtocolVersionsSupported: []uint32{1},
+	}
+}
+
+type tllvPair struct {
+	tag uint64
+	val []byte
+}
+
+func (o spcTLLVOptions) toOverridesAndInsertions() (map[uint64][]byte, map[uint64][]tllvPair, []uint64, error) {
+	if o.ProtocolVersionUsed == 0 {
+		return nil, nil, nil, errors.New("kotone: protocol_version_used must be positive")
+	}
+	if len(o.ProtocolVersionsSupported) == 0 {
+		return nil, nil, nil, errors.New("kotone: protocol_versions_supported must not be empty")
+	}
+
+	secBuf := make([]byte, 20)
+	binary.BigEndian.PutUint32(secBuf[0:4], 1)
+	binary.BigEndian.PutUint64(secBuf[8:16], o.SecurityLevel)
+	binary.BigEndian.PutUint32(secBuf[16:20], o.SecurityLevelKDL)
+
+	capBuf := make([]byte, 16)
+	binary.BigEndian.PutUint64(capBuf[0:8], o.CapabilitiesHigh)
+	binary.BigEndian.PutUint64(capBuf[8:16], o.CapabilitiesLow)
+
+	pvuBuf := make([]byte, 4)
+	binary.BigEndian.PutUint32(pvuBuf, o.ProtocolVersionUsed)
+
+	pvsBuf := make([]byte, 4*len(o.ProtocolVersionsSupported))
+	for i, v := range o.ProtocolVersionsSupported {
+		binary.BigEndian.PutUint32(pvsBuf[i*4:(i+1)*4], v)
+	}
+
+	overrides := map[uint64][]byte{
+		TagSecurityLevelReport:       secBuf,
+		TagClientCapabilities:        capBuf,
+		TagProtocolVersionUsed:       pvuBuf,
+		TagProtocolVersionsSupported: pvsBuf,
+	}
+	overrideOrder := []uint64{
+		TagSecurityLevelReport,
+		TagClientCapabilities,
+		TagProtocolVersionUsed,
+		TagProtocolVersionsSupported,
+	}
+	if o.DeviceType != nil {
+		devBuf := make([]byte, 16)
+		binary.BigEndian.PutUint64(devBuf[0:8], *o.DeviceType)
+		binary.BigEndian.PutUint32(devBuf[8:12], o.DeviceOSVersion)
+		binary.BigEndian.PutUint32(devBuf[12:16], o.DeviceClass)
+		overrides[TagDeviceInfo] = devBuf
+		overrideOrder = append(overrideOrder, TagDeviceInfo)
+	}
+	if o.StreamingIndicator != nil {
+		siBuf := make([]byte, 8)
+		binary.BigEndian.PutUint64(siBuf, *o.StreamingIndicator)
+		overrides[TagStreamingIndicator] = siBuf
+		overrideOrder = append(overrideOrder, TagStreamingIndicator)
+	}
+	if o.ExtDeviceAuth != nil {
+		if len(o.ExtDeviceAuth) == 0 {
+			return nil, nil, nil, errors.New("kotone: ext_device_auth must not be empty when configured")
+		}
+		overrides[TagExtDeviceAuthBlock] = append([]byte(nil), o.ExtDeviceAuth...)
+		overrideOrder = append(overrideOrder, TagExtDeviceAuthBlock)
+	}
+
+	insertions := make(map[uint64][]tllvPair)
+	if len(o.SupportedKeyFormats) > 0 {
+		skf := make([]byte, 12+8*len(o.SupportedKeyFormats))
+		binary.BigEndian.PutUint32(skf[0:4], 1)
+		binary.BigEndian.PutUint32(skf[8:12], uint32(len(o.SupportedKeyFormats)))
+		for i, tag := range o.SupportedKeyFormats {
+			binary.BigEndian.PutUint64(skf[12+i*8:20+i*8], tag)
+		}
+		insertions[TagSecurityLevelReport] = append(insertions[TagSecurityLevelReport], tllvPair{tagSupportedKeyFormats, skf})
+	}
+	if o.WindowsExtContext != nil {
+		if len(o.WindowsExtContext) == 0 {
+			return nil, nil, nil, errors.New("kotone: windows_ext_context must not be empty when configured")
+		}
+		insertions[TagOfflineSync] = append(insertions[TagOfflineSync], tllvPair{tagWindowsExtContext, o.WindowsExtContext})
+	}
+	if o.DeviceIdentity != nil {
+		if len(o.DeviceIdentity) == 0 {
+			return nil, nil, nil, errors.New("kotone: device_identity must not be empty when configured")
+		}
+		insertions[TagDeviceInfo] = append(insertions[TagDeviceInfo], tllvPair{tagDeviceIdentity, o.DeviceIdentity})
+	}
+	if o.KextDenyListVersion != nil {
+		b := make([]byte, 4)
+		binary.BigEndian.PutUint32(b, *o.KextDenyListVersion)
+		insertions[TagDeviceInfo] = append(insertions[TagDeviceInfo], tllvPair{tagKextDenyList, b})
+	}
+	if o.WindowsExtFlags != nil {
+		b := make([]byte, 4)
+		binary.BigEndian.PutUint32(b, *o.WindowsExtFlags)
+		insertions[TagDeviceInfo] = append(insertions[TagDeviceInfo], tllvPair{tagWindowsExtFlags, b})
+	}
+	if o.MacOSPlatformExt != nil {
+		if len(o.MacOSPlatformExt) != macOSPlatformExtLen {
+			return nil, nil, nil, fmt.Errorf("kotone: macos_platform_ext must be %d bytes", macOSPlatformExtLen)
+		}
+		insertions[TagDeviceInfo] = append(insertions[TagDeviceInfo], tllvPair{tagMacOSPlatformExt, o.MacOSPlatformExt})
+	}
+	if o.AppleSiliconAttestation != nil {
+		if len(o.AppleSiliconAttestation) == 0 {
+			return nil, nil, nil, errors.New("kotone: apple_silicon_attestation must not be empty when configured")
+		}
+		insertions[TagDeviceInfo] = append(insertions[TagDeviceInfo], tllvPair{tagAppleSiliconAttestation, o.AppleSiliconAttestation})
+	}
+	if o.AppleSiliconChipID != nil {
+		if len(o.AppleSiliconChipID) != appleSiliconChipIDLen {
+			return nil, nil, nil, fmt.Errorf("kotone: apple_silicon_chip_id must be %d bytes", appleSiliconChipIDLen)
+		}
+		insertions[TagDeviceInfo] = append(insertions[TagDeviceInfo], tllvPair{tagAppleSiliconChipID, o.AppleSiliconChipID})
+	}
+	if o.R2V3 != nil {
+		if len(o.R2V3) == 0 || len(o.R2V3) > r2v3MaxLen {
+			return nil, nil, nil, fmt.Errorf("kotone: r2_v3 length must be 1..%d bytes", r2v3MaxLen)
+		}
+		insertions[TagR2] = append(insertions[TagR2], tllvPair{tagR2V3, o.R2V3})
+	}
+	if o.SKR1V3 != nil {
+		if len(o.SKR1V3) == 0 || len(o.SKR1V3) > skr1v3MaxLen {
+			return nil, nil, nil, fmt.Errorf("kotone: sk_r1_v3 length must be 1..%d bytes", skr1v3MaxLen)
+		}
+		insertions[TagR2] = append(insertions[TagR2], tllvPair{tagSKR1V3, o.SKR1V3})
+	}
+	return overrides, insertions, overrideOrder, nil
+}
+
+// TransformTLLVStream rewrites a plaintext TLLV stream by applying opts overrides and insertions.
+func transformTLLVStream(plaintextTLLV []byte, opts spcTLLVOptions, rng io.Reader) ([]byte, error) {
+	if rng == nil {
+		rng = rand.Reader
+	}
+	blocks, err := parseTLLVStream(plaintextTLLV)
+	if err != nil {
+		return nil, err
+	}
+	overrides, insertions, overrideOrder, err := opts.toOverridesAndInsertions()
+	if err != nil {
+		return nil, err
+	}
+
+	packWithMin := func(tag uint64, val []byte, minTotal int) ([]byte, error) {
+		total := align16Min(len(val))
+		if minTotal > total {
+			total = minTotal
+		}
+		if total%16 != 0 {
+			total = align16Min(total)
+		}
+		return packTLLV(tag, val, total, rng)
+	}
+
+	var out []byte
+	seen := make(map[uint64]bool, len(blocks)+len(overrides))
+	for _, b := range blocks {
+		seen[b.Tag] = true
+		if ov, ok := overrides[b.Tag]; ok {
+			blk, err := packWithMin(b.Tag, ov, b.Total)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, blk...)
+		} else {
+			hdr := make([]byte, 16)
+			binary.BigEndian.PutUint64(hdr[0:8], b.Tag)
+			binary.BigEndian.PutUint32(hdr[8:12], uint32(b.Total))
+			binary.BigEndian.PutUint32(hdr[12:16], uint32(b.VLen))
+			out = append(out, hdr...)
+			out = append(out, b.Value...)
+			out = append(out, b.Pad...)
+		}
+		for _, ins := range insertions[b.Tag] {
+			if !seen[ins.tag] {
+				blk, err := packWithMin(ins.tag, ins.val, 0)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, blk...)
+				seen[ins.tag] = true
+			}
+		}
+	}
+	for _, tag := range overrideOrder {
+		if !seen[tag] {
+			blk, err := packWithMin(tag, overrides[tag], 0)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, blk...)
+			seen[tag] = true
+		}
+	}
+	for _, anchor := range []uint64{TagSecurityLevelReport, TagOfflineSync, TagDeviceInfo, TagR2} {
+		for _, ins := range insertions[anchor] {
+			if !seen[ins.tag] {
+				blk, err := packWithMin(ins.tag, ins.val, 0)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, blk...)
+				seen[ins.tag] = true
+			}
+		}
+	}
+	return out, nil
+}
+
+// BuildSPCV3Video builds an SPC v3 video container message aligned with Windows Main/4K client options.
+func buildSPCV3Video(req SPCRequest) (*SPCArtifact, error) {
+	if req.tLLVOptions == nil {
+		opts := windowsV3VideoTLLVOptions(2, nil, nil, nil, nil, nil)
+		req.tLLVOptions = &opts
+	}
+	req.containerVersion = spcv3Version
+	return BuildSPC(req)
+}
+
+// InspectedTLLV describes one parsed TLLV entry returned by InspectSPC.
+type inspectedTLLV struct {
+	Index      int    `json:"index"`
+	Offset     int    `json:"offset"`
+	Tag        uint64 `json:"tag"`
+	TagHex     string `json:"tag_hex"`
+	Name       string `json:"name"`
+	IsSemantic bool   `json:"is_semantic"`
+	Total      int    `json:"total"`
+	VLen       int    `json:"vlen"`
+	Value      []byte `json:"-"`
+	ValueHex   string `json:"value_hex"`
+}
+
+// SPCInspection summarizes an inspected SPC v2 or v3 container and its optional decrypted TLLV blocks.
+type spcInspection struct {
+	Valid      bool            `json:"valid"`
+	Version    uint32          `json:"version"`
+	TotalLen   int             `json:"total_len"`
+	PayloadLen int             `json:"payload_len"`
+	Decrypted  bool            `json:"decrypted"`
+	DataIV     []byte          `json:"-"`
+	CertHash   []byte          `json:"-"`
+	Blocks     []inspectedTLLV `json:"blocks,omitempty"`
+}
+
+// InspectSPC parses an SPC v2 or v3 message and optionally decrypts its TLLV blocks
+// when spck/masterKey or privKey is supplied.
+func inspectSPC(spcBytes, expectedCertDER, spck []byte, privKey *rsa.PrivateKey) (*spcInspection, error) {
+	if len(spcBytes) < 4 {
+		return nil, errors.New("kotone: SPC buffer too short")
+	}
+	ver := binary.BigEndian.Uint32(spcBytes[0:4])
+	var (
+		valid      bool
+		payloadLen int
+		dataIV     []byte
+		certHash   []byte
+		plain      []byte
+	)
+	if ver == spcv3Version {
+		p, err := parseSPCV3Container(spcBytes, expectedCertDER, spck, privKey)
+		if err != nil {
+			return nil, err
+		}
+		valid = p.Valid
+		payloadLen = int(p.PayloadLength)
+		dataIV = p.DataIV
+		certHash = p.CertHash256
+		plain = p.PlaintextTLLV
+	} else {
+		p, err := parseSPCContainer(spcBytes, expectedCertDER, spck, privKey)
+		if err != nil {
+			return nil, err
+		}
+		valid = true
+		payloadLen = int(p.PayloadLen)
+		dataIV = p.DataIV
+		certHash = p.CertHash
+		plain = p.PlaintextTLLV
+	}
+	out := &spcInspection{
+		Valid:      valid,
+		Version:    ver,
+		TotalLen:   len(spcBytes),
+		PayloadLen: payloadLen,
+		Decrypted:  len(plain) > 0,
+		DataIV:     dataIV,
+		CertHash:   certHash,
+	}
+	if len(plain) > 0 {
+		blocks, err := parseTLLVStream(plain)
+		if err != nil {
+			return nil, err
+		}
+		out.Blocks = make([]inspectedTLLV, len(blocks))
+		for i, b := range blocks {
+			out.Blocks[i] = inspectedTLLV{
+				Index:      b.Index,
+				Offset:     b.Offset,
+				Tag:        b.Tag,
+				TagHex:     fmt.Sprintf("0x%016x", b.Tag),
+				Name:       b.Name,
+				IsSemantic: b.IsSemantic,
+				Total:      b.Total,
+				VLen:       b.VLen,
+				Value:      b.Value,
+				ValueHex:   hex.EncodeToString(b.Value),
+			}
+		}
+	}
+	return out, nil
+}

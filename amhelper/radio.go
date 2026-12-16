@@ -29,7 +29,16 @@ type RadioEngine interface {
 	RadioKey(ctx context.Context, selector, keyURI, certURL, keyServerURL, event string) (*fairplay.Key, error)
 }
 
-var _ RadioEngine = (*amcore.Manager)(nil)
+// RadioKeyOptionsEngine is an optional extension of [RadioEngine] that accepts
+// full [amcore.RadioKeyOptions] (including StationID and KeyServerQueryParameters).
+type RadioKeyOptionsEngine interface {
+	RadioKeyWithOptions(ctx context.Context, selector, keyURI, certURL string, opts amcore.RadioKeyOptions) (*fairplay.Key, error)
+}
+
+var (
+	_ RadioEngine           = (*amcore.Manager)(nil)
+	_ RadioKeyOptionsEngine = (*amcore.Manager)(nil)
+)
 
 // RadioStreamOptions configures [StreamRadio].
 type RadioStreamOptions struct {
@@ -169,7 +178,8 @@ func StreamRadio(
 		}
 
 		if pollBody == "" {
-			pollBody, err = getText(ctx, client, mediaURL)
+			var finalMediaURL string
+			pollBody, finalMediaURL, err = getTextWithURL(ctx, client, mediaURL)
 			if err != nil {
 				return &RadioStreamResult{
 					Station:  info,
@@ -178,6 +188,7 @@ func StreamRadio(
 					Duration: actualDuration(),
 				}, err
 			}
+			mediaURL = finalMediaURL
 		}
 
 		pl, err := hls.ParseMediaPlaylist(pollBody, mediaURL)
@@ -195,14 +206,15 @@ func StreamRadio(
 		if segmentsWritten == 0 && !pl.EndList && len(segs) > 2 {
 			// Start near the live edge (last 2 segments) for low startup latency.
 			for _, skipped := range segs[:len(segs)-2] {
-				markSeen(skipped.URI)
+				markSeen(radioSegmentKey(skipped))
 			}
 			segs = segs[len(segs)-2:]
 		}
 
 		progressed := false
 		for _, seg := range segs {
-			if _, ok := seenSet[seg.URI]; ok {
+			segKey := radioSegmentKey(seg)
+			if _, ok := seenSet[segKey]; ok {
 				continue
 			}
 			if err := ctx.Err(); err != nil {
@@ -274,8 +286,17 @@ func StreamRadio(
 					fpKey *fairplay.Key
 					kerr  error
 				)
-				if amcore.IsRadioKeyURI(keyURI) {
-					fpKey, kerr = eng.RadioKey(ctx, opts.Selector, keyURI, asset.CertURL, asset.KeyServerURL, opts.Event)
+				if amcore.IsRadioKeyURI(keyURI) || (asset.KeyServerURL != "" && asset.KeyServerURL != amcore.RadioFPSURL && strings.HasPrefix(keyURI, "skd://")) {
+					if ext, ok := eng.(RadioKeyOptionsEngine); ok {
+						fpKey, kerr = ext.RadioKeyWithOptions(ctx, opts.Selector, keyURI, asset.CertURL, amcore.RadioKeyOptions{
+							KeyServerURL:             asset.KeyServerURL,
+							Event:                    opts.Event,
+							StationID:                info.StationID,
+							KeyServerQueryParameters: asset.KeyServerQueryParameters,
+						})
+					} else {
+						fpKey, kerr = eng.RadioKey(ctx, opts.Selector, keyURI, asset.CertURL, asset.KeyServerURL, opts.Event)
+					}
 				} else if fp, ok := eng.(FairPlayEngine); ok {
 					fpKey, kerr = fp.Key(ctx, info.StationID, keyURI)
 				} else {
@@ -355,7 +376,7 @@ func StreamRadio(
 				}, err
 			}
 
-			markSeen(seg.URI)
+			markSeen(segKey)
 			segmentsWritten++
 			capturedSeconds += seg.Duration
 			progressed = true
@@ -409,15 +430,37 @@ func StreamRadio(
 	}
 }
 
+func radioSegmentKey(seg hls.Segment) string {
+	if seg.ByteRange == nil {
+		return seg.URI
+	}
+	return fmt.Sprintf("%s|%d@%d", seg.URI, seg.ByteRange.Length, seg.ByteRange.Offset)
+}
+
 func resolveRadioMediaPlaylist(ctx context.Context, client *http.Client, hlsURL string) (mediaURL, mediaBody string, err error) {
-	body, err := getText(ctx, client, hlsURL)
+	body, baseURL, err := getTextWithURL(ctx, client, hlsURL)
 	if err != nil {
 		return "", "", fmt.Errorf("amhelper: fetch radio playlist: %w", err)
 	}
-	if !strings.Contains(body, "#EXT-X-STREAM-INF") && !strings.Contains(body, "#EXT-X-MEDIA") {
-		return hlsURL, body, nil
+	if !hls.IsMasterPlaylist(body) {
+		return baseURL, body, nil
 	}
-	variants := hls.ParseAudioMaster(body, hlsURL)
+	videoURIs := make(map[string]struct{})
+	if master, merr := hls.ParseMasterPlaylist(body, baseURL); merr == nil {
+		for _, v := range master.Variants {
+			if v.IsVideo() {
+				videoURIs[v.URI] = struct{}{}
+			}
+		}
+	}
+	rawVariants := hls.ParseAudioMaster(body, baseURL)
+	variants := make([]hls.AudioVariant, 0, len(rawVariants))
+	for _, v := range rawVariants {
+		if _, isVid := videoURIs[v.URI]; isVid {
+			continue
+		}
+		variants = append(variants, v)
+	}
 	if len(variants) == 0 {
 		return "", "", errors.New("amhelper: radio master playlist contains no audio variants")
 	}
@@ -439,11 +482,11 @@ func resolveRadioMediaPlaylist(ctx context.Context, client *http.Client, hlsURL 
 		}
 		chosen = &best
 	}
-	mediaBody, err = getText(ctx, client, chosen.URI)
+	mediaBody, finalMediaURL, err := getTextWithURL(ctx, client, chosen.URI)
 	if err != nil {
 		return "", "", fmt.Errorf("amhelper: fetch radio media playlist: %w", err)
 	}
-	return chosen.URI, mediaBody, nil
+	return finalMediaURL, mediaBody, nil
 }
 
 func radioPollDelay(targetDuration float64, progressed bool, override time.Duration) time.Duration {

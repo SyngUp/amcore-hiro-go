@@ -615,6 +615,7 @@ type StoreClient struct {
 	http       *http.Client
 	noRedirect *http.Client
 	bagURL     string
+	protocol   string
 
 	mu          sync.Mutex
 	profile     *DeviceProfile
@@ -630,8 +631,22 @@ type StoreClient struct {
 	nowFn       func() time.Time
 }
 
+// StoreClientOptions customizes StoreClient creation (e.g. for Windows Store flows).
+type storeClientOptions struct {
+	UserAgent string
+	BagURL    string
+	SAP       *SAPSession
+	NowFn     func() time.Time
+	Protocol  string
+}
+
 // NewStoreClient creates a StoreClient bound to a provisioned Store DeviceProfile.
 func NewStoreClient(hc *http.Client, profile *DeviceProfile) (*StoreClient, error) {
+	return newStoreClientWithOptions(hc, profile, storeClientOptions{})
+}
+
+// NewStoreClientWithOptions creates a StoreClient with custom UserAgent, BagURL, SAP, or clock.
+func newStoreClientWithOptions(hc *http.Client, profile *DeviceProfile, opts storeClientOptions) (*StoreClient, error) {
 	if profile == nil {
 		return nil, errors.New("auth: nil device profile")
 	}
@@ -649,14 +664,25 @@ func NewStoreClient(hc *http.Client, profile *DeviceProfile) (*StoreClient, erro
 	if sf == "" {
 		sf = "143441"
 	}
+	ua := strings.TrimSpace(opts.UserAgent)
+	if ua == "" {
+		ua = profile.UserAgent()
+	}
+	bagURL := strings.TrimSpace(opts.BagURL)
+	if bagURL == "" {
+		bagURL = StoreBagURL
+	}
 	return &StoreClient{
 		http:       hc,
 		noRedirect: &noRedir,
 		profile:    profile,
 		guid:       profile.GUID,
-		userAgent:  profile.UserAgent(),
-		bagURL:     StoreBagURL,
+		userAgent:  ua,
+		bagURL:     bagURL,
+		protocol:   opts.Protocol,
 		storefront: sf,
+		sap:        opts.SAP,
+		nowFn:      opts.NowFn,
 	}, nil
 }
 
@@ -807,6 +833,13 @@ func (c *StoreClient) SyncClockFromResponse(rawURL string, hdr http.Header) bool
 // LoadBag fetches and caches Apple's Store URL bag, deduplicating concurrent
 // cold-start requests via singleflight.
 func (c *StoreClient) LoadBag(ctx context.Context) (map[string]any, error) {
+	return c.loadBagWithHeaders(ctx, nil)
+}
+
+// LoadBagWithHeaders fetches and caches Apple's Store URL bag, attaching optional
+// extraHeaders on the bag GET request when the cache is cold, and deduplicating
+// concurrent cold-start requests via singleflight.
+func (c *StoreClient) loadBagWithHeaders(ctx context.Context, extraHeaders map[string]string) (map[string]any, error) {
 	c.mu.Lock()
 	if c.bag != nil {
 		b := c.bag
@@ -814,6 +847,13 @@ func (c *StoreClient) LoadBag(ctx context.Context) (map[string]any, error) {
 		return b, nil
 	}
 	c.mu.Unlock()
+	var hdrCopy map[string]string
+	if len(extraHeaders) > 0 {
+		hdrCopy = make(map[string]string, len(extraHeaders))
+		for k, v := range extraHeaders {
+			hdrCopy[k] = v
+		}
+	}
 	return c.bagFlight.Do(ctx, struct{}{}, func(shared context.Context) (map[string]any, error) {
 		c.mu.Lock()
 		cached := c.bag
@@ -823,7 +863,7 @@ func (c *StoreClient) LoadBag(ctx context.Context) (map[string]any, error) {
 		}
 		fetchCtx, cancel := context.WithTimeout(shared, 30*time.Second)
 		defer cancel()
-		doc, err := c.fetchBag(fetchCtx)
+		doc, err := c.fetchBagWithHeaders(fetchCtx, hdrCopy)
 		if err != nil {
 			return nil, err
 		}
@@ -843,7 +883,7 @@ func (c *StoreClient) LoadBag(ctx context.Context) (map[string]any, error) {
 // BagRequestURL returns the Store URL bag endpoint augmented with the JSON and
 // storefront locale query parameters sent by native Android clients (Hiro 17d59d3).
 func (c *StoreClient) BagRequestURL() string {
-	if strings.Contains(c.bagURL, "format=json") {
+	if strings.EqualFold(c.protocol, "windows") || strings.Contains(c.bagURL, "format=json") {
 		return c.bagURL
 	}
 	c.mu.Lock()
@@ -861,10 +901,18 @@ func (c *StoreClient) BagRequestURL() string {
 }
 
 func (c *StoreClient) fetchBag(ctx context.Context) (map[string]any, error) {
+	return c.fetchBagWithHeaders(ctx, nil)
+}
+
+func (c *StoreClient) fetchBagWithHeaders(ctx context.Context, extraHeaders map[string]string) (map[string]any, error) {
 	bagURL := c.BagRequestURL()
-	status, respHdr, body, err := doHTTP(ctx, c.http, http.MethodGet, bagURL, map[string]string{
+	hdrs := map[string]string{
 		"User-Agent": c.UserAgent(),
-	}, nil)
+	}
+	for k, v := range extraHeaders {
+		hdrs[k] = v
+	}
+	status, respHdr, body, err := doHTTP(ctx, c.http, http.MethodGet, bagURL, hdrs, nil)
 	if err != nil {
 		return nil, fmt.Errorf("auth: load bag: %w", err)
 	}
@@ -900,7 +948,10 @@ func (c *StoreClient) BaseHeaders() (map[string]string, error) {
 	prof := c.profile
 	c.mu.Unlock()
 
-	locale, _ := StorefrontRegion(sf)
+	locale := "en_US"
+	if !strings.EqualFold(c.protocol, "windows") {
+		locale, _ = StorefrontRegion(sf)
+	}
 	hdrs := map[string]string{
 		"User-Agent":          ua,
 		"Content-Type":        "application/x-apple-plist",

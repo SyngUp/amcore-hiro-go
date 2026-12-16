@@ -573,6 +573,9 @@ func decryptStreamPassthrough(
 		payload := hdr.Size - uint64(hdr.Hdrlen)
 		switch hdr.Name {
 		case "moof":
+			if moof != nil {
+				return fmt.Errorf("mp4: moof at %d missing matching mdat before next moof at %d", moofOffset, offset)
+			}
 			box, err := decodeSmallBox(br, hdr, offset, &boxScratch)
 			if err != nil {
 				return fmt.Errorf("mp4: read fragment: %w", err)
@@ -708,6 +711,9 @@ func decryptStreamPassthrough(
 			offset += hdr.Size
 		}
 	}
+	if moof != nil {
+		return fmt.Errorf("mp4: trailing moof at %d missing matching mdat", moofOffset)
+	}
 	if fragCount == 0 {
 		return errors.New("mp4: no fragments extracted from media")
 	}
@@ -824,6 +830,7 @@ func decryptStreamRefragment(
 
 	var (
 		moof       *mp4ff.MoofBox
+		moofOffset uint64
 		moofSize   uint64
 		boxScratch []byte
 	)
@@ -833,6 +840,9 @@ func decryptStreamRefragment(
 		}
 		hdr, err := mp4ff.DecodeHeader(br)
 		if errors.Is(err, io.EOF) {
+			if moof != nil {
+				return fmt.Errorf("mp4: trailing moof at %d missing matching mdat", moofOffset)
+			}
 			if err := out.finish(); err != nil {
 				return err
 			}
@@ -853,6 +863,9 @@ func decryptStreamRefragment(
 		payload := hdr.Size - uint64(hdr.Hdrlen)
 		switch hdr.Name {
 		case "moof":
+			if moof != nil {
+				return fmt.Errorf("mp4: moof at %d missing matching mdat before next moof at %d", moofOffset, offset)
+			}
 			box, err := decodeSmallBox(br, hdr, offset, &boxScratch)
 			if err != nil {
 				return fmt.Errorf("mp4: decode moof: %w", err)
@@ -861,7 +874,7 @@ func decryptStreamRefragment(
 			if !ok {
 				return fmt.Errorf("mp4: expected moof, got %T", box)
 			}
-			moof, moofSize = m, hdr.Size
+			moof, moofOffset, moofSize = m, offset, hdr.Size
 			if err := parseMoofSenc(moof, encInfo); err != nil {
 				return err
 			}

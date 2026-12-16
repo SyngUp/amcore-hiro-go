@@ -48,7 +48,11 @@ func testLeaseClient(t *testing.T, handler http.HandlerFunc) *Client {
 		clone := req.Clone(req.Context())
 		clone.URL.Scheme = "http"
 		clone.URL.Host = srv.Listener.Addr().String()
-		return orig.RoundTrip(clone)
+		resp, err := orig.RoundTrip(clone)
+		if resp != nil {
+			resp.Request = req
+		}
+		return resp, err
 	})
 	cl, err := NewClient(prof, sess, ClientOptions{HTTPClient: hc})
 	if err != nil {

@@ -125,3 +125,9 @@ func (b *PlaybackAccount) RadioKey(ctx context.Context, _, uri, cert, server, ev
 	}
 	return b.manager.radioKey(ctx, b.account.id, uri, cert, server, event, b.keys, b.account)
 }
+func (b *PlaybackAccount) RadioKeyWithOptions(ctx context.Context, _, uri, cert string, opts RadioKeyOptions) (*fairplay.Key, error) {
+	if _, err := b.Info(); err != nil {
+		return nil, err
+	}
+	return b.manager.radioKeyWithOptions(ctx, b.account.id, uri, cert, opts, b.keys, b.account)
+}

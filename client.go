@@ -24,6 +24,7 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/account"
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/cdnhttp"
+	"github.com/SyngUp/amcore-hiro-go/classic"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/internal/plist"
 	"github.com/SyngUp/amcore-hiro-go/schedule"
@@ -64,10 +65,20 @@ type KeyMaterial struct {
 
 // DispatchResult holds the parsed subPlaybackDispatch response.
 type DispatchResult struct {
-	MasterURL string
-	InlineCKC []byte
-	Title     string
-	Raw       map[string]any
+	MasterURL     string
+	InlineCKC     []byte
+	Title         string
+	Raw           map[string]any
+	SBSyncPacket  []byte
+	ClassicAssets []classic.ClassicAsset
+	SubKeyBag     []byte
+}
+
+// DispatchOptions configures optional dispatch behavior.
+type DispatchOptions struct {
+	// Bootstrap requests a 628-byte bootstrap sbsync packet so Classic
+	// subKeyBag account fields can be imported on first use.
+	Bootstrap bool
 }
 
 // ClientOptions configures a single-account [Client].
@@ -84,6 +95,8 @@ type ClientOptions struct {
 	StoreGate *ampapi.RequestGate
 	// DisableStoreGate turns off automatic per-account StoreGate pacing.
 	DisableStoreGate bool
+	// ClassicSeed optionally overrides the instance-scoped Classic seed context.
+	ClassicSeed *classic.ClassicSeedContext
 }
 
 // Client is a pure-Go Apple Music protocol client backed by a provisioned
@@ -100,6 +113,7 @@ type Client struct {
 	stateDir      string
 	sessionPath   string
 	certPath      string
+	classicSeed   *classic.ClassicSeedContext
 
 	certMu           sync.Mutex
 	certDER          []byte
@@ -220,6 +234,7 @@ func newClient(profile *account.DeviceProfile, session *account.StoreSession, op
 		stateDir:         opts.StateDir,
 		sessionPath:      sessionPath,
 		certPath:         opts.CertPath,
+		classicSeed:      loadClassicSeedContext(opts.StateDir, profile, opts.ClassicSeed),
 		radioCertFlights: map[string]*bytesFlight{},
 	}
 	if mut := strings.TrimSpace(session.MediaUserToken); mut != "" {
@@ -702,31 +717,29 @@ func (c *Client) EffectiveGUID() string {
 	return id
 }
 
-// Dispatch posts an XML plist subPlaybackDispatch request with a freshly
-// generated 708-byte sbsync packet and returns the master HLS URL and optional
-// inline CKC.
-func (c *Client) Dispatch(ctx context.Context, adamID string) (*DispatchResult, error) {
+func (c *Client) dispatchDocument(ctx context.Context, adamID string, bootstrap bool) (map[string]any, int, []byte, error) {
 	dsid, err := strconv.ParseUint(strings.TrimSpace(c.session.DSID), 10, 64)
 	if err != nil {
-		return nil, fmt.Errorf("amcore: invalid session dsid %q: %w", c.session.DSID, err)
+		return nil, 0, nil, fmt.Errorf("amcore: invalid session dsid %q: %w", c.session.DSID, err)
 	}
 	guid := c.EffectiveGUID()
 	mid18, err := fairplay.MachineID18FromGUID(guid)
 	if err != nil {
-		return nil, err
+		return nil, 0, nil, err
 	}
 	var (
 		status int
 		doc    map[string]any
+		pkt    []byte
 	)
 	for attempt := 0; attempt < 2; attempt++ {
-		pkt, err := fairplay.GenerateSBSync(dsid, fairplay.SyncTypeTrack, c.store.Profile().State.ProfileData, mid18, nil)
+		pkt, err = fairplay.GenerateSBSync(dsid, fairplay.SyncTypeTrack, c.store.Profile().State.ProfileData, mid18, &fairplay.SBSyncOptions{Bootstrap: bootstrap})
 		if err != nil {
-			return nil, err
+			return nil, 0, nil, err
 		}
 		body, err := fairplay.BuildDispatchBody(guid, adamID, pkt, nil)
 		if err != nil {
-			return nil, err
+			return nil, 0, nil, err
 		}
 		var respBody []byte
 		var header http.Header
@@ -735,22 +748,33 @@ func (c *Client) Dispatch(ctx context.Context, adamID string) (*DispatchResult, 
 			"Accept":       "*/*",
 		}, body, account.RequestOptions{})
 		if err != nil {
-			return nil, fmt.Errorf("amcore: subPlaybackDispatch request: %w", err)
+			return nil, 0, nil, fmt.Errorf("amcore: subPlaybackDispatch request: %w", err)
 		}
 		if status != http.StatusOK {
 			if sf := account.ClassifySessionFailure(status, nil); sf != nil {
-				return nil, fmt.Errorf("%w: subPlaybackDispatch %s", ErrSessionExpired, sf.Reason)
+				return nil, status, nil, fmt.Errorf("%w: subPlaybackDispatch %s", ErrSessionExpired, sf.Reason)
 			}
-			return nil, newStoreStatusError("subPlaybackDispatch", status, header)
+			return nil, status, nil, newStoreStatusError("subPlaybackDispatch", status, header)
 		}
 		doc, err = plist.UnmarshalXMLDict(respBody)
 		if err != nil {
-			return nil, fmt.Errorf("amcore: decode subPlaybackDispatch plist: %w", err)
+			return nil, 0, nil, fmt.Errorf("amcore: decode subPlaybackDispatch plist: %w", err)
 		}
 		if attempt == 0 && fairplay.IsAMDClockRetryable(doc) {
 			continue
 		}
 		break
+	}
+	return doc, status, pkt, nil
+}
+
+// Dispatch posts an XML plist subPlaybackDispatch request with a freshly
+// generated 708-byte sbsync packet and returns the master HLS URL and optional
+// inline CKC.
+func (c *Client) Dispatch(ctx context.Context, adamID string) (*DispatchResult, error) {
+	doc, status, pkt, err := c.dispatchDocument(ctx, adamID, false)
+	if err != nil {
+		return nil, err
 	}
 	masterURL, err := fairplay.DispatchPlaylistURL(doc)
 	if err != nil {
@@ -771,12 +795,62 @@ func (c *Client) Dispatch(ctx context.Context, adamID string) (*DispatchResult, 
 	}
 	inlineCKC, _ := fairplay.DispatchCKC(doc)
 	return &DispatchResult{
-		MasterURL: masterURL,
-		InlineCKC: inlineCKC,
-		Title:     extractTrackTitle(doc),
-		Raw:       doc,
+		MasterURL:    masterURL,
+		InlineCKC:    inlineCKC,
+		Title:        extractTrackTitle(doc),
+		Raw:          doc,
+		SBSyncPacket: pkt,
 	}, nil
 }
+
+// DispatchTrack dispatches a track and exposes both HLS and Classic assets.
+// Unlike Dispatch, a response with only Classic non-fragmented assets succeeds
+// with an empty MasterURL.
+func (c *Client) DispatchTrack(ctx context.Context, adamID string, opts DispatchOptions) (*DispatchResult, error) {
+	doc, status, pkt, err := c.dispatchDocument(ctx, adamID, opts.Bootstrap)
+	if err != nil {
+		return nil, err
+	}
+	assets := classic.ExtractClassicAssets(doc)
+	subKeyBag := fairplay.DispatchSubKeyBag(doc)
+	masterURL, urlErr := fairplay.DispatchPlaylistURL(doc)
+
+	if subKeyBag != nil && pkt != nil && c.classicSeed != nil && !c.classicSeed.HasAccountMaterial() {
+		c.bindClassicSeedFromSubKeyBag(subKeyBag, pkt)
+	}
+	if urlErr != nil {
+		if account.IsDeviceLimitDoc(doc) {
+			return nil, fmt.Errorf("%w: subPlaybackDispatch %v", ErrDeviceLimitReached, urlErr)
+		}
+		if sf := account.ClassifySessionFailure(status, doc); sf != nil {
+			return nil, fmt.Errorf("%w: %s", ErrSessionExpired, fairplay.FormatDispatchFailure(doc, sf.Reason))
+		}
+		if isRegionalRefusalDoc(doc) {
+			msg := fmt.Sprintf("amcore: %s", fairplay.FormatDispatchFailure(doc, urlErr.Error()))
+			return nil, &regionalUnavailableError{msg: msg}
+		}
+		if len(assets) == 0 {
+			if errors.Is(urlErr, fairplay.ErrNoHLSPlaylist) && fairplay.DiagnoseDispatchDocument(doc) == nil {
+				return nil, fmt.Errorf("amcore: %w", urlErr)
+			}
+			return nil, fmt.Errorf("amcore: %s", fairplay.FormatDispatchFailure(doc, urlErr.Error()))
+		}
+		masterURL = ""
+	}
+	inlineCKC, _ := fairplay.DispatchCKC(doc)
+	return &DispatchResult{
+		MasterURL:     masterURL,
+		InlineCKC:     inlineCKC,
+		Title:         extractTrackTitle(doc),
+		Raw:           doc,
+		SBSyncPacket:  pkt,
+		ClassicAssets: assets,
+		SubKeyBag:     subKeyBag,
+	}, nil
+}
+
+// ClassicSeedContext returns the instance-scoped Classic seed context.
+func (c *Client) ClassicSeedContext() *classic.ClassicSeedContext { return c.classicSeed }
 
 // MasterPlaylistURL returns the device master HLS playlist URL for adamID.
 func (c *Client) MasterPlaylistURL(ctx context.Context, adamID string) (string, error) {

@@ -29,6 +29,18 @@ const (
 	TagSessionKeyR1              uint64 = 0x3D1A10B8BFFAC2EC
 	TagR2                        uint64 = 0x71B5595AC1521133
 
+	// Extended / client-profile semantic tags (Kotone 0.2.0 / SPC v3).
+	tagSupportedKeyFormats     uint64 = 0x8D8E84FA6CC35EB7
+	tagKextDenyList            uint64 = 0x70ECA6573388E329
+	tagDeviceIdentity          uint64 = 0x94C17CD676C69B59
+	tagSKR1V3                  uint64 = 0x697AF6213858562F
+	tagR2V3                    uint64 = 0xDB30B89DCB5834B3
+	tagWindowsExtContext       uint64 = 0xC7C67FDBAF10FB7E
+	tagWindowsExtFlags         uint64 = 0xCDE1413EB749A58C
+	tagMacOSPlatformExt        uint64 = 0x44D4A37A8E2A749E
+	tagAppleSiliconAttestation uint64 = 0x43EFAE046D5449A5
+	tagAppleSiliconChipID      uint64 = 0x756440E240499F70
+
 	PlaybackStateReadyToStart uint32 = 0xF4DEE5A2
 	PlaybackStateUnregistered uint32 = 0x5991BF20
 )
@@ -56,7 +68,7 @@ var allSemanticTags = [19]uint64{
 	TagR2,
 }
 
-var knownTagSet = func() map[uint64]string {
+var knownTagNames = func() map[uint64]string {
 	return map[uint64]string{
 		TagSecurityLevelReport:       "SecurityLevelReport",
 		TagAntiReplaySeed:            "AntiReplaySeed",
@@ -77,7 +89,25 @@ var knownTagSet = func() map[uint64]string {
 		TagSessionKeyR1Integrity:     "SessionKeyR1Integrity",
 		TagSessionKeyR1:              "SessionKeyR1",
 		TagR2:                        "R2",
+		tagSupportedKeyFormats:       "SupportedKeyFormats",
+		tagKextDenyList:              "KextDenyList",
+		tagDeviceIdentity:            "DeviceIdentity",
+		tagSKR1V3:                    "SessionKeyR1V3",
+		tagR2V3:                      "R2V3",
+		tagWindowsExtContext:         "WindowsExtContext",
+		tagWindowsExtFlags:           "WindowsExtFlags",
+		tagMacOSPlatformExt:          "MacosPlatformExt",
+		tagAppleSiliconAttestation:   "AppleSiliconAttestation",
+		tagAppleSiliconChipID:        "AppleSiliconChipId",
 	}
+}()
+
+var semanticTagSet = func() map[uint64]struct{} {
+	m := make(map[uint64]struct{}, len(allSemanticTags))
+	for _, tag := range allSemanticTags {
+		m[tag] = struct{}{}
+	}
+	return m
 }()
 
 var (
@@ -200,7 +230,7 @@ func randDecoyTag(r io.Reader, used map[uint64]struct{}) (uint64, error) {
 		if t == 0 {
 			continue
 		}
-		if _, known := knownTagSet[t]; known {
+		if _, known := semanticTagSet[t]; known {
 			continue
 		}
 		if _, dup := used[t]; dup {
@@ -211,7 +241,7 @@ func randDecoyTag(r io.Reader, used map[uint64]struct{}) (uint64, error) {
 	}
 	t := uint64(0x5A5A5A5A5A5A5A5A) ^ uint64(len(used))
 	for {
-		_, known := knownTagSet[t]
+		_, known := semanticTagSet[t]
 		_, dup := used[t]
 		if t != 0 && !known && !dup {
 			used[t] = struct{}{}
@@ -515,10 +545,11 @@ func parseTLLVStream(data []byte) ([]tllvBlock, error) {
 			return nil, fmt.Errorf("kotone: invalid TLLV at offset %d: tag=0x%016x total=%d vlen=%d len=%d",
 				off, tag, total, vlen, len(data))
 		}
-		name, isSem := knownTagSet[tag]
-		if !isSem {
+		name, named := knownTagNames[tag]
+		if !named {
 			name = "PaddingDecoy"
 		}
+		_, isSem := semanticTagSet[tag]
 		val := append([]byte(nil), data[off+16:off+16+vlen]...)
 		pad := append([]byte(nil), data[off+16+vlen:off+16+total]...)
 		blocks = append(blocks, tllvBlock{

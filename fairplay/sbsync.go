@@ -24,6 +24,8 @@ const (
 
 	PacketLen             = 708
 	PlaintextLen          = 672
+	bootstrapPacketLen    = 628
+	bootstrapPlaintextLen = 592
 	fsiExpiryWindowSecond = 30 * 86400
 	provBlobDefaultLen    = 103
 )
@@ -48,6 +50,9 @@ var (
 	tlv4Version = [4]byte{0x01, 0x49, 0x00, 0x00}
 	tlv12Const  = [16]byte{0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
 	tlv13Const  = [12]byte{0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x02}
+
+	bootstrapTLV10 = [17]byte{0x00, 0x00, 0x00, 0x00, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10}
+	bootstrapTLV13 = [4]byte{0, 0, 0, 0}
 )
 
 type tlvSpec struct {
@@ -130,6 +135,7 @@ type SBSyncOptions struct {
 	TLV13     []byte
 	TLVPads   [][]byte
 	Rand      io.Reader
+	Bootstrap bool
 }
 
 func randBytes(r io.Reader, n int) ([]byte, error) {
@@ -143,8 +149,9 @@ func randBytes(r io.Reader, n int) ([]byte, error) {
 	return b, nil
 }
 
-// Generate creates a 708-byte sbsync packet bound to dsid, syncType, 60-byte
-// profile data (in60), and 18-byte machine ID.
+// GenerateSBSync creates a 708-byte sbsync packet (or a 628-byte bootstrap
+// packet when opts.Bootstrap is set) bound to dsid, syncType, 60-byte profile
+// data (in60), and 18-byte machine ID.
 func GenerateSBSync(dsid uint64, syncType uint32, in60, machineID18 []byte, opts *SBSyncOptions) ([]byte, error) {
 	if len(in60) != 60 {
 		return nil, fmt.Errorf("sbsync: in60 must be 60 bytes, got %d", len(in60))
@@ -188,35 +195,44 @@ func GenerateSBSync(dsid uint64, syncType uint32, in60, machineID18 []byte, opts
 			return nil, err
 		}
 	}
-	t9 := o.TLV9
-	if t9 == nil {
+	var t9, t10, t11, t12, t13 []byte
+	if o.Bootstrap {
 		t9 = make([]byte, 16)
-		binary.BigEndian.PutUint64(t9[8:16], uint64(ts))
-	}
-	t10 := o.TLV10
-	if t10 == nil {
-		if t10, err = randBytes(r, provBlobDefaultLen); err != nil {
-			return nil, err
-		}
-	}
-	t11 := o.TLV11
-	if t11 == nil {
-		exp := ts + fsiExpiryWindowSecond
-		if syncType == 303 {
-			exp = ts
-		}
+		t10 = bootstrapTLV10[:]
 		t11 = make([]byte, 8)
-		binary.BigEndian.PutUint64(t11, uint64(exp))
-	}
-	t12 := o.TLV12
-	if t12 == nil {
 		t12 = tlv12Const[:]
+		t13 = bootstrapTLV13[:]
+	} else {
+		t9 = o.TLV9
+		if t9 == nil {
+			t9 = make([]byte, 16)
+			binary.BigEndian.PutUint64(t9[8:16], uint64(ts))
+		}
+		t10 = o.TLV10
+		if t10 == nil {
+			if t10, err = randBytes(r, provBlobDefaultLen); err != nil {
+				return nil, err
+			}
+		}
+		t11 = o.TLV11
+		if t11 == nil {
+			exp := ts + fsiExpiryWindowSecond
+			if syncType == 303 {
+				exp = ts
+			}
+			t11 = make([]byte, 8)
+			binary.BigEndian.PutUint64(t11, uint64(exp))
+		}
+		t12 = o.TLV12
+		if t12 == nil {
+			t12 = tlv12Const[:]
+		}
+		t13 = o.TLV13
+		if t13 == nil {
+			t13 = tlv13Const[:]
+		}
 	}
-	t13 := o.TLV13
-	if t13 == nil {
-		t13 = tlv13Const[:]
-	}
-	if len(n4) != 4 || len(t8) != 48 || len(t9) != 16 || len(t10) < 1 || len(t10) > 112 || len(t11) != 8 || len(t12) != 16 || len(t13) < 1 || len(t13) > 16 {
+	if len(n4) != 4 || len(t8) != 48 || len(t9) != 16 || len(t10) == 0 || len(t10) > 112 || len(t11) != 8 || len(t12) != 16 || len(t13) < 1 || len(t13) > 16 {
 		return nil, errors.New("sbsync: invalid TLV field lengths")
 	}
 
@@ -247,12 +263,20 @@ func GenerateSBSync(dsid uint64, syncType uint32, in60, machineID18 []byte, opts
 		return nil, fmt.Errorf("sbsync: TLVPads must have 14 entries, got %d", len(o.TLVPads))
 	}
 
-	plain := make([]byte, 0, PlaintextLen)
+	plainCap := PlaintextLen
+	if o.Bootstrap {
+		plainCap = bootstrapPlaintextLen
+	}
+	plain := make([]byte, 0, plainCap)
 	for i, spec := range tlvSpecs {
 		val := values[i]
-		padLen := spec.paddedLen - len(val)
+		paddedLen := spec.paddedLen
+		if o.Bootstrap && i == 10 {
+			paddedLen = 32
+		}
+		padLen := paddedLen - len(val)
 		if padLen < 0 {
-			return nil, fmt.Errorf("sbsync: TLV #%d value len %d exceeds padded len %d", i, len(val), spec.paddedLen)
+			return nil, fmt.Errorf("sbsync: TLV #%d value len %d exceeds padded len %d", i, len(val), paddedLen)
 		}
 		var pad []byte
 		if o.TLVPads != nil {
@@ -267,14 +291,14 @@ func GenerateSBSync(dsid uint64, syncType uint32, in60, machineID18 []byte, opts
 		}
 		var hdr [16]byte
 		copy(hdr[0:8], spec.tag[:])
-		binary.BigEndian.PutUint32(hdr[8:12], uint32(spec.paddedLen))
+		binary.BigEndian.PutUint32(hdr[8:12], uint32(paddedLen))
 		binary.BigEndian.PutUint32(hdr[12:16], uint32(len(val)))
 		plain = append(plain, hdr[:]...)
 		plain = append(plain, val...)
 		plain = append(plain, pad...)
 	}
-	if len(plain) != PlaintextLen {
-		return nil, fmt.Errorf("sbsync: internal plaintext length %d != %d", len(plain), PlaintextLen)
+	if len(plain) != plainCap {
+		return nil, fmt.Errorf("sbsync: internal plaintext length %d != %d", len(plain), plainCap)
 	}
 
 	_, macKey, rawK16, err := deriveSBSyncKeys(ctx, dsid, machineID18)
@@ -285,104 +309,146 @@ func GenerateSBSync(dsid uint64, syncType uint32, in60, machineID18 []byte, opts
 	if err != nil {
 		return nil, err
 	}
-	ct672 := make([]byte, PlaintextLen)
-	cipher.NewCBCEncrypter(blk, innerIV16B[:]).CryptBlocks(ct672, plain)
+	ct := make([]byte, len(plain))
+	cipher.NewCBCEncrypter(blk, innerIV16B[:]).CryptBlocks(ct, plain)
 
-	pkt := make([]byte, PacketLen)
+	pktLen := 4 + 12 + len(plain) + 20
+	pkt := make([]byte, pktLen)
 	copy(pkt[0:4], Header4B[:])
 	copy(pkt[4:16], ctx)
-	copy(pkt[16:688], ct672)
+	copy(pkt[16:16+len(ct)], ct)
 	mac := hmac.New(sha1.New, macKey[:])
-	mac.Write(pkt[:688])
-	copy(pkt[688:708], mac.Sum(nil))
+	mac.Write(pkt[:pktLen-20])
+	copy(pkt[pktLen-20:], mac.Sum(nil))
 	return pkt, nil
 }
 
 // DecodedTLV is one parsed TLV entry from a decrypted sbsync plaintext.
 type decodedSBSyncTLV struct {
-	Index int
-	Name  string
-	TagOK bool
-	Value []byte
-	Pad   []byte
+	Index         int
+	Name          string
+	TagOK         bool
+	PlenOK        bool
+	VlenDefaultOK bool
+	Value         []byte
+	Pad           []byte
 }
 
-// DecodedPacket holds the result of Decrypt.
-type decodedSBSyncPacket struct {
-	HeaderOK bool
-	MACOK    bool
-	Context  []byte
-	H20      [20]byte
-	MACKey   [20]byte
-	RawK16   [16]byte
-	Plain672 []byte
-	TLVs     []decodedSBSyncTLV
+// DecodedSBSyncPacket holds the result of sbsync decryption.
+type DecodedSBSyncPacket struct {
+	HeaderOK  bool
+	MACOK     bool
+	Bootstrap bool
+	Context   []byte
+	H20       [20]byte
+	MACKey    [20]byte
+	RawK16    [16]byte
+	Plain672  []byte
+	Plaintext []byte
+	TLVs      []decodedSBSyncTLV
 }
 
-// Decrypt verifies the HMAC-SHA1 and decrypts a 708-byte sbsync packet.
-func decryptSBSync(pkt []byte, dsid uint64, machineID18 []byte) (*decodedSBSyncPacket, error) {
-	if len(pkt) != PacketLen {
-		return nil, fmt.Errorf("sbsync: packet must be %d bytes, got %d", PacketLen, len(pkt))
+// DecryptSBSync verifies the HMAC-SHA1 and decrypts a 628-byte bootstrap or
+// 708-byte sbsync packet.
+func DecryptSBSync(pkt []byte, dsid uint64, machineID18 []byte) (*DecodedSBSyncPacket, error) {
+	var plainLen, pktLen int
+	var bootstrap bool
+	switch len(pkt) {
+	case bootstrapPacketLen:
+		plainLen, bootstrap = bootstrapPlaintextLen, true
+	case PacketLen:
+		plainLen = PlaintextLen
+	default:
+		return nil, fmt.Errorf("sbsync: packet must be 628 or 708 bytes, got %d", len(pkt))
 	}
+	pktLen = len(pkt)
 	ctx := append([]byte(nil), pkt[4:16]...)
 	h20, macKey, rawK16, err := deriveSBSyncKeys(ctx, dsid, machineID18)
 	if err != nil {
 		return nil, err
 	}
 	mac := hmac.New(sha1.New, macKey[:])
-	mac.Write(pkt[:688])
-	macOK := hmac.Equal(mac.Sum(nil), pkt[688:708])
+	mac.Write(pkt[:pktLen-20])
+	macOK := hmac.Equal(mac.Sum(nil), pkt[pktLen-20:])
 
 	blk, err := aes.NewCipher(rawK16[:])
 	if err != nil {
 		return nil, err
 	}
-	plain := make([]byte, PlaintextLen)
-	cipher.NewCBCDecrypter(blk, innerIV16B[:]).CryptBlocks(plain, pkt[16:688])
+	plain := make([]byte, plainLen)
+	cipher.NewCBCDecrypter(blk, innerIV16B[:]).CryptBlocks(plain, pkt[16:16+plainLen])
 
-	tlvs, err := parsePlaintext672(plain)
+	tlvs, err := parsePlaintext(plain, bootstrap)
 	if err != nil && macOK {
 		return nil, err
 	}
-	return &decodedSBSyncPacket{
-		HeaderOK: bytes.Equal(pkt[:4], Header4B[:]),
-		MACOK:    macOK,
-		Context:  ctx,
-		H20:      h20,
-		MACKey:   macKey,
-		RawK16:   rawK16,
-		Plain672: plain,
-		TLVs:     tlvs,
+	return &DecodedSBSyncPacket{
+		HeaderOK:  bytes.Equal(pkt[:4], Header4B[:]),
+		MACOK:     macOK,
+		Bootstrap: bootstrap,
+		Context:   ctx,
+		H20:       h20,
+		MACKey:    macKey,
+		RawK16:    rawK16,
+		Plain672:  plain,
+		Plaintext: plain,
+		TLVs:      tlvs,
 	}, nil
 }
 
-func parsePlaintext672(plain []byte) ([]decodedSBSyncTLV, error) {
-	if len(plain) != PlaintextLen {
-		return nil, fmt.Errorf("sbsync: plaintext must be %d bytes", PlaintextLen)
+func decryptSBSync(pkt []byte, dsid uint64, machineID18 []byte) (*DecodedSBSyncPacket, error) {
+	return DecryptSBSync(pkt, dsid, machineID18)
+}
+
+func parsePlaintext(plain []byte, bootstrap bool) ([]decodedSBSyncTLV, error) {
+	wantLen := PlaintextLen
+	if bootstrap {
+		wantLen = bootstrapPlaintextLen
+	}
+	if len(plain) != wantLen {
+		return nil, fmt.Errorf("sbsync: plaintext must be %d bytes", wantLen)
 	}
 	out := make([]decodedSBSyncTLV, 0, len(tlvSpecs))
 	off := 0
 	for i, spec := range tlvSpecs {
-		if off+16 > PlaintextLen {
+		if off+16 > wantLen {
 			return nil, fmt.Errorf("sbsync: TLV #%d truncated", i)
 		}
 		tag := plain[off : off+8]
 		plen := int(binary.BigEndian.Uint32(plain[off+8 : off+12]))
 		vlen := int(binary.BigEndian.Uint32(plain[off+12 : off+16]))
-		if vlen > plen || off+16+plen > PlaintextLen {
+		if vlen > plen || off+16+plen > wantLen {
 			return nil, fmt.Errorf("sbsync: TLV #%d invalid plen=%d vlen=%d", i, plen, vlen)
 		}
+		expPlen := spec.paddedLen
+		if bootstrap && i == 10 {
+			expPlen = 32
+		}
+		expVlen := spec.defaultVLen
+		if bootstrap {
+			if i == 10 {
+				expVlen = len(bootstrapTLV10)
+			} else if i == 13 {
+				expVlen = len(bootstrapTLV13)
+			}
+		}
 		out = append(out, decodedSBSyncTLV{
-			Index: i,
-			Name:  spec.name,
-			TagOK: bytes.Equal(tag, spec.tag[:]),
-			Value: append([]byte(nil), plain[off+16:off+16+vlen]...),
-			Pad:   append([]byte(nil), plain[off+16+vlen:off+16+plen]...),
+			Index:         i,
+			Name:          spec.name,
+			TagOK:         bytes.Equal(tag, spec.tag[:]),
+			PlenOK:        plen == expPlen,
+			VlenDefaultOK: vlen == expVlen,
+			Value:         append([]byte(nil), plain[off+16:off+16+vlen]...),
+			Pad:           append([]byte(nil), plain[off+16+vlen:off+16+plen]...),
 		})
 		off += 16 + plen
 	}
-	if off != PlaintextLen {
+	if off != wantLen {
 		return nil, fmt.Errorf("sbsync: trailing bytes at offset %d", off)
 	}
 	return out, nil
+}
+
+func parsePlaintext672(plain []byte) ([]decodedSBSyncTLV, error) {
+	return parsePlaintext(plain, false)
 }

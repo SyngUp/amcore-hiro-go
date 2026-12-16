@@ -15,12 +15,15 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	mp4ff "github.com/Eyevinn/mp4ff/mp4"
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/classic"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/hls"
+	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 	"github.com/SyngUp/amcore-hiro-go/mp4"
 )
 
@@ -286,5 +289,219 @@ func TestNativeChecksRequestedByteRange(t *testing.T) {
 				t.Fatalf("output=%q, err=%v", b.String(), err)
 			}
 		})
+	}
+}
+
+type classicReviewClient struct {
+	*nativeTestClient
+	seed          *classic.ClassicSeedContext
+	first, second *amcore.DispatchResult
+	bootstrapErr  error
+}
+
+func (c *classicReviewClient) DispatchTrack(ctx context.Context, id string, o amcore.DispatchOptions) (*amcore.DispatchResult, error) {
+	if o.Bootstrap {
+		if c.bootstrapErr != nil {
+			return nil, c.bootstrapErr
+		}
+		return c.second, nil
+	}
+	return c.first, nil
+}
+
+func (c *classicReviewClient) ClassicSeedContext() *classic.ClassicSeedContext { return c.seed }
+
+func TestNativeClassicFallbackAndBootstrapHLS(t *testing.T) {
+	audio, initLen := nativeTestAudio(t)
+	var masterHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/master.m3u8":
+			masterHits.Add(1)
+			fmt.Fprint(w, "#EXTM3U\n#EXT-X-STREAM-INF:AUDIO=\"audio-stereo-256\"\nmedia.m3u8\n")
+		case "/media.m3u8":
+			fmt.Fprintf(w, "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://itunes.apple.com/afs_test\"\n#EXT-X-MAP:URI=\"file.mp4\",BYTERANGE=\"%d@0\"\n#EXTINF:1,\n#EXT-X-BYTERANGE:%d@%d\nfile.mp4\n", initLen, audio.Len()-initLen, initLen)
+		default:
+			w.Write(audio.Bytes())
+		}
+	}))
+	defer srv.Close()
+	seed, _ := classic.NewClassicSeedContext(classic.SeedContextOptions{})
+	bad := []classic.ClassicAsset{{Flavor: "hdmv", Sinfs: []classic.SinfEntry{{ID: 1, Sinf2: []byte{1}}}}}
+	master := srv.URL + "/master.m3u8"
+	cases := []struct {
+		name          string
+		first, second *amcore.DispatchResult
+		wantMaster    int32
+		wantWeb       int
+	}{
+		{"classic-only-then-hls", &amcore.DispatchResult{ClassicAssets: bad}, &amcore.DispatchResult{MasterURL: master}, 1, 0},
+		{"classic+hls-then-classic-only", &amcore.DispatchResult{ClassicAssets: bad, MasterURL: master}, &amcore.DispatchResult{ClassicAssets: bad}, 1, 0},
+		{"classic-only-then-classic+hls", &amcore.DispatchResult{ClassicAssets: bad}, &amcore.DispatchResult{ClassicAssets: bad, MasterURL: master}, 1, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &classicReviewClient{nativeTestClient: &nativeTestClient{Client: srv.Client()}, seed: seed, first: tc.first, second: tc.second}
+			if _, err := native(t.Context(), c, "123", "aac", File{Path: t.TempDir() + "/out.m4a"}); err != nil {
+				t.Fatal(err)
+			}
+			hits := masterHits.Swap(0)
+			if hits != tc.wantMaster || c.web != tc.wantWeb {
+				t.Fatalf("master hits=%d web=%d", hits, c.web)
+			}
+		})
+	}
+	// Classic-only failure must still reach the legacy AAC WebPlayback fallback.
+	c := &classicReviewClient{nativeTestClient: &nativeTestClient{Client: srv.Client(), media: srv.URL + "/media.m3u8"}, seed: seed,
+		first: &amcore.DispatchResult{ClassicAssets: bad}, second: &amcore.DispatchResult{ClassicAssets: bad}}
+	var nc nativeClient = c
+	if _, err := native(t.Context(), nc, "123", "aac", File{Path: t.TempDir() + "/out.m4a"}); err != nil || c.web != 1 {
+		t.Fatalf("web fallback: web=%d err=%v", c.web, err)
+	}
+	// When Classic fails and no HLS/WebPlayback fallback succeeds, preserve the Classic root cause.
+	cFail := &classicReviewClient{nativeTestClient: &nativeTestClient{Client: srv.Client()}, seed: seed,
+		first: &amcore.DispatchResult{ClassicAssets: bad}, second: &amcore.DispatchResult{ClassicAssets: bad}}
+	_, err := native(t.Context(), cFail, "123", "alac", File{Path: filepath.Join(t.TempDir(), "out.m4v")})
+	if err == nil || !strings.Contains(err.Error(), "sinf2") {
+		t.Fatalf("expected classic sinf2 root cause in error, got %v", err)
+	}
+}
+
+func TestFetchClassicAssetPreservesCooldown(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "17")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+	_, err := fetchClassicAsset(t.Context(), srv.Client(), srv.URL, map[string]string{"User-Agent": "test"}, 0, nil)
+	if status, ok := mediahttp.Cooldown(err); !ok || status.StatusCode != http.StatusTooManyRequests || status.RetryAfter != 17*time.Second {
+		t.Fatalf("cooldown lost: %+v %v", status, err)
+	}
+}
+
+func TestClassicSelectionCodecReportsActualAudio(t *testing.T) {
+	audio, _ := nativeTestAudio(t)
+	if got := classicSelectionCodec(audio.Bytes()); got != "aac" {
+		t.Fatalf("classicSelectionCodec = %q, want aac", got)
+	}
+}
+
+func TestNativeClassicBootstrapSurfacesSessionExpiredAndCooldown(t *testing.T) {
+	seed, _ := classic.NewClassicSeedContext(classic.SeedContextOptions{})
+	asset := []classic.ClassicAsset{{Flavor: "hdmv", Sinfs: []classic.SinfEntry{{ID: 1, Sinf2: []byte{1}}}}}
+
+	t.Run("session-expired", func(t *testing.T) {
+		c := &classicReviewClient{
+			nativeTestClient: &nativeTestClient{Client: http.DefaultClient},
+			seed:             seed,
+			first:            &amcore.DispatchResult{ClassicAssets: asset},
+			bootstrapErr:     fmt.Errorf("wrapped: %w", amcore.ErrSessionExpired),
+		}
+		_, err := native(t.Context(), c, "123", "alac", File{Path: filepath.Join(t.TempDir(), "out.m4v")})
+		if !errors.Is(err, amcore.ErrSessionExpired) {
+			t.Fatalf("err = %v, want ErrSessionExpired", err)
+		}
+	})
+
+	t.Run("cooldown-429", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Retry-After", "9")
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		defer srv.Close()
+		resp, err := srv.Client().Get(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		coolErr := mediahttp.Failure(resp)
+		_ = resp.Body.Close()
+
+		c := &classicReviewClient{
+			nativeTestClient: &nativeTestClient{Client: srv.Client()},
+			seed:             seed,
+			first:            &amcore.DispatchResult{ClassicAssets: asset},
+			bootstrapErr:     coolErr,
+		}
+		_, err = native(t.Context(), c, "123", "alac", File{Path: filepath.Join(t.TempDir(), "out.m4v")})
+		if st, ok := mediahttp.Cooldown(err); !ok || st.StatusCode != http.StatusTooManyRequests || st.RetryAfter != 9*time.Second {
+			t.Fatalf("err = %v, cooldown = (%+v, %v), want 429 RetryAfter=9s", err, st, ok)
+		}
+	})
+
+	t.Run("device-limit-and-post-selection-fallback", func(t *testing.T) {
+		// Bootstrap ErrDeviceLimitReached must surface immediately without being masked.
+		cLimit := &classicReviewClient{
+			nativeTestClient: &nativeTestClient{Client: http.DefaultClient},
+			seed:             seed,
+			first:            &amcore.DispatchResult{ClassicAssets: asset},
+			bootstrapErr:     fmt.Errorf("wrapped: %w", amcore.ErrDeviceLimitReached),
+		}
+		_, err := native(t.Context(), cLimit, "123", "alac", File{Path: filepath.Join(t.TempDir(), "out.m4v")})
+		if !errors.Is(err, amcore.ErrDeviceLimitReached) {
+			t.Fatalf("err = %v, want ErrDeviceLimitReached", err)
+		}
+
+		// Non-terminating bootstrap error (e.g. 3076) must not be swallowed into "seed not configured".
+		c3076 := &classicReviewClient{
+			nativeTestClient: &nativeTestClient{Client: http.DefaultClient},
+			seed:             seed,
+			first:            &amcore.DispatchResult{ClassicAssets: asset},
+			bootstrapErr:     errors.New("regional 3076 refused"),
+		}
+		_, err = native(t.Context(), c3076, "123", "alac", File{Path: filepath.Join(t.TempDir(), "out.m4v")})
+		if err == nil || !strings.Contains(err.Error(), "regional 3076 refused") {
+			t.Fatalf("bootstrap error lost: %v", err)
+		}
+
+		// Classic root cause must be preserved even when fallback stream selection succeeds and key fetch fails.
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/master.m3u8":
+				io.WriteString(w, "#EXTM3U\n#EXT-X-STREAM-INF:AUDIO=\"audio-alac-stereo-48000-24\"\nmedia.m3u8\n")
+			default:
+				io.WriteString(w, "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://k/1\"\n#EXT-X-MAP:URI=\"f.mp4\"\n#EXTINF:1,\nf.mp4\n")
+			}
+		}))
+		defer srv.Close()
+		seedWithFB, _ := classic.NewClassicSeedContext(classic.SeedContextOptions{FallbackSeed: make([]byte, 384)})
+		cPost := &classicReviewClient{
+			nativeTestClient: &nativeTestClient{Client: srv.Client(), keyErr: errors.New("fixture key unavailable")},
+			seed:             seedWithFB,
+			first:            &amcore.DispatchResult{MasterURL: srv.URL + "/master.m3u8", ClassicAssets: asset},
+		}
+		_, err = native(t.Context(), cPost, "123", "alac", File{Path: filepath.Join(t.TempDir(), "out.m4v")})
+		if err == nil || !strings.Contains(err.Error(), "classic path failed") || !strings.Contains(err.Error(), "fixture key unavailable") {
+			t.Fatalf("post-selection fallback lost classic error: %v", err)
+		}
+	})
+}
+
+func TestFetchClassicAssetRetrySizeCapAndProgress(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/retry":
+			if attempts.Add(1) == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			_, _ = w.Write([]byte("0123456789"))
+		case "/oversize":
+			_, _ = w.Write([]byte("0123456789ABCDEF"))
+		}
+	}))
+	defer srv.Close()
+
+	var progressCalls int
+	var lastWritten, lastTotal int64
+	got, err := fetchClassicAsset(t.Context(), srv.Client(), srv.URL+"/retry", nil, 10, func(w, tot int64) {
+		progressCalls++
+		lastWritten, lastTotal = w, tot
+	})
+	if err != nil || string(got) != "0123456789" || attempts.Load() != 2 || progressCalls == 0 || lastWritten != 10 || lastTotal != 10 {
+		t.Fatalf("retry/progress got=%q err=%v attempts=%d prog=(%d,%d/%d)", got, err, attempts.Load(), progressCalls, lastWritten, lastTotal)
+	}
+	if _, err := fetchClassicAsset(t.Context(), srv.Client(), srv.URL+"/oversize", nil, 10, nil); err == nil {
+		t.Fatal("expected error when classic asset exceeds expectedSize")
 	}
 }

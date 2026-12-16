@@ -148,21 +148,38 @@ func resolveTrack(
 	return tr, ctx.Err()
 }
 
+const maxHelperPlaylistBytes = 1 << 20
+
 func getText(ctx context.Context, client *http.Client, rawURL string) (string, error) {
+	body, _, err := getTextWithURL(ctx, client, rawURL)
+	return body, err
+}
+
+func getTextWithURL(ctx context.Context, client *http.Client, rawURL string) (body, finalURL string, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	res, err := client.Do(req)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return "", mediahttp.Failure(res)
+		return "", "", mediahttp.Failure(res)
 	}
-	b, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	return string(b), err
+	b, err := io.ReadAll(io.LimitReader(res.Body, maxHelperPlaylistBytes+1))
+	if err != nil {
+		return "", "", err
+	}
+	if len(b) > maxHelperPlaylistBytes {
+		return "", "", fmt.Errorf("amhelper: playlist response exceeded %d bytes", maxHelperPlaylistBytes)
+	}
+	finalURL = rawURL
+	if res.Request != nil && res.Request.URL != nil && res.Request.URL.String() != "" {
+		finalURL = res.Request.URL.String()
+	}
+	return string(b), finalURL, nil
 }
 
 func fetchLoudness(ctx context.Context, client *http.Client, mediaURL string, headLen int, wantPrefix bool) (*Loudness, *mediaPrefix, error) {

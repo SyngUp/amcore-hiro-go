@@ -212,6 +212,9 @@ func DecryptFragments(ctx context.Context, r io.Reader, keyOf KeySource, opts Fr
 
 		switch hdr.Name {
 		case "moof":
+			if moof != nil {
+				return fmt.Errorf("mp4: moof at %d missing matching mdat before next moof at %d", moofOffset, offset)
+			}
 			box, err := decodeSmallBox(br, hdr, offset, &boxScratch)
 			if err != nil {
 				return fmt.Errorf("mp4: read fragment: %w", err)
