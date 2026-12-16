@@ -260,10 +260,12 @@ func (st *stretcher) best(lo, hi int64) int64 {
 		copy(t, st.tail)
 	} else {
 		for i := range m {
-			m[i] = st.buf[2*(off+i)] + st.buf[2*(off+i)+1]
+			base := ch * (off + i)
+			m[i] = st.buf[base] + st.buf[base+1]
 		}
 		for i := range t {
-			t[i] = st.tail[2*i] + st.tail[2*i+1]
+			base := ch * i
+			t[i] = st.tail[base] + st.tail[base+1]
 		}
 	}
 	score := func(s, stride int) float32 {

@@ -34,19 +34,22 @@ import (
 	"time"
 )
 
-// The output's format: stereo, at the sample rate of the newest player
-// playing, so that music reaches the system as it was recorded, a Hi-Res
-// Lossless song's 96 kHz as 96 kHz. Every other player is resampled to it.
-const channels = 2
+// The default output is stereo. The mixer follows the newest voice's
+// sample rate and speaker positions, up to a discrete 7.1.4 output.
+const (
+	channels    = 2
+	MaxChannels = 12
+)
 
 // defaultRate is the output's rate before anything played.
 const defaultRate = 48000
 
-// The output's rate, and the frames its ramps take, 5 ms of it, under mu:
-// the device open runs at it.
+// The output's format and ramp length (5 ms), under mu: the device open runs at it.
 var (
-	sampleRate = defaultRate
-	rampFrames = defaultRate / 200
+	sampleRate  = defaultRate
+	outChannels = channels
+	outLayout   = stereoLayout
+	rampFrames  = defaultRate / 200
 )
 
 // The rates the output opens at. A player's beyond them plays resampled.
@@ -67,7 +70,8 @@ type Decoder interface {
 	// SampleRate returns the frames per second.
 	SampleRate() int
 	// Channels returns the samples per frame: 1 for mono, 2 for stereo
-	// (left, right); later channels of more are not played.
+	// (left, right), or up to MaxChannels (e.g. 6 for SMPTE 5.1, 8 for 7.1,
+	// 12 for 7.1.4). See ChannelMask for 5.1.2.
 	Channels() int
 	// Read decodes the next samples into buf, a whole number of frames,
 	// and returns how many it wrote, with io.EOF at the end.
@@ -158,6 +162,7 @@ func NewDecoder(r io.ReadSeeker) (Decoder, string, error) {
 // A Sound is audio decoded into memory, for effects that play often and
 // over themselves: each Play is a new Player.
 type Sound struct {
+	mask     uint32
 	samples  []float32
 	channels int
 	rate     int
@@ -178,7 +183,7 @@ func ReadSound(d Decoder) (*Sound, error) {
 	if ch < 1 || d.SampleRate() <= 0 {
 		return nil, errors.New("audio: decoder of no channels or sample rate")
 	}
-	keep := min(ch, 2)
+	keep := min(ch, MaxChannels)
 	var samples []float32
 	if n := d.Len(); n > 0 {
 		samples = make([]float32, 0, n*int64(keep))
@@ -200,15 +205,15 @@ func ReadSound(d Decoder) (*Sound, error) {
 			return nil, io.ErrNoProgress
 		}
 	}
-	return &Sound{samples: samples, channels: keep, rate: d.SampleRate()}, nil
+	return &Sound{samples: samples, channels: keep, rate: d.SampleRate(), mask: ChannelMask(d)}, nil
 }
 
-// NewSound returns a sound of samples, interleaved frames of 1 (mono) or 2
-// (stereo) channels at sampleRate frames per second, as an app generates
-// them. The sound keeps samples: don't change them afterwards.
+// NewSound returns a sound of samples, interleaved frames of 1 to MaxChannels
+// channels at sampleRate frames per second, as an app generates them.
+// The sound keeps samples: don't change them afterwards.
 func NewSound(sampleRate, channels int, samples []float32) *Sound {
-	if channels != 1 && channels != 2 {
-		panic("audio: NewSound takes 1 or 2 channels")
+	if channels < 1 || channels > MaxChannels {
+		panic("audio: NewSound takes 1 to MaxChannels channels")
 	}
 	if sampleRate <= 0 {
 		panic("audio: NewSound takes a positive sample rate")
@@ -224,7 +229,9 @@ func (s *Sound) Duration() time.Duration {
 // NewPlayer returns a paused player of the sound.
 func (s *Sound) NewPlayer() *Player {
 	src := &memSource{samples: s.samples, channels: s.channels}
-	return newPlayer(src, s.rate, s.channels, int64(len(s.samples)/s.channels))
+	p := newPlayer(src, s.rate, s.channels, int64(len(s.samples)/s.channels))
+	p.v.layout = layoutFor(s.channels, s.mask)
+	return p
 }
 
 // Play plays the sound from its start, over any other of its players, and
@@ -254,15 +261,27 @@ type closingDecoder struct {
 	io.Closer
 }
 
+func (d closingDecoder) ChannelMask() uint32 { return ChannelMask(d.Decoder) }
+
 // NewPlayer returns a paused player decoding d as it plays, about a second
 // ahead. d is used by one goroutine at a time. Closing the player closes d
 // if d is an io.Closer.
 func NewPlayer(d Decoder) *Player {
+	return NewPlayerWithPrebuffer(d, 0)
+}
+
+// NewPlayerWithPrebuffer is like NewPlayer, but holds the first samples after
+// opening or seeking until the decoder queues the requested number of source
+// frames or reaches its end. The mixer never blocks on the decoder.
+// The target is capped to fit the ring. Nonpositive values disable the hold.
+func NewPlayerWithPrebuffer(d Decoder, frames int) *Player {
 	// A fragmented decoder can revise Len while reading the final fragment.
 	// Snapshot all metadata before the decode goroutine owns the decoder.
-	rate, ch, length := d.SampleRate(), min(d.Channels(), 2), d.Len()
-	s := newStream(d)
+	rate, ch, length := d.SampleRate(), min(max(d.Channels(), 1), MaxChannels), d.Len()
+	layout := layoutFor(ch, ChannelMask(d))
+	s := newStream(d, frames)
 	p := newPlayer(s, rate, ch, length)
+	p.v.layout = layout
 	// A player dropped while paused would leave its decoder waiting; one
 	// dropped while playing plays to its end, as a sound's do.
 	runtime.AddCleanup(p, func(v *voice) {
@@ -297,7 +316,7 @@ type Player struct {
 }
 
 func newPlayer(src source, rate, ch int, length int64) *Player {
-	v := &voice{src: src, rate: float64(rate), mono: ch == 1, length: length, volume: 1, speed: 1}
+	v := &voice{src: src, rate: float64(rate), layout: layoutFor(ch, 0), ch: max(ch, 1), length: length, volume: 1, speed: 1}
 	v.reset(0)
 	return &Player{v}
 }

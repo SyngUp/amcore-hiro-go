@@ -148,6 +148,16 @@ bash scripts/with-local-sdk.sh player go -C player build -o "$PWD/amplay" ./cmd/
 
 Set `STATE` to an existing account directory. Use a `catalogId` from search for `SONG_ID` and a catalog (`pl.…`) or library (`p.…`) playlist for `PLAYLIST_ID`. `amplay devices` lists audio outputs; `amcore slots` lists devices registered to the account.
 
+For a local, clear EC-3 JOC MP4, these commands work offline without an account.
+
+```sh
+./amplay inspect song.m4a
+./amplay play --file song.m4a --spatial binaural
+./amplay render song.m4a --layout 7.1.4 --out speakers.wav
+```
+
+The optional [spatial decoder and renderer](docs/spatial.md) reconstructs JOC objects and renders headphones or a named speaker layout. It uses an independent rendering model. See the [measurements and limitations in Chinese](docs/spatial-research.zh-CN.md).
+
 ## Choose how much to own
 
 | If your application already owns… | Use | The SDK handles |

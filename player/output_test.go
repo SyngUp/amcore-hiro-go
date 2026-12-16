@@ -11,7 +11,31 @@ import (
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/player/audio"
+	"github.com/SyngUp/amcore-hiro-go/player/spatial"
 )
+
+type initialOutput struct {
+	audio.Output
+	mask uint32
+}
+
+func (o *initialOutput) SelectLayout(_ context.Context, _ string, mask uint32) error {
+	o.mask = mask
+	return nil
+}
+
+func TestSetOutputBeforeSpatialActivation(t *testing.T) {
+	e := NewEngine(Events{}, WithSpatialOutput(spatial.Surround512))
+	defer e.Close()
+	o := new(initialOutput)
+	e.output = o
+	if err := e.SetOutput(t.Context(), OutputOptions{DeviceID: "fixed"}); err != nil {
+		t.Fatal(err)
+	}
+	if o.mask != spatial.Surround512.ChannelMask() {
+		t.Fatalf("initial speaker mask %#x", o.mask)
+	}
+}
 
 // Metadata from a resolver cannot grant a lossy decoder an exclusive route.
 func TestSignalPathDistinguishesSourceFromDecodedFormat(t *testing.T) {

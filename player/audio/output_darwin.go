@@ -41,7 +41,20 @@ const (
 	kAudioFormatLinearPCM   = 0x6C70636D // 'lpcm'
 	kAudioFormatFlagIsFloat = 1
 	aqMinFrames             = 512
+
+	kAudioQueuePropertyChannelLayout = 0x6171636C // 'aqcl'
+	// kAudioChannelLayoutTag_UseChannelBitmap. The first 18 CoreAudio
+	// bitmap positions are in WAVEFORMATEXTENSIBLE order.
+	kAudioChannelLayoutTagBitmap   = 1 << 16
+	kAudioChannelLayoutTagAtmos512 = (194 << 16) | 8
+	kAudioChannelLayoutTagAtmos714 = (192 << 16) | 12
 )
+
+type audioChannelLayout struct {
+	channelLayoutTag          uint32
+	channelBitmap             uint32
+	numberChannelDescriptions uint32
+}
 
 // aqBufferFrames picks the per-buffer frame count for AudioQueue.
 // LatencyInteractive (~40 ms) keeps ~10 ms buffers for responsive starts;
@@ -119,15 +132,17 @@ func loadAudioToolbox() error {
 }
 
 type aqDevice struct {
-	id        uint32
-	q         uintptr
-	free      chan *audioQueueBuffer
-	bufs      []*audioQueueBuffer
-	bufFrames int
-	buffers   int
-	queued    int // buffers enqueued before the queue started
-	started   bool
-	timer     *time.Timer
+	id            uint32
+	q             uintptr
+	free          chan *audioQueueBuffer
+	bufs          []*audioQueueBuffer
+	bufFrames     int
+	buffers       int
+	ch            int
+	swapSurrounds bool
+	queued        int // buffers enqueued before the queue started
+	started       bool
+	timer         *time.Timer
 
 	// latency is how long after the system's device is given a frame it
 	// is heard, as it reports (deviceLatency): past the queue's timeline.
@@ -206,22 +221,34 @@ func (d *aqDevice) measure() {
 }
 
 func openDevice(ahead time.Duration, rate int) (device, int, error) {
-	return openQueue(ahead, rate, outputDevice(), false)
+	return openQueue(ahead, rate, stereoLayout, outputDevice(), false)
 }
 
-func openQueue(ahead time.Duration, rate int, id uint32, pinned bool) (device, int, error) {
+func openDeviceChannels(ahead time.Duration, rate int, layout speakerLayout) (device, int, error) {
+	return openQueue(ahead, rate, layout, outputDevice(), false)
+}
+
+func openQueue(ahead time.Duration, rate int, layout speakerLayout, id uint32, pinned bool) (device, int, error) {
+	ch := layout.channels()
 	if err := loadAudioToolbox(); err != nil {
 		return nil, 0, err
+	}
+	mapping := audioChannelLayout{channelLayoutTag: kAudioChannelLayoutTagBitmap, channelBitmap: uint32(layout)}
+	if layout.height() {
+		var ok bool
+		if mapping, ok = heightMapping(id, layout); !ok {
+			return nil, 0, errSpeakerLayout
+		}
 	}
 	setDeviceRate(id, rate)
 	desc := audioStreamBasicDescription{
 		sampleRate:       float64(rate),
 		formatID:         kAudioFormatLinearPCM,
 		formatFlags:      kAudioFormatFlagIsFloat,
-		bytesPerPacket:   channels * 4,
+		bytesPerPacket:   uint32(ch * 4),
 		framesPerPacket:  1,
-		bytesPerFrame:    channels * 4,
-		channelsPerFrame: channels,
+		bytesPerFrame:    uint32(ch * 4),
+		channelsPerFrame: uint32(ch),
 		bitsPerChannel:   32,
 	}
 	bufFrames := aqBufferFrames(ahead, rate)
@@ -230,15 +257,17 @@ func openQueue(ahead time.Duration, rate int, id uint32, pinned bool) (device, i
 	timer := time.NewTimer(time.Second)
 	timer.Stop()
 	d := &aqDevice{
-		id:           id,
-		free:         make(chan *audioQueueBuffer, n),
-		bufs:         make([]*audioQueueBuffer, 0, n),
-		bufFrames:    bufFrames,
-		buffers:      n,
-		rate:         rate,
-		settle:       max(2, int(80*time.Millisecond/bufDur)),
-		measuresNeed: max(5, int(160*time.Millisecond/bufDur)),
-		timer:        timer,
+		id:            id,
+		free:          make(chan *audioQueueBuffer, n),
+		bufs:          make([]*audioQueueBuffer, 0, n),
+		bufFrames:     bufFrames,
+		buffers:       n,
+		ch:            ch,
+		swapSurrounds: mapping.channelLayoutTag == kAudioChannelLayoutTagAtmos714,
+		rate:          rate,
+		settle:        max(2, int(80*time.Millisecond/bufDur)),
+		measuresNeed:  max(5, int(160*time.Millisecond/bufDur)),
+		timer:         timer,
 	}
 	if loadCoreAudio() == nil {
 		// Of the device as it is now: the output opens again on another.
@@ -246,6 +275,12 @@ func openQueue(ahead time.Duration, rate int, id uint32, pinned bool) (device, i
 	}
 	if st := audioQueueNewOutput(&desc, aqCallback, 0, 0, 0, 0, &d.q); st != 0 {
 		return nil, 0, fmt.Errorf("audio: AudioQueueNewOutput failed (OSStatus %d)", st)
+	}
+	if layout != stereoLayout {
+		if st := audioQueueSetProperty(d.q, kAudioQueuePropertyChannelLayout, unsafe.Pointer(&mapping), uint32(unsafe.Sizeof(mapping))); st != 0 {
+			audioQueueDispose(d.q, true)
+			return nil, 0, fmt.Errorf("audio: AudioQueueSetProperty(ChannelLayout) failed (OSStatus %d)", st)
+		}
 	}
 	if pinned {
 		uid := deviceStringRef(id, caUID)
@@ -262,7 +297,7 @@ func openQueue(ahead time.Duration, rate int, id uint32, pinned bool) (device, i
 	}
 	for range n {
 		var b *audioQueueBuffer
-		if st := audioQueueAllocateBuffer(d.q, uint32(bufFrames)*channels*4, &b); st != 0 {
+		if st := audioQueueAllocateBuffer(d.q, uint32(bufFrames*ch*4), &b); st != 0 {
 			audioQueueDispose(d.q, true)
 			return nil, 0, fmt.Errorf("audio: AudioQueueAllocateBuffer failed (OSStatus %d)", st)
 		}
@@ -287,12 +322,23 @@ func (d *aqDevice) write(samples []float32) error {
 			return fmt.Errorf("audio: the audio queue stopped")
 		}
 	}
-	copy(unsafe.Slice((*float32)(b.audioData), len(samples)), samples)
+	pcm := unsafe.Slice((*float32)(b.audioData), len(samples))
+	copy(pcm, samples)
+	if d.swapSurrounds {
+		// The CoreAudio 7.1.4 tag puts side before back, opposite to WAVE.
+		for i := 4; i < len(pcm); i += 12 {
+			pcm[i], pcm[i+1], pcm[i+2], pcm[i+3] = pcm[i+2], pcm[i+3], pcm[i], pcm[i+1]
+		}
+	}
 	b.audioDataByteSize = uint32(len(samples) * 4)
 	if st := audioQueueEnqueueBuffer(d.q, b, 0, 0); st != 0 {
 		return fmt.Errorf("audio: AudioQueueEnqueueBuffer failed (OSStatus %d)", st)
 	}
-	d.sent += int64(len(samples) / channels)
+	ch := d.ch
+	if ch == 0 {
+		ch = channels
+	}
+	d.sent += int64(len(samples) / ch)
 	if d.started && !d.sure {
 		d.measure()
 	}

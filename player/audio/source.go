@@ -50,34 +50,38 @@ func (s *memSource) setLoop(loop bool, start, end int64) {
 }
 func (s *memSource) close() {}
 
+const decodeBlockFrames = 2048
+
 // A stream decodes ahead of a voice on a goroutine of its own, into a ring
 // the voice reads without waiting.
 type stream struct {
 	d        Decoder
 	linear   bool // a forward-only decoder must keep its ring across device flushes
 	channels int  // of d
-	keep     int  // channels kept: 1 or 2
+	keep     int  // channels kept: 1..MaxChannels
 
-	mu     sync.Mutex
-	cond   sync.Cond
-	ring   []float32 // frames of keep channels
-	target int       // samples requested for a scheduled crossfade
-	r, n   int       // where the next sample is read, and how many there are
-	loop   bool
-	start  int64 // the frames looped, end 0 for all
-	end    int64
-	pos    int64 // the frame d decodes next
-	wrap   bool  // d decoded to the loop's end: it goes on from its start
-	atEOF  bool  // d reached its end
-	err    error // terminal decoder error, cleared by a seek
-	seekTo int64 // where to seek d next, or -1
-	gen    int   // counts seeks, to drop what was decoded before one
-	closed bool
+	mu        sync.Mutex
+	cond      sync.Cond
+	ring      []float32 // frames of keep channels
+	target    int       // samples requested for a scheduled crossfade
+	prebuffer int       // samples required before the first read
+	priming   bool      // after an open or seek, never on a loop wrap
+	r, n      int       // where the next sample is read, and how many there are
+	loop      bool
+	start     int64 // the frames looped, end 0 for all
+	end       int64
+	pos       int64 // the frame d decodes next
+	wrap      bool  // d decoded to the loop's end: it goes on from its start
+	atEOF     bool  // d reached its end
+	err       error // terminal decoder error, cleared by a seek
+	seekTo    int64 // where to seek d next, or -1
+	gen       int   // counts seeks, to drop what was decoded before one
+	closed    bool
 }
 
-func newStream(d Decoder) *stream {
+func newStream(d Decoder, prebuffer int) *stream {
 	ch := max(d.Channels(), 1)
-	s := &stream{d: d, channels: ch, keep: min(ch, 2), seekTo: -1}
+	s := &stream{d: d, channels: ch, keep: min(ch, MaxChannels), seekTo: -1}
 	if capability, ok := d.(interface{ Seekable() bool }); ok {
 		s.linear = !capability.Seekable()
 	}
@@ -85,6 +89,10 @@ func newStream(d Decoder) *stream {
 	// About a second ahead.
 	frames := max(d.SampleRate(), 4096)
 	s.ring = make([]float32, frames*s.keep)
+	// The decode goroutine waits for space for a full read. Leave that
+	// space even when a decoder returns just one frame per call.
+	s.prebuffer = min(max(prebuffer, 0), frames-decodeBlockFrames) * s.keep
+	s.priming = s.prebuffer > 0
 	go s.decode()
 	return s
 }
@@ -105,10 +113,10 @@ func (s *stream) reserveTail(frames float64) bool {
 }
 
 func (s *stream) decode() {
-	buf := make([]float32, 2048*s.channels)
+	buf := make([]float32, decodeBlockFrames*s.channels)
 	var kept []float32
 	if s.keep != s.channels {
-		kept = make([]float32, 2048*s.keep)
+		kept = make([]float32, decodeBlockFrames*s.keep)
 	}
 	s.mu.Lock()
 	locked := true
@@ -118,7 +126,7 @@ func (s *stream) decode() {
 		}
 	}()
 	for {
-		for !s.closed && s.target <= len(s.ring) && s.seekTo < 0 && !s.wrap && (s.atEOF && !s.loop || len(s.ring)-s.n < 2048*s.keep) {
+		for !s.closed && s.target <= len(s.ring) && s.seekTo < 0 && !s.wrap && (s.atEOF && !s.loop || len(s.ring)-s.n < decodeBlockFrames*s.keep) {
 			s.cond.Wait()
 		}
 		if s.closed {
@@ -213,6 +221,12 @@ func (s *stream) decode() {
 func (s *stream) read(dst []float32) (int, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.priming {
+		if s.n < s.prebuffer && !s.atEOF {
+			return 0, false
+		}
+		s.priming = false
+	}
 	want := min(len(dst), s.n)
 	want -= want % s.keep
 	got := 0
@@ -222,7 +236,7 @@ func (s *stream) read(dst []float32) (int, bool) {
 		s.r = (s.r + c) % len(s.ring)
 		s.n -= c
 	}
-	if got > 0 && len(s.ring)-s.n >= 2048*s.keep {
+	if got > 0 && len(s.ring)-s.n >= decodeBlockFrames*s.keep {
 		s.cond.Signal()
 	}
 	ended := got < len(dst)/s.keep*s.keep && s.n == 0 && s.atEOF && !s.loop && s.seekTo < 0
@@ -235,6 +249,7 @@ func (s *stream) seek(frame int64) {
 	s.seekTo = frame
 	s.err = nil
 	s.atEOF, s.wrap = false, false
+	s.priming = s.prebuffer > 0
 	s.r, s.n = 0, 0
 	s.gen++
 	s.cond.Signal()

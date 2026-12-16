@@ -20,19 +20,26 @@ import (
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/amsdk"
+	"github.com/SyngUp/amcore-hiro-go/eac3"
 	"github.com/SyngUp/amcore-hiro-go/playback"
 	"github.com/SyngUp/amcore-hiro-go/player"
 	"github.com/SyngUp/amcore-hiro-go/player/audio"
+	"github.com/SyngUp/amcore-hiro-go/player/spatial"
 )
 
 const usage = `amplay — Apple Music audio
 
   amplay devices
+  amplay inspect <local.m4a> [--positions]
+  amplay render <local.m4a> --out <new.wav> [--layout binaural|5.1|7.1|5.1.2|7.1.4]
+  amplay play --file <local.m4a> [--spatial <layout>] [--device <id>] [--volume <0..1>] [--duration <time>]
   amplay play <song-id> [options]
   amplay play --playlist <id> [options]
 
   --state <dir>       Account state (default ~/.amcore)
   --account <id>      Account ID, email or region (default active login)
+  --quality <level>   Quality (e.g. high, lossless, hires, ec3, hires+ec3)
+  --spatial <layout>  Local EC-3 rendering (binaural, 5.1, 7.1, 5.1.2 or 7.1.4)
   --device <id>       Audio output from devices (default system output)
   --volume <0..1>     Volume (default 1; 0 mutes)
   --duration <time>   Stop after playback time, e.g. 3s (default entire queue)
@@ -74,6 +81,20 @@ func diagnostic(err error) string {
 		return playback.Diagnose(err).Code
 	case errors.Is(err, audio.ErrDevice):
 		return "audio output unavailable"
+	case errors.Is(err, spatial.ErrNoJOC), errors.Is(err, eac3.ErrNoDolbyTrack):
+		return "no EC-3 JOC track found"
+	case errors.Is(err, spatial.ErrInvalid):
+		return "invalid spatial metadata"
+	case errors.Is(err, spatial.ErrUnsupported):
+		return "unsupported spatial profile or output layout"
+	case errors.Is(err, spatial.ErrWAVTooLarge):
+		return spatial.ErrWAVTooLarge.Error()
+	case errors.Is(err, os.ErrExist):
+		return "output file already exists"
+	case errors.Is(err, os.ErrNotExist):
+		return "file or directory not found"
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return "incomplete input"
 	case errors.Is(err, errNoSongs):
 		return errNoSongs.Error()
 	case errors.Is(err, errStalled):
@@ -111,6 +132,8 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
 		return enc.Encode(devices)
+	case "inspect", "render":
+		return localSpatial(ctx, args[0], args[1:], out)
 	case "play":
 		opts, err := parsePlay(args[1:])
 		if err != nil {
@@ -122,10 +145,11 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 }
 
 type options struct {
-	config                 amsdk.Config
-	song, playlist, device string
-	volume                 float64
-	duration               time.Duration
+	config                          amsdk.Config
+	song, playlist, device, quality string
+	file, layout                    string
+	volume                          float64
+	duration                        time.Duration
 }
 
 func parsePlay(args []string) (options, error) {
@@ -138,7 +162,10 @@ func parsePlay(args []string) (options, error) {
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&o.config.StateDir, "state", dir, "state directory")
 	fs.StringVar(&o.config.Account, "account", "", "account selector")
+	fs.StringVar(&o.file, "file", "", "play a local file without an account")
 	fs.StringVar(&o.playlist, "playlist", "", "playlist ID")
+	fs.StringVar(&o.quality, "quality", "", "preferred audio quality")
+	fs.StringVar(&o.layout, "spatial", "", "local EC-3 JOC render layout")
 	fs.StringVar(&o.device, "device", "", "output ID")
 	fs.Float64Var(&o.volume, "volume", 1, "volume")
 	fs.DurationVar(&o.duration, "duration", 0, "playback time")
@@ -155,12 +182,37 @@ func parsePlay(args []string) (options, error) {
 		return o, errUsage
 	}
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "duration" && o.duration <= 0 || f.Name == "playlist" && o.playlist == "" {
-			err = errUsage
+		switch f.Name {
+		case "file":
+			if o.file == "" || o.song != "" {
+				err = errUsage
+			}
+		case "playlist", "quality", "account", "state":
+			if o.file != "" || f.Name == "playlist" && o.playlist == "" {
+				err = errUsage
+			}
+		case "duration":
+			if o.duration <= 0 {
+				err = errUsage
+			}
 		}
 	})
 	if err != nil {
 		return o, err
+	}
+	if o.layout != "" && spatial.Layout(o.layout).Channels() == 0 {
+		return o, errUsage
+	}
+	if o.file != "" {
+		return o, nil
+	}
+	if o.layout != "" {
+		if o.quality == "" {
+			o.quality = playback.AtmosEC3
+		}
+		if _, mode := playback.SplitAsk(o.quality); mode != playback.AtmosEC3 {
+			return o, errUsage
+		}
 	}
 	if o.playlist != "" {
 		if o.song != "" || !playlistID.MatchString(o.playlist) {
@@ -173,6 +225,9 @@ func parsePlay(args []string) (options, error) {
 }
 
 func (o options) play(ctx context.Context, out io.Writer) (err error) {
+	if o.file != "" {
+		return o.playFile(ctx, out)
+	}
 	client, err := amsdk.Open(o.config)
 	if err != nil {
 		return err
@@ -188,22 +243,40 @@ func (o options) play(ctx context.Context, out io.Writer) (err error) {
 	if err != nil {
 		return err
 	}
-	p, err := player.New(s)
+	var playerOpts []player.Option
+	if o.layout != "" {
+		playerOpts = append(playerOpts, player.WithSpatial(spatial.Layout(o.layout)))
+	}
+	if o.quality != "" {
+		playerOpts = append(playerOpts, player.WithQuality(o.quality, playback.QualityPolicy{}))
+	}
+	p, err := player.New(s, playerOpts...)
 	if err != nil {
 		return err
 	}
 	defer p.Close()
-	p.Engine().SetVolume(o.volume)
+	if err := o.configureOutput(start, p.Engine()); err != nil {
+		return err
+	}
+	if err := p.Play(start, songs...); err != nil {
+		return err
+	}
+	var path func() player.SignalPath
+	if o.layout != "" {
+		path = p.Engine().SignalPath
+	}
+	return wait(ctx, p, audio.Err, o.duration, out, path)
+}
+
+func (o options) configureOutput(ctx context.Context, engine *player.Engine) error {
+	engine.SetVolume(o.volume)
 	if o.device != "" {
-		route, done := context.WithTimeout(start, 5*time.Second)
-		err := p.Engine().SetOutput(route, player.OutputOptions{DeviceID: o.device})
+		route, done := context.WithTimeout(ctx, 5*time.Second)
+		err := engine.SetOutput(route, player.OutputOptions{DeviceID: o.device})
 		done()
 		if err != nil {
 			return errors.Join(audio.ErrDevice, err)
 		}
 	}
-	if err := p.Play(start, songs...); err != nil {
-		return err
-	}
-	return wait(ctx, p, audio.Err, o.duration, out)
+	return ctx.Err()
 }

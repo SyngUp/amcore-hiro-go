@@ -23,7 +23,7 @@ type Transition struct {
 const transitionBlock = 512
 
 type overlapBuffer struct {
-	a, b [channels * transitionBlock]float32
+	a, b [MaxChannels * transitionBlock]float32
 }
 
 // QueueNext starts next on the frame after this player's last sample. A
@@ -122,8 +122,9 @@ func (v *voice) render(out []float32, master float64, at, h int64) (int, bool) {
 // A handoff may land anywhere in out, including at its very first frame.
 func (t *Transition) mix(out []float32, master float64, at, h int64) *voice {
 	a, b := t.from, t.next.v
+	oc := outChannels
 	for len(out) > 0 {
-		blockFrames := len(out) / channels
+		blockFrames := len(out) / oc
 		start := int64(blockFrames)
 		left := int64(-1)
 		if t.overlap > 0 {
@@ -137,7 +138,7 @@ func (t *Transition) mix(out []float32, master float64, at, h int64) *voice {
 				start = max(left-overlap, 0)
 			}
 		}
-		block := out[:blockFrames*channels]
+		block := out[:blockFrames*oc]
 		var count int
 		var more bool
 		if start < int64(blockFrames) && !b.atEnd && a.decodeError() == nil && b.decodeError() == nil {
@@ -152,7 +153,7 @@ func (t *Transition) mix(out []float32, master float64, at, h int64) *voice {
 				if t.played == 0 {
 					b.snap = true
 				}
-				m, _ := b.render(y[first*channels:count*channels], master, at+int64(first), h)
+				m, _ := b.render(y[first*oc:count*oc], master, at+int64(first), h)
 				end += m
 			}
 			// Only advance the envelope over real samples of both tracks.
@@ -163,14 +164,14 @@ func (t *Transition) mix(out []float32, master float64, at, h int64) *voice {
 					t.played++
 					w = float32(0.5 - 0.5*math.Cos(math.Pi*min(1, float64(t.played)/float64(total))))
 				}
-				for j := i * channels; j < (i+1)*channels; j++ {
+				for j := i * oc; j < (i+1)*oc; j++ {
 					block[j] += x[j]*(1-w) + y[j]*w
 				}
 			}
 		} else {
 			count, more = a.render(block, master, at, h)
 		}
-		out = out[count*channels:]
+		out = out[count*oc:]
 		at += int64(count)
 		if !more {
 			// A decoder that drained after an error cannot commit the queue.

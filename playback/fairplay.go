@@ -79,11 +79,16 @@ func candidatesFor(ask qualityAsk, audio audioInfo, known bool) []candidate {
 	var out []candidate
 	if ask.atmos != "" && (!known || audio.atmos) {
 		q := candidate{atmos: true}
-		if ask.atmos == "headphones" {
+		switch ask.atmos {
+		case AtmosHeadphones:
 			q.quality = "atmos-binaural"
 			q.hlsKind = "binaural"
 			q.codec = "aac-binaural"
-		} else {
+		case AtmosEC3:
+			q.quality = "atmos-ec3"
+			q.hlsKind = "ec3"
+			q.codec = "ec3"
+		default:
 			q.quality = "atmos-downmix"
 			q.hlsKind = "downmix"
 			q.codec = "aac-downmix"

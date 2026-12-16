@@ -9,6 +9,7 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/amsdk"
 	"github.com/SyngUp/amcore-hiro-go/player"
 	"github.com/SyngUp/amcore-hiro-go/player/audio"
+	"github.com/SyngUp/amcore-hiro-go/player/spatial"
 )
 
 type playlists interface {
@@ -36,7 +37,7 @@ type observer interface {
 
 // Play's context only covers startup. Changes can coalesce; poll for
 // progress and errors from the audio backend's silent fallback as well.
-func wait(ctx context.Context, p observer, outputErr func() error, limit time.Duration, out io.Writer) error {
+func wait(ctx context.Context, p observer, outputErr func() error, limit time.Duration, out io.Writer, path func() player.SignalPath) error {
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	changes, open := p.Changes(), true
@@ -56,7 +57,11 @@ func wait(ctx context.Context, p observer, outputErr func() error, limit time.Du
 		case outputErr() != nil:
 			return audio.ErrDevice
 		case st.Ended:
-			return nil
+			// The mix callback can run a full device buffer ahead. Let the
+			// output catch up only at natural EOF, never on an explicit stop.
+			drain, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			return audio.WaitForOutput(drain)
 		}
 		if !st.Loading && st.Index != index {
 			index, last = st.Index, 0
@@ -69,6 +74,11 @@ func wait(ctx context.Context, p observer, outputErr func() error, limit time.Du
 				}
 				if _, err := fmt.Fprintf(out, "Playing %d/%d: %q\n", index+1, st.Length, title); err != nil {
 					return err
+				}
+				if path != nil {
+					if err := writeSpatialPath(out, path()); err != nil {
+						return err
+					}
 				}
 			}
 			elapsed += st.Position - last
@@ -87,4 +97,44 @@ func wait(ctx context.Context, p observer, outputErr func() error, limit time.Du
 		case _, open = <-changes: // read the final State on revocation
 		}
 	}
+}
+
+// A local file uses the engine directly. Share progress, device error and
+// timeout handling with account playback without opening a session.
+type fileObserver struct {
+	engine  *player.Engine
+	failure <-chan error
+}
+
+func (o fileObserver) State() player.PlayerState {
+	st := player.PlayerState{Snapshot: o.engine.State(), Length: 1}
+	select {
+	case st.Err = <-o.failure:
+	default:
+	}
+	return st
+}
+
+func (o fileObserver) Changes() <-chan struct{} { return nil }
+
+func (o options) playFile(ctx context.Context, out io.Writer) error {
+	failure := make(chan error, 1)
+	engine := player.NewEngine(player.Events{Error: func(e player.ErrorEvent) {
+		if e.Token != 0 {
+			failure <- e.Err
+		}
+	}}, player.WithSpatialOutput(spatial.Layout(o.layout)))
+	defer engine.Close()
+	h, err := engine.OpenFile(ctx, player.FileRequest{Path: o.file, TrackID: "Local file"})
+	if err != nil {
+		return err
+	}
+	if err = o.configureOutput(ctx, engine); err != nil {
+		h.Close()
+		return err
+	}
+	if _, err = engine.Activate(h, player.ActivationRequest{}); err != nil {
+		return err
+	}
+	return wait(ctx, fileObserver{engine, failure}, audio.Err, o.duration, out, engine.SignalPath)
 }

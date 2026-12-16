@@ -8,14 +8,15 @@ import (
 )
 
 // Device identifies a process-local route. An empty ID follows the system
-// default. SampleRate is zero where the backend cannot report it.
+// default. SampleRate and the WAVE speaker mask are zero where unknown.
 type Device struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	Backend    string `json:"backend"`
-	Default    bool   `json:"default,omitempty"`
-	SampleRate int    `json:"sampleRate,omitempty"`
-	Exclusive  bool   `json:"exclusive,omitempty"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Backend     string `json:"backend"`
+	Default     bool   `json:"default,omitempty"`
+	SampleRate  int    `json:"sampleRate,omitempty"`
+	Exclusive   bool   `json:"exclusive,omitempty"`
+	ChannelMask uint32 `json:"channelMask,omitempty"`
 }
 
 // Devices returns available outputs without changing any system settings.
@@ -30,12 +31,15 @@ func Devices(ctx context.Context) ([]Device, error) {
 
 // OutputStatus distinguishes the mixer clock from a verified device rate.
 // BitPerfect describes an exclusive PCM route. The source codec is checked
-// separately by the high-level engine.
+// separately by the high-level engine. Channels and ChannelMask describe
+// the negotiated mixer output, before external system processing.
 type OutputStatus struct {
 	DeviceID     string `json:"deviceId"`
 	Backend      string `json:"backend"`
 	Format       string `json:"format"`
 	SampleRate   int    `json:"sampleRate"`
+	Channels     int    `json:"channels,omitempty"`
+	ChannelMask  uint32 `json:"channelMask,omitempty"`
 	HardwareRate int    `json:"hardwareRate,omitempty"`
 	BitDepth     int    `json:"bitDepth,omitempty"`
 	Exclusive    bool   `json:"exclusive"`
@@ -55,21 +59,23 @@ type route struct {
 }
 
 type routeChange struct {
-	ctx   context.Context
-	route route
-	done  chan error
+	ctx     context.Context
+	route   route
+	initial speakerLayout
+	done    chan error
 }
 
 var (
 	// Protected by mu. Only the output goroutine calls a native open or close.
-	selected     route
-	pending      *routeChange
-	status       OutputStatus
-	previous     route
-	openNamed    = openNamedDevice
-	switchGate   = make(chan struct{}, 1)
-	ErrExclusive = errors.New("audio: exclusive output requires one unprocessed stereo player at the exact device format")
-	ErrDevice    = errors.New("audio: output device unavailable")
+	selected          route
+	pending           *routeChange
+	status            OutputStatus
+	previous          route
+	openNamed         = openNamedDevice
+	openNamedChannels = openNamedDeviceChannels
+	switchGate        = make(chan struct{}, 1)
+	ErrExclusive      = errors.New("audio: exclusive output requires one unprocessed stereo player at the exact device format")
+	ErrDevice         = errors.New("audio: output device unavailable")
 )
 
 // Status describes the last known state of the process output.
@@ -79,10 +85,52 @@ func Status() OutputStatus {
 	return status
 }
 
+// WaitForOutput waits for the playback clock to reach the last frame mixed
+// at the time of the call. The clock uses the device's estimated buffering,
+// just like Player.Position. Call it before exiting after natural playback
+// completion. End callbacks run on the mix timeline so gapless handoffs can
+// still be scheduled ahead. This does not stop or flush any other voice.
+func WaitForOutput(ctx context.Context) error {
+	mu.Lock()
+	target := mixed
+	mu.Unlock()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		mu.Lock()
+		left, rate, active := target-heard(), sampleRate, status.Active
+		mu.Unlock()
+		if err := Err(); err != nil {
+			return errors.Join(ErrDevice, err)
+		}
+		if !active || left <= 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(max(time.Millisecond, frames(left, rate))):
+		}
+	}
+}
+
 // Select changes the shared output. A failed or canceled change restores
 // the previous route and resumes at the last heard frame.
 func (o *Output) Select(ctx context.Context, id string) error {
-	return o.change(ctx, route{id: id})
+	return o.SelectLayout(ctx, id, 0)
+}
+
+// SelectLayout is Select with a WAVE speaker mask for the first open while
+// idle. Some multichannel endpoints reject an initial stereo probe. Active
+// voices still choose the mixer format, and a zero mask keeps the last one.
+func (o *Output) SelectLayout(ctx context.Context, id string, mask uint32) error {
+	switch initial := speakerLayout(mask); initial {
+	case 0, stereoLayout, layout51, layout71, layout512, layout714:
+		return o.change(ctx, route{id: id}, initial)
+	default:
+		return errSpeakerLayout
+	}
 }
 
 // Reserve requests an exact integer hardware route, never an emulated
@@ -91,10 +139,10 @@ func (o *Output) Reserve(ctx context.Context, id string, rate, bits int) error {
 	if o == nil || id == "" || rate < lowestRate || rate > highestRate || bits != 16 && bits != 24 {
 		return ErrExclusive
 	}
-	return o.change(ctx, route{id: id, rate: rate, bits: bits, owner: o})
+	return o.change(ctx, route{id: id, rate: rate, bits: bits, owner: o}, 0)
 }
 
-func (o *Output) change(ctx context.Context, next route) error {
+func (o *Output) change(ctx context.Context, next route, initial speakerLayout) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -131,11 +179,14 @@ func (o *Output) change(ctx context.Context, next route) error {
 			}
 		}
 	}
-	if selected == next && (next.id == "" || status.Active) {
+	if len(voices) != 0 {
+		initial = 0
+	}
+	if selected == next && (next.id == "" || status.Active && (initial == 0 || initial == wantedLayout)) {
 		mu.Unlock()
 		return nil
 	}
-	job := &routeChange{ctx: ctx, route: next, done: make(chan error, 1)}
+	job := &routeChange{ctx: ctx, route: next, initial: initial, done: make(chan error, 1)}
 	pending = job
 	reopens++
 	wakeOutput()
@@ -185,7 +236,7 @@ func (o *Output) Bind(p *Player, bits int) {
 }
 
 func (v *voice) exact(r route) bool {
-	return v.owner == r.owner && !v.mono && v.bits == r.bits && int(v.rate) == r.rate && v.pan == 0 && v.speed == 1 && v.volume == 1 && v.fx == nil && v.st == nil
+	return v.owner == r.owner && v.ch == channels && v.bits == r.bits && int(v.rate) == r.rate && v.pan == 0 && v.speed == 1 && v.volume == 1 && v.fx == nil && v.st == nil
 }
 
 func outputPlan() (route, *routeChange) {
@@ -197,14 +248,27 @@ func outputPlan() (route, *routeChange) {
 	return selected, nil
 }
 
-func openRoute(r route, lat time.Duration, rate int) (device, int, error) {
+func openRoute(r route, lat time.Duration, rate int, layout speakerLayout) (device, int, error) {
 	if r.id == "" {
-		return openOutput(lat, rate)
+		if layout == stereoLayout {
+			return openOutput(lat, rate)
+		}
+		return openOutputChannels(lat, rate, layout)
 	}
 	mu.Lock()
 	opener := openNamed
+	openerCh := openNamedChannels
 	mu.Unlock()
-	d, n, err := opener(r, lat, rate)
+	var (
+		d   device
+		n   int
+		err error
+	)
+	if layout == stereoLayout {
+		d, n, err = opener(r, lat, rate)
+	} else {
+		d, n, err = openerCh(r, lat, rate, layout)
+	}
 	if err == nil && r.owner != nil {
 		rep, ok := d.(deviceReporter)
 		if !ok {
@@ -222,7 +286,7 @@ func openRoute(r route, lat time.Duration, rate int) (device, int, error) {
 
 // commitRoute runs on the native output thread. Rejection leaves selected
 // unchanged so the next iteration opens the previous device.
-func commitRoute(r route, job *routeChange, d device, rate int, err error) bool {
+func commitRoute(r route, job *routeChange, d device, rate int, layout speakerLayout, err error) bool {
 	info := OutputStatus{DeviceID: r.id}
 	if err == nil {
 		if rep, ok := d.(deviceReporter); ok {
@@ -231,7 +295,7 @@ func commitRoute(r route, job *routeChange, d device, rate int, err error) bool 
 			info.Format = "float32"
 		}
 		info.DeviceID, info.SampleRate, info.Active = r.id, rate, true
-
+		info.Channels, info.ChannelMask = layout.channels(), uint32(layout)
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -259,6 +323,11 @@ func commitRoute(r route, job *routeChange, d device, rate int, err error) bool 
 			previous = route{}
 		}
 		selected = r
+		if job.initial != 0 {
+			// Remember the request even on stereo fallback. Do so only on
+			// commit so failed or canceled probes cannot change a route.
+			wanted, wantedLayout = defaultRate, job.initial
+		}
 		status = info
 		job.done <- nil
 	} else {

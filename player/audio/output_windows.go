@@ -101,8 +101,9 @@ func release(obj uintptr) {
 }
 
 type wasapiDevice struct {
+	layout                     speakerLayout
 	pinned                     bool
-	rate, bits                 int
+	rate, bits, ch             int
 	format                     pcmFormat
 	buffer                     []byte
 	enumerator, client, render uintptr
@@ -135,10 +136,14 @@ func endpointID(dev uintptr) (string, error) {
 }
 
 func openDevice(ahead time.Duration, rate int) (device, int, error) {
-	return openWASAPI(ahead, rate, "", 0)
+	return openWASAPI(ahead, rate, stereoLayout, "", 0)
 }
 
-func openWASAPI(ahead time.Duration, rate int, id string, bits int) (device, int, error) {
+func openDeviceChannels(ahead time.Duration, rate int, layout speakerLayout) (device, int, error) {
+	return openWASAPI(ahead, rate, layout, "", 0)
+}
+
+func openWASAPI(ahead time.Duration, rate int, layout speakerLayout, id string, bits int) (device, int, error) {
 	if !comInitialized {
 		// S_FALSE, already initialized, succeeds as well.
 		if hr, _, _ := procCoInitializeEx.Call(0, coinitMultithreaded); failed(hr) {
@@ -146,7 +151,8 @@ func openWASAPI(ahead time.Duration, rate int, id string, bits int) (device, int
 		}
 		comInitialized = true
 	}
-	d := &wasapiDevice{id: id, pinned: id != "", rate: rate, bits: bits}
+	ch := layout.channels()
+	d := &wasapiDevice{layout: layout, id: id, pinned: id != "", rate: rate, bits: bits, ch: ch}
 	if err := d.open(ahead, rate); err != nil {
 		d.close()
 		return nil, 0, err
@@ -183,16 +189,31 @@ func (d *wasapiDevice) open(ahead time.Duration, rate int) error {
 	if err := d.activateClient(dev); err != nil {
 		return err
 	}
+	// AUTOCONVERTPCM can accept eight channels on a 7.1 mix endpoint
+	// even if the source requests height speakers. Check the shared mix
+	// before allowing any automatic conversion.
+	if d.layout.height() {
+		var mix *waveFormatExtensible
+		if hr := comCall(d.client, 8, uintptr(unsafe.Pointer(&mix))); failed(hr) {
+			return hresult("IAudioClient.GetMixFormat", hr)
+		}
+		defer procCoTaskMemFree.Call(uintptr(unsafe.Pointer(mix)))
+		if mix == nil || mix.formatTag != waveFormatExtensibleTag || mix.size < 22 ||
+			int(mix.channels) < d.ch || speakerLayout(mix.channelMask)&d.layout != d.layout {
+			return errSpeakerLayout
+		}
+	}
+	ch := d.ch
 	f := waveFormatExtensible{
 		formatTag:      waveFormatExtensibleTag,
-		channels:       channels,
+		channels:       uint16(ch),
 		samplesPerSec:  uint32(rate),
-		avgBytesPerSec: uint32(rate * channels * 4),
-		blockAlign:     channels * 4,
+		avgBytesPerSec: uint32(rate * ch * 4),
+		blockAlign:     uint16(ch * 4),
 		bitsPerSample:  32,
 		size:           22,
 		validBits:      32,
-		channelMask:    speakerFrontLeft | speakerFrontRight,
+		channelMask:    uint32(d.layout),
 		subFormat:      ksDataFormatSubtypeFloat,
 	}
 	// ahead, converted to the device's format by WASAPI's resampler.
@@ -272,7 +293,11 @@ func (d *wasapiDevice) initializeClient(dev, mode, flags, duration uintptr, form
 }
 
 func (d *wasapiDevice) write(samples []float32) error {
-	n := uint32(len(samples) / channels)
+	ch := d.ch
+	if ch <= 0 {
+		ch = channels
+	}
+	n := uint32(len(samples) / ch)
 	deadline := time.Now().Add(time.Second)
 	for {
 		var padding uint32

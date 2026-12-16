@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+
+	"github.com/SyngUp/amcore-hiro-go/eac3"
 )
 
 // AudioStreamInfo summarizes container-level audio stream parameters extracted
@@ -166,6 +168,15 @@ func readTrakAudioEntriesAt(r io.ReaderAt, start, end int64) ([]AudioStreamInfo,
 					info.Channels = ch
 				}
 			}
+		} else if (info.Codec == "ec-3" || info.Codec == "ac-3") && eStart+eHdr+28 < eEnd {
+			if sr, ch, ok := readDolbyConfigAt(r, info.Codec, eStart+eHdr+28, eEnd); ok {
+				if sr > 0 {
+					info.SampleRate = sr
+				}
+				if ch > 0 {
+					info.Channels = ch
+				}
+			}
 		}
 		out = append(out, info)
 	}
@@ -205,6 +216,48 @@ func readALACCookieAt(r io.ReaderAt, start, end int64) (bitDepth, sampleRate, ch
 		}
 	}
 	return 0, 0, 0, false
+}
+
+func readDolbyConfigAt(r io.ReaderAt, codec string, start, end int64) (sampleRate, channels int, ok bool) {
+	boxType := "dec3"
+	if codec == "ac-3" {
+		boxType = "dac3"
+	}
+	for _, base := range []int64{start, start + 16, start + 36} {
+		if base >= end {
+			continue
+		}
+		cStart, cEnd, cHdr, found, err := findMP4ChildBoxAt(r, base, end, boxType)
+		if err != nil || !found {
+			if wStart, wEnd, wHdr, hasWave, wErr := findMP4ChildBoxAt(r, base, end, "wave"); wErr == nil && hasWave {
+				cStart, cEnd, cHdr, found, err = findMP4ChildBoxAt(r, wStart+wHdr, wEnd, boxType)
+			}
+		}
+		if err != nil || !found {
+			continue
+		}
+		payloadLen := cEnd - (cStart + cHdr)
+		if payloadLen <= 0 || payloadLen > 256 {
+			continue
+		}
+		buf := make([]byte, payloadLen)
+		if _, err := r.ReadAt(buf, cStart+cHdr); err != nil {
+			continue
+		}
+		var (
+			cfg eac3.StreamConfig
+			per error
+		)
+		if codec == "ac-3" {
+			cfg, per = eac3.ParseDAC3(buf)
+		} else {
+			cfg, per = eac3.ParseDEC3(buf)
+		}
+		if per == nil && cfg.SampleRate > 0 && cfg.Channels > 0 {
+			return cfg.SampleRate, cfg.Channels, true
+		}
+	}
+	return 0, 0, false
 }
 
 // locateIlstBoxAt walks top-level boxes -> moov -> udta -> meta -> ilst using

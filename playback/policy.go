@@ -67,8 +67,8 @@ func (p QualityPolicy) validate(quality string) error {
 	}
 	if p.Mode == Strict {
 		level, spatial, combined := strings.Cut(quality, "+")
-		if !(slices.Contains(Qualities, level) && (!combined || spatial == AtmosHeadphones || spatial == AtmosSpeakers)) &&
-			!IsAtmos(quality) && quality != "atmos-headphones" && quality != "atmos-speakers" && quality != "live" {
+		if !(slices.Contains(Qualities, level) && (!combined || spatial == AtmosHeadphones || spatial == AtmosSpeakers || spatial == AtmosEC3)) &&
+			!IsAtmos(quality) && quality != "atmos-headphones" && quality != "atmos-speakers" && quality != "ec3" && quality != "ec-3" && quality != "live" {
 			return errorf("quality", "unsupported", nil, "unknown quality %q", quality)
 		}
 	}

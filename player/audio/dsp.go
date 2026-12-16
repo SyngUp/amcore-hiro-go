@@ -14,12 +14,33 @@ type Processor interface {
 	Reset()
 }
 
+// LayoutProcessor can process multichannel output in WAVE speaker order.
+// The mixer bypasses stereo-only effects when more than two speakers are
+// in use. The same realtime constraints as Processor apply.
+type LayoutProcessor interface {
+	Processor
+	ProcessLayout(samples []float32, sampleRate int, channelMask uint32)
+}
+
+func processLayout(p Processor, pcm []float32, rate int, layout speakerLayout) {
+	if layout == stereoLayout {
+		p.Process(pcm, rate)
+	} else if effect, ok := p.(LayoutProcessor); ok {
+		effect.ProcessLayout(pcm, rate, uint32(layout))
+	}
+}
+
 // Chain processes a voice in order. Each voice needs its own filter state.
 type Chain []Processor
 
 func (c Chain) Process(samples []float32, rate int) {
 	for _, p := range c {
 		p.Process(samples, rate)
+	}
+}
+func (c Chain) ProcessLayout(samples []float32, rate int, mask uint32) {
+	for _, p := range c {
+		processLayout(p, samples, rate, speakerLayout(mask))
 	}
 }
 func (c Chain) Reset() {
@@ -29,8 +50,9 @@ func (c Chain) Reset() {
 }
 
 type processing struct {
+	layout    speakerLayout
 	processor Processor
-	scratch   [transitionBlock * channels]float32
+	scratch   [transitionBlock * MaxChannels]float32
 }
 
 // SetProcessor replaces this player's DSP. Nil bypasses all processing.
@@ -50,14 +72,22 @@ func (v *voice) process(out []float32, master float64) (int, bool) {
 	if v.fx == nil {
 		return v.play(out, master)
 	}
+	oc := outChannels
+	if v.fx.layout != outLayout {
+		if v.fx.layout != 0 {
+			v.fx.processor.Reset()
+		}
+		v.fx.layout = outLayout
+	}
 	frames := 0
 	for len(out) > 0 {
-		buf := v.fx.scratch[:min(len(out), len(v.fx.scratch))]
+		limit := min(len(out), transitionBlock*oc)
+		buf := v.fx.scratch[:limit]
 		clear(buf)
 		n, more := v.play(buf, master)
 		if n > 0 {
-			pcm := buf[:n*channels]
-			v.fx.processor.Process(pcm, sampleRate)
+			pcm := buf[:n*oc]
+			processLayout(v.fx.processor, pcm, sampleRate, outLayout)
 			for i, s := range pcm {
 				if !math.IsNaN(float64(s)) && !math.IsInf(float64(s), 0) {
 					out[i] += s
@@ -66,7 +96,7 @@ func (v *voice) process(out []float32, master float64) (int, bool) {
 			frames += n
 			out = out[len(pcm):]
 		}
-		if !more || n*channels < len(buf) {
+		if !more || n*oc < len(buf) {
 			return frames, more
 		}
 	}
@@ -120,7 +150,7 @@ type equalizer struct {
 }
 type biquad struct {
 	b0, b1, b2, a1, a2 float64
-	z1, z2             [2]float64
+	z1, z2             [MaxChannels]float64
 }
 
 // Peaking EQ from the W3C Audio EQ Cookbook, normalized by a0.
@@ -136,6 +166,14 @@ func peak(b EQBand, rate int) biquad {
 }
 func (p *equalizer) Reset() { p.rate = 0 }
 func (p *equalizer) Process(samples []float32, rate int) {
+	p.ProcessLayout(samples, rate, uint32(stereoLayout))
+}
+
+func (p *equalizer) ProcessLayout(samples []float32, rate int, mask uint32) {
+	oc := speakerLayout(mask).channels()
+	if oc < 1 || oc > MaxChannels {
+		return
+	}
 	if rate != p.rate {
 		for i, b := range p.bands {
 			p.filters[i] = peak(b, rate)
@@ -143,7 +181,7 @@ func (p *equalizer) Process(samples []float32, rate int) {
 		p.rate = rate
 	}
 	for i, s := range samples {
-		ch := i % channels
+		ch := i % oc
 		x := float64(s) * p.preamp
 		for j := range p.filters {
 			f := &p.filters[j]

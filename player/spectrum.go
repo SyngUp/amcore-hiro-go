@@ -146,6 +146,29 @@ func (s *Spectrum) feedSamples(at int64, samples []float32, ch int) {
 		}
 		return
 	}
+	if ch > 2 {
+		invCh := int16Scale / float32(ch)
+		for i := 0; i+ch <= len(samples); i += ch {
+			var sum float32
+			for c := range ch {
+				sum += samples[i+c]
+			}
+			v := sum * invCh
+			if v > int16Scale {
+				v = int16Scale
+			} else if v < -int16Scale {
+				v = -int16Scale
+			}
+			s.acc[s.accLen] = int16(v)
+			s.accLen++
+			if s.accLen == fftSize {
+				s.store(s.accAt / fftSize)
+				s.accAt += fftSize
+				s.accLen = 0
+			}
+		}
+		return
+	}
 	for _, sample := range samples {
 		v := sample * int16Scale
 		if v > int16Scale {

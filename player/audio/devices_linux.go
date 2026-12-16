@@ -44,16 +44,20 @@ func listDevices(ctx context.Context) ([]Device, error) {
 }
 
 func openNamedDevice(r route, ahead time.Duration, rate int) (device, int, error) {
+	return openNamedDeviceChannels(r, ahead, rate, stereoLayout)
+}
+
+func openNamedDeviceChannels(r route, ahead time.Duration, rate int, layout speakerLayout) (device, int, error) {
 	n := rate / 100
 	if ahead >= 160*time.Millisecond {
 		n = rate / 25
 	}
 	if id, ok := strings.CutPrefix(r.id, "pulse:"); ok && id != "" && r.owner == nil {
-		d, err := openPulseSink(id, ahead, rate, n)
+		d, err := openPulseSink(id, ahead, rate, n, layout)
 		return d, n, err
 	}
 	if id, ok := strings.CutPrefix(r.id, "alsa:"); ok && hwAddress.MatchString(id) {
-		d, err := openHardware(id, ahead, rate, r.bits)
+		d, err := openHardware(id, ahead, rate, r.bits, layout)
 		return d, n, err
 	}
 	if r.owner != nil {

@@ -1,6 +1,8 @@
 package audio
 
 import (
+	"context"
+	"errors"
 	"math"
 	"sync"
 	"testing"
@@ -58,6 +60,39 @@ func TestPositionIsBehindWhatTheDeviceHolds(t *testing.T) {
 	heard, mixedFrames := positionAt(p, d.loggedDevice)
 	if want := mixedFrames - (2400 + nullFrames(defaultRate)/2); heard != want {
 		t.Errorf("heard at frame %d with %d mixed, want %d: 2400 held and half a write behind", heard, mixedFrames, want)
+	}
+}
+
+// A process exiting at the mix callback can drop the tail held by the
+// device. Wait for the frames already mixed, even if writes continue.
+func TestWaitForOutput(t *testing.T) {
+	devs := make(chan *holdingDevice, 2)
+	outputTo(t, func(int) device {
+		d := &holdingDevice{loggedDevice: newLoggedDevice(), frames: 2400, sure: true}
+		devs <- d
+		return d
+	})
+	p := NewSound(defaultRate, 1, rising(defaultRate)).NewPlayer()
+	p.Play()
+	defer p.Close()
+	d := waitFor(t, "the output to open", devs)
+	d.waitWrites(t, 10)
+	<-d.park
+	before := d.count()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	err := WaitForOutput(ctx)
+	cancel()
+	d.resume <- struct{}{}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("blocked device returned %v, want deadline exceeded", err)
+	}
+	ctx, cancel = context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := WaitForOutput(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := d.count() - before; n < 2400/nullFrames(defaultRate) {
+		t.Fatalf("returned after only %d writes with 2400 frames still queued", n)
 	}
 }
 
