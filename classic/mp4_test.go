@@ -317,3 +317,31 @@ func TestDecryptMP4PreservesClearTrackAndRejectsMixedSTSD(t *testing.T) {
 		t.Fatal("expected error for mixed encrypted/clear sample entries in single stsd")
 	}
 }
+
+func TestExtractTrackSamplesRejectsCraftedStszOOM(t *testing.T) {
+	// Crafted tiny MP4 with fixed sampleSize=1 and sampleCount=0xFFFFFFFF must fail cleanly without OOM.
+	hdlrP := make([]byte, 16)
+	copy(hdlrP[8:12], "soun")
+	stsdP := make([]byte, 8)
+	binary.BigEndian.PutUint32(stsdP[4:8], 1)
+	stsd := makeTestBox("stsd", append(stsdP, makeTestBox("drms", make([]byte, 8))...))
+	stszP := make([]byte, 12)
+	binary.BigEndian.PutUint32(stszP[4:8], 1)
+	binary.BigEndian.PutUint32(stszP[8:12], 0xFFFFFFFF)
+	stsz := makeTestBox("stsz", stszP)
+	stscP := make([]byte, 20)
+	binary.BigEndian.PutUint32(stscP[4:8], 1)
+	binary.BigEndian.PutUint32(stscP[8:12], 1)
+	binary.BigEndian.PutUint32(stscP[12:16], 1)
+	binary.BigEndian.PutUint32(stscP[16:20], 1)
+	stsc := makeTestBox("stsc", stscP)
+	stcoP := make([]byte, 12)
+	binary.BigEndian.PutUint32(stcoP[4:8], 1)
+	binary.BigEndian.PutUint32(stcoP[8:12], 0)
+	stco := makeTestBox("stco", stcoP)
+	stbl := makeTestBox("stbl", append(append(append(stsd, stsz...), stsc...), stco...))
+	moov := makeTestBox("moov", makeTestBox("trak", makeTestBox("mdia", append(makeTestBox("hdlr", hdlrP), makeTestBox("minf", stbl)...))))
+	if _, err := listTrackSamples(moov, "soun"); err == nil {
+		t.Fatal("expected error for crafted stsz fixed sampleCount=0xFFFFFFFF")
+	}
+}

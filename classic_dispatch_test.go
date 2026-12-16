@@ -47,3 +47,39 @@ func TestDispatchTrackClassicExplicitRefusalClassification(t *testing.T) {
 		}
 	}
 }
+
+func TestDispatchTrackAcceptsValidHLSURLWithDiagnosticFields(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra map[string]any
+	}{
+		{"customerMessage", map[string]any{"customerMessage": "notice"}},
+		{"status-nonzero", map[string]any{"status": 1}},
+		{"m-allowed-false", map[string]any{"m-allowed": false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := map[string]any{
+				"songList": []any{map[string]any{
+					"hls-playlist-url": "https://cdn.example/master.m3u8",
+				}},
+			}
+			for k, v := range tc.extra {
+				doc[k] = v
+			}
+			body, err := plist.MarshalXML(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cl := newDispatchTestClient(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(body))}, nil
+			}))
+			res, err := cl.DispatchTrack(t.Context(), "123", DispatchOptions{})
+			if err != nil {
+				t.Fatalf("DispatchTrack rejected valid HLS URL (%s): %v", tc.name, err)
+			}
+			if res.MasterURL != "https://cdn.example/master.m3u8" {
+				t.Fatalf("MasterURL = %q, want https://cdn.example/master.m3u8", res.MasterURL)
+			}
+		})
+	}
+}

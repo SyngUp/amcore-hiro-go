@@ -92,7 +92,7 @@ func TestClassicAlgebraicDecoders(t *testing.T) {
 	eInv := invMat8Test(eCols)
 	var dw [80]uint32
 	for i := 48; i < 80; i++ {
-		dw[i] = uint32(0xA5A50000 + i*0x101)
+		dw[i] = uint32(0xA5A50000) + uint32(i)*0x101
 	}
 	for r := 0; r < 11; r++ {
 		for j := 0; j < 4; j++ {
@@ -127,8 +127,8 @@ func TestClassicAlgebraicDecoders(t *testing.T) {
 			}
 			rk := make([]uint32, 88)
 			for r := 0; r < 11; r++ {
-				cR := uint32(0x13572468 + r*0x01010101)
-				pxR := uint32(0x99887766 ^ (r * 0x11111111))
+				cR := uint32(0x13572468) + uint32(r)*0x01010101
+				pxR := uint32(0x99887766) ^ (uint32(r) * 0x11111111)
 				for j := 0; j < 4; j++ {
 					v0 := vidApplyDiag8(fwd, sched[r][j]^cR)
 					rk[4*(2*r)+j] = v0

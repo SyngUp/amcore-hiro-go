@@ -334,7 +334,11 @@ func TestRadioKeyWithOptionsClonesQueryParamsOnCancel(t *testing.T) {
 		keys:    NewKeyStore("", 16),
 		flights: make(map[string]*keyFlight),
 	}
-	params := map[string]any{"token": "initial", "nested": map[string]any{"k": "v1"}}
+	params := map[string]any{
+		"token":  "initial",
+		"nested": map[string]string{"k": "v1"},
+		"tags":   []string{"a", "b"},
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -348,9 +352,10 @@ func TestRadioKeyWithOptionsClonesQueryParamsOnCancel(t *testing.T) {
 	<-certStarted
 	cancel()
 	wg.Wait()
-	// Mutating caller's map after cancellation must not race or affect the detached flight.
+	// Mutating caller's map and nested typed map/slice after cancellation must not race or affect the detached flight.
 	params["token"] = "mutated"
-	params["nested"].(map[string]any)["k"] = "v2"
+	params["nested"].(map[string]string)["k"] = "v2"
+	params["tags"].([]string)[0] = "z"
 	close(releaseCert)
 
 	body := <-postDone
@@ -360,7 +365,8 @@ func TestRadioKeyWithOptionsClonesQueryParamsOnCancel(t *testing.T) {
 		t.Fatalf("unexpected streaming-keys: %+v", body)
 	}
 	entry, _ := keys[0].(map[string]any)
-	if entry["token"] != "initial" || entry["nested"].(map[string]any)["k"] != "v1" {
+	tags, _ := entry["tags"].([]any)
+	if entry["token"] != "initial" || entry["nested"].(map[string]any)["k"] != "v1" || len(tags) != 2 || tags[0] != "a" {
 		t.Fatalf("detached flight observed caller mutation: %+v", entry)
 	}
 }
@@ -389,6 +395,69 @@ func TestFetchRadioKeyPreservesCooldownAndTopLevelSessionFailure(t *testing.T) {
 	})
 	if !errors.Is(err, ErrSessionExpired) {
 		t.Fatalf("expected ErrSessionExpired for top-level errorCode=5002, got %v", err)
+	}
+
+	// Radio AMP, FPS cert, and playlist endpoints must also preserve 429 cooldown.
+	clAll429 := testLeaseClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "15")
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	clAll429.apiToken = "tok"
+	clAll429.apiTokenExp = float64(time.Now().Add(time.Hour).Unix())
+	clAll429.mediaToken = "mut"
+	clAll429.tokFetched = time.Now()
+	clAll429.tokExpires = time.Now().Add(time.Hour)
+	if _, err := clAll429.RadioStation(noRetryCtx, "ra.978194965", "us"); err == nil {
+		t.Fatal("expected AMP 429 error")
+	} else if st, ok := mediahttp.Cooldown(err); !ok || st.RetryAfter != 15*time.Second {
+		t.Fatalf("radio AMP lost cooldown: (%+v, %v) err=%v", st, ok, err)
+	}
+	if _, err := clAll429.RadioCertificate(noRetryCtx, "https://static.apple.com/cert.der"); err == nil {
+		t.Fatal("expected cert 429 error")
+	} else if st, ok := mediahttp.Cooldown(err); !ok || st.RetryAfter != 15*time.Second {
+		t.Fatalf("radio cert lost cooldown: (%+v, %v) err=%v", st, ok, err)
+	}
+	if _, err := clAll429.ResolveRadioPlaylist(noRetryCtx, "https://example.org/master.m3u8", "aac", "best", false); err == nil {
+		t.Fatal("expected playlist 429 error")
+	} else if st, ok := mediahttp.Cooldown(err); !ok || st.RetryAfter != 15*time.Second {
+		t.Fatalf("radio playlist lost cooldown: (%+v, %v) err=%v", st, ok, err)
+	}
+}
+
+func TestPlaybackAccountRadioKeyWithOptions(t *testing.T) {
+	certDER := makeSelfSignedDERCert(t)
+	var gotBody map[string]any
+	cl := testLeaseClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cert.der":
+			_, _ = w.Write(certDER)
+		case "/v1/hls/streaming-key-delivery":
+			_ = json.NewDecoder(r.Body).Decode(&gotBody)
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	acct := &managedAccount{id: "a1", name: "default", region: "us", client: cl}
+	mgr := &Manager{
+		accounts:       []*managedAccount{acct},
+		defaultAccount: "a1",
+		keys:           NewKeyStore("", 16),
+		flights:        make(map[string]*keyFlight),
+	}
+	bound, err := mgr.BindPlayback("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = bound.RadioKeyWithOptions(context.Background(), "", "skd://hls/1", "https://static.apple.com/cert.der", RadioKeyOptions{
+		KeyServerURL:             "https://play.itunes.apple.com/v1/hls/streaming-key-delivery",
+		StationID:                "ra.12345",
+		KeyServerQueryParameters: map[string]any{"asset-id": "bound-asset"},
+	})
+	sr, _ := gotBody["streaming-request"].(map[string]any)
+	keys, _ := sr["streaming-keys"].([]any)
+	if len(keys) != 1 || keys[0].(map[string]any)["asset-id"] != "bound-asset" {
+		t.Fatalf("PlaybackAccount.RadioKeyWithOptions lost query parameters: %+v", gotBody)
 	}
 }
 

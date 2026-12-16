@@ -222,4 +222,21 @@ alac192.m3u8
 	if !ok || hi.SampleRate() != 192000 {
 		t.Fatalf("ByQuality(alac) = %+v, ok=%v; want 192000 Hz", hi, ok)
 	}
+
+	const mixedMaster = `#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2",AUDIO="audio-stereo-256"
+video.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=256000,CODECS="mp4a.40.2",AUDIO="audio-stereo-256"
+audio.m3u8
+`
+	mpm, err := ParseMasterPlaylist(mixedMaster, "https://example.com/master.m3u8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{"aac", "auto", "audio-stereo-256"} {
+		got, ok := mpm.ByQuality(q, 192000)
+		if !ok || got.IsVideo() || got.URI != "https://example.com/audio.m3u8" {
+			t.Fatalf("ByQuality(%q) on mixed master = %+v (ok=%v), want audio.m3u8", q, got, ok)
+		}
+	}
 }

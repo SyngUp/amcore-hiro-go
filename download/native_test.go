@@ -427,4 +427,81 @@ func TestNativeClassicBootstrapSurfacesSessionExpiredAndCooldown(t *testing.T) {
 			t.Fatalf("err = %v, cooldown = (%+v, %v), want 429 RetryAfter=9s", err, st, ok)
 		}
 	})
+
+	t.Run("device-limit-and-post-selection-fallback", func(t *testing.T) {
+		// Bootstrap ErrDeviceLimitReached must surface immediately without being masked.
+		cLimit := &classicReviewClient{
+			nativeTestClient: &nativeTestClient{Client: http.DefaultClient},
+			seed:             seed,
+			first:            &amcore.DispatchResult{ClassicAssets: asset},
+			bootstrapErr:     fmt.Errorf("wrapped: %w", amcore.ErrDeviceLimitReached),
+		}
+		_, err := native(t.Context(), cLimit, "123", "alac", File{Path: filepath.Join(t.TempDir(), "out.m4v")})
+		if !errors.Is(err, amcore.ErrDeviceLimitReached) {
+			t.Fatalf("err = %v, want ErrDeviceLimitReached", err)
+		}
+
+		// Non-terminating bootstrap error (e.g. 3076) must not be swallowed into "seed not configured".
+		c3076 := &classicReviewClient{
+			nativeTestClient: &nativeTestClient{Client: http.DefaultClient},
+			seed:             seed,
+			first:            &amcore.DispatchResult{ClassicAssets: asset},
+			bootstrapErr:     errors.New("regional 3076 refused"),
+		}
+		_, err = native(t.Context(), c3076, "123", "alac", File{Path: filepath.Join(t.TempDir(), "out.m4v")})
+		if err == nil || !strings.Contains(err.Error(), "regional 3076 refused") {
+			t.Fatalf("bootstrap error lost: %v", err)
+		}
+
+		// Classic root cause must be preserved even when fallback stream selection succeeds and key fetch fails.
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/master.m3u8":
+				io.WriteString(w, "#EXTM3U\n#EXT-X-STREAM-INF:AUDIO=\"audio-alac-stereo-48000-24\"\nmedia.m3u8\n")
+			default:
+				io.WriteString(w, "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://k/1\"\n#EXT-X-MAP:URI=\"f.mp4\"\n#EXTINF:1,\nf.mp4\n")
+			}
+		}))
+		defer srv.Close()
+		seedWithFB, _ := classic.NewClassicSeedContext(classic.SeedContextOptions{FallbackSeed: make([]byte, 384)})
+		cPost := &classicReviewClient{
+			nativeTestClient: &nativeTestClient{Client: srv.Client(), keyErr: errors.New("fixture key unavailable")},
+			seed:             seedWithFB,
+			first:            &amcore.DispatchResult{MasterURL: srv.URL + "/master.m3u8", ClassicAssets: asset},
+		}
+		_, err = native(t.Context(), cPost, "123", "alac", File{Path: filepath.Join(t.TempDir(), "out.m4v")})
+		if err == nil || !strings.Contains(err.Error(), "classic path failed") || !strings.Contains(err.Error(), "fixture key unavailable") {
+			t.Fatalf("post-selection fallback lost classic error: %v", err)
+		}
+	})
+}
+
+func TestFetchClassicAssetRetrySizeCapAndProgress(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/retry":
+			if attempts.Add(1) == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			_, _ = w.Write([]byte("0123456789"))
+		case "/oversize":
+			_, _ = w.Write([]byte("0123456789ABCDEF"))
+		}
+	}))
+	defer srv.Close()
+
+	var progressCalls int
+	var lastWritten, lastTotal int64
+	got, err := fetchClassicAsset(t.Context(), srv.Client(), srv.URL+"/retry", nil, 10, func(w, tot int64) {
+		progressCalls++
+		lastWritten, lastTotal = w, tot
+	})
+	if err != nil || string(got) != "0123456789" || attempts.Load() != 2 || progressCalls == 0 || lastWritten != 10 || lastTotal != 10 {
+		t.Fatalf("retry/progress got=%q err=%v attempts=%d prog=(%d,%d/%d)", got, err, attempts.Load(), progressCalls, lastWritten, lastTotal)
+	}
+	if _, err := fetchClassicAsset(t.Context(), srv.Client(), srv.URL+"/oversize", nil, 10, nil); err == nil {
+		t.Fatal("expected error when classic asset exceeds expectedSize")
+	}
 }

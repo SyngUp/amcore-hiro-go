@@ -56,4 +56,31 @@ func TestClassicAssetExtractionSelectionAndChunks(t *testing.T) {
 	if tracks := describeClassicAsset(extracted[0]).Tracks; len(tracks) != 1 || tracks[0] != "video" {
 		t.Fatalf("string sinf id tracks = %v", tracks)
 	}
+
+	// String sinf2 and string/float chunkSize must be ignored (aligned with Hiro).
+	docStrict := map[string]any{"songList": []any{map[string]any{"assets": []any{
+		map[string]any{"URL": "https://example.invalid/bad.m4v", "sinfs": []any{map[string]any{"id": 1, "sinf2": "raw-string"}}},
+		map[string]any{
+			"URL":    "https://example.invalid/ok.m4v",
+			"sinfs":  []any{map[string]any{"id": 1, "sinf2": []byte{1, 2, 3}}},
+			"chunks": map[string]any{"chunkSize": "100", "hashes": []any{"aa"}},
+		},
+	}}}}
+	strictOut := ExtractClassicAssets(docStrict)
+	if len(strictOut) != 1 || strictOut[0].URL != "https://example.invalid/ok.m4v" {
+		t.Fatalf("string sinf2 was not ignored: %+v", strictOut)
+	}
+	if strictOut[0].Chunks == nil || strictOut[0].Chunks.ChunkSize != 0 {
+		t.Fatalf("string chunkSize should not parse as int: %+v", strictOut[0].Chunks)
+	}
+
+	// Trailing bytes uncovered by chunk hashes must warn (and fail if both md5 and file-size are absent).
+	partialWarn := VerifyClassicChunks(payload, &ChunksInfo{ChunkSize: 100, Hashes: []string{hex.EncodeToString(h0[:])}}, hex.EncodeToString(hAll[:]), 200)
+	if !partialWarn.OK || len(partialWarn.Warnings) == 0 {
+		t.Fatalf("expected OK with trailing-bytes warning when md5+size present: %+v", partialWarn)
+	}
+	partialFail := VerifyClassicChunks(payload, &ChunksInfo{ChunkSize: 100, Hashes: []string{hex.EncodeToString(h0[:])}}, "", 0)
+	if partialFail.OK || len(partialFail.Errors) == 0 {
+		t.Fatalf("expected failure when trailing bytes uncovered and no md5/size: %+v", partialFail)
+	}
 }

@@ -2,6 +2,7 @@ package mp4
 
 import (
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/binary"
@@ -351,5 +352,140 @@ func TestDecryptSegmentMultiTrafBaseDataOffsetAndOrphanMoof(t *testing.T) {
 	doubleMoof := append(bytes.Clone(moof), seg...)
 	if _, err := decryptSegment(doubleMoof, InitEncryption{Scheme: "cbcs", DefaultConstantIV: make([]byte, 16)}, rec); err == nil {
 		t.Fatal("expected error for consecutive moof without mdat")
+	}
+}
+
+func TestDecryptSegmentSampleSizeFlagsAndTrexDefault(t *testing.T) {
+	mkBox := func(typ string, payload []byte) []byte {
+		out := make([]byte, 8+len(payload))
+		binary.BigEndian.PutUint32(out[0:4], uint32(len(out)))
+		copy(out[4:8], typ)
+		copy(out[8:], payload)
+		return out
+	}
+	mfhd := mkBox("mfhd", []byte{0, 0, 0, 0, 0, 0, 0, 1})
+
+	// 1) Explicit trun sample_size=0 must NOT fall back to tfhd.DefaultSampleSize.
+	tfhd := mkBox("tfhd", []byte{0, 0, 0, 0x10, 0, 0, 0, 1, 0, 0, 0, 16})
+	// trun flags=0x200 (sample_size_present), sample_count=2, sizes=[0, 16]
+	trun := mkBox("trun", []byte{0, 0, 0x02, 0x00, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 16})
+	moof := mkBox("moof", append(mfhd, mkBox("traf", append(tfhd, trun...))...))
+	seg := append(moof, mkBox("mdat", bytes.Repeat([]byte{0xAA}, 16))...)
+	var lengths []int
+	rec := SampleDecrypterFunc(func(sample []byte, _ SampleEncryption) error {
+		lengths = append(lengths, len(sample))
+		return nil
+	})
+	if _, err := decryptSegment(seg, InitEncryption{Scheme: "cbcs", DefaultConstantIV: make([]byte, 16)}, rec); err != nil {
+		t.Fatalf("explicit zero sample size failed: %v", err)
+	}
+	if len(lengths) != 2 || lengths[0] != 0 || lengths[1] != 16 {
+		t.Fatalf("explicit zero sample sizes = %v, want [0 16]", lengths)
+	}
+
+	// 2) Omitted trun & tfhd sample size must use trex (encInfo.DefaultSampleSize) and fail if absent.
+	tfhdNoSize := mkBox("tfhd", []byte{0, 0, 0, 0, 0, 0, 0, 1})
+	trunNoSize := mkBox("trun", []byte{0, 0, 0, 0, 0, 0, 0, 1})
+	moofNoSize := mkBox("moof", append(mfhd, mkBox("traf", append(tfhdNoSize, trunNoSize...))...))
+	segNoSize := append(moofNoSize, mkBox("mdat", bytes.Repeat([]byte{0xBB}, 16))...)
+	lengths = nil
+	if _, err := decryptSegment(segNoSize, InitEncryption{Scheme: "cbcs", DefaultConstantIV: make([]byte, 16), DefaultSampleSize: 16}, rec); err != nil {
+		t.Fatalf("trex default sample size failed: %v", err)
+	}
+	if len(lengths) != 1 || lengths[0] != 16 {
+		t.Fatalf("trex sample sizes = %v, want [16]", lengths)
+	}
+	if _, err := decryptSegment(segNoSize, InitEncryption{Scheme: "cbcs", DefaultConstantIV: make([]byte, 16)}, rec); err == nil {
+		t.Fatal("expected error when trun, tfhd, and trex all omit sample size")
+	}
+}
+
+func TestRebaseFragmentTimestampsRejectsMultiTrack(t *testing.T) {
+	mkBox := func(typ string, payload []byte) []byte {
+		out := make([]byte, 8+len(payload))
+		binary.BigEndian.PutUint32(out[0:4], uint32(len(out)))
+		copy(out[4:8], typ)
+		copy(out[8:], payload)
+		return out
+	}
+	mkTraf := func(trackID uint32, bdt uint64) []byte {
+		tfhd := mkBox("tfhd", []byte{0, 0, 0, 0, byte(trackID >> 24), byte(trackID >> 16), byte(trackID >> 8), byte(trackID)})
+		var tfdtP [12]byte
+		tfdtP[0] = 1
+		binary.BigEndian.PutUint64(tfdtP[4:12], bdt)
+		return mkBox("traf", append(tfhd, mkBox("tfdt", tfdtP[:])...))
+	}
+	moof := mkBox("moof", append(mkTraf(1, 48000), mkTraf(2, 90000)...))
+	if _, _, err := rebaseFragmentTimestamps(moof, nil); err == nil {
+		t.Fatal("expected error for multi-track segment with distinct track IDs")
+	}
+}
+
+func TestStreamAndFragmentsRejectOrphanMoofAndKeepConstantIVAudioHotPath(t *testing.T) {
+	initSeg := mp4ff.CreateEmptyInit()
+	track := initSeg.AddEmptyTrack(44100, "audio", "und")
+	if err := track.SetAACDescriptor(2, 44100); err != nil {
+		t.Fatal(err)
+	}
+	var initBuf bytes.Buffer
+	if err := initSeg.Encode(&initBuf); err != nil {
+		t.Fatal(err)
+	}
+	frag, err := mp4ff.CreateFragment(1, track.Tkhd.TrackID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frag.AddFullSample(mp4ff.FullSample{
+		Sample:     mp4ff.NewSample(mp4ff.SyncSampleFlags, 1024, 16, 0),
+		DecodeTime: 0,
+		Data:       bytes.Repeat([]byte{0x12}, 16),
+	})
+	var fragBuf bytes.Buffer
+	if err := frag.Encode(&fragBuf); err != nil {
+		t.Fatal(err)
+	}
+	var moofOnly bytes.Buffer
+	if err := frag.Moof.Encode(&moofOnly); err != nil {
+		t.Fatal(err)
+	}
+	ks := func(int, bool) (SampleDecrypter, error) {
+		return SampleDecrypterFunc(func([]byte, SampleEncryption) error { return nil }), nil
+	}
+	for _, mode := range []OutputMode{OutputPassthrough, OutputRefragment} {
+		trailing := append(append(bytes.Clone(initBuf.Bytes()), fragBuf.Bytes()...), moofOnly.Bytes()...)
+		if err := DecryptStream(context.Background(), bytes.NewReader(trailing), &bytes.Buffer{}, ks, StreamOptions{Mode: mode}); err == nil {
+			t.Fatalf("DecryptStream(mode=%d) accepted trailing orphan moof", mode)
+		}
+		double := append(append(bytes.Clone(initBuf.Bytes()), moofOnly.Bytes()...), fragBuf.Bytes()...)
+		if err := DecryptStream(context.Background(), bytes.NewReader(double), &bytes.Buffer{}, ks, StreamOptions{Mode: mode}); err == nil {
+			t.Fatalf("DecryptStream(mode=%d) accepted consecutive moof without mdat", mode)
+		}
+	}
+	double := append(append(bytes.Clone(initBuf.Bytes()), moofOnly.Bytes()...), fragBuf.Bytes()...)
+	if err := DecryptFragments(context.Background(), bytes.NewReader(double), ks, FragmentOptions{
+		OnFragment: func(context.Context, *FragmentInput) error { return nil },
+	}); err == nil {
+		t.Fatal("DecryptFragments accepted consecutive moof without mdat")
+	}
+
+	// Foreground constant-IV CBCS audio hot path must not parse/fail on unread senc when ivSize==0.
+	mkBox := func(typ string, payload []byte) []byte {
+		out := make([]byte, 8+len(payload))
+		binary.BigEndian.PutUint32(out[0:4], uint32(len(out)))
+		copy(out[4:8], typ)
+		copy(out[8:], payload)
+		return out
+	}
+	badSencMoof := mkBox("moof", mkBox("traf", append(
+		mkBox("tfhd", []byte{0, 0, 0, 0, 0, 0, 0, 1}),
+		mkBox("senc", []byte{0, 0, 0, 0, 0, 0, 0, 2, 0xde, 0xad, 0xbe, 0xef})...,
+	)))
+	box, err := mp4ff.DecodeBox(0, bytes.NewReader(badSencMoof))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := box.(*mp4ff.MoofBox)
+	if err := parseMoofSenc(m, InitEncryption{Scheme: "cbcs", DefaultPerSampleIVSize: 0, DefaultConstantIV: make([]byte, 16)}); err != nil {
+		t.Fatalf("constant-IV cbcs audio hot path parsed senc unexpectedly: %v", err)
 	}
 }

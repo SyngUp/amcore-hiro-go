@@ -689,3 +689,100 @@ func TestStoreClientLoadBagWithHeadersSingleflightAndCancel(t *testing.T) {
 		t.Fatalf("canceled LoadBagWithHeaders err = %v, want context.Canceled", err)
 	}
 }
+
+func TestWindowsDispatchHTTP200BusinessRejectionAndPlaylistCooldown(t *testing.T) {
+	guid, err := fairplay.BuildGUID("0123456789abcdef", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	storeProf := &DeviceProfile{
+		AndroidID: "0123456789abcdef",
+		GUID:      guid,
+		State: StateBody{
+			Profile:       ProfileStore,
+			ProfileData:   make([]byte, 60),
+			Secondary:     make([]byte, 272),
+			EncryptedSeed: make([]byte, 32),
+			ExtraData:     make([]byte, 8),
+		},
+	}
+	winProf := &DeviceProfile{
+		AndroidID:     "0123456789abcdef",
+		GUID:          guid,
+		DeviceID:      "11223344-5566-7788-99AA-BBCCDDEEFF00",
+		LocalUserHash: "LUHASH",
+		RoutingInfo:   "17106176",
+		PlatformName:  "windows",
+		State: StateBody{
+			Profile:       profileGrandSlam,
+			ProfileData:   make([]byte, 60),
+			Secondary:     make([]byte, windowsSecondarySize),
+			EncryptedSeed: make([]byte, 32),
+			ExtraData:     make([]byte, 8),
+		},
+	}
+	sess := &StoreSession{DSID: "123456789", GUID: guid, PasswordToken: "ptok", Storefront: "143441-1,29"}
+
+	// 1) HTTP 200 with errorCode=5002 at request 1 must return ErrSessionExpired immediately (1 call, no fallback).
+	var calls1 atomic.Int32
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls1.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"errorCode":5002}`))
+	}))
+	defer srv1.Close()
+	sc1, err := newStoreClientWithOptions(srv1.Client(), storeProf, storeClientOptions{Protocol: "windows"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = establishWindowsPlaybackContext(context.Background(), sc1, sess, winProf, storeProf, "12345", windowsPlaybackOptions{
+		GUID:              guid,
+		DispatchURL:       srv1.URL + "/dispatch",
+		NoSign:            true,
+		SkipFetchPlaylist: true,
+	})
+	if !errors.Is(err, ErrSessionExpired) || calls1.Load() != 1 {
+		t.Fatalf("req1 5002: calls=%d err=%v, want calls=1 ErrSessionExpired", calls1.Load(), err)
+	}
+
+	// 2) HTTP 200 with errorCode=5002 at request 2 (track fallback) must return ErrSessionExpired, not empty URL with nil error.
+	var calls2 atomic.Int32
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if calls2.Add(1) == 1 {
+			_, _ = w.Write([]byte(`{"leaseDurationInSeconds":300}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"errorCode":5002}`))
+	}))
+	defer srv2.Close()
+	sc2, err := newStoreClientWithOptions(srv2.Client(), storeProf, storeClientOptions{Protocol: "windows"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = establishWindowsPlaybackContext(context.Background(), sc2, sess, winProf, storeProf, "12345", windowsPlaybackOptions{
+		GUID:              guid,
+		DispatchURL:       srv2.URL + "/dispatch",
+		NoSign:            true,
+		SkipFetchPlaylist: true,
+	})
+	if !errors.Is(err, ErrSessionExpired) || calls2.Load() != 2 {
+		t.Fatalf("req2 5002: calls=%d err=%v, want calls=2 ErrSessionExpired", calls2.Load(), err)
+	}
+
+	// 3) fetchWindowsHLSPlaylist 429 + Retry-After must preserve ampapi.RequestError cooldown.
+	srv429 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "15")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv429.Close()
+	sc429, err := newStoreClientWithOptions(srv429.Client(), storeProf, storeClientOptions{Protocol: "windows"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = fetchWindowsHLSPlaylist(context.Background(), sc429, sess, srv429.URL+"/master.m3u8", "")
+	var reqErr ampapi.RequestError
+	if !errors.As(err, &reqErr) || reqErr.StatusCode != http.StatusTooManyRequests || reqErr.RetryAfter != 15*time.Second {
+		t.Fatalf("Windows HLS playlist 429 lost cooldown: %+v err=%v", reqErr, err)
+	}
+}
