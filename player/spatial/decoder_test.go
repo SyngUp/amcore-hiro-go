@@ -62,6 +62,37 @@ func TestObjectTiming(t *testing.T) {
 	}
 }
 
+func TestSurroundPhaseDirection(t *testing.T) {
+	// The opposite rotation has the same impulse symmetry and power.
+	// A cosine should become a positive sine, including below 375 Hz
+	// where the lowest QMF band needs both sides of the spectrum.
+	for _, cycles := range []int{4, 12, 32, 320, 640} {
+		var d Decoder
+		pcm, lfe := testPlanes(5), make([]float32, Samples)
+		step := 2 * math.Pi * float64(cycles) / Samples
+		for i := range pcm[3] {
+			pcm[3][i] = float32(math.Cos(step * float64(i)))
+		}
+		for seq := range 5 {
+			f, err := d.DecodePCM(testAux(objectPayload(31, 0, 0), jocPayload(3, seq, 3)), pcm, lfe)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if seq < 4 {
+				continue // steady state after filter and matrix warmup
+			}
+			var noise float64
+			for i, v := range f.PCM[1] {
+				diff := float64(v) - (5*820.0/4096)*math.Sin(step*float64(i))
+				noise += diff * diff
+			}
+			if rms := math.Sqrt(noise / Samples); rms > .005 {
+				t.Errorf("%d Hz: quadrature RMS error %g", cycles*48000/Samples, rms)
+			}
+		}
+	}
+}
+
 func TestSpliceAndFailedPacket(t *testing.T) {
 	var d Decoder
 	pcm := testPlanes(5)
