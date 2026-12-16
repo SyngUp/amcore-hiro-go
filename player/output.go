@@ -174,6 +174,7 @@ type SignalPath struct {
 	Resampled           bool               `json:"resampled"`
 	BitPerfectRequested bool               `json:"bitPerfectRequested"`
 	BitPerfect          bool               `json:"bitPerfect"`
+	HeadTracking        bool               `json:"headTracking,omitempty"`
 }
 
 // SignalPath reports the current audio chain, including the distinction
@@ -181,7 +182,13 @@ type SignalPath struct {
 func (e *Engine) SignalPath() SignalPath {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	path := SignalPath{Output: audio.Status(), SoundCheck: e.soundCheck, DSP: e.dsp.active(), BitPerfectRequested: e.directID != ""}
+	path := SignalPath{
+		Output:              audio.Status(),
+		SoundCheck:          e.soundCheck,
+		DSP:                 e.dsp.active(),
+		BitPerfectRequested: e.directID != "",
+		HeadTracking:        e.spatialLayout == spatial.Binaural && e.headTracker != nil,
+	}
 	path.SpatialRequested = e.spatialLayout
 	h := e.cur
 	if h == nil {

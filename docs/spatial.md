@@ -60,7 +60,28 @@ Check the following fields of `Engine.SignalPath()` after activation.
 
 An inactive output cannot establish hardware support. Check the mask again after a route change. Direct bit-perfect output remains restricted to eligible stereo ALAC or FLAC.
 
-`Engine.SetHeadOrientation(spatial.Orientation{Yaw: 30})` updates the listener shared by binaural tracks, including prefetches. Yaw turns right, pitch looks up and roll tilts the right ear down, in degrees. The zero value recenters. The host supplies the sensor or controls. The next metadata updates pick up the pose. Already queued events and buffered PCM retain their previous orientation. For latency-sensitive experiments, drive the low-level stream with a short output queue.
+`Engine.SetSpatialOutput(layout)` changes the local EC-3 JOC render layout at runtime (clearing prefetched ahead tracks) so desktop apps can switch between core playback, binaural headphones, and speaker layouts without recreating the engine.
+
+`Engine.SetHeadOrientation(spatial.Orientation{Yaw: 30})` updates the fixed listener pose shared by binaural tracks, including prefetches. Yaw turns right, pitch looks up and roll tilts the right ear down, in degrees. The zero value recenters. Changing the orientation re-pans queued deferred OAMD updates and ramps smoothly on the next rendered frame even when no OAMD update occurs at sample zero.
+
+### Live AirPods head tracking (`player/headtrack`)
+
+Import `github.com/SyngUp/amcore-hiro-go/player/headtrack` for pure-Go (`CGO_ENABLED=0`) macOS 14+ AirPods / Beats head tracking via `CoreMotion`'s `CMHeadphoneMotionManager` (`purego/objc`, 50 Hz serialized updates):
+
+```go
+tracker := headtrack.New() // or headtrack.WithAutoRecenter(4 * time.Second)
+if err := tracker.Start(); err == nil {
+    defer tracker.Close()
+    _ = engine.SetSpatialOutput(spatial.Binaural)
+    _ = engine.SetHeadTracker(tracker) // switches to ~75-105 ms low-latency buffering
+}
+// Later, when the user faces forward:
+tracker.Recenter()
+```
+
+* **macOS packaging requirement**: host `.app` bundles must declare `NSMotionUsageDescription` in `Contents/Info.plist` and launch via LaunchServices. `tracker.Start()` checks the bundle's `Info.plist` beforehand and returns `headtrack.ErrMissingUsageDescription` rather than letting macOS TCC abort a bare CLI process.
+* **System Spatial Audio**: when using local binaural head tracking with AirPods on macOS, disable macOS Control Center's "Spatialize Stereo" to avoid double HRTF coloration and doubled head rotation.
+* **Non-macOS platforms**: `headtrack.Start()` returns `headtrack.ErrUnsupported`, while `headtrack.Quaternion` and `headtrack.Filter` remain usable with custom or external sensors.
 
 ## Layout contract
 

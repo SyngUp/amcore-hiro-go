@@ -10,6 +10,7 @@ import (
 
 	"github.com/SyngUp/amcore-hiro-go/amsdk"
 	"github.com/SyngUp/amcore-hiro-go/playback"
+	"github.com/SyngUp/amcore-hiro-go/player/headtrack"
 	"github.com/SyngUp/amcore-hiro-go/player/spatial"
 )
 
@@ -123,5 +124,64 @@ func TestProbeDolbyFilesMatchesPlayback(t *testing.T) {
 				t.Fatalf("probe %+v, opened %+v", info, h.Format)
 			}
 		})
+	}
+}
+
+func TestEngineRuntimeSpatialAndHeadTracker(t *testing.T) {
+	e := NewEngine(Events{})
+	defer e.Close()
+
+	if err := e.SetSpatialOutput("invalid-layout"); !errors.Is(err, spatial.ErrUnsupported) {
+		t.Fatalf("invalid layout = %v, want ErrUnsupported", err)
+	}
+	filter := headtrack.NewFilter(0)
+	if err := e.SetHeadTracker(filter); !errors.Is(err, spatial.ErrUnsupported) {
+		t.Fatalf("SetHeadTracker without binaural = %v, want ErrUnsupported", err)
+	}
+
+	// Switch to binaural at runtime and bind live head tracker.
+	if err := e.SetSpatialOutput(spatial.Binaural); err != nil {
+		t.Fatalf("SetSpatialOutput(Binaural): %v", err)
+	}
+	if got := e.SpatialOutput(); got != spatial.Binaural {
+		t.Fatalf("SpatialOutput = %q, want binaural", got)
+	}
+	if err := e.SetHeadTracker(filter); err != nil {
+		t.Fatalf("SetHeadTracker: %v", err)
+	}
+	if !e.HeadTracking() {
+		t.Fatal("expected HeadTracking() == true")
+	}
+	if path := e.SignalPath(); !path.HeadTracking || path.SpatialRequested != spatial.Binaural {
+		t.Fatalf("SignalPath = %+v, want HeadTracking=true SpatialRequested=binaural", path)
+	}
+
+	// SetHeadOrientation detaches the live tracker cleanly.
+	if err := e.SetHeadOrientation(spatial.Orientation{Yaw: 20}); err != nil {
+		t.Fatalf("SetHeadOrientation: %v", err)
+	}
+	if e.HeadTracking() {
+		t.Fatal("SetHeadOrientation should detach live head tracker")
+	}
+
+	// Re-attach tracker, then switch layout away from binaural: tracker detaches.
+	if err := e.SetHeadTracker(filter); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.SetSpatialOutput(spatial.Surround51); err != nil {
+		t.Fatal(err)
+	}
+	if e.HeadTracking() {
+		t.Fatal("switching away from binaural should detach head tracker")
+	}
+	if path := e.SignalPath(); path.HeadTracking || path.SpatialRequested != spatial.Surround51 {
+		t.Fatalf("SignalPath = %+v, want HeadTracking=false SpatialRequested=5.1", path)
+	}
+
+	// Option order independence: WithHeadTracker before WithSpatialOutput works.
+	e2 := NewEngine(Events{}, WithHeadTracker(filter), WithSpatialOutput(spatial.Binaural))
+	defer e2.Close()
+	if !e2.HeadTracking() {
+		t.Fatal("WithHeadTracker + WithSpatialOutput should activate head tracking")
 	}
 }
