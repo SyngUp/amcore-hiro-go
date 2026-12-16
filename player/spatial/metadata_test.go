@@ -224,6 +224,38 @@ func TestRejectInconsistentMetadata(t *testing.T) {
 	}
 }
 
+// TS 102 366 H.2.2.3.2 permits an offset beyond the current syncframe.
+// OAMD can schedule that event. Moving a JOC matrix by the same number
+// of arbitrary samples is a different operation, unsupported here.
+func TestEMDFPayloadTiming(t *testing.T) {
+	aux := func(oa, joc int) []byte {
+		var w writer
+		w.put(0, 5)
+		put := func(id, offset int, data []byte) {
+			w.put(id, 5)
+			w.put(1, 1)
+			w.put(offset, 11)
+			w.put(0, 2) // reserved, no duration
+			w.put(1, 1)
+			w.variable(0, 2)
+			w.put(1, 1)
+			w.put(0, 8+1+7) // codec data, discard, priority and processing
+			w.variable(len(data), 8)
+			w.append(data)
+		}
+		put(11, oa, objectPayload(31, 0, 0))
+		put(14, joc, jocPayload(3, 1, 0))
+		return w.finish()
+	}
+	m, err := ParseMetadata(aux(1600, 0))
+	if err != nil || m.Update[0].Start != 1600 {
+		t.Fatalf("deferred OAMD start %d, error %v", m.Update[0].Start, err)
+	}
+	if _, err := ParseMetadata(aux(0, 31)); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("nonaligned JOC: %v", err)
+	}
+}
+
 func TestObjectUpdates(t *testing.T) {
 	var e writer
 	e.put(2, 2)
