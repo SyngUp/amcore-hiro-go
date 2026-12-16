@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/SyngUp/amcore-hiro-go/eac3"
@@ -49,6 +50,39 @@ func dependentTone(t testing.TB, stereo []byte, mask int, aux []byte) []byte {
 	p[size-3] = byte(len(aux)<<5 | 2)
 	sealPacket(t, p)
 	return p
+}
+
+func TestDependentReappearsAfterGap(t *testing.T) {
+	raw, err := os.ReadFile("../../eac3/testdata/tones_48k_stereo_192k.eac3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	main, err := os.ReadFile("../../eac3/testdata/tones_48k_5p1_384k.eac3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d0 := dependentTone(t, raw[768:1536], 0x10, nil)
+	packet := bytes.Join([][]byte{main[:1536], d0}, nil)
+	d := eac3.NewDecoder()
+	d.SetDecodeDependent(true)
+	d.SetDither(false)
+	decode := func(b []byte) {
+		t.Helper()
+		if err := d.DecodeFrame(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	decode(packet)
+	cold := slices.Clone(d.Dependent().Samples(0))
+	decode(packet)
+	if slices.Equal(cold, d.Dependent().Samples(0)) {
+		t.Fatal("continuous D0 lost IMDCT overlap")
+	}
+	decode(main[:1536])
+	decode(packet)
+	if !slices.Equal(cold, d.Dependent().Samples(0)) {
+		t.Fatal("D0 reused overlap from before the gap")
+	}
 }
 
 func TestDependentDownmix(t *testing.T) {

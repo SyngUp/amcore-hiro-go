@@ -352,6 +352,7 @@ func (d *Decoder) DecodeFrame(frame []byte) error {
 // decodeFrame is DecodeFrame, saying why it failed as well as that it did.
 func (d *Decoder) decodeFrame(frame []byte) (failure, error) {
 	d.output71, d.coded71, d.depSkipped = false, false, false
+	hadD0 := d.haveD0
 	d.haveD0 = false
 	if err := ParseHeader(frame, &d.h); err != nil {
 		return headerFailure(err), err
@@ -427,11 +428,12 @@ func (d *Decoder) decodeFrame(frame []byte) (failure, error) {
 	// Either syntax can be the 5.1 core of a 7.1 programme, with an enhanced
 	// dependent substream adding the side and back channels. The merge is the
 	// same; only the core's own syntax differs.
-	if err := d.decodeDependent71(full); err != nil {
+	if err := d.decodeDependent71(full, hadD0); err != nil {
 		return failDependent, err
 	}
 	d.spanSubstreams(full)
 	if d.decodeD0 && d.depSkipped {
+		d.haveD0 = false
 		return failDependent, errDependentLayout
 	}
 	return failNone, nil

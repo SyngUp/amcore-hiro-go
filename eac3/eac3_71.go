@@ -51,7 +51,7 @@ func (d *Decoder) Dependent() *Decoder {
 // substream extending the core to 7.1 follows, it decodes it and marks the
 // output 7.1; otherwise it leaves the 5.1 core in place. Either way it sets
 // auSize so the caller advances past whatever was consumed.
-func (d *Decoder) decodeDependent71(full []byte) error {
+func (d *Decoder) decodeDependent71(full []byte, hadD0 bool) error {
 	if d.h.Sync.Strmtyp != StrmtypIndependent {
 		return nil // a dependent substream decoded on its own: no merge
 	}
@@ -105,6 +105,11 @@ func (d *Decoder) decodeDependent71(full []byte) error {
 
 	if d.dep == nil {
 		d.dep = NewDecoder()
+	} else if prev := &d.dep.h; !hadD0 || prev.Acmod != dh.Acmod || prev.Lfeon != dh.Lfeon ||
+		prev.Chanmape != dh.Chanmape || prev.Chanmape && prev.Chanmap != dh.Chanmap {
+		// Only consecutive frames of the same speaker assignment share
+		// IMDCT overlap and coupling state. Keep I0 running independently.
+		d.dep.Reset()
 	}
 	d.dep.SetDither(d.mant.dither)
 	d.dep.SetDRCScale(d.drcScale)
