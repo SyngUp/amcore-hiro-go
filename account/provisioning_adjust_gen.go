@@ -2,25 +2,36 @@
 
 package account
 
-func negU32(x uint32) uint32 {
-	return ^x + 1
-}
-
 func provCube(v uint32) uint32 {
 	v &= 0xFF
 	return (v * v * v) & 0xFF
 }
 
-func provXorShifts(v, left, right uint32) uint32 {
-	return ((v << left) ^ (v >> right)) & 0xFF
+func provMaj(a, b, c uint32) uint32 {
+	return (a & b) | (c & (a | b))
+}
+
+func provMux(s, t, f uint32) uint32 {
+	return (s & t) | ((s ^ 0xFF) & f)
 }
 
 func provRotl8(v, count uint32) uint32 {
 	v &= 0xFF
-	c := count & 7
-	return ((v << c) | (v >> (8 - c))) & 0xFF
+	count &= 7
+	return ((v << count) | (v >> (8 - count))) & 0xFF
 }
 
+func provShiftXor(v, r uint32) uint32 {
+	v &= 0xFF
+	r &= 7
+	return ((v << r) & 0xFF) ^ (v >> ((8 - r) & 7))
+}
+
+func provShiftXorInv(v, r uint32) uint32 {
+	v &= 0xFF
+	r &= 7
+	return ((v << ((8 - r) & 7)) & 0xFF) ^ (v >> r)
+}
 
 func adjustHardwareSeed(state, output, parameters []byte) {
 	initial := append([]byte(nil), state...)
@@ -28,100 +39,113 @@ func adjustHardwareSeed(state, output, parameters []byte) {
 	var local, fixed [64]byte
 	for index := 0; index < 64; index++ {
 		local[index] = parameters[64+index] ^ 0x78
-		fixed[index] = parameters[index] + 0xe9
+		fixed[index] = byte(parameters[index] + 0xE9)
 	}
-	table_26_lookup := uint32(fixed[(uint32(initial[uint32(90)]) & uint32(63))])
-	working[uint32(26)] = byte((((((((((uint32(initial[uint32(75)])) * table_26_lookup) >> uint32(1)) & 0xFF) - (((uint32(initial[uint32(75)])) * table_26_lookup) & uint32(242))) + uint32(121)) ^ uint32(121)) & 0xFF) & 0xFF))
-	state[uint32(197)] = byte((((uint32(initial[uint32(69)]) + uint32(initial[uint32(197)])) & 0xFF) & 0xFF))
-	working[uint32(40)] = byte((((uint32(initial[uint32(231)]) ^ uint32(243)) & 0xFF) & 0xFF))
-	state[uint32(239)] = byte((((uint32(initial[uint32(239)]) + uint32(225)) & 0xFF) & 0xFF))
-	state_bits := (((uint32(initial[uint32(153)]) & uint32(26)) | (uint32(initial[uint32(194)]) & uint32(228))) & 0xFF)
-	local[uint32(23)] = byte((((((((state_bits) >> uint32(1)) - (state_bits & uint32(240))) + uint32(120)) ^ uint32(120)) & 0xFF) & 0xFF))
-	local[uint32(6)] = byte((uint32(40) & 0xFF))
-	table_5_lookup := uint32(working[(uint32(initial[uint32(153)]) & uint32(63))])
-	working[uint32(5)] = byte(((((((uint32(119) + ((table_5_lookup & uint32(24)) ^ uint32(222))) - (((uint32(2) * uint32(119)) + (uint32(254) * ((table_5_lookup & uint32(24)) ^ uint32(34)))) & uint32(242))) + uint32(121)) ^ uint32(121)) & 0xFF) & 0xFF))
-	local[uint32(5)] = byte((((uint32(2) * (uint32(fixed[(uint32(initial[uint32(17)]) & uint32(63))]) / uint32(5))) & 0xFF) & 0xFF))
-	shifted_constant := (provXorShifts(uint32(119), (uint32(initial[uint32(230)]) & uint32(7)), ((uint32(0) - uint32(initial[uint32(230)])) & uint32(7))) & 0xFF)
-	output_mask := ((shifted_constant & uint32(146)) & 0xFF)
-	working[uint32(11)] = byte((((shifted_constant & uint32(16)) & 0xFF) & 0xFF))
-	table_22_lookup := uint32(local[(uint32(initial[uint32(51)]) & uint32(63))])
-	table_22_shift := uint32(working[(uint32(initial[uint32(112)]) & uint32(63))])
-	state[uint32(64)] = byte((((uint32(working[(uint32(initial[uint32(103)]) & uint32(63))]) + uint32(initial[uint32(64)])) & 0xFF) & 0xFF))
-	state[uint32(11)] = byte(((((uint32(initial[uint32(121)])) >> uint32(1)) & 0xFF) & 0xFF))
-	working[uint32(32)] = byte(((((uint32(26) + uint32(75)) ^ uint32(128)) & 0xFF) & 0xFF))
-	working[uint32(52)] = byte((((uint32(220) ^ ((((uint32(57) & uint32(173)) ^ uint32(131)) & 0xFF) / uint32(5))) & 0xFF) & 0xFF))
-	table_45_lookup := uint32(working[(uint32(initial[uint32(59)]) & uint32(63))])
-	shifted_lookup := (provXorShifts(((table_22_lookup & uint32(144)) ^ uint32(42)), ((table_22_shift & uint32(2)) ^ uint32(7)), ((table_22_shift & uint32(2)) ^ uint32(1))) & 0xFF)
-	local[uint32(22)] = byte((((shifted_lookup + uint32(98)) & 0xFF) & 0xFF))
-	working[uint32(45)] = byte(((((((uint32(253) + ((((((table_45_lookup ^ uint32(121)) & 0xFF)) >> uint32(1)) & uint32(28)) ^ uint32(130))) - (((uint32(2) * uint32(253)) + ((table_45_lookup & uint32(56)) ^ uint32(60))) & uint32(242))) + uint32(121)) ^ uint32(121)) & 0xFF) & 0xFF))
-	working[uint32(53)] = byte((uint32(94) & 0xFF))
-	local[uint32(12)] = byte((uint32(132) & 0xFF))
-	output_8_lookup := uint32(local[(uint32(initial[uint32(75)]) & uint32(63))])
-	table_2_left := uint32(fixed[(uint32(initial[uint32(198)]) & uint32(63))])
-	table_2_right := uint32(fixed[(uint32(initial[uint32(163)]) & uint32(63))])
-	working[uint32(2)] = byte((((uint32(124) + (((uint32(initial[uint32(65)]) & uint32(51)) | ((table_2_right & table_2_left) & uint32(204))) | ((table_2_right | table_2_left) & uint32(200)))) & 0xFF) & 0xFF))
-	state[uint32(81)] = byte(((((uint32(2) * uint32(state[uint32(239)])) + uint32(164)) & 0xFF) & 0xFF))
-	difference_left := uint32(local[(uint32(initial[uint32(130)]) & uint32(63))])
-	difference_right := uint32(working[(uint32(initial[uint32(83)]) & uint32(63))])
-	working[uint32(41)] = byte((((uint32(161) ^ ((((uint32(state[uint32(64)]) ^ uint32(255)) & 0xFF)) * (uint32(initial[uint32(151)]) ^ uint32(45)))) & 0xFF) & 0xFF))
-	state_192_shift := uint32(working[(uint32(initial[uint32(158)]) & uint32(63))])
-	state[uint32(192)] = byte(((((uint32(initial[uint32(192)]) ^ ((uint32(80) << (state_192_shift & uint32(7))) & 0xFF)) ^ ((uint32(80) >> ((uint32(0) - state_192_shift) & uint32(7))) & 0xFF)) & 0xFF) & 0xFF))
-	combined_left := uint32(working[(uint32(initial[uint32(191)]) & uint32(63))])
-	combined_right := uint32(fixed[(uint32(initial[uint32(175)]) & uint32(63))])
-	state[uint32(76)] = byte(((((uint32(198) & uint32(221)) ^ uint32(134)) & 0xFF) & 0xFF))
-	working[uint32(49)] = byte((((uint32(128) + uint32(67)) & 0xFF) & 0xFF))
-	state[uint32(131)] = byte((((uint32(initial[uint32(131)]) - ((uint32(fixed[(uint32(initial[uint32(160)]) & uint32(63))]) / uint32(3)) & uint32(118))) & 0xFF) & 0xFF))
-	state_10_lookup := uint32(local[(uint32(initial[uint32(210)]) & uint32(63))])
-	state[uint32(10)] = byte((((uint32(initial[uint32(10)]) - (^(((state_10_lookup & uint32(15)) | (uint32(197) & ((state_10_lookup & uint32(240)) ^ uint32(15))))))) & 0xFF) & 0xFF))
-	working[uint32(22)] = byte((((uint32(230) - (((uint32(working[(uint32(initial[uint32(72)]) & uint32(63))]) ^ uint32(221)) & uint32(initial[uint32(139)])) & uint32(167))) & 0xFF) & 0xFF))
-	lookup_difference := (((difference_right - difference_left) | uint32(8)) & 0xFF)
-	lookup_bias := (((uint32(0) - lookup_difference) - uint32(13)) & 0xFF)
-	local[uint32(14)] = byte(((((uint32(local[(uint32(initial[uint32(48)]) & uint32(63))]) - ((uint32(fixed[(lookup_bias & uint32(63))]) & (uint32(working[uint32(11)]) ^ uint32(255))) | (uint32(working[uint32(11)]) & uint32(148)))) + uint32(218)) & 0xFF) & 0xFF))
-	combined_lookups := (((combined_left & combined_right) | ((combined_left | combined_right) & uint32(125))) & 0xFF)
-	folded_bits := provRotl8(combined_lookups, uint32(1))
-	working[uint32(51)] = byte((((folded_bits ^ uint32(193)) & 0xFF) & 0xFF))
-	output_9_shift := uint32(local[(uint32(initial[uint32(146)]) & uint32(63))])
-	square_lookup := uint32(working[(uint32(initial[uint32(247)]) & uint32(63))])
-	working[uint32(32)] = byte((((uint32(working[uint32(32)]) ^ ((((uint32(225) & uint32(226)) ^ uint32(226)) | (uint32(initial[uint32(203)]) & uint32(225))) + uint32(216))) & 0xFF) & 0xFF))
-	output_21_lookup := uint32(local[(uint32(initial[uint32(211)]) & uint32(63))])
-	state_77_left := uint32(fixed[(uint32(initial[uint32(180)]) & uint32(63))])
-	state_77_right := uint32(fixed[(uint32(initial[uint32(194)]) & uint32(63))])
-	state_77_bits := ((((uint32(initial[uint32(23)]) ^ uint32(64)) | state_77_left) & uint32(185)) & 0xFF)
-	state[uint32(77)] = byte(((((((uint32(initial[uint32(23)]) & state_77_left) | state_77_bits) & ((state_77_right) * uint32(3))) | (((((uint32(3) * state_77_right) + uint32(128)) | (uint32(initial[uint32(23)]) & state_77_left)) | state_77_bits) & uint32(117))) & 0xFF) & 0xFF))
-	working[uint32(57)] = byte(((((lookup_difference + uint32(109)) + uint32(77)) & 0xFF) & 0xFF))
-	local[uint32(53)] = byte((uint32(initial[uint32(238)]) & 0xFF))
-	local[uint32(41)] = byte(((provCube(((uint32(fixed[(lookup_bias & uint32(63))]) + uint32(128)) & uint32(99))) & 0xFF) & 0xFF))
-	working[uint32(29)] = byte((((uint32(156) - uint32(initial[uint32(207)])) & 0xFF) & 0xFF))
-	local[uint32(49)] = byte(((((^((((uint32(initial[uint32(115)]) & uint32(117)) | (uint32(fixed[(uint32(initial[uint32(113)]) & uint32(63))]) & uint32(138))) ^ uint32(27)))) ^ uint32(120)) & 0xFF) & 0xFF))
-	table_36_lookup := uint32(working[(uint32(initial[uint32(185)]) & uint32(63))])
-	table_36_mask := uint32(local[(uint32(initial[uint32(242)]) & uint32(63))])
-	working[uint32(36)] = byte(((((uint32(fixed[(table_36_lookup & uint32(63))]) ^ uint32(196)) ^ ((table_36_mask & uint32(67)) | (uint32(57) & (table_36_mask | uint32(67))))) & 0xFF) & 0xFF))
-	local[uint32(46)] = byte(((((((uint32(28) & uint32(193)) ^ uint32(193)) | (provXorShifts(uint32(246), ((uint32(0) - uint32(initial[uint32(128)])) & uint32(7)), (uint32(initial[uint32(128)]) & uint32(7))) & uint32(28))) ^ uint32(138)) & 0xFF) & 0xFF))
-	local[uint32(48)] = byte((uint32(212) & 0xFF))
-	table_10_lookup := uint32(working[(uint32(initial[uint32(166)]) & uint32(63))])
-	working[uint32(10)] = byte((((uint32(89) ^ ((uint32(167) & (table_10_lookup ^ uint32(136))) | (((^((uint32(167) ^ uint32(121)))) | (^((table_10_lookup ^ uint32(121))))) & uint32(81)))) & 0xFF) & 0xFF))
-	square_input := (((square_lookup & (uint32(local[uint32(6)]) ^ uint32(255))) | (uint32(local[uint32(6)]) & uint32(105))) & 0xFF)
-	squared_lookup := (((square_input) * square_input) & 0xFF)
-	table_34_lookup := uint32(working[((squared_lookup & uint32(63)) ^ uint32(11))])
-	table_34_mask := uint32(working[(uint32(initial[uint32(147)]) & uint32(63))])
-	working[uint32(34)] = byte(((((uint32(213) + table_34_lookup) + ((uint32(initial[uint32(53)]) & table_34_mask) | ((uint32(initial[uint32(53)]) | table_34_mask) & uint32(51)))) & 0xFF) & 0xFF))
-	state_163_left := uint32(local[(uint32(initial[uint32(116)]) & uint32(63))])
-	state_163_right := uint32(local[(uint32(initial[uint32(56)]) & uint32(63))])
-	state_163_lookup := uint32(working[(uint32(initial[uint32(143)]) & uint32(63))])
-	square_adjustment := ((squared_lookup ^ uint32(203)) & 0xFF)
-	state[uint32(163)] = byte((((uint32(initial[uint32(163)]) - ((((state_163_lookup) * uint32(3)) & (uint32(217) ^ uint32(255))) | (uint32(217) & ((state_163_right & (square_adjustment ^ uint32(255))) | (square_adjustment & state_163_left))))) & 0xFF) & 0xFF))
-	local[uint32(8)] = byte(((((uint32(140) & uint32(203)) ^ uint32(167)) & 0xFF) & 0xFF))
-	table_7_lookup := uint32(fixed[(uint32(state[uint32(76)]) & uint32(63))])
-	working[uint32(7)] = byte((((uint32(168) - ((table_7_lookup & uint32(24)) | (uint32(working[uint32(51)]) & (table_7_lookup | uint32(24))))) & 0xFF) & 0xFF))
-	working[uint32(2)] = byte(((((((((((((lookup_bias | uint32(195)) & 0xFF)) * uint32(205)) & uint32(64512)) >> uint32(10)) & 0xFF) ^ uint32(57)) + uint32(64)) ^ uint32(121)) & 0xFF) & 0xFF))
-	working[uint32(23)] = byte((((uint32(21) + uint32(5)) & 0xFF) & 0xFF))
-	output_0_lookup := uint32(fixed[(uint32(initial[uint32(130)]) & uint32(63))])
-	table_11_left := uint32(local[(uint32(initial[uint32(32)]) & uint32(63))])
-	table_11_right := uint32(fixed[(uint32(state[uint32(10)]) & uint32(63))])
-	working[uint32(11)] = byte((((uint32(initial[uint32(237)]) & ((table_11_left & table_11_right) | (((table_11_left ^ uint32(32)) | table_11_right) & uint32(222)))) & 0xFF) & 0xFF))
-	state[uint32(32)] = byte((((uint32(initial[uint32(32)]) - (((uint32(initial[uint32(111)]) / uint32(5)) & (folded_bits ^ uint32(62))) | (uint32(working[uint32(51)]) & uint32(25)))) & 0xFF) & 0xFF))
-	output_delta := (((uint32(initial[uint32(180)]) & uint32(195)) | uint32(16)) & 0xFF)
-	adjustments := []byte{byte((((uint32(0) - (((((output_0_lookup & uint32(136)) | uint32(23)) & 0xFF)) * ((output_0_lookup & uint32(136)) | uint32(23)))) + uint32(231)) & 0xFF)), byte(uint32(120)), byte(uint32(221)), byte(uint32(111)), byte(uint32(121)), byte(uint32(178)), byte((((uint32(0) - lookup_difference) + uint32(179)) & 0xFF)), byte(uint32(136)), byte((((output_mask - ((((output_8_lookup + uint32(207)) & output_delta) | (((output_8_lookup ^ uint32(64)) + uint32(15)) & uint32(45))) | (output_delta & uint32(45)))) + uint32(29)) & 0xFF)), byte(provXorShifts(uint32(fixed[(uint32(initial[uint32(127)]) & uint32(63))]), ((output_9_shift + uint32(182)) & uint32(7)), (((output_9_shift ^ uint32(255)) + uint32(83)) & uint32(7)))), byte(uint32(167)), byte(square_adjustment), byte(uint32(63)), byte(uint32(65)), byte(uint32(185)), byte(uint32(6)), byte(uint32(224)), byte(uint32(187)), byte(uint32(working[uint32(51)])), byte(uint32(177)), byte(uint32(99)), byte((((((output_21_lookup ^ uint32(24)) | uint32(158)) + uint32(fixed[(uint32(initial[uint32(187)]) & uint32(63))])) + uint32(42)) & 0xFF)), byte(uint32(195)), byte(uint32(59)), byte(uint32(125)), byte(((shifted_lookup + uint32(98)) & 0xFF)), byte(uint32(195)), byte(uint32(211)), byte(uint32(165)), byte(uint32(147)), byte(uint32(148)), byte(uint32(222))}
+	u := func(v byte) uint32 { return uint32(v) }
+	table26 := u(fixed[initial[90]&0x3F])
+	working[26] = byte(((u(initial[75]) * table26) >> 1) & 0xFF)
+	state[197] = initial[69] + initial[197]
+	working[40] = initial[231] ^ 0xF3
+	state[239] = initial[239] + 0xE1
+	stateBits := (initial[153] & 0x1A) | (initial[194] & 0xE4)
+	local[23] = stateBits >> 1
+	local[6] = 0x28
+	table5 := u(working[initial[153]&0x3F])
+	working[5] = byte((0x55 - (table5 & 0x18)) & 0xFF)
+	local[5] = byte(((u(fixed[initial[17]&0x3F]) / 5) * 2) & 0xFF)
+	shiftedConstant := provShiftXor(0x77, u(initial[230]))
+	working[11] = byte(shiftedConstant & 0x10)
+	table22Shift := u(working[initial[112]&0x3F])
+	state[64] = working[initial[103]&0x3F] + initial[64]
+	state[11] = initial[121] >> 1
+	working[32] = 0xE5
+	working[52] = 0xFE
+	table45 := u(working[initial[59]&0x3F])
+	shiftedLookup := ((((u(local[initial[51]&0x3F]) & 0x90) | 0x2A) >> ((table22Shift & 2) | 1)) ^
+		((table22Shift << 5) & 0x40))
+	local[22] = byte((shiftedLookup + 0x62) & 0xFF)
+	working[45] = byte((0x9B - ((table45 >> 1) & 0x1C)) & 0xFF)
+	working[53] = 0x5E
+	local[12] = 0x84
+	output8 := u(local[initial[75]&0x3F])
+	table2Left := u(fixed[initial[198]&0x3F])
+	table2Right := u(fixed[initial[163]&0x3F])
+	working[2] = byte(((((table2Left | table2Right) & 0xC8) |
+		((table2Left & table2Right) & 0x04) | (u(initial[65]) & 0x33)) + 0x7C) & 0xFF)
+	state[81] = byte(((u(state[239]) * 2) + 0xA4) & 0xFF)
+	differenceRight := u(working[initial[83]&0x3F])
+	working[41] = byte(((((u(state[64]) ^ 0xFF) * u(initial[151]^0x2D)) & 0xFF) ^ 0xA1) & 0xFF)
+	state192Shift := u(working[initial[158]&0x3F])
+	state[192] = initial[192] ^ byte(provShiftXor(0x50, state192Shift))
+	combinedLeft := u(working[initial[191]&0x3F])
+	combinedRight := u(fixed[initial[175]&0x3F])
+	state[76] = 0x42
+	working[49] = 0xC3
+	state[131] = byte((u(initial[131]) + (-((u(fixed[initial[160]&0x3F]) / 3) & 0x76))) & 0xFF)
+	state10 := u(local[initial[210]&0x3F])
+	state[10] = byte((u(initial[10]) + ((state10 & 0xCA) + 6)) & 0xFF)
+	w22 := ((u(working[initial[72]&0x3F]) & u(initial[139])) & 0xA7) ^ (u(initial[139]) & 0x85)
+	working[22] = byte((0xE6 - w22) & 0xFF)
+	lookupDifference := (((-u(local[initial[130]&0x3F]) + differenceRight) & 0xFF) | 8)
+	lookupBias := (0xF3 - lookupDifference) & 0xFF
+	l14 := 0xDA - (((u(fixed[lookupBias&0x3F]) ^ 0x94) & (u(working[11]) ^ 0xFF)) ^ 0x94)
+	local[14] = byte((u(local[initial[48]&0x3F]) + l14) & 0xFF)
+	combinedLookups := (((combinedLeft ^ 0x7D) & (combinedRight ^ 0x7D)) ^ 0x7D)
+	foldedBits := provRotl8(combinedLookups, 1)
+	working[51] = byte(foldedBits ^ 0xC1)
+	output9Shift := u(local[initial[146]&0x3F])
+	squareLookup := u(working[initial[247]&0x3F])
+	working[32] = byte(u(working[32]) ^ (((u(initial[203]) & 0xE1) + 0xDA) & 0xFF))
+	output21 := u(local[initial[211]&0x3F])
+	state77Left := u(fixed[initial[180]&0x3F])
+	state77Right := u(fixed[initial[194]&0x3F])
+	state77Bits := (u(initial[23]) | state77Left) & 0xB9
+	state[77] = byte(provMaj((u(initial[23])&state77Left)|state77Bits, (state77Right*3)&0xFF, 0x75))
+	working[57] = byte((lookupDifference + 0xBA) & 0xFF)
+	local[53] = initial[238]
+	local[41] = byte(provCube(u(fixed[lookupBias&0x3F]) & 0x63))
+	working[29] = byte((0x9C - u(initial[207])) & 0xFF)
+	local[49] = byte(((u(initial[115]) & 0x75) ^ 0x9C) ^ (u(fixed[initial[113]&0x3F]) & 0x8A))
+	table36Mask := u(local[initial[242]&0x3F])
+	working[36] = byte((u(fixed[working[initial[185]&0x3F]&0x3F]) ^ 0xC5) ^ (table36Mask & 0x7A))
+	local[46] = byte((((provShiftXorInv(0xF6, u(initial[128]))) & 0x1C) ^ 0x4B) & 0xFF)
+	local[48] = 0xD4
+	table10 := u(working[initial[166]&0x3F])
+	working[10] = byte((table10 & 0xF6) ^ 0xD8)
+	squareInput := (((u(local[6]) ^ 0xFF) & (squareLookup ^ 0x69)) ^ 0x69)
+	squaredLookup := (squareInput * squareInput) & 0xFF
+	table34Mask := u(working[initial[147]&0x3F])
+	working[34] = byte((u(working[(squaredLookup&0x3F)^0x0B]) +
+		((((u(initial[53]) ^ 0x33) & (table34Mask ^ 0x33)) ^ 0x33) + 0xD5)) & 0xFF)
+	state163Right := u(local[initial[56]&0x3F])
+	squareAdjustment := squaredLookup ^ 0xCB
+	state[163] = byte((u(initial[163]) - (((u(working[initial[143]&0x3F]) * 3) & 0x26) |
+		(provMux(squareAdjustment, u(local[initial[116]&0x3F]), state163Right) & 0xD9))) & 0xFF)
+	local[8] = 0x2F
+	table7 := u(fixed[state[76]&0x3F])
+	working[7] = byte((0xA8 - provMaj(u(working[51]), table7, 0x18)) & 0xFF)
+	working[2] = byte(((lookupBias | 0xC3) / 5) & 0xFF)
+	working[23] = 0x1A
+	output0 := u(fixed[initial[130]&0x3F])
+	table11Left := u(local[initial[32]&0x3F])
+	table11Right := u(fixed[state[10]&0x3F])
+	working[11] = initial[237] & byte(provMaj(table11Left, table11Right, 0xDE))
+	state[32] = byte((u(initial[32]) + (-(((u(initial[111]) / 5) & (foldedBits ^ 0x3E)) |
+		(u(working[51]) & 0x19)))) & 0xFF)
+	outputDelta := (u(initial[180]) & 0xC3) | 0x10
+	adjustments := []byte{
+		byte((0xE7 - (((output0 & 0x88) | 0x17) * ((output0 & 0x88) | 0x17))) & 0xFF),
+		0x78, 0xDD, 0x6F, 0x79, 0xB2,
+		byte((0xB3 - lookupDifference) & 0xFF),
+		0x88,
+		byte(((shiftedConstant & 0x92) + (0x1D - provMaj((output8+0xCF)&0xFF, outputDelta, 0x2D))) & 0xFF),
+		byte(provShiftXor(u(fixed[initial[127]&0x3F]), output9Shift+6)),
+		0xA7, byte(squareAdjustment), 0x3F, 0x41, 0xB9, 6, 0xE0, 0xBB, working[51], 0xB1, 0x63,
+		byte((u(fixed[initial[187]&0x3F]) + ((output21 & 0x61) + 0xC8)) & 0xFF),
+		0xC3, 0x3B, 0x7D,
+		byte((shiftedLookup + 0x62) & 0xFF),
+		0xC3, 0xD3, 0xA5, 0x93, 0x94, 0xDE,
+	}
 	for index, adj := range adjustments {
 		slot := index % len(output)
 		output[slot] += adj
@@ -137,94 +161,116 @@ func adjustHardwareMixer(state, output, parameters []byte) {
 	working := adiProvMixerWorkingBase
 	var local, fixed [64]byte
 	for index := 0; index < 64; index++ {
-		local[index] = parameters[64+index] ^ 0x7d
-		fixed[index] = parameters[index] + 0xba
+		local[index] = parameters[64+index] ^ 0x7D
+		fixed[index] = byte(parameters[index] + 0xBA)
 	}
-	working[uint32(26)] = byte((((uint32(initial[uint32(54)]) ^ uint32(115)) & 0xFF) & 0xFF))
-	working[uint32(40)] = byte((uint32(250) & 0xFF))
-	local[uint32(25)] = byte((uint32(75) & 0xFF))
-	local[uint32(47)] = byte(((((((uint32(local[(uint32(initial[uint32(144)]) & uint32(63))]) & uint32(238)) ^ uint32(254)) + uint32(21)) ^ uint32(202)) & 0xFF) & 0xFF))
-	local[uint32(58)] = byte(((((uint32(0) - uint32(initial[uint32(97)])) + uint32(232)) & 0xFF) & 0xFF))
-	state[uint32(227)] = byte((uint32(initial[uint32(63)]) & 0xFF))
-	local[uint32(26)] = byte((((((((uint32(0) - (((uint32(237) ^ uint32(255)) & uint32(201)) | (uint32(237) & (uint32(initial[uint32(148)]) + uint32(107))))) + uint32(49)) ^ uint32(125)) + uint32(128)) ^ uint32(125)) & 0xFF) & 0xFF))
-	state[uint32(34)] = byte(((((uint32(working[(uint32(initial[uint32(28)]) & uint32(63))]) + uint32(initial[uint32(34)])) + uint32(75)) & 0xFF) & 0xFF))
-	local[uint32(8)] = byte(((((^((uint32(fixed[(uint32(initial[uint32(41)]) & uint32(63))]) | uint32(237)))) | (((uint32(142) * uint32(253)) + uint32(186)) & uint32(236))) & 0xFF) & 0xFF))
-	rotation_source := uint32(fixed[(uint32(initial[uint32(191)]) & uint32(63))])
-	table_2_left := uint32(working[(uint32(initial[uint32(103)]) & uint32(63))])
-	table_2_right := uint32(working[(uint32(initial[uint32(24)]) & uint32(63))])
-	working[uint32(2)] = byte((((((((uint32(initial[uint32(80)])) * table_2_left) & ((table_2_right) * uint32(154))) | (((table_2_right) * uint32(154)) & uint32(118))) | (((uint32(initial[uint32(80)])) * table_2_left) & uint32(118))) & 0xFF) & 0xFF))
-	state[uint32(199)] = byte((((uint32(initial[uint32(199)]) - ((uint32(initial[uint32(178)]) & uint32(165)) | (((uint32(initial[uint32(114)])) * uint32(3)) & uint32(90)))) & 0xFF) & 0xFF))
-	working[uint32(38)] = byte((((uint32(65) + uint32(fixed[(uint32(initial[uint32(29)]) & uint32(63))])) & 0xFF) & 0xFF))
-	state[uint32(95)] = byte((((uint32(initial[uint32(95)]) - uint32(local[(uint32(initial[uint32(5)]) & uint32(63))])) & 0xFF) & 0xFF))
-	working[uint32(15)] = byte(((((uint32(235) + (uint32(2) * uint32(working[(uint32(initial[uint32(52)]) & uint32(63))]))) - provCube(uint32(initial[uint32(54)]))) & 0xFF) & 0xFF))
-	working[uint32(10)] = byte(((((uint32(initial[uint32(148)]) + uint32(77)) ^ uint32(128)) & 0xFF) & 0xFF))
-	working[uint32(50)] = byte((uint32(66) & 0xFF))
-	table_11_lookup := uint32(working[(uint32(initial[uint32(184)]) & uint32(63))])
-	table_11_shift := uint32(working[(uint32(initial[uint32(65)]) & uint32(63))])
-	local[uint32(14)] = byte(((((((((uint32(local[uint32(58)]) & uint32(109)) ^ uint32(146)) & 0xFF)) * ((uint32(local[uint32(58)]) & uint32(109)) ^ uint32(146))) + uint32(38)) & 0xFF) & 0xFF))
-	local[uint32(28)] = byte((((((uint32(initial[uint32(158)]) & uint32(local[(uint32(initial[uint32(37)]) & uint32(63))])) - uint32(initial[uint32(51)])) ^ uint32(173)) & 0xFF) & 0xFF))
-	local[uint32(11)] = byte((provXorShifts((table_11_lookup & uint32(129)), ((table_11_shift & uint32(4)) ^ uint32(5)), ((table_11_shift & uint32(4)) ^ uint32(3))) & 0xFF))
-	output_2_shift := uint32(working[(uint32(initial[uint32(109)]) & uint32(63))])
-	majority_left := uint32(fixed[(uint32(initial[uint32(245)]) & uint32(63))])
-	majority_right := uint32(fixed[(uint32(initial[uint32(45)]) & uint32(63))])
-	local[uint32(62)] = byte(((((((uint32(initial[uint32(69)]) + uint32(128)) & uint32(16)) | (((uint32(initial[uint32(112)])) * uint32(2)) & uint32(108))) ^ uint32(107)) & 0xFF) & 0xFF))
-	state_24_mask := uint32(local[(uint32(initial[uint32(24)]) & uint32(63))])
-	lookup_bias := ((((uint32(0) - ((rotation_source) >> uint32(1))) + (rotation_source & uint32(54))) + uint32(100)) & 0xFF)
-	rotated_bits := ((((uint32(initial[uint32(162)]) & provRotl8(rotation_source, uint32(7))) | ((uint32(initial[uint32(162)]) | lookup_bias) & uint32(24))) ^ uint32(99)) & 0xFF)
-	state_24_lookup := uint32(fixed[(rotated_bits & uint32(63))])
-	working[uint32(42)] = byte((uint32(150) & 0xFF))
-	state[uint32(24)] = byte((((((state_24_lookup | uint32(205)) ^ ((state_24_mask ^ uint32(125)) & uint32(71))) ^ uint32(229)) & 0xFF) & 0xFF))
-	state_95_bits := ((((uint32(initial[uint32(95)]) & uint32(22)) ^ uint32(49)) + uint32(99)) & 0xFF)
-	working[uint32(3)] = byte(((((state_95_bits & uint32(138)) ^ uint32(100)) & 0xFF) & 0xFF))
-	combined_left := uint32(local[(uint32(initial[uint32(74)]) & uint32(63))])
-	cubed_bits := provCube(((state_95_bits | (uint32(initial[uint32(200)]) + uint32(128))) & 0xFF))
-	combined_right := uint32(local[(((uint32(0) - cubed_bits) + uint32(22)) & uint32(63))])
-	local[uint32(40)] = byte((((provCube((((uint32(initial[uint32(245)]) & uint32(24)) ^ uint32(99)) & 0xFF)) + uint32(174)) & 0xFF) & 0xFF))
-	state[uint32(174)] = byte((((((uint32(0) - uint32(fixed[(uint32(working[(uint32(initial[uint32(92)]) & uint32(63))]) & uint32(63))])) - uint32(fixed[(uint32(initial[uint32(6)]) & uint32(63))])) + uint32(initial[uint32(174)])) & 0xFF) & 0xFF))
-	state_103_lookup := uint32(working[(uint32(initial[uint32(59)]) & uint32(63))])
-	majority_bits := (((majority_right & majority_left) | ((majority_right | majority_left) & state_95_bits)) & 0xFF)
-	table_bits := ((((majority_bits & uint32(153)) | (uint32(local[uint32(26)]) & ((majority_bits ^ uint32(25)) | uint32(153)))) ^ uint32(190)) & 0xFF)
-	selected_bits := (((state_103_lookup & uint32(44)) | (table_bits & ((state_103_lookup & uint32(211)) ^ uint32(44)))) & 0xFF)
-	shift_source := ((uint32(initial[uint32(21)]) | uint32(fixed[(uint32(state[uint32(34)]) & uint32(63))])) & 0xFF)
-	state[uint32(103)] = byte((((uint32(initial[uint32(103)]) ^ provXorShifts(selected_bits, (shift_source & uint32(7)), ((uint32(0) - shift_source) & uint32(7)))) & 0xFF) & 0xFF))
-	working[uint32(60)] = byte((((uint32(151) + uint32(4)) & 0xFF) & 0xFF))
-	state_23_bits := (((uint32(initial[uint32(45)]) & uint32(244)) | ((uint32(fixed[(uint32(initial[uint32(173)]) & uint32(63))]) / uint32(3)) & uint32(9))) & 0xFF)
-	state[uint32(23)] = byte((((state_23_bits ^ uint32(2)) & 0xFF) & 0xFF))
-	shifted_lookup := (provXorShifts(uint32(fixed[(((uint32(253) ^ uint32(127)) + uint32(198)) & uint32(63))]), ((uint32(0) - uint32(initial[uint32(120)])) & uint32(7)), (uint32(initial[uint32(120)]) & uint32(7))) & 0xFF)
-	scaled_bits := ((((uint32(3) * rotated_bits) & uint32(61)) + rotated_bits) & 0xFF)
-	state[uint32(235)] = byte((((uint32(initial[uint32(235)]) ^ ((shifted_lookup & scaled_bits) | ((shifted_lookup | scaled_bits) & uint32(222)))) & 0xFF) & 0xFF))
-	working[uint32(15)] = byte((((uint32(working[uint32(15)]) + uint32(50)) & 0xFF) & 0xFF))
-	working[uint32(53)] = byte((((uint32(19) ^ ((((uint32(225) & uint32(188)) ^ uint32(188)) & (uint32(working[uint32(38)]) ^ uint32(255))) | (((uint32(0) - cubed_bits) + uint32(150)) & uint32(working[uint32(38)])))) & 0xFF) & 0xFF))
-	state[uint32(126)] = byte((((uint32(initial[uint32(126)]) ^ ((((uint32(local[(uint32(initial[uint32(74)]) & uint32(63))]) + uint32(59)) & 0xFF)) * uint32(3))) & 0xFF) & 0xFF))
-	state[uint32(224)] = byte((uint32(238) & 0xFF))
-	state[uint32(253)] = byte((uint32(initial[uint32(146)]) & 0xFF))
-	table_36_left := uint32(local[(uint32(state[uint32(235)]) & uint32(63))])
-	table_36_right := uint32(working[(uint32(initial[uint32(111)]) & uint32(63))])
-	state[uint32(10)] = byte((((uint32(initial[uint32(10)]) + uint32(125)) & 0xFF) & 0xFF))
-	working[uint32(36)] = byte((((((((uint32(initial[uint32(99)])) * uint32(2)) ^ (((table_36_right ^ uint32(90)) & uint32(240)) | ((table_36_left ^ uint32(125)) & uint32(15)))) ^ uint32(225)) ^ uint32(93)) & 0xFF) & 0xFF))
-	output_30_left := uint32(working[(uint32(initial[uint32(9)]) & uint32(63))])
-	output_30_right := uint32(local[(uint32(initial[uint32(168)]) & uint32(63))])
-	combined_lookups := ((((combined_right ^ uint32(1)) & (combined_left ^ uint32(1))) | (uint32(44) & ((combined_right ^ uint32(1)) | (combined_left ^ uint32(1))))) & 0xFF)
-	lookup_index := (((((combined_lookups) >> uint32(1)) - (combined_lookups & uint32(12))) + uint32(6)) & 0xFF)
-	working[uint32(13)] = byte((uint32(10) & 0xFF))
-	table_2_mask := uint32(local[(uint32(initial[uint32(53)]) & uint32(63))])
-	table_2_bits := ((uint32(fixed[(uint32(initial[uint32(105)]) & uint32(63))]) | uint32(72)) & 0xFF)
-	working[uint32(2)] = byte(((((table_2_bits & (table_2_mask ^ uint32(255))) | ((table_2_bits | (table_2_mask ^ uint32(255))) & uint32(232))) & 0xFF) & 0xFF))
-	product := (((uint32(local[(uint32(initial[uint32(22)]) & uint32(63))])) * uint32(fixed[(uint32(initial[uint32(165)]) & uint32(63))])) & 0xFF)
-	working[uint32(55)] = byte(((((product) * product) & 0xFF) & 0xFF))
-	output_7_lookup := uint32(fixed[(uint32(working[(uint32(initial[uint32(62)]) & uint32(63))]) & uint32(63))])
-	state[uint32(252)] = byte((((uint32(initial[uint32(252)]) ^ uint32(92)) & 0xFF) & 0xFF))
-	working[uint32(51)] = byte((((uint32(250) + (uint32(initial[uint32(210)]) | (uint32(local[uint32(58)]) + uint32(local[((output_7_lookup / uint32(5)) ^ uint32(52))])))) & 0xFF) & 0xFF))
-	state[uint32(33)] = byte((((uint32(initial[uint32(33)]) - ((((uint32(working[(uint32(initial[uint32(249)]) & uint32(63))])) * uint32(161)) >> uint32(1)) & 0xFF)) & 0xFF) & 0xFF))
-	local[uint32(27)] = byte((((((uint32(initial[uint32(217)])) * uint32(initial[uint32(217)])) + uint32(220)) & 0xFF) & 0xFF))
-	state[uint32(172)] = byte(((((uint32(initial[uint32(172)]) ^ (uint32(initial[uint32(40)]) & uint32(81))) ^ uint32(213)) & 0xFF) & 0xFF))
-	working[uint32(56)] = byte(((((uint32(initial[uint32(106)]) & (lookup_index ^ uint32(24))) | ((lookup_index ^ uint32(167)) & ((uint32(initial[uint32(22)]) & uint32(36)) ^ uint32(139)))) & 0xFF) & 0xFF))
-	table_32_lookup := uint32(fixed[(uint32(initial[uint32(181)]) & uint32(63))])
-	working[uint32(32)] = byte((((uint32(232) + (((((uint32(local[(uint32(initial[uint32(130)]) & uint32(63))]) ^ uint32(125)) & uint32(50)) | (uint32(fixed[(uint32(initial[uint32(213)]) & uint32(63))]) & uint32(205))) ^ uint32(48)) & ((table_32_lookup & uint32(local[uint32(8)])) | (uint32(186) & (table_32_lookup | uint32(local[uint32(8)])))))) & 0xFF) & 0xFF))
-	output_18_left := uint32(working[(uint32(initial[uint32(165)]) & uint32(63))])
-	local[uint32(1)] = byte((((uint32(local[(uint32(initial[uint32(35)]) & uint32(63))]) ^ uint32(60)) & 0xFF) & 0xFF))
-	output_18_right := uint32(local[(uint32(initial[uint32(85)]) & uint32(63))])
-	adjustments := []byte{byte(((lookup_index ^ uint32(231)) & 0xFF)), byte(uint32(70)), byte(provXorShifts((((uint32(fixed[(uint32(initial[uint32(254)]) & uint32(63))])) * uint32(3)) & 0xFF), (output_2_shift & uint32(7)), ((uint32(0) - output_2_shift) & uint32(7)))), byte(uint32(250)), byte(uint32(15)), byte(uint32(44)), byte(uint32(12)), byte((((output_7_lookup / uint32(5)) ^ uint32(116)) & 0xFF)), byte(uint32(38)), byte(((uint32(fixed[(uint32(initial[uint32(136)]) & uint32(63))]) + uint32(37)) & 0xFF)), byte(uint32(188)), byte(uint32(107)), byte(uint32(72)), byte(state_95_bits), byte(uint32(72)), byte(uint32(161)), byte(uint32(208)), byte(scaled_bits), byte((((((output_18_right ^ uint32(125)) & uint32(94)) | (((((output_18_left ^ uint32(90)) & 0xFF)) * uint32(2)) & uint32(160))) ^ uint32(252)) & 0xFF)), byte(uint32(58)), byte(table_bits), byte(uint32(123)), byte(uint32(107)), byte((((uint32(0) - cubed_bits) + uint32(150)) & 0xFF)), byte(uint32(238)), byte(uint32(66)), byte(uint32(119)), byte(uint32(initial[uint32(105)])), byte(uint32(250)), byte(uint32(2)), byte(((((output_30_left & output_30_right) | (((output_30_left ^ uint32(8)) | (output_30_right ^ uint32(9))) & uint32(118))) & uint32(214)) & 0xFF)), byte(uint32(103))}
+	u := func(v byte) uint32 { return uint32(v) }
+	working[26] = initial[54] ^ 0x73
+	working[40] = 0xFA
+	local[25] = 0x4B
+	local[47] = byte((((0x13 - (u(local[initial[144]&0x3F]) & 0xEE)) & 0xFF) ^ 0xCA) & 0xFF)
+	local[58] = byte((0xE8 - u(initial[97])) & 0xFF)
+	state[227] = initial[63]
+	local[26] = byte((0xB1 - ((u(initial[148]) + 0x6B) & 0xED)) & 0xFF)
+	state[34] = byte((u(working[initial[28]&0x3F]) + (u(initial[34]) + 0x4B)) & 0xFF)
+	local[8] = (fixed[initial[41]&0x3F] & 0x12) ^ 0x12
+	rotationSource := u(fixed[initial[191]&0x3F])
+	table2Left := u(working[initial[103]&0x3F])
+	table2Right := u(working[initial[24]&0x3F])
+	working[2] = byte(provMaj((u(initial[80])*table2Left)&0xFF, (table2Right*0x9A)&0xFF, 0x76))
+	state[199] = byte((u(initial[199]) + (-(u(initial[178]) & 0xA5) +
+		(-((u(initial[114]) * 3) & 0x5A)))) & 0xFF)
+	working[38] = byte((u(fixed[initial[29]&0x3F]) + 0x41) & 0xFF)
+	state[95] = byte((u(initial[95]) - u(local[initial[5]&0x3F])) & 0xFF)
+	working[15] = byte((((u(working[initial[52]&0x3F]) * 2) +
+		(0xEB - provCube(u(initial[54])))) & 0xFF))
+	working[10] = byte((u(initial[148]) + 0xCD) & 0xFF)
+	working[50] = 0x42
+	table11Lookup := u(working[initial[184]&0x3F])
+	table11Shift := u(working[initial[65]&0x3F])
+	local[14] = byte(((((u(local[58]) | 0x92) * (u(local[58]) | 0x92)) + 0x26) & 0xFF))
+	local[28] = byte((((-u(initial[51]) + (u(initial[158]) & u(local[initial[37]&0x3F]))) & 0xFF) ^ 0xAD) & 0xFF)
+	local[11] = byte(((((table11Lookup & 0x81) << ((table11Shift & 4) ^ 5)) & 0xFF) ^
+		((table11Lookup & 0x81) >> ((table11Shift & 4) | 3))) & 0xFF)
+	output2Shift := u(working[initial[109]&0x3F])
+	majorityLeft := u(fixed[initial[245]&0x3F])
+	majorityRight := u(fixed[initial[45]&0x3F])
+	local[62] = byte(((u(initial[69]) & 0x10) ^ (((u(initial[112]) << 1) & 0x6C) ^ 0x6B)) & 0xFF)
+	rotatedBits := (((u(initial[162]) & provRotl8(rotationSource, 7)) |
+		((u(initial[162]) | ((rotationSource >> 1) ^ 0x64)) & 0x18)) ^ 0x63) & 0xFF
+	working[42] = 0x96
+	state[24] = byte(((u(fixed[rotatedBits&0x3F]) & 0x32) ^ 0x6D) ^ (u(local[initial[24]&0x3F]) & 0x47))
+	state95Bits := (((u(initial[95]) & 0x16) ^ 0x31) + 0x63) & 0xFF
+	working[3] = byte((state95Bits & 0x8A) | 0x64)
+	combinedLeft := u(local[initial[74]&0x3F])
+	cubedBits := provCube(((u(initial[200]) ^ 0x7F) & (state95Bits ^ 0xFF)) ^ 0xFF)
+	combinedRight := u(local[(0x16-cubedBits)&0x3F])
+	local[40] = byte((provCube((u(initial[245])&0x18)|0x63) + 0xAE) & 0xFF)
+	state[174] = byte(((-u(fixed[working[initial[92]&0x3F]&0x3F])) +
+		((-u(fixed[initial[6]&0x3F])) + u(initial[174]))) & 0xFF)
+	state103Lookup := u(working[initial[59]&0x3F])
+	majorityBits := provMaj(majorityLeft, majorityRight, state95Bits)
+	tableBits := (((u(local[26]) ^ 0x99) & (majorityBits ^ 0x99)) ^ 0x27) & 0xFF
+	selectedBits := (((state103Lookup ^ 0x2C) & (tableBits ^ 0x2C)) ^ 0x2C) & 0xFF
+	shiftSource := u(initial[21]) | u(fixed[state[34]&0x3F])
+	state[103] = initial[103] ^ byte(provShiftXor(selectedBits, shiftSource))
+	working[60] = 0x9B
+	state23Bits := ((u(initial[45]) & 0xF4) ^ ((u(fixed[initial[173]&0x3F]) / 3) & 9)) & 0xFF
+	state[23] = byte((state23Bits ^ 2) & 0xFF)
+	shiftedLookup := provShiftXorInv(u(fixed[8]), u(initial[120]))
+	scaledBits := ((((rotatedBits * 3) & 0x3D) + rotatedBits) & 0xFF)
+	state[235] = initial[235] ^ byte(provMaj(scaledBits, shiftedLookup, 0xDE))
+	working[15] = byte((u(working[15]) + 0x32) & 0xFF)
+	working[53] = byte(((((u(working[38]) & 0x1C) ^ 0x1C) |
+		(((0 - cubedBits) + 0x96) & u(working[38]))) ^ 0x13) & 0xFF)
+	state[126] = initial[126] ^ byte((((u(local[initial[74]&0x3F]) * 3) + 0xB1) & 0xFF))
+	state[224] = 0xEE
+	state[253] = initial[146]
+	table36Left := u(local[state[235]&0x3F])
+	state[10] = byte((u(initial[10]) + 0x7D) & 0xFF)
+	working[36] = byte(((u(initial[99]) * 2) & 0xFF) ^
+		(((table36Left & 0x0F) ^ 0xE1) ^ (u(working[initial[111]&0x3F]) & 0xF0)))
+	output30Left := u(working[initial[9]&0x3F])
+	output30Right := u(local[initial[168]&0x3F])
+	combinedLookups := (((combinedLeft ^ 0x2D) & (combinedRight ^ 0x2D)) ^ 0x2C)
+	lookupIndex := ((combinedLookups >> 1) ^ 6) & 0xFF
+	working[13] = 0x0A
+	table2Mask := u(local[initial[53]&0x3F])
+	table2Bits := (u(fixed[initial[105]&0x3F]) | 0x48) & 0xFF
+	working[2] = byte((((table2Bits ^ 0xE8) & (table2Mask ^ 0x17)) ^ 0xE8) & 0xFF)
+	product := ((u(local[initial[22]&0x3F]) * u(fixed[initial[165]&0x3F])) & 0xFF)
+	working[55] = byte((product * product) & 0xFF)
+	output7Lookup := u(fixed[working[initial[62]&0x3F]&0x3F])
+	state[252] = initial[252] ^ 0x5C
+	working[51] = byte(((u(initial[210]) | (u(local[58]) + u(local[(output7Lookup/5)^0x34]))) + 0xFA) & 0xFF)
+	state[33] = byte((u(initial[33]) + (-((u(working[initial[249]&0x3F]) * 0xA1) >> 1))) & 0xFF)
+	local[27] = byte(((u(initial[217]) * u(initial[217])) + 0xDC) & 0xFF)
+	state[172] = (initial[172] ^ 0xD5) ^ (initial[40] & 0x51)
+	working[56] = byte((((((u(initial[106]) & lookupIndex) ^ 0x83) ^
+		((u(initial[22]) & lookupIndex) & 0x24)) ^ (u(initial[106]) & 0x18)) ^
+		(u(initial[22]) & 0x24)) ^ (lookupIndex & 0x8B))
+	table32Lookup := u(fixed[initial[181]&0x3F])
+	working[32] = byte(((((u(local[initial[130]&0x3F]) & 0x32) |
+		(u(fixed[initial[213]&0x3F]) & 0xCD)) &
+		(((u(local[8]) ^ 0xBA) & (table32Lookup ^ 0xBA)) ^ 0xBA)) + 0xE8) & 0xFF)
+	local[1] = local[initial[35]&0x3F] ^ 0x3C
+	adjustments := []byte{
+		byte(lookupIndex ^ 0xE7),
+		0x46,
+		byte(provShiftXor((u(fixed[initial[254]&0x3F])*3)&0xFF, output2Shift)),
+		0xFA, 0x0F, 0x2C, 0x0C,
+		byte((output7Lookup / 5) ^ 0x74),
+		0x26,
+		byte((u(fixed[initial[136]&0x3F]) + 0x25) & 0xFF),
+		0xBC, 0x6B, 0x48, byte(state95Bits), 0x48, 0xA1, 0xD0, byte(scaledBits),
+		byte(((u(working[initial[165]&0x3F]) << 1) & 0xA0) ^
+			(u(local[initial[85]&0x3F]) & 0x5E)),
+		0x3A, byte(tableBits), 0x7B, 0x6B,
+		byte((0x96 - cubedBits) & 0xFF),
+		0xEE, 0x42, 0x77, initial[105], 0xFA, 2,
+		byte(((output30Left & output30Right) & 0x80) | ((output30Left | output30Right) & 0x56)),
+		0x67,
+	}
 	for index, adj := range adjustments {
 		slot := index % len(output)
 		output[slot] += adj
