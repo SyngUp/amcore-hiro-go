@@ -37,6 +37,8 @@ func parseJOC(b bits, m *Metadata, p *parameters) error {
 		return unsupported("JOC extension %d", ext)
 	}
 	x, y := b.read(3), b.read(5)
+	// Use the normalized mantissa convention shared by joc-core and
+	// OpenJOC. The printed parentheses and range in 6.3.3.2 differ.
 	m.ClipGain = float32((32+y)<<x) / 512
 	m.Sequence = b.read(10)
 	var starts [MaxObjects][]int

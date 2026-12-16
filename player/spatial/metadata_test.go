@@ -198,13 +198,16 @@ func TestRejectInconsistentMetadata(t *testing.T) {
 	if err != nil || m.CheckProfile() != nil {
 		t.Fatal(err, m.CheckProfile())
 	}
+	if _, err := ParseMetadata(testAux(append(o, 0, 0), j)); err != nil {
+		t.Fatal("zero OAMD padding", err)
+	}
 	var groups writer
 	groups.put(0, 5)
 	groups.payload(11, 1, o, true)
 	groups.payload(14, 0, j, true)
 	for _, aux := range [][]byte{
 		groups.finish(), testAux(o[:len(o)-1], j), testAux(o, j[:len(j)-1]),
-		testAux(o, append(j, 0)), testAux(append(o, 0), j),
+		testAux(o, append(j, 0)), testAux(append(o, 0, 1, 0), j),
 		testAux(o, []byte{0xff}), testAux([]byte{0x3f}, j),
 		testAux(o, []byte{0x1f, 0xff}), testAux(append([]byte{0x05}, o[1:]...), j),
 	} {
@@ -378,4 +381,45 @@ func FuzzMetadata(f *testing.F) {
 		m = Metadata{LFE: -1}
 		_ = parseOAMD(bits{data: data, end: len(data) * 8}, 0, &m)
 	})
+}
+
+func TestClipGainCodes(t *testing.T) {
+	for code := range 256 {
+		j := jocPayload(3, 15, 0)
+		j[1] = j[1]&0xf0 | byte(code>>4)
+		j[2] = j[2]&0x0f | byte(code<<4)
+		m, err := ParseMetadata(testAux(objectPayload(0, 0, 0), j))
+		want := math.Ldexp(1+float64(code&31)/32, (code>>5)-4)
+		if err != nil || float64(m.ClipGain) != want {
+			t.Fatalf("code %#02x: %g, want %g (%v)", code, m.ClipGain, want, err)
+		}
+	}
+}
+
+func TestParameterBandMapping(t *testing.T) {
+	for idx, count := range [...]int{1, 3, 5, 7, 9, 12, 15, 23} {
+		var w writer
+		for ch := range 5 {
+			for range count {
+				w.symbol(denseCoarse, ch+1)
+			}
+		}
+		b := bits{data: w.buf, end: w.n}
+		var mat matrix
+		if err := readMatrix(&b, &Row{Bands: count}, bandStarts[idx], 5, &mat); err != nil || b.pos != w.n {
+			t.Fatal(count, err)
+		}
+		for ch := range 5 {
+			band := 0
+			for k, v := range mat[ch] {
+				if band < count && k == bandStarts[idx][band] {
+					band++
+				}
+				want := float32((48+(ch+1)*band)%96-48) * (820.0 / 4096)
+				if v != want {
+					t.Fatalf("%d bands, ch %d, bin %d: %g, want %g", count, ch, k, v, want)
+				}
+			}
+		}
+	}
 }

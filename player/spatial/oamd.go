@@ -56,7 +56,7 @@ func parseOAMD(b bits, offset int, m *Metadata) error {
 		default:
 			continue
 		}
-		if err := e.padding(); err != nil {
+		if err := oamdPadding(&e); err != nil {
 			return err
 		}
 	}
@@ -66,6 +66,17 @@ func parseOAMD(b bits, offset int, m *Metadata) error {
 	if extended.data != nil {
 		if err := m.extended(&extended); err != nil {
 			return err
+		}
+	}
+	return oamdPadding(&b)
+}
+
+// OAMD padding fills the declared block size (5.6.4.14). Unlike the JOC
+// byte-alignment field, it may include whole bytes, all of which must be zero.
+func oamdPadding(b *bits) error {
+	for !b.bad && b.end-b.pos >= 8 {
+		if b.read(8) != 0 {
+			return invalid("non-zero OAMD padding")
 		}
 	}
 	return b.padding()
@@ -431,5 +442,5 @@ func (m *Metadata) extended(b *bits) error {
 			}
 		}
 	}
-	return b.padding()
+	return oamdPadding(b)
 }
