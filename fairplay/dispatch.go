@@ -292,3 +292,39 @@ func FormatDispatchFailure(doc map[string]any, defaultMsg string) string {
 	}
 	return base
 }
+
+// DispatchSubKeyBag extracts and base64-decodes the subscription key bag from a
+// decoded subPlaybackDispatch dictionary, if present.
+func DispatchSubKeyBag(doc map[string]any) []byte {
+	if doc == nil {
+		return nil
+	}
+	sources := []map[string]any{doc}
+	if list, ok := doc["songList"].([]any); ok && len(list) > 0 {
+		if item, ok := list[0].(map[string]any); ok {
+			sources = append(sources, item)
+		}
+	}
+	for _, src := range sources {
+		for _, key := range []string{"subKeyBag", "sub-key-bag", "subscription-key-bag"} {
+			switch v := src[key].(type) {
+			case []byte:
+				if len(v) > 0 {
+					return append([]byte(nil), v...)
+				}
+			case string:
+				s := strings.TrimSpace(v)
+				if s == "" {
+					continue
+				}
+				if dec, err := base64.StdEncoding.DecodeString(s); err == nil && len(dec) > 0 {
+					return dec
+				}
+				if dec, err := base64.RawStdEncoding.DecodeString(s); err == nil && len(dec) > 0 {
+					return dec
+				}
+			}
+		}
+	}
+	return nil
+}

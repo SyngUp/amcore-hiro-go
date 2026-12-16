@@ -1,0 +1,48 @@
+package classic
+
+import (
+	"crypto/md5"
+	"encoding/hex"
+	"testing"
+)
+
+func TestClassicAssetExtractionSelectionAndChunks(t *testing.T) {
+	doc := map[string]any{
+		"songList": []any{map[string]any{
+			"assets": []any{
+				map[string]any{"flavor": "SDMV", "URL": "https://cdn.example/sd.m4v", "file-size": 1000, "metadata": map[string]any{"fileExtension": "m4v", "kind": "music-video"}, "sinfs": []any{map[string]any{"id": 1, "sinf2": []byte{1, 2, 3}}}},
+				map[string]any{"flavor": "1080p", "URL": "https://cdn.example/1080.m4v", "file-size": 4000, "metadata": map[string]any{"fileExtension": "m4v", "kind": "music-video"}, "sinfs": []any{map[string]any{"id": 1, "sinf2": []byte{1, 2, 3}}}},
+				map[string]any{"flavor": "hdmv", "URL": "https://cdn.example/720.m4v", "file-size": 2500, "metadata": map[string]any{"fileExtension": "m4v", "kind": "music-video"}, "sinfs": []any{map[string]any{"id": 1, "sinf2": []byte{1, 2, 3}}}},
+			},
+		}},
+	}
+	assets := ExtractClassicAssets(doc)
+	if len(assets) != 3 {
+		t.Fatalf("ExtractClassicAssets = %d", len(assets))
+	}
+	if a, err := SelectClassicAsset(assets, "best", true); err != nil || a.Flavor != "1080p" {
+		t.Fatalf("best = %+v, %v", a, err)
+	}
+	if a, err := SelectClassicAsset(assets, "720p", true); err != nil || a.Flavor != "hdmv" {
+		t.Fatalf("720p = %+v, %v", a, err)
+	}
+	ordered, err := OrderClassicAssets(assets, "sd", true)
+	if err != nil || ordered[0].Flavor != "SDMV" || ordered[1].Flavor != "1080p" {
+		t.Fatalf("ordered = %+v, %v", ordered, err)
+	}
+	desc := DescribeClassicAsset(assets[1])
+	if desc.QualityTier != "1080p" || desc.Resolution != "1920x1080" {
+		t.Fatalf("describe = %+v", desc)
+	}
+	payload := make([]byte, 200)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	h0 := md5.Sum(payload[:100])
+	h1 := md5.Sum(payload[100:200])
+	hAll := md5.Sum(payload)
+	rep := VerifyClassicChunks(payload, &ChunksInfo{ChunkSize: 100, Hashes: []string{hex.EncodeToString(h0[:]), hex.EncodeToString(h1[:])}}, hex.EncodeToString(hAll[:]), 200)
+	if !rep.OK || rep.ChunksChecked != 2 || !rep.MD5Checked {
+		t.Fatalf("report = %+v", rep)
+	}
+}
