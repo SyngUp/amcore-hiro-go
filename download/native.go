@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	amcore "github.com/SyngUp/amcore-hiro-go"
+	"github.com/SyngUp/amcore-hiro-go/classic"
 	"github.com/SyngUp/amcore-hiro-go/hls"
 	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
 	"github.com/SyngUp/amcore-hiro-go/internal/httprange"
@@ -40,6 +41,11 @@ type nativeClient interface {
 	HTTPClient() *http.Client
 }
 
+type classicTrackClient interface {
+	DispatchTrack(context.Context, string, amcore.DispatchOptions) (*amcore.DispatchResult, error)
+	ClassicSeedContext() *classic.ClassicSeedContext
+}
+
 func native(ctx context.Context, c nativeClient, adamID, quality string, dst File) (*Result, error) {
 	if quality == "" {
 		quality = "alac"
@@ -55,9 +61,39 @@ func native(ctx context.Context, c nativeClient, adamID, quality string, dst Fil
 	}
 	headers := map[string]string{"User-Agent": c.CDNHeaders()["User-Agent"]}
 	var title string
+	var prefetched *amcore.DispatchResult
+	var prefetchedErr error
+	var classicClient classicTrackClient
+	if cc, ok := c.(classicTrackClient); ok {
+		classicClient = cc
+		disp, err := cc.DispatchTrack(ctx, adamID, amcore.DispatchOptions{})
+		if err != nil {
+			prefetchedErr = err
+		} else {
+			prefetched = disp
+			title = disp.Title
+			if shouldUseClassicDispatch(disp) {
+				res, handled, err := nativeClassic(ctx, c, cc, adamID, quality, dst, disp, hc, headers)
+				if handled || err != nil {
+					return res, err
+				}
+				// Classic key derivation/fetch failed with an HLS fallback available.
+				prefetched = disp
+			}
+		}
+	}
 	sel, err := playback.SelectEnhancedStream(ctx, playback.EnhancedSelectOptions{
 		SongID: adamID, Codec: codec, MaxSampleRate: limits.MaxSampleRate, MaxBitDepth: limits.MaxBitDepth,
 		DeviceManifest: func(ctx context.Context) (string, error) {
+			if classicClient != nil {
+				if prefetchedErr != nil {
+					return "", prefetchedErr
+				}
+				if prefetched != nil {
+					title = prefetched.Title
+					return prefetched.MasterURL, nil
+				}
+			}
 			disp, err := c.Dispatch(ctx, adamID)
 			if err != nil {
 				return "", err
@@ -161,6 +197,136 @@ func nativeKeySource(ctx context.Context, c nativeClient, adamID string, sel *pl
 		}
 		return decrypters[uniqueURIs[len(uniqueURIs)-1]], nil
 	}, nil
+}
+
+func shouldUseClassicDispatch(disp *amcore.DispatchResult) bool {
+	if disp == nil || len(disp.ClassicAssets) == 0 {
+		return false
+	}
+	if disp.MasterURL == "" {
+		return true
+	}
+	for _, a := range disp.ClassicAssets {
+		if a.IsVideo() {
+			return true
+		}
+	}
+	return false
+}
+
+func nativeClassic(ctx context.Context, c nativeClient, cc classicTrackClient, adamID, quality string, dst File, disp *amcore.DispatchResult, hc *http.Client, headers map[string]string) (*Result, bool, error) {
+	seedCtx := cc.ClassicSeedContext()
+	needBootstrap := seedCtx != nil && !seedCtx.HasAccountMaterial() && seedCtx.FallbackSeed() == nil
+	if needBootstrap {
+		next, err := cc.DispatchTrack(ctx, adamID, amcore.DispatchOptions{Bootstrap: true})
+		if err != nil {
+			if disp.MasterURL == "" {
+				return nil, true, err
+			}
+		} else if len(next.ClassicAssets) > 0 || (disp.MasterURL == "" && next.MasterURL != "") {
+			disp = next
+			seedCtx = cc.ClassicSeedContext()
+		}
+	}
+	if len(disp.ClassicAssets) == 0 {
+		if disp.MasterURL == "" {
+			return nil, true, errors.New("download: dispatch returned no playable assets")
+		}
+		return nil, false, nil
+	}
+	preferVideo := false
+	for _, a := range disp.ClassicAssets {
+		if a.IsVideo() {
+			preferVideo = true
+			break
+		}
+	}
+	ordered, err := classic.OrderClassicAssets(disp.ClassicAssets, "best", preferVideo)
+	if err != nil {
+		return nil, false, nil
+	}
+	var lastErr error
+	for _, asset := range ordered {
+		if err := ctx.Err(); err != nil {
+			return nil, true, err
+		}
+		keys, err := classic.DeriveAssetKeysWithContext(asset.Sinfs, asset.IsVideo(), true, seedCtx)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		data, err := fetchClassicAsset(ctx, hc, asset.URL, headers)
+		if err != nil {
+			lastErr = err
+			if ctx.Err() != nil {
+				return nil, true, err
+			}
+			continue
+		}
+		verify := classic.VerifyClassicChunks(data, asset.Chunks, asset.MD5, asset.FileSize)
+		if !verify.OK {
+			lastErr = fmt.Errorf("download: classic asset verification failed: %s", strings.Join(verify.Errors, "; "))
+			continue
+		}
+		trackKeys := make(map[string]classic.TrackKey, len(keys))
+		for name, km := range keys {
+			trackKeys[name] = classic.TrackKey{Key: km.Key, IV: km.IV}
+		}
+		plain, _, err := classic.DecryptMP4(data, trackKeys, true)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		n, err := dst.save(ctx, func(out *os.File) error {
+			if _, err := out.Write(plain); err != nil {
+				return err
+			}
+			if dst.Progress != nil {
+				dst.Progress(int64(len(plain)), int64(len(plain)))
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, true, err
+		}
+		title := disp.Title
+		if title == "" {
+			if s, ok := asset.Metadata["itemName"].(string); ok {
+				title = strings.TrimSpace(s)
+			}
+		}
+		return &Result{
+			Path: dst.Path, Bytes: n, Title: title,
+			Selection: playback.SelectionResult{RequestedQuality: quality, ActualQuality: "classic", Codec: quality},
+		}, true, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("download: classic assets failed")
+	}
+	if disp.MasterURL != "" {
+		return nil, false, nil
+	}
+	return nil, true, lastErr
+}
+
+func fetchClassicAsset(ctx context.Context, hc *http.Client, rawURL string, headers map[string]string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	req.Header.Set("Accept-Encoding", "identity")
+	res, err := hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("download: classic asset HTTP %d", res.StatusCode)
+	}
+	return io.ReadAll(res.Body)
 }
 
 func resolveQuality(quality string) (string, hls.SelectOptions) {
