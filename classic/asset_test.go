@@ -45,4 +45,15 @@ func TestClassicAssetExtractionSelectionAndChunks(t *testing.T) {
 	if !rep.OK || rep.ChunksChecked != 2 || !rep.MD5Checked {
 		t.Fatalf("report = %+v", rep)
 	}
+	docID := map[string]any{"songList": []any{map[string]any{"assets": []any{map[string]any{
+		"URL": "https://example.invalid/item.m4v", "flavor": "hdmv",
+		"sinfs": []any{map[string]any{"id": "1", "sinf2": makeSeedTestSinf2(TrackTypeVideo, 6, "avc1", 1)}},
+	}}}}}
+	extracted := ExtractClassicAssets(docID)
+	if len(extracted) != 1 || len(extracted[0].Sinfs) != 1 || extracted[0].Sinfs[0].ID != 1 {
+		t.Fatalf("string sinf id not parsed: %+v", extracted)
+	}
+	if tracks := DescribeClassicAsset(extracted[0]).Tracks; len(tracks) != 1 || tracks[0] != "video" {
+		t.Fatalf("string sinf id tracks = %v", tracks)
+	}
 }

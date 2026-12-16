@@ -102,131 +102,161 @@ func classicTrackStbl(data []byte, trakPayload, trakEnd int) (string, rawBox, bo
 	return handler, stbl, true
 }
 
-// ListTrackHandlers returns the 4CC media handler types (e.g. "vide", "soun", "clcp")
-// present in a non-fragmented Classic MP4 container.
-func ListTrackHandlers(data []byte) ([]string, error) {
+type classicTrack struct {
+	handler   string
+	trakStart int
+	stbl      rawBox
+}
+
+func listClassicTracks(data []byte) ([]classicTrack, error) {
 	moov, ok := findRawBox(data, 0, len(data), "moov")
 	if !ok {
 		return nil, errors.New("classic: no moov box in classic media container")
 	}
-	var handlers []string
+	var tracks []classicTrack
 	for _, b := range iterRawBoxes(data, moov.payload, moov.end) {
 		if b.typ != "trak" {
 			continue
 		}
-		if h, _, ok := classicTrackStbl(data, b.payload, b.end); ok {
-			handlers = append(handlers, h)
+		if h, stbl, ok := classicTrackStbl(data, b.payload, b.end); ok {
+			tracks = append(tracks, classicTrack{handler: h, trakStart: b.start, stbl: stbl})
 		}
+	}
+	return tracks, nil
+}
+
+func extractTrackSamples(data []byte, stbl rawBox) ([]SampleSpan, error) {
+	stsz, hasStsz := findRawBox(data, stbl.payload, stbl.end, "stsz")
+	stsc, hasStsc := findRawBox(data, stbl.payload, stbl.end, "stsc")
+	stco, hasStco := findRawBox(data, stbl.payload, stbl.end, "stco")
+	co64, hasCo64 := findRawBox(data, stbl.payload, stbl.end, "co64")
+	if !hasStsz || !hasStsc || (!hasStco && !hasCo64) {
+		return nil, errors.New("classic: missing required sample table boxes (stsz/stsc/stco/co64)")
+	}
+	if stsz.payload+12 > stsz.end || stsc.payload+8 > stsc.end {
+		return nil, errors.New("classic: truncated stsz/stsc box")
+	}
+	fixedSize := binary.BigEndian.Uint32(data[stsz.payload+4 : stsz.payload+8])
+	sampleCount := int(binary.BigEndian.Uint32(data[stsz.payload+8 : stsz.payload+12]))
+	sizes := make([]int64, sampleCount)
+	if fixedSize != 0 {
+		for i := range sampleCount {
+			sizes[i] = int64(fixedSize)
+		}
+	} else {
+		if stsz.payload+12+sampleCount*4 > stsz.end {
+			return nil, errors.New("classic: truncated stsz table")
+		}
+		for i := range sampleCount {
+			off := stsz.payload + 12 + i*4
+			sizes[i] = int64(binary.BigEndian.Uint32(data[off : off+4]))
+		}
+	}
+	var chunks []int64
+	if hasStco {
+		if stco.payload+8 > stco.end {
+			return nil, errors.New("classic: truncated stco box")
+		}
+		chunkCount := int(binary.BigEndian.Uint32(data[stco.payload+4 : stco.payload+8]))
+		if stco.payload+8+chunkCount*4 > stco.end {
+			return nil, errors.New("classic: truncated stco table")
+		}
+		chunks = make([]int64, chunkCount)
+		for i := range chunkCount {
+			off := stco.payload + 8 + i*4
+			chunks[i] = int64(binary.BigEndian.Uint32(data[off : off+4]))
+		}
+	} else {
+		if co64.payload+8 > co64.end {
+			return nil, errors.New("classic: truncated co64 box")
+		}
+		chunkCount := int(binary.BigEndian.Uint32(data[co64.payload+4 : co64.payload+8]))
+		if co64.payload+8+chunkCount*8 > co64.end {
+			return nil, errors.New("classic: truncated co64 table")
+		}
+		chunks = make([]int64, chunkCount)
+		for i := range chunkCount {
+			off := co64.payload + 8 + i*8
+			chunks[i] = int64(binary.BigEndian.Uint64(data[off : off+8]))
+		}
+	}
+	stscCount := int(binary.BigEndian.Uint32(data[stsc.payload+4 : stsc.payload+8]))
+	if stscCount <= 0 {
+		if sampleCount > 0 {
+			return nil, errors.New("classic: empty stsc table for non-empty track")
+		}
+		return nil, nil
+	}
+	if stsc.payload+8+stscCount*12 > stsc.end {
+		return nil, errors.New("classic: truncated stsc table")
+	}
+	type stscEntry struct{ firstChunk, samplesPerChunk int }
+	entries := make([]stscEntry, stscCount)
+	for i := range stscCount {
+		off := stsc.payload + 8 + i*12
+		entries[i] = stscEntry{
+			firstChunk:      int(binary.BigEndian.Uint32(data[off : off+4])),
+			samplesPerChunk: int(binary.BigEndian.Uint32(data[off+4 : off+8])),
+		}
+	}
+	samples := make([]SampleSpan, 0, sampleCount)
+	sampleIdx, entIdx := 0, 0
+	for chunkIdx, chunkOff := range chunks {
+		chunkNum := chunkIdx + 1
+		for entIdx+1 < len(entries) && chunkNum >= entries[entIdx+1].firstChunk {
+			entIdx++
+		}
+		spc := entries[entIdx].samplesPerChunk
+		off := chunkOff
+		for range spc {
+			if sampleIdx >= sampleCount {
+				break
+			}
+			sz := sizes[sampleIdx]
+			samples = append(samples, SampleSpan{Offset: off, Size: sz})
+			off += sz
+			sampleIdx++
+		}
+	}
+	if sampleIdx != sampleCount {
+		return nil, fmt.Errorf("classic: sample table maps %d of %d samples", sampleIdx, sampleCount)
+	}
+	return samples, nil
+}
+
+// ListTrackHandlers returns the 4CC media handler types (e.g. "vide", "soun", "clcp")
+// present in a non-fragmented Classic MP4 container.
+func ListTrackHandlers(data []byte) ([]string, error) {
+	tracks, err := listClassicTracks(data)
+	if err != nil {
+		return nil, err
+	}
+	handlers := make([]string, len(tracks))
+	for i, tr := range tracks {
+		handlers[i] = tr.handler
 	}
 	return handlers, nil
 }
 
-// ListTrackSamples extracts (fileOffset, byteSize) spans for one track handler from moov/stbl.
+// ListTrackSamples extracts (fileOffset, byteSize) spans for all tracks matching
+// one track handler from moov/stbl.
 func ListTrackSamples(data []byte, handler string) ([]SampleSpan, error) {
-	moov, ok := findRawBox(data, 0, len(data), "moov")
-	if !ok {
-		return nil, errors.New("classic: no moov box in classic media container")
+	tracks, err := listClassicTracks(data)
+	if err != nil {
+		return nil, err
 	}
-	for _, b := range iterRawBoxes(data, moov.payload, moov.end) {
-		if b.typ != "trak" {
+	var all []SampleSpan
+	for _, tr := range tracks {
+		if tr.handler != handler {
 			continue
 		}
-		h, stbl, ok := classicTrackStbl(data, b.payload, b.end)
-		if !ok || h != handler {
-			continue
+		samples, err := extractTrackSamples(data, tr.stbl)
+		if err != nil {
+			return nil, err
 		}
-		stsz, hasStsz := findRawBox(data, stbl.payload, stbl.end, "stsz")
-		stsc, hasStsc := findRawBox(data, stbl.payload, stbl.end, "stsc")
-		stco, hasStco := findRawBox(data, stbl.payload, stbl.end, "stco")
-		co64, hasCo64 := findRawBox(data, stbl.payload, stbl.end, "co64")
-		if !hasStsz || !hasStsc || (!hasStco && !hasCo64) {
-			continue
-		}
-		if stsz.payload+12 > stsz.end || stsc.payload+8 > stsc.end {
-			return nil, errors.New("classic: truncated stsz/stsc box")
-		}
-		fixedSize := binary.BigEndian.Uint32(data[stsz.payload+4 : stsz.payload+8])
-		sampleCount := int(binary.BigEndian.Uint32(data[stsz.payload+8 : stsz.payload+12]))
-		sizes := make([]int64, sampleCount)
-		if fixedSize != 0 {
-			for i := range sampleCount {
-				sizes[i] = int64(fixedSize)
-			}
-		} else {
-			if stsz.payload+12+sampleCount*4 > stsz.end {
-				return nil, errors.New("classic: truncated stsz table")
-			}
-			for i := range sampleCount {
-				off := stsz.payload + 12 + i*4
-				sizes[i] = int64(binary.BigEndian.Uint32(data[off : off+4]))
-			}
-		}
-		var chunks []int64
-		if hasStco {
-			if stco.payload+8 > stco.end {
-				return nil, errors.New("classic: truncated stco box")
-			}
-			chunkCount := int(binary.BigEndian.Uint32(data[stco.payload+4 : stco.payload+8]))
-			if stco.payload+8+chunkCount*4 > stco.end {
-				return nil, errors.New("classic: truncated stco table")
-			}
-			chunks = make([]int64, chunkCount)
-			for i := range chunkCount {
-				off := stco.payload + 8 + i*4
-				chunks[i] = int64(binary.BigEndian.Uint32(data[off : off+4]))
-			}
-		} else {
-			if co64.payload+8 > co64.end {
-				return nil, errors.New("classic: truncated co64 box")
-			}
-			chunkCount := int(binary.BigEndian.Uint32(data[co64.payload+4 : co64.payload+8]))
-			if co64.payload+8+chunkCount*8 > co64.end {
-				return nil, errors.New("classic: truncated co64 table")
-			}
-			chunks = make([]int64, chunkCount)
-			for i := range chunkCount {
-				off := co64.payload + 8 + i*8
-				chunks[i] = int64(binary.BigEndian.Uint64(data[off : off+8]))
-			}
-		}
-		stscCount := int(binary.BigEndian.Uint32(data[stsc.payload+4 : stsc.payload+8]))
-		if stscCount <= 0 {
-			return nil, nil
-		}
-		if stsc.payload+8+stscCount*12 > stsc.end {
-			return nil, errors.New("classic: truncated stsc table")
-		}
-		type stscEntry struct{ firstChunk, samplesPerChunk int }
-		entries := make([]stscEntry, stscCount)
-		for i := range stscCount {
-			off := stsc.payload + 8 + i*12
-			entries[i] = stscEntry{
-				firstChunk:      int(binary.BigEndian.Uint32(data[off : off+4])),
-				samplesPerChunk: int(binary.BigEndian.Uint32(data[off+4 : off+8])),
-			}
-		}
-		samples := make([]SampleSpan, 0, sampleCount)
-		sampleIdx, entIdx := 0, 0
-		for chunkIdx, chunkOff := range chunks {
-			chunkNum := chunkIdx + 1
-			for entIdx+1 < len(entries) && chunkNum >= entries[entIdx+1].firstChunk {
-				entIdx++
-			}
-			spc := entries[entIdx].samplesPerChunk
-			off := chunkOff
-			for range spc {
-				if sampleIdx >= sampleCount {
-					break
-				}
-				sz := sizes[sampleIdx]
-				samples = append(samples, SampleSpan{Offset: off, Size: sz})
-				off += sz
-				sampleIdx++
-			}
-		}
-		return samples, nil
+		all = append(all, samples...)
 	}
-	return nil, nil
+	return all, nil
 }
 
 // DecryptAudioSamples decrypts Classic full-sample AES-128-CBC audio or subtitle samples in place.
@@ -379,9 +409,10 @@ func classicSampleEntryChildren(buf []byte, handler string, entryPayload, entryE
 	return nil
 }
 
-// PatchClassicCodecBoxes patches encrypted codec sample entries inside moov/trak
-// stsd for tracks whose hdlr is in handlers (nil means all tracks).
-func PatchClassicCodecBoxes(buf []byte, handlers []string) map[string]int {
+// patchClassicCodecBoxes patches encrypted codec sample entries inside moov/trak
+// stsd for tracks matching handlers (nil means all handlers) and allowedTracks
+// (nil means all tracks).
+func patchClassicCodecBoxes(buf []byte, handlers []string, allowedTracks map[int]bool) map[string]int {
 	counts := map[string]int{"mp4a": 0, "avc1": 0, "free": 0}
 	moov, ok := findRawBox(buf, 0, len(buf), "moov")
 	if !ok {
@@ -396,6 +427,9 @@ func PatchClassicCodecBoxes(buf []byte, handlers []string) map[string]int {
 	entryMap := map[string]string{"drms": "mp4a", "drmi": "avc1", "p608": "c608"}
 	for _, b := range iterRawBoxes(buf, moov.payload, moov.end) {
 		if b.typ != "trak" {
+			continue
+		}
+		if allowedTracks != nil && !allowedTracks[b.start] {
 			continue
 		}
 		handler, stbl, ok := classicTrackStbl(buf, b.payload, b.end)
@@ -431,6 +465,12 @@ func PatchClassicCodecBoxes(buf []byte, handlers []string) map[string]int {
 	return counts
 }
 
+// PatchClassicCodecBoxes patches encrypted codec sample entries inside moov/trak
+// stsd for tracks whose hdlr is in handlers (nil means all tracks).
+func PatchClassicCodecBoxes(buf []byte, handlers []string) map[string]int {
+	return patchClassicCodecBoxes(buf, handlers, nil)
+}
+
 // PatchCodecBoxes patches all Classic encrypted codec boxes in buf.
 func PatchCodecBoxes(buf []byte) map[string]int {
 	return PatchClassicCodecBoxes(buf, nil)
@@ -440,51 +480,86 @@ func PatchCodecBoxes(buf []byte) map[string]int {
 // audio, video, and subtitle tracks.
 func DecryptMP4(data []byte, keysByTrack map[string]TrackKey, patchBoxes bool) ([]byte, *DecryptStats, error) {
 	buf := bytes.Clone(data)
-	handlers, err := ListTrackHandlers(buf)
+	tracks, err := listClassicTracks(buf)
 	if err != nil {
 		return nil, nil, err
 	}
-	present := make(map[string]bool, len(handlers))
-	for _, h := range handlers {
-		present[h] = true
-	}
 	tracksDecrypted := make(map[string]int)
-	var decryptedHandlers []string
+	decryptedTrackStarts := make(map[int]bool)
 	for _, trackName := range []string{"audio", "video", "subtitle"} {
 		handler := TrackHandlers[trackName]
-		if !present[handler] {
+		var matching []classicTrack
+		for _, tr := range tracks {
+			if tr.handler == handler {
+				matching = append(matching, tr)
+			}
+		}
+		if len(matching) == 0 {
 			continue
 		}
 		tk, ok := keysByTrack[trackName]
 		if !ok {
 			continue
 		}
-		samples, err := ListTrackSamples(buf, handler)
-		if err != nil {
-			return nil, nil, err
+		type trackWork struct {
+			track   classicTrack
+			samples []SampleSpan
 		}
-		decryptedHandlers = append(decryptedHandlers, handler)
-		if len(samples) == 0 {
-			tracksDecrypted[trackName] = 0
-			continue
+		works := make([]trackWork, 0, len(matching))
+		for _, tr := range matching {
+			samples, err := extractTrackSamples(buf, tr.stbl)
+			if err != nil {
+				return nil, nil, fmt.Errorf("classic: %s track samples: %w", trackName, err)
+			}
+			works = append(works, trackWork{track: tr, samples: samples})
 		}
-		var n int
-		if trackName == "video" {
-			n, err = DecryptVideoSamples(buf, samples, tk.Key, tk.IV)
-		} else {
-			n, err = DecryptAudioSamples(buf, samples, tk.Key, tk.IV)
+		total := 0
+		for _, w := range works {
+			var n int
+			if trackName == "video" {
+				n, err = DecryptVideoSamples(buf, w.samples, tk.Key, tk.IV)
+			} else {
+				n, err = DecryptAudioSamples(buf, w.samples, tk.Key, tk.IV)
+			}
+			if err != nil {
+				return nil, nil, fmt.Errorf("classic: decrypt %s track: %w", trackName, err)
+			}
+			total += n
+			decryptedTrackStarts[w.track.trakStart] = true
 		}
-		if err != nil {
-			return nil, nil, err
-		}
-		tracksDecrypted[trackName] = n
+		tracksDecrypted[trackName] = total
 	}
 	if len(tracksDecrypted) == 0 {
 		return nil, nil, errors.New("classic: no matching encrypted tracks decrypted in classic container")
 	}
 	patched := map[string]int{"mp4a": 0, "avc1": 0, "free": 0}
 	if patchBoxes {
-		patched = PatchClassicCodecBoxes(buf, decryptedHandlers)
+		patched = patchClassicCodecBoxes(buf, nil, decryptedTrackStarts)
 	}
 	return buf, &DecryptStats{TracksDecrypted: tracksDecrypted, BoxesPatched: patched, TotalBytes: len(buf)}, nil
+}
+
+// InspectTrackCodecs returns each track handler's sample entry 4CC tags.
+func InspectTrackCodecs(data []byte) map[string][]string {
+	out := map[string][]string{}
+	tracks, err := listClassicTracks(data)
+	if err != nil {
+		return out
+	}
+	for _, tr := range tracks {
+		stsd, ok := findRawBox(data, tr.stbl.payload, tr.stbl.end, "stsd")
+		if !ok || stsd.payload+8 > stsd.end {
+			continue
+		}
+		entryCount := int(binary.BigEndian.Uint32(data[stsd.payload+4 : stsd.payload+8]))
+		seen := 0
+		for _, e := range iterRawBoxes(data, stsd.payload+8, stsd.end) {
+			if seen >= entryCount {
+				break
+			}
+			seen++
+			out[tr.handler] = append(out[tr.handler], e.typ)
+		}
+	}
+	return out
 }

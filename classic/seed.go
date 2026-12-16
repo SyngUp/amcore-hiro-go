@@ -228,6 +228,9 @@ func (c *ClassicSeedContext) ResolveSeed(sinf2 []byte) ([]byte, error) {
 			return nil, err
 		}
 		c.mu.Lock()
+		if c.cache == nil {
+			c.cache = map[string][]byte{}
+		}
 		c.cache[key] = copyBytes(seed)
 		c.mu.Unlock()
 		return seed, nil
@@ -247,8 +250,11 @@ func (c *ClassicSeedContext) ResolveSeed(sinf2 []byte) ([]byte, error) {
 			if err != nil {
 				return nil, err
 			}
-			derived = &seedFields{x16: x16, c384: c384, mid60: material.Mid60}
+			derived = &seedFields{x16: x16, c384: c384}
 			c.mu.Lock()
+			if c.materialCache == nil {
+				c.materialCache = map[string]*seedFields{}
+			}
 			c.materialCache[mkey] = derived
 			c.mu.Unlock()
 		}
@@ -259,11 +265,14 @@ func (c *ClassicSeedContext) ResolveSeed(sinf2 []byte) ([]byte, error) {
 		if cached != nil {
 			return copyBytes(cached), nil
 		}
-		seed, err := DeriveSeed(derived.x16, derived.c384, derived.mid60, meta10, meta18)
+		seed, err := DeriveSeed(derived.x16, derived.c384, material.Mid60, meta10, meta18)
 		if err != nil {
 			return nil, err
 		}
 		c.mu.Lock()
+		if c.cache == nil {
+			c.cache = map[string][]byte{}
+		}
 		c.cache[key] = copyBytes(seed)
 		c.mu.Unlock()
 		return seed, nil

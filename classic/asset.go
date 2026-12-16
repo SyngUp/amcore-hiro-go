@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -367,8 +368,10 @@ func OrderClassicAssets(assets []ClassicAsset, videoQuality string, preferVideo 
 		return nil, err
 	}
 	rest := make([]ClassicAsset, 0, len(assets)-1)
+	skipped := false
 	for _, a := range assets {
-		if a.Flavor == primary.Flavor && a.URL == primary.URL {
+		if !skipped && a.Flavor == primary.Flavor && a.URL == primary.URL {
+			skipped = true
 			continue
 		}
 		rest = append(rest, a)
@@ -475,12 +478,23 @@ func anyToInt64(v any) int64 {
 	switch x := v.(type) {
 	case int:
 		return int64(x)
+	case int32:
+		return int64(x)
 	case int64:
 		return x
+	case uint:
+		return int64(x)
+	case uint32:
+		return int64(x)
 	case uint64:
 		return int64(x)
 	case float64:
 		return int64(x)
+	case string:
+		n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
+		if err == nil {
+			return n
+		}
 	}
 	return 0
 }

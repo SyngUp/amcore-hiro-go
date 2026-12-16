@@ -15,12 +15,15 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	mp4ff "github.com/Eyevinn/mp4ff/mp4"
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/classic"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/hls"
+	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 	"github.com/SyngUp/amcore-hiro-go/mp4"
 )
 
@@ -286,5 +289,88 @@ func TestNativeChecksRequestedByteRange(t *testing.T) {
 				t.Fatalf("output=%q, err=%v", b.String(), err)
 			}
 		})
+	}
+}
+
+type classicReviewClient struct {
+	*nativeTestClient
+	seed          *classic.ClassicSeedContext
+	first, second *amcore.DispatchResult
+}
+
+func (c *classicReviewClient) DispatchTrack(ctx context.Context, id string, o amcore.DispatchOptions) (*amcore.DispatchResult, error) {
+	if o.Bootstrap {
+		return c.second, nil
+	}
+	return c.first, nil
+}
+
+func (c *classicReviewClient) ClassicSeedContext() *classic.ClassicSeedContext { return c.seed }
+
+func TestNativeClassicFallbackAndBootstrapHLS(t *testing.T) {
+	audio, initLen := nativeTestAudio(t)
+	var masterHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/master.m3u8":
+			masterHits.Add(1)
+			fmt.Fprint(w, "#EXTM3U\n#EXT-X-STREAM-INF:AUDIO=\"audio-stereo-256\"\nmedia.m3u8\n")
+		case "/media.m3u8":
+			fmt.Fprintf(w, "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://itunes.apple.com/afs_test\"\n#EXT-X-MAP:URI=\"file.mp4\",BYTERANGE=\"%d@0\"\n#EXTINF:1,\n#EXT-X-BYTERANGE:%d@%d\nfile.mp4\n", initLen, audio.Len()-initLen, initLen)
+		default:
+			w.Write(audio.Bytes())
+		}
+	}))
+	defer srv.Close()
+	seed, _ := classic.NewClassicSeedContext(classic.SeedContextOptions{})
+	bad := []classic.ClassicAsset{{Flavor: "hdmv", Sinfs: []classic.SinfEntry{{ID: 1, Sinf2: []byte{1}}}}}
+	master := srv.URL + "/master.m3u8"
+	cases := []struct {
+		name          string
+		first, second *amcore.DispatchResult
+		wantMaster    int32
+		wantWeb       int
+	}{
+		{"classic-only-then-hls", &amcore.DispatchResult{ClassicAssets: bad}, &amcore.DispatchResult{MasterURL: master}, 1, 0},
+		{"classic+hls-then-classic-only", &amcore.DispatchResult{ClassicAssets: bad, MasterURL: master}, &amcore.DispatchResult{ClassicAssets: bad}, 1, 0},
+		{"classic-only-then-classic+hls", &amcore.DispatchResult{ClassicAssets: bad}, &amcore.DispatchResult{ClassicAssets: bad, MasterURL: master}, 1, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &classicReviewClient{nativeTestClient: &nativeTestClient{Client: srv.Client()}, seed: seed, first: tc.first, second: tc.second}
+			if _, err := native(t.Context(), c, "123", "aac", File{Path: t.TempDir() + "/out.m4a"}); err != nil {
+				t.Fatal(err)
+			}
+			hits := masterHits.Swap(0)
+			if hits != tc.wantMaster || c.web != tc.wantWeb {
+				t.Fatalf("master hits=%d web=%d", hits, c.web)
+			}
+		})
+	}
+	// Classic-only failure must still reach the legacy AAC WebPlayback fallback.
+	c := &classicReviewClient{nativeTestClient: &nativeTestClient{Client: srv.Client(), media: srv.URL + "/media.m3u8"}, seed: seed,
+		first: &amcore.DispatchResult{ClassicAssets: bad}, second: &amcore.DispatchResult{ClassicAssets: bad}}
+	var nc nativeClient = c
+	if _, err := native(t.Context(), nc, "123", "aac", File{Path: t.TempDir() + "/out.m4a"}); err != nil || c.web != 1 {
+		t.Fatalf("web fallback: web=%d err=%v", c.web, err)
+	}
+}
+
+func TestFetchClassicAssetPreservesCooldown(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "17")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+	_, err := fetchClassicAsset(t.Context(), srv.Client(), srv.URL, map[string]string{"User-Agent": "test"})
+	if status, ok := mediahttp.Cooldown(err); !ok || status.StatusCode != http.StatusTooManyRequests || status.RetryAfter != 17*time.Second {
+		t.Fatalf("cooldown lost: %+v %v", status, err)
+	}
+}
+
+func TestClassicSelectionCodecReportsActualAudio(t *testing.T) {
+	audio, _ := nativeTestAudio(t)
+	if got := classicSelectionCodec(audio.Bytes()); got != "aac" {
+		t.Fatalf("classicSelectionCodec = %q, want aac", got)
 	}
 }

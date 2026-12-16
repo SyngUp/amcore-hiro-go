@@ -16,7 +16,7 @@ func makeTestBox(boxType string, payload []byte) []byte {
 	return out
 }
 
-func buildClassicMP4Test(t *testing.T, vidSamples [][]byte, vk, viv []byte, audSamples [][]byte, ak, aiv []byte, subSamples [][]byte, sk, siv []byte, useCo64 bool, subEntryTag string) []byte {
+func buildClassicMP4Test(t *testing.T, vidSamples [][]byte, vk, viv []byte, audSamples [][]byte, ak, aiv []byte, subSamples [][]byte, sk, siv []byte, useCo64 bool, subEntryTag string, extraAudSamples [][]byte) []byte {
 	t.Helper()
 	encryptAudio := func(s, k, iv []byte) []byte {
 		out := bytes.Clone(s)
@@ -79,6 +79,16 @@ func buildClassicMP4Test(t *testing.T, vidSamples [][]byte, vk, viv []byte, audS
 	if len(audSamples) > 0 {
 		td := trackDef{hdlr: "soun", entryTag: "drms"}
 		for _, s := range audSamples {
+			td.offs = append(td.offs, len(mdatPayload))
+			enc := encryptAudio(s, ak, aiv)
+			td.samples = append(td.samples, enc)
+			mdatPayload = append(mdatPayload, enc...)
+		}
+		defs = append(defs, td)
+	}
+	if len(extraAudSamples) > 0 {
+		td := trackDef{hdlr: "soun", entryTag: "drms"}
+		for _, s := range extraAudSamples {
 			td.offs = append(td.offs, len(mdatPayload))
 			enc := encryptAudio(s, ak, aiv)
 			td.samples = append(td.samples, enc)
@@ -158,7 +168,7 @@ func TestDecryptClassicMP4TracksAndScopedBoxPatch(t *testing.T) {
 	audS0 := append(bytes.Repeat([]byte("AUDIO_SAMPLE_0__"), 4), []byte("TAIL3")...)
 	audS1 := []byte("SHORT9BYT")
 	subS0 := append([]byte{0, 0, 0, 0x20, 'c', 'd', 'a', 't'}, []byte("HELLO_SUBTITLE!!END5")...)
-	enc := buildClassicMP4Test(t, [][]byte{vidS0, vidS1}, kv, ivv, [][]byte{audS0, audS1}, ka, iva, [][]byte{subS0}, ks, ivs, false, "p608")
+	enc := buildClassicMP4Test(t, [][]byte{vidS0, vidS1}, kv, ivv, [][]byte{audS0, audS1}, ka, iva, [][]byte{subS0}, ks, ivs, false, "p608", nil)
 	pt, stats, err := DecryptMP4(enc, map[string]TrackKey{
 		"video": {Key: kv, IV: ivv}, "audio": {Key: ka, IV: iva}, "subtitle": {Key: ks, IV: ivs},
 	}, true)
@@ -189,7 +199,7 @@ func TestDecryptClassicMP4PartialTrackKeepsUnprocessedSubtitle(t *testing.T) {
 	ka, iva := rampBytes(16), rampBytes(16)
 	ks, ivs := rampBytes(32)[:16], rampBytes(32)[16:]
 	subPT := []byte("SUBTITLE_SAMPLE!SUBTITLE_SAMPLE!")
-	enc := buildClassicMP4Test(t, nil, nil, nil, [][]byte{bytes.Repeat([]byte("A"), 32)}, ka, iva, [][]byte{subPT}, ks, ivs, false, "p608")
+	enc := buildClassicMP4Test(t, nil, nil, nil, [][]byte{bytes.Repeat([]byte("A"), 32)}, ka, iva, [][]byte{subPT}, ks, ivs, false, "p608", nil)
 	subBefore, _ := ListTrackSamples(enc, "clcp")
 	encSub := bytes.Clone(enc[subBefore[0].Offset : subBefore[0].Offset+subBefore[0].Size])
 	pt, stats, err := DecryptMP4(enc, map[string]TrackKey{"audio": {Key: ka, IV: iva}}, true)
@@ -205,5 +215,46 @@ func TestDecryptClassicMP4PartialTrackKeepsUnprocessedSubtitle(t *testing.T) {
 	subAfter, _ := ListTrackSamples(pt, "clcp")
 	if !bytes.Equal(pt[subAfter[0].Offset:subAfter[0].Offset+subAfter[0].Size], encSub) {
 		t.Fatal("unprocessed subtitle sample modified")
+	}
+}
+
+func TestDecryptClassicMP4MultipleAudioTracks(t *testing.T) {
+	ka, iva := rampBytes(16), rampBytes(16)
+	aud0 := bytes.Repeat([]byte("FIRST_TRACK_AUDIO!"), 4)
+	aud1 := bytes.Repeat([]byte("SECOND_TRACK_AUDIO"), 4)
+	enc := buildClassicMP4Test(t, nil, nil, nil, [][]byte{aud0}, ka, iva, nil, nil, nil, false, "", [][]byte{aud1})
+	pt, stats, err := DecryptMP4(enc, map[string]TrackKey{"audio": {Key: ka, IV: iva}}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.TracksDecrypted["audio"] != 2 || stats.BoxesPatched["mp4a"] != 2 {
+		t.Fatalf("stats = %+v", stats)
+	}
+	spans, err := ListTrackSamples(pt, "soun")
+	if err != nil || len(spans) != 2 {
+		t.Fatalf("spans = %+v, %v", spans, err)
+	}
+	if !bytes.Equal(pt[spans[0].Offset:spans[0].Offset+spans[0].Size], aud0) ||
+		!bytes.Equal(pt[spans[1].Offset:spans[1].Offset+spans[1].Size], aud1) {
+		t.Fatal("multi-track audio samples mismatch")
+	}
+}
+
+func TestDecryptClassicMP4RejectsIncompleteSampleMapping(t *testing.T) {
+	ka, iva := rampBytes(16), rampBytes(16)
+	enc := buildClassicMP4Test(t, nil, nil, nil, [][]byte{bytes.Repeat([]byte("A"), 32), bytes.Repeat([]byte("B"), 32)}, ka, iva, nil, nil, nil, false, "", nil)
+	idx := bytes.Index(enc, []byte("stsc"))
+	if idx < 0 {
+		t.Fatal("stsc not found")
+	}
+	missing := bytes.Clone(enc)
+	copy(missing[idx:idx+4], "free")
+	if _, _, err := DecryptMP4(missing, map[string]TrackKey{"audio": {Key: ka, IV: iva}}, true); err == nil {
+		t.Fatal("expected error for missing stsc")
+	}
+	partial := bytes.Clone(enc)
+	copy(partial[idx+16:idx+20], []byte{0, 0, 0, 1})
+	if _, _, err := DecryptMP4(partial, map[string]TrackKey{"audio": {Key: ka, IV: iva}}, true); err == nil {
+		t.Fatal("expected error for partially mapped sample table")
 	}
 }

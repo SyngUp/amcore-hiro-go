@@ -12,6 +12,7 @@ import (
 
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/classic"
+	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/hls"
 	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
 	"github.com/SyngUp/amcore-hiro-go/internal/httprange"
@@ -73,12 +74,21 @@ func native(ctx context.Context, c nativeClient, adamID, quality string, dst Fil
 			prefetched = disp
 			title = disp.Title
 			if shouldUseClassicDispatch(disp) {
-				res, handled, err := nativeClassic(ctx, c, cc, adamID, quality, dst, disp, hc, headers)
-				if handled || err != nil {
-					return res, err
+				res, latest, handled, classicErr := nativeClassic(ctx, c, cc, adamID, quality, dst, disp, hc, headers)
+				if latest != nil {
+					prefetched = latest
+					prefetchedErr = nil
+					title = latest.Title
 				}
-				// Classic key derivation/fetch failed with an HLS fallback available.
-				prefetched = disp
+				if handled {
+					return res, classicErr
+				}
+				if prefetched == nil || prefetched.MasterURL == "" {
+					prefetched = nil
+					prefetchedErr = fairplay.ErrNoHLSPlaylist
+				} else {
+					prefetchedErr = nil
+				}
 			}
 		}
 	}
@@ -91,6 +101,9 @@ func native(ctx context.Context, c nativeClient, adamID, quality string, dst Fil
 				}
 				if prefetched != nil {
 					title = prefetched.Title
+					if prefetched.MasterURL == "" {
+						return "", fairplay.ErrNoHLSPlaylist
+					}
 					return prefetched.MasterURL, nil
 				}
 			}
@@ -214,25 +227,29 @@ func shouldUseClassicDispatch(disp *amcore.DispatchResult) bool {
 	return false
 }
 
-func nativeClassic(ctx context.Context, c nativeClient, cc classicTrackClient, adamID, quality string, dst File, disp *amcore.DispatchResult, hc *http.Client, headers map[string]string) (*Result, bool, error) {
+func nativeClassic(ctx context.Context, c nativeClient, cc classicTrackClient, adamID, quality string, dst File, disp *amcore.DispatchResult, hc *http.Client, headers map[string]string) (*Result, *amcore.DispatchResult, bool, error) {
 	seedCtx := cc.ClassicSeedContext()
 	needBootstrap := seedCtx != nil && !seedCtx.HasAccountMaterial() && seedCtx.FallbackSeed() == nil
 	if needBootstrap {
 		next, err := cc.DispatchTrack(ctx, adamID, amcore.DispatchOptions{Bootstrap: true})
 		if err != nil {
-			if disp.MasterURL == "" {
-				return nil, true, err
+			if ctx.Err() != nil {
+				return nil, disp, true, err
 			}
-		} else if len(next.ClassicAssets) > 0 || (disp.MasterURL == "" && next.MasterURL != "") {
-			disp = next
+		} else if next != nil {
+			merged := *next
+			if merged.MasterURL == "" {
+				merged.MasterURL = disp.MasterURL
+			}
+			if len(merged.ClassicAssets) == 0 {
+				merged.ClassicAssets = disp.ClassicAssets
+			}
+			disp = &merged
 			seedCtx = cc.ClassicSeedContext()
 		}
 	}
 	if len(disp.ClassicAssets) == 0 {
-		if disp.MasterURL == "" {
-			return nil, true, errors.New("download: dispatch returned no playable assets")
-		}
-		return nil, false, nil
+		return nil, disp, false, nil
 	}
 	preferVideo := false
 	for _, a := range disp.ClassicAssets {
@@ -243,23 +260,32 @@ func nativeClassic(ctx context.Context, c nativeClient, cc classicTrackClient, a
 	}
 	ordered, err := classic.OrderClassicAssets(disp.ClassicAssets, "best", preferVideo)
 	if err != nil {
-		return nil, false, nil
+		return nil, disp, false, err
+	}
+	assetHC := hc
+	if hc != nil && hc.Timeout > 0 {
+		clone := *hc
+		clone.Timeout = 0
+		assetHC = &clone
 	}
 	var lastErr error
 	for _, asset := range ordered {
 		if err := ctx.Err(); err != nil {
-			return nil, true, err
+			return nil, disp, true, err
 		}
 		keys, err := classic.DeriveAssetKeysWithContext(asset.Sinfs, asset.IsVideo(), true, seedCtx)
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		data, err := fetchClassicAsset(ctx, hc, asset.URL, headers)
+		data, err := fetchClassicAsset(ctx, assetHC, asset.URL, headers)
 		if err != nil {
 			lastErr = err
 			if ctx.Err() != nil {
-				return nil, true, err
+				return nil, disp, true, err
+			}
+			if _, cooldown := mediahttp.Cooldown(err); cooldown {
+				return nil, disp, true, err
 			}
 			continue
 		}
@@ -287,7 +313,7 @@ func nativeClassic(ctx context.Context, c nativeClient, cc classicTrackClient, a
 			return nil
 		})
 		if err != nil {
-			return nil, true, err
+			return nil, disp, true, err
 		}
 		title := disp.Title
 		if title == "" {
@@ -297,16 +323,42 @@ func nativeClassic(ctx context.Context, c nativeClient, cc classicTrackClient, a
 		}
 		return &Result{
 			Path: dst.Path, Bytes: n, Title: title,
-			Selection: playback.SelectionResult{RequestedQuality: quality, ActualQuality: "classic", Codec: quality},
-		}, true, nil
+			Selection: playback.SelectionResult{RequestedQuality: quality, ActualQuality: "classic", Codec: classicSelectionCodec(plain)},
+		}, disp, true, nil
 	}
 	if lastErr == nil {
 		lastErr = errors.New("download: classic assets failed")
 	}
-	if disp.MasterURL != "" {
-		return nil, false, nil
+	return nil, disp, false, lastErr
+}
+
+func classicSelectionCodec(plain []byte) string {
+	codecs := classic.InspectTrackCodecs(plain)
+	for _, tag := range codecs["soun"] {
+		switch strings.ToLower(tag) {
+		case "alac":
+			return "alac"
+		case "ec-3":
+			return "ec3"
+		case "ac-3":
+			return "ac3"
+		}
 	}
-	return nil, true, lastErr
+	if len(codecs["soun"]) > 0 {
+		return "aac"
+	}
+	for _, tag := range codecs["vide"] {
+		switch strings.ToLower(tag) {
+		case "avc1":
+			return "h264"
+		case "hvc1", "hev1":
+			return "hevc"
+		}
+	}
+	if len(codecs["vide"]) > 0 {
+		return strings.ToLower(codecs["vide"][0])
+	}
+	return "classic"
 }
 
 func fetchClassicAsset(ctx context.Context, hc *http.Client, rawURL string, headers map[string]string) ([]byte, error) {
@@ -324,7 +376,7 @@ func fetchClassicAsset(ctx context.Context, hc *http.Client, rawURL string, head
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("download: classic asset HTTP %d", res.StatusCode)
+		return nil, mediahttp.Failure(res)
 	}
 	return io.ReadAll(res.Body)
 }

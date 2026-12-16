@@ -119,3 +119,56 @@ func bytesRepeatRange(n int) []byte {
 	}
 	return b
 }
+
+func TestSeedContextMaterialCacheTracksMid60(t *testing.T) {
+	sids, _ := hex.DecodeString("000a000206ee7cdd8183a7533c85ed0818707305458a2d63758286974c1033aa23a1dc5b20d4efb1dd079f1f6b9282b238c1f81b186be2e0c4f6b9fd007f3c6f04de8a24ad22afc4db2b98ed77168adbef6eadb817fa0dd8f2096476650952da48adaf44d90eb3c21bea5a93340c490adebd3c57c9a80068cff5563dd65bbcf4f4ae27877182a7b862dd3d9a19a16320dad1b758fddb995d1e2a75293f89d696bd8d23b2b6e156fca13fba40e288cce6ce94b02f4e77e0ca0c50d63094353f729a037e91507f45ff968c7544d76c51d468855bfd5cdd34509197a2aa65ebf810cc8ba4e10619ecf193bcc02e73e6569fd873d55ea492e82ee2c9ed1a885255fd423d9653a4631f6f59f0f2c2c8b5aea05607195f46193ca3856d42b341495c2e61b13c0c8cdfbe0fce8925f7e82a46a0c52e68816e0a65753003213fec65dd5bf54b064ab7f9d55de266c1fb55c0a93b222b85f621eaa55ad7c148a42be46104d4f080bcff8a7bcb2a2688e905ddca530065895d31fedabdf8bfea6eeb7e865632c1550c65c5871cf829744645f0d8cadb02fbc940bad0554c293ded0af70c584eccb161b144417f7bd41596e9cbf759377e89d8a847c29f01da7240b009f58b3fa8d079e8ac206a6c87f43f963fcdad8a28ec55d17c1971f4cdc1a9dc5dae08944249ae72b6f8c46ceedcce384352c8aabea3704bc128004116549b7cb7c2518ceebfabb4b6c9a7b49cd07e0ceb25a0308c39639d07da5510c0af72d0bab3ade409e28acb599e77667401b93ec53db198d9c4016157611d28c2bb3b55e68256b2d6f95af03d9a19c75408a8cb8590daaa8453e6e0d7cfd7e36324df60195d")
+	aid := "9e1d4bc5ffc163b0"
+	sinf := makeSeedTestSinf2(TrackTypeVideo, 6, "avc1", 1)
+	midA := rampBytes(60)
+	midB := bytes.Repeat([]byte{7}, 60)
+	c, err := NewClassicSeedContext(SeedContextOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetAccountMaterial(sids, aid, midA); err != nil {
+		t.Fatal(err)
+	}
+	old, err := c.ResolveSeed(sinf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetAccountMaterial(sids, aid, midB); err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.ResolveSeed(sinf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := DeriveSeedForSinf2(sids, aid, midB, sinf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(old, got) || !bytes.Equal(got, want) {
+		t.Fatal("material cache returned stale mid60-derived seed")
+	}
+}
+
+func TestSeedContextZeroValueUsable(t *testing.T) {
+	var c ClassicSeedContext
+	sinf := makeSeedTestSinf2(TrackTypeVideo, 6, "avc1", 1)
+	if err := c.SetAccountFields(rampBytes(16), rampBytes(384), rampBytes(60)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.ResolveSeed(sinf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta10, meta18, err := ParseSinf2Metadata(sinf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := DeriveSeed(rampBytes(16), rampBytes(384), rampBytes(60), meta10, meta18)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("zero-value context seed mismatch: %v", err)
+	}
+}
