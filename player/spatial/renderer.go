@@ -12,11 +12,18 @@ type Renderer struct {
 	layout, speakers Layout
 	labels           []string
 	rotation         rotation
+	lastPose         rotation
 	ears             *binaural
 	current, target  [MaxObjects]gains
 	remaining        int
 	started          bool
 	reached          bool // an authored target was reached in the last Render
+	hasLast          bool
+	lastObjects      int
+	lastLFE          int
+	lastBed          [MaxObjects]string
+	lastDistribute   bool
+	lastObj          [MaxObjects]Object
 	// A start time can include up to 2047 samples of EMDF offset and 2047
 	// of OAMD offset. At most three generations of updates can be pending.
 	events [3 * MaxUpdates]event
@@ -24,9 +31,16 @@ type Renderer struct {
 }
 
 type event struct {
-	at, ramp int
-	target   [MaxObjects]gains
+	at, ramp   int
+	target     [MaxObjects]gains
+	objects    int
+	lfe        int
+	bed        [MaxObjects]string
+	distribute bool
+	raw        [MaxObjects]Object
 }
+
+const poseRampSamples = 256 // ~5.3 ms @ 48 kHz for smooth continuous head turns
 
 // NewRenderer creates a speaker renderer or a 48 kHz virtual 7.1.4 headphone
 // renderer. The latter uses measured SADIE II KEMAR impulse responses.
@@ -52,6 +66,8 @@ func (r *Renderer) Reset() {
 	r.remaining, r.count = 0, 0
 	r.started = false
 	r.reached = false
+	r.hasLast = false
+	r.lastPose = r.rotation
 	if r.ears != nil {
 		r.ears.reset()
 	}
@@ -133,6 +149,14 @@ func (r *Renderer) Render(f *Frame, dst []float32) error {
 		return invalid("too many pending updates")
 	}
 	r.reached = f.Discontinuity
+	poseChanged := r.ears != nil && r.rotation != r.lastPose
+	if poseChanged {
+		// Re-pan any previously deferred OAMD updates under the new head pose
+		// so queued future transitions never snap back to an older orientation.
+		for i := range r.count {
+			r.repanEvent(&r.events[i])
+		}
+	}
 	for i := range m.Updates {
 		u := &m.Update[i]
 		// Insertion sort the short queue. A later packet may schedule updates
@@ -143,11 +167,32 @@ func (r *Renderer) Render(f *Frame, dst []float32) error {
 			k--
 		}
 		e := &r.events[k]
-		*e = event{at: u.Start, ramp: u.Ramp}
+		*e = event{
+			at:         u.Start,
+			ramp:       u.Ramp,
+			objects:    m.Objects,
+			lfe:        m.LFE,
+			bed:        m.Bed,
+			distribute: m.Distribute,
+			raw:        u.Object,
+		}
 		for j := range m.Objects {
 			e.target[j] = r.pan(m, j, u.Object[j])
 		}
 		r.count++
+	}
+	if poseChanged {
+		r.lastPose = r.rotation
+		if r.started && r.hasLast && (r.count == 0 || r.events[0].at > 0) {
+			r.repanLastTarget()
+			if r.remaining == 0 {
+				nextAt := Samples
+				if r.count > 0 && r.events[0].at < nextAt {
+					nextAt = r.events[0].at
+				}
+				r.remaining = min(poseRampSamples, nextAt)
+			}
+		}
 	}
 	speakers := dst[:n]
 	if r.ears != nil {
@@ -161,6 +206,12 @@ func (r *Renderer) Render(f *Frame, dst []float32) error {
 		r.mix(f, speakers, at, e.at)
 		r.target = e.target
 		r.remaining = e.ramp
+		r.hasLast = true
+		r.lastObjects = e.objects
+		r.lastLFE = e.lfe
+		r.lastBed = e.bed
+		r.lastDistribute = e.distribute
+		r.lastObj = e.raw
 		if e.ramp == 0 {
 			r.reached = true
 		}
@@ -182,6 +233,30 @@ func (r *Renderer) Render(f *Frame, dst []float32) error {
 		copy(dst, tail[:carry])
 	}
 	return nil
+}
+
+func (r *Renderer) repanEvent(e *event) {
+	meta := Metadata{
+		Objects:    e.objects,
+		LFE:        e.lfe,
+		Bed:        e.bed,
+		Distribute: e.distribute,
+	}
+	for j := range e.objects {
+		e.target[j] = r.pan(&meta, j, e.raw[j])
+	}
+}
+
+func (r *Renderer) repanLastTarget() {
+	meta := Metadata{
+		Objects:    r.lastObjects,
+		LFE:        r.lastLFE,
+		Bed:        r.lastBed,
+		Distribute: r.lastDistribute,
+	}
+	for j := range r.lastObjects {
+		r.target[j] = r.pan(&meta, j, r.lastObj[j])
+	}
 }
 
 // Interpolate from the instantaneous gain when a new update interrupts a

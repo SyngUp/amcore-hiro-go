@@ -50,7 +50,10 @@ func (s *memSource) setLoop(loop bool, start, end int64) {
 }
 func (s *memSource) close() {}
 
-const decodeBlockFrames = 2048
+const (
+	decodeBlockFrames     = 2048
+	lowLatencyBlockFrames = 512
+)
 
 // A stream decodes ahead of a voice on a goroutine of its own, into a ring
 // the voice reads without waiting.
@@ -64,6 +67,7 @@ type stream struct {
 	cond      sync.Cond
 	ring      []float32 // frames of keep channels
 	target    int       // samples requested for a scheduled crossfade
+	maxAhead  int       // optional decoded read-ahead cap in samples (0 = full ring)
 	prebuffer int       // samples required before the first read
 	priming   bool      // after an open or seek, never on a loop wrap
 	r, n      int       // where the next sample is read, and how many there are
@@ -79,7 +83,7 @@ type stream struct {
 	closed    bool
 }
 
-func newStream(d Decoder, prebuffer int) *stream {
+func newStream(d Decoder, prebuffer, maxAhead int) *stream {
 	ch := max(d.Channels(), 1)
 	s := &stream{d: d, channels: ch, keep: min(ch, MaxChannels), seekTo: -1}
 	if capability, ok := d.(interface{ Seekable() bool }); ok {
@@ -89,12 +93,43 @@ func newStream(d Decoder, prebuffer int) *stream {
 	// About a second ahead.
 	frames := max(d.SampleRate(), 4096)
 	s.ring = make([]float32, frames*s.keep)
+	if maxAhead > 0 {
+		capFrames := min(max(maxAhead, 2*lowLatencyBlockFrames), frames)
+		s.maxAhead = capFrames * s.keep
+	}
 	// The decode goroutine waits for space for a full read. Leave that
 	// space even when a decoder returns just one frame per call.
-	s.prebuffer = min(max(prebuffer, 0), frames-decodeBlockFrames) * s.keep
+	limit, block := s.readLimit()
+	maxPrebuffer := max(0, limit/s.keep-block)
+	s.prebuffer = min(max(prebuffer, 0), maxPrebuffer) * s.keep
 	s.priming = s.prebuffer > 0
 	go s.decode()
 	return s
+}
+
+func (s *stream) readLimit() (limit, block int) {
+	limit = len(s.ring)
+	block = decodeBlockFrames
+	if s.maxAhead > 0 && s.maxAhead < limit && s.target <= len(s.ring) {
+		limit = s.maxAhead
+		if limit/s.keep <= 2*decodeBlockFrames {
+			block = lowLatencyBlockFrames
+		}
+	}
+	return limit, block
+}
+
+func (s *stream) setMaxAhead(frames int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if frames <= 0 {
+		s.maxAhead = 0
+	} else {
+		ringFrames := len(s.ring) / s.keep
+		capFrames := min(max(frames, 2*lowLatencyBlockFrames), ringFrames)
+		s.maxAhead = capFrames * s.keep
+	}
+	s.cond.Signal()
 }
 
 // reserveTail asks the decoder to hold the overlap plus its usual read-ahead.
@@ -126,7 +161,15 @@ func (s *stream) decode() {
 		}
 	}()
 	for {
-		for !s.closed && s.target <= len(s.ring) && s.seekTo < 0 && !s.wrap && (s.atEOF && !s.loop || len(s.ring)-s.n < decodeBlockFrames*s.keep) {
+		var limit, block int
+		for {
+			limit, block = s.readLimit()
+			if s.closed || s.target > len(s.ring) || s.seekTo >= 0 || s.wrap {
+				break
+			}
+			if (!s.atEOF || s.loop) && limit-s.n >= block*s.keep {
+				break
+			}
 			s.cond.Wait()
 		}
 		if s.closed {
@@ -172,11 +215,12 @@ func (s *stream) decode() {
 			continue
 		}
 		gen := s.gen
+		readBuf := buf[:block*s.channels]
 		locked = false
 		s.mu.Unlock()
-		n, err := s.d.Read(buf)
+		n, err := s.d.Read(readBuf)
 		n -= n % s.channels
-		samples := buf[:n]
+		samples := readBuf[:n]
 		if kept != nil {
 			k := 0
 			for i := 0; i < n; i += s.channels {
@@ -221,8 +265,10 @@ func (s *stream) decode() {
 func (s *stream) read(dst []float32) (int, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	limit, block := s.readLimit()
 	if s.priming {
-		if s.n < s.prebuffer && !s.atEOF {
+		need := min(s.prebuffer, max(0, limit-block*s.keep))
+		if s.n < need && !s.atEOF {
 			return 0, false
 		}
 		s.priming = false
@@ -236,7 +282,7 @@ func (s *stream) read(dst []float32) (int, bool) {
 		s.r = (s.r + c) % len(s.ring)
 		s.n -= c
 	}
-	if got > 0 && len(s.ring)-s.n >= decodeBlockFrames*s.keep {
+	if got > 0 && limit-s.n >= block*s.keep {
 		s.cond.Signal()
 	}
 	ended := got < len(dst)/s.keep*s.keep && s.n == 0 && s.atEOF && !s.loop && s.seekTo < 0

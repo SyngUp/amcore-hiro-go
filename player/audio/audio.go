@@ -275,11 +275,19 @@ func NewPlayer(d Decoder) *Player {
 // frames or reaches its end. The mixer never blocks on the decoder.
 // The target is capped to fit the ring. Nonpositive values disable the hold.
 func NewPlayerWithPrebuffer(d Decoder, frames int) *Player {
+	return NewPlayerWithBuffer(d, frames, 0)
+}
+
+// NewPlayerWithBuffer is like NewPlayerWithPrebuffer, and additionally caps
+// decoded read-ahead to maxAhead source frames when positive (useful for
+// low-latency head-tracked binaural rendering). Nonpositive maxAhead uses the
+// full 1-second ring buffer.
+func NewPlayerWithBuffer(d Decoder, prebuffer, maxAhead int) *Player {
 	// A fragmented decoder can revise Len while reading the final fragment.
 	// Snapshot all metadata before the decode goroutine owns the decoder.
 	rate, ch, length := d.SampleRate(), min(max(d.Channels(), 1), MaxChannels), d.Len()
 	layout := layoutFor(ch, ChannelMask(d))
-	s := newStream(d, frames)
+	s := newStream(d, prebuffer, maxAhead)
 	p := newPlayer(s, rate, ch, length)
 	p.v.layout = layout
 	// A player dropped while paused would leave its decoder waiting; one
@@ -294,6 +302,14 @@ func NewPlayerWithPrebuffer(d Decoder, frames int) *Player {
 		}
 	}, p.v)
 	return p
+}
+
+// SetMaxAhead adjusts the decoded read-ahead cap in source frames on a live
+// streaming player. Nonpositive values restore the full 1-second ring buffer.
+func (p *Player) SetMaxAhead(frames int) {
+	if s, ok := p.v.src.(*stream); ok {
+		s.setMaxAhead(frames)
+	}
 }
 
 // readerOf buffers r when it reads small amounts at a time, as a file.

@@ -225,3 +225,72 @@ func TestRendererAllocations(t *testing.T) {
 		}
 	}
 }
+
+func TestHeadTrackingImmediateResponseOnDeferredUpdate(t *testing.T) {
+	r, _ := NewRenderer(Binaural, 48000)
+	dst := make([]float32, Samples*2)
+
+	// Frame 1 establishes a front-center continuous tone (0.5, 0, 0) and queues
+	// a deferred update past the end of Frame 2.
+	f1 := pointFrame(.5, 0, 0)
+	for i := range f1.PCM[0] {
+		f1.PCM[0][i] = float32(math.Sin(2 * math.Pi * 1000 * float64(i) / 48000))
+	}
+	if err := r.Render(f1, dst); err != nil {
+		t.Fatal(err)
+	}
+
+	// Frame 2 has only a deferred update starting at Samples+500 (none in Frame 2),
+	// while the listener turns 90 deg right before Frame 2 renders.
+	f2 := pointFrame(.5, 0, 0)
+	f2.Metadata.Update[0].Start = Samples + 500
+	for i := range f2.PCM[0] {
+		f2.PCM[0][i] = float32(math.Sin(2 * math.Pi * 1000 * float64(i) / 48000))
+	}
+	if err := r.SetOrientation(Orientation{Yaw: 90}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Render(f2, dst); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turning right moves a front-locked source to the left ear (channel 0)
+	// within the second half of Frame 2 even without an OAMD update in Frame 2.
+	var powerL, powerR float64
+	for i := Samples / 2; i < Samples; i++ {
+		l, rr := float64(dst[i*2]), float64(dst[i*2+1])
+		powerL += l * l
+		powerR += rr * rr
+	}
+	if powerL <= powerR*1.5 {
+		t.Fatalf("expected immediate left-ear dominance after yaw=+90, got L=%.4f R=%.4f", powerL, powerR)
+	}
+}
+
+func TestListenerDynamicSource(t *testing.T) {
+	var l Listener
+	yaw := 0.0
+	l.SetSource(func() Orientation { return Orientation{Yaw: yaw} })
+	if got := l.current(); got != (rotation{}) {
+		t.Fatalf("zero yaw rotation = %+v, want zero", got)
+	}
+	yaw = 45
+	if got := l.current(); got == (rotation{}) {
+		t.Fatal("expected non-zero rotation after source yaw=45")
+	}
+	// Non-finite source values fall back cleanly to fixed orientation.
+	yaw = math.NaN()
+	if got := l.current(); got != (rotation{}) {
+		t.Fatalf("NaN source should fall back to fixed pose, got %+v", got)
+	}
+	// SetOrientation clears the dynamic source.
+	if err := l.SetOrientation(Orientation{Yaw: -30}); err != nil {
+		t.Fatal(err)
+	}
+	yaw = 90
+	want := rotation{}
+	_ = want.set(Orientation{Yaw: -30})
+	if got := l.current(); got != want {
+		t.Fatalf("after SetOrientation got %+v, want %+v", got, want)
+	}
+}

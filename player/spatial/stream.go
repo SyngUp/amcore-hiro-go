@@ -74,16 +74,45 @@ func (s *Stream) Len() int64 { return s.len.Load() }
 // Listener shares the latest head pose across concurrent headphone streams.
 // Its zero value faces forward. It has no device or sensor dependencies.
 type Listener struct {
-	mu   sync.Mutex
-	pose rotation
+	mu     sync.Mutex
+	pose   rotation
+	source func() Orientation
 }
 
-// SetOrientation affects newly rendered metadata updates. Already buffered
-// PCM and previously scheduled transitions keep their original orientation.
+// SetOrientation affects newly rendered frames and queued metadata transitions.
+// Calling SetOrientation clears any dynamic pose source set by SetSource.
 func (l *Listener) SetOrientation(o Orientation) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.pose.set(o)
+	if err := l.pose.set(o); err != nil {
+		return err
+	}
+	l.source = nil
+	return nil
+}
+
+// SetSource binds a dynamic orientation provider (such as headtrack.Tracker.Orientation)
+// polled right before each rendered binaural frame. Passing nil reverts to the
+// last fixed orientation.
+func (l *Listener) SetSource(fn func() Orientation) {
+	l.mu.Lock()
+	l.source = fn
+	l.mu.Unlock()
+}
+
+func (l *Listener) current() rotation {
+	l.mu.Lock()
+	fn := l.source
+	pose := l.pose
+	l.mu.Unlock()
+	if fn == nil {
+		return pose
+	}
+	var live rotation
+	if err := live.set(fn()); err != nil {
+		return pose
+	}
+	return live
 }
 
 // UseListener binds a shared pose to a headphone stream. Call this before
@@ -208,9 +237,7 @@ func (s *Stream) fill() error {
 		return err
 	}
 	if l := s.listener; l != nil {
-		l.mu.Lock()
-		s.out.rotation = l.pose
-		l.mu.Unlock()
+		s.out.rotation = l.current()
 	}
 	if err = s.out.Render(f, s.buf[:]); err != nil {
 		return err
