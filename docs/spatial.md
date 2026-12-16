@@ -13,10 +13,12 @@ CGO_ENABLED=0 bash scripts/with-local-sdk.sh player go -C player build -o "$PWD/
 
 ./amplay inspect song.m4a
 ./amplay inspect song.m4a --positions > positions.jsonl
+./amplay heads
 ./amplay render song.m4a --layout binaural --out headphones.wav
+./amplay render song.m4a --layout binaural --head D1 --room mid --dynamics --out ku100-room.wav
 ./amplay render song.m4a --layout 5.1.2 --out height.wav
 ./amplay render song.m4a --layout 7.1.4 --out room.wav
-./amplay play --file song.m4a --spatial binaural
+./amplay play --file song.m4a --spatial binaural --head D1 --room mid --dynamics
 ./amplay devices
 ./amplay play --file song.m4a --spatial 7.1.4 --device "$DEVICE_ID"
 ```
@@ -64,6 +66,15 @@ An inactive output cannot establish hardware support. Check the mask again after
 
 `Engine.SetHeadOrientation(spatial.Orientation{Yaw: 30})` updates the fixed listener pose shared by binaural tracks, including prefetches. Yaw turns right, pitch looks up and roll tilts the right ear down, in degrees. The zero value recenters. Changing the orientation re-pans queued deferred OAMD updates and ramps smoothly on the next rendered frame even when no OAMD update occurs at sample zero.
 
+### Binaural head models, room externalization & loudness dynamics
+
+For `spatial.Binaural`, `spatial.BinauralOptions` selects the HRTF head model, optional room externalization, and optional loudness/true-peak dynamics:
+
+* **20 built-in Apache-2.0 SADIE II head models** (`spatial.HeadModels()`, `amplay heads`): `D2` (KEMAR, default), `D1` (Neumann KU100), and 18 measured human subjects `H3`–`H20`, plus `CustomIR` (`spatial.CustomHRIRLen` = 5632 float32 taps at 48 kHz) for custom 11-direction HRIR sets. Filter banks are lazily FFT-compiled on first use.
+* **Room externalization** (`RoomDry` default, `RoomNear`, `RoomMid`, `RoomFar`): adds pre-HRIR directional early reflections and a post-HRIR 4-line Hadamard FDN diffuse tail with zero steady-state allocations.
+* **Loudness dynamics** (`Dynamics: true`): applies `+3.5 dB` makeup gain followed by a 2 ms (96-sample) lookahead 4× Catmull-Rom stereo-linked true-peak limiter capped at `-1.0 dBTP` to close the typical headphone level gap against loudness-matched streaming renders without clipping.
+* **Runtime updates**: pass `player.WithBinauralOptions(opts)` at engine creation or call `Engine.SetBinauralOptions(opts)` at runtime. Switching between built-in head models hot-swaps the active binaural stream immediately without restarting playback; changing room, dynamics, or `CustomIR` applies on the next open/prefetch.
+
 ### Live AirPods head tracking (`player/headtrack`)
 
 Import `github.com/SyngUp/amcore-hiro-go/player/headtrack` for pure-Go (`CGO_ENABLED=0`) macOS 14+ AirPods / Beats head tracking via `CoreMotion`'s `CMHeadphoneMotionManager` (`purego/objc`, 50 Hz serialized updates):
@@ -108,7 +119,7 @@ A custom `audio.Decoder` can expose `ChannelMask() uint32`. With no mask the mix
 
 ## Scope and validation
 
-The supported transport is one independent substream and an optional synchronous D0, six blocks per access unit. JOC downmix indices 0 through 4 are supported. Binaural output requires 48 kHz. The renderer uses a room-coordinate equal-power panner and 11 measured SADIE II D2 directions plus a delayed LFE. It does not implement ISF rendering, personalized HRTFs, room reflections, screen transforms or custom downmix trim curves. See [the measurement report](spatial-research.zh-CN.md) for limits of the sparse and non-unity gain paths.
+The supported transport is one independent substream and an optional synchronous D0, six blocks per access unit. JOC downmix indices 0 through 4 are supported. Binaural output requires 48 kHz. The renderer uses a room-coordinate equal-power panner, 20 selectable Apache-2.0 SADIE II measured HRIR sets (11 directions each, plus delayed LFE and optional `CustomIR`), optional clean-room room externalization (`near`/`mid`/`far`), and an optional true-peak loudness limiter. It does not implement ISF rendering, proprietary Apple/Dolby personalized HRTF weights, screen transforms or custom downmix trim curves. See [the measurement report](spatial-research.zh-CN.md) for limits of the sparse and non-unity gain paths.
 
 Use `errors.Is` with `spatial.ErrNoJOC`, `spatial.ErrInvalid`, `spatial.ErrUnsupported` and `io.ErrUnexpectedEOF`. Call `Metadata.CheckProfile()` for the additional codec data and warp checks. Bounds checks on EMDF protection fields do not authenticate their contents.
 

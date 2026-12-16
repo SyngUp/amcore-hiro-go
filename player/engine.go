@@ -100,6 +100,7 @@ type TrackHandle struct {
 	source, decoded Format
 	verified        bool
 	cached          bool
+	binaural        *spatial.Stream
 	Key             string
 	TrackID         string
 	Player          *audio.Player
@@ -232,6 +233,50 @@ func WithHeadTracker(src HeadPoseSource) EngineOption {
 	return func(e *Engine) { e.headTracker = src }
 }
 
+// WithBinauralOptions configures the SADIE II head model, room externalization,
+// and optional true-peak loudness dynamics for spatial.Binaural playback.
+func WithBinauralOptions(opts spatial.BinauralOptions) EngineOption {
+	return func(e *Engine) {
+		if norm, err := opts.Validate(); err == nil {
+			e.binauralOpts = norm
+		}
+	}
+}
+
+// BinauralOptions returns the currently configured binaural rendering options.
+func (e *Engine) BinauralOptions() spatial.BinauralOptions {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := e.binauralOpts
+	if len(out.CustomIR) > 0 {
+		out.CustomIR = slices.Clone(out.CustomIR)
+	}
+	return out
+}
+
+// SetBinauralOptions updates binaural head model, room externalization, and
+// dynamics settings at runtime. Switching only the built-in head model also
+// hot-swaps the active binaural stream immediately without restarting audio;
+// changing room, dynamics, or a custom HRIR takes effect on the next open/prefetch.
+func (e *Engine) SetBinauralOptions(opts spatial.BinauralOptions) error {
+	norm, err := opts.Validate()
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	prev := e.binauralOpts
+	changed := prev.Head != norm.Head || prev.Room != norm.Room || prev.Dynamics != norm.Dynamics || !slices.Equal(prev.CustomIR, norm.CustomIR)
+	e.binauralOpts = norm
+	if e.cur != nil && e.cur.binaural != nil && len(norm.CustomIR) == 0 && norm.Head != "" {
+		_ = e.cur.binaural.SetHeadModel(norm.Head)
+	}
+	e.mu.Unlock()
+	if changed {
+		e.ClearAhead()
+	}
+	return nil
+}
+
 // SpatialOutput returns the currently configured local EC-3 JOC render layout.
 func (e *Engine) SpatialOutput() spatial.Layout {
 	e.mu.Lock()
@@ -328,10 +373,10 @@ func (e *Engine) applyHeadTrackerLocked() {
 	}
 }
 
-func (e *Engine) spatialMode() (spatial.Layout, bool) {
+func (e *Engine) spatialMode() (spatial.Layout, spatial.BinauralOptions, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.spatialLayout, e.spatialLayout == spatial.Binaural && e.headTracker != nil
+	return e.spatialLayout, e.binauralOpts, e.spatialLayout == spatial.Binaural && e.headTracker != nil
 }
 
 // WithSpectrum makes the engine measure the frequency spectrum of what it
@@ -373,8 +418,9 @@ type Engine struct {
 	httpClient *http.Client
 	userAgent  string
 
-	spatialLayout  spatial.Layout // guarded by mu
-	headTracker    HeadPoseSource // guarded by mu
+	spatialLayout  spatial.Layout          // guarded by mu
+	binauralOpts   spatial.BinauralOptions // guarded by mu
+	headTracker    HeadPoseSource          // guarded by mu
 	listener       spatial.Listener
 	cache          AudioStore
 	fades          bool
@@ -920,8 +966,8 @@ func (e *Engine) decodeTrack(ctx context.Context, req TrackRequest, dl *Download
 		dl.Close()
 		return nil, err
 	}
-	layout, liveTrack := e.spatialMode()
-	dec, err := openAudioStream(dl, st, measure, &e.spectrumActive, layout)
+	layout, binauralOpts, liveTrack := e.spatialMode()
+	dec, err := openAudioStream(dl, st, measure, &e.spectrumActive, layout, binauralOpts)
 	if err != nil {
 		// The decoder sees an empty/truncated file when the transfer fails
 		// before the movie header. Preserve the HTTP status and Retry-After.
@@ -949,12 +995,14 @@ func (e *Engine) decodeTrack(ctx context.Context, req TrackRequest, dl *Download
 		source.BitDepth = req.Format.BitDepth
 	}
 	format := Format{Codec: source.Codec, SampleRate: dec.SampleRate(), Channels: dec.Channels()}
+	var binauralStream *spatial.Stream
 	if objects, ok := dec.Decoder.(*spatial.Stream); ok {
 		if layout == spatial.Binaural {
 			if err := objects.UseListener(&e.listener); err != nil {
 				dec.Close()
 				return nil, err
 			}
+			binauralStream = objects
 		}
 		format.Spatial = layout
 		format.ChannelMask = dec.ChannelMask()
@@ -1000,6 +1048,7 @@ func (e *Engine) decodeTrack(ctx context.Context, req TrackRequest, dl *Download
 	}
 	return &TrackHandle{
 		source: source, decoded: format, verified: verified,
+		binaural: binauralStream,
 		Key:      req.Key,
 		TrackID:  req.TrackID,
 		Player:   p,

@@ -30,9 +30,10 @@ import (
 const usage = `amplay — Apple Music audio
 
   amplay devices
+  amplay heads
   amplay inspect <local.m4a> [--positions]
-  amplay render <local.m4a> --out <new.wav> [--layout binaural|5.1|7.1|5.1.2|7.1.4]
-  amplay play --file <local.m4a> [--spatial <layout>] [--device <id>] [--volume <0..1>] [--duration <time>]
+  amplay render <local.m4a> --out <new.wav> [--layout binaural|5.1|7.1|5.1.2|7.1.4] [--head <id>] [--room dry|near|mid|far] [--dynamics]
+  amplay play --file <local.m4a> [--spatial <layout>] [--head <id>] [--room <mode>] [--dynamics] [--device <id>] [--volume <0..1>] [--duration <time>]
   amplay play <song-id> [options]
   amplay play --playlist <id> [options]
 
@@ -40,6 +41,9 @@ const usage = `amplay — Apple Music audio
   --account <id>      Account ID, email or region (default active login)
   --quality <level>   Quality (e.g. high, lossless, hires, ec3, hires+ec3)
   --spatial <layout>  Local EC-3 rendering (binaural, 5.1, 7.1, 5.1.2 or 7.1.4)
+  --head <id>         SADIE II head model for binaural (D2, D1, H3..H20; see amplay heads)
+  --room <mode>       Binaural room externalization (dry, near, mid, far)
+  --dynamics          Enable binaural loudness makeup and -1 dBTP true-peak limiter
   --device <id>       Audio output from devices (default system output)
   --volume <0..1>     Volume (default 1; 0 mutes)
   --duration <time>   Stop after playback time, e.g. 3s (default entire queue)
@@ -132,6 +136,16 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
 		return enc.Encode(devices)
+	case "heads":
+		if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
+			return flag.ErrHelp
+		}
+		if len(args) != 1 {
+			return errUsage
+		}
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(spatial.HeadModels())
 	case "inspect", "render":
 		return localSpatial(ctx, args[0], args[1:], out)
 	case "play":
@@ -148,6 +162,9 @@ type options struct {
 	config                          amsdk.Config
 	song, playlist, device, quality string
 	file, layout                    string
+	head, room                      string
+	dynamics                        bool
+	binaural                        spatial.BinauralOptions
 	volume                          float64
 	duration                        time.Duration
 }
@@ -166,6 +183,9 @@ func parsePlay(args []string) (options, error) {
 	fs.StringVar(&o.playlist, "playlist", "", "playlist ID")
 	fs.StringVar(&o.quality, "quality", "", "preferred audio quality")
 	fs.StringVar(&o.layout, "spatial", "", "local EC-3 JOC render layout")
+	fs.StringVar(&o.head, "head", "", "SADIE II binaural head model")
+	fs.StringVar(&o.room, "room", "", "binaural room externalization")
+	fs.BoolVar(&o.dynamics, "dynamics", false, "binaural loudness makeup and true-peak limiter")
 	fs.StringVar(&o.device, "device", "", "output ID")
 	fs.Float64Var(&o.volume, "volume", 1, "volume")
 	fs.DurationVar(&o.duration, "duration", 0, "playback time")
@@ -181,6 +201,7 @@ func parsePlay(args []string) (options, error) {
 	if err != nil || fs.NArg() != 0 || math.IsNaN(o.volume) || o.volume < 0 || o.volume > 1 {
 		return o, errUsage
 	}
+	var hasBinauralFlag bool
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "file":
@@ -191,6 +212,8 @@ func parsePlay(args []string) (options, error) {
 			if o.file != "" || f.Name == "playlist" && o.playlist == "" {
 				err = errUsage
 			}
+		case "head", "room", "dynamics":
+			hasBinauralFlag = true
 		case "duration":
 			if o.duration <= 0 {
 				err = errUsage
@@ -202,6 +225,20 @@ func parsePlay(args []string) (options, error) {
 	}
 	if o.layout != "" && spatial.Layout(o.layout).Channels() == 0 {
 		return o, errUsage
+	}
+	if hasBinauralFlag {
+		if spatial.Layout(o.layout) != spatial.Binaural {
+			return o, errUsage
+		}
+		binaural, verr := spatial.BinauralOptions{
+			Head:     o.head,
+			Room:     spatial.BinauralRoom(o.room),
+			Dynamics: o.dynamics,
+		}.Validate()
+		if verr != nil {
+			return o, errUsage
+		}
+		o.binaural = binaural
 	}
 	if o.file != "" {
 		return o, nil
@@ -246,6 +283,9 @@ func (o options) play(ctx context.Context, out io.Writer) (err error) {
 	var playerOpts []player.Option
 	if o.layout != "" {
 		playerOpts = append(playerOpts, player.WithSpatial(spatial.Layout(o.layout)))
+	}
+	if o.binaural.Head != "" || o.binaural.Room != "" || o.binaural.Dynamics {
+		playerOpts = append(playerOpts, player.WithEngineOptions(player.WithBinauralOptions(o.binaural)))
 	}
 	if o.quality != "" {
 		playerOpts = append(playerOpts, player.WithQuality(o.quality, playback.QualityPolicy{}))

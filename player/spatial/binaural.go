@@ -1,6 +1,9 @@
 package spatial
 
-import "io"
+import (
+	"io"
+	"sync/atomic"
+)
 
 const (
 	taps       = 256
@@ -14,7 +17,7 @@ var virtualSpeakers = [...]int{0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11}
 type filterBank [len(virtualSpeakers)][2][partitions][subbands + 1]complex64
 
 type binaural struct {
-	h       *filterBank
+	h       atomic.Pointer[filterBank]
 	room    *binauralRoom
 	dyn     *binauralDynamics
 	virtual [Samples * maxSpeakers]float32
@@ -40,9 +43,9 @@ func newBinaural(opts BinauralOptions) (*binaural, error) {
 		}
 	}
 	b := &binaural{
-		h:    h,
 		room: newBinauralRoom(norm.Room),
 	}
+	b.h.Store(h)
 	if norm.Dynamics {
 		b.dyn = newBinauralDynamics()
 	}
@@ -50,10 +53,13 @@ func newBinaural(opts BinauralOptions) (*binaural, error) {
 }
 
 func (b *binaural) reset() {
-	h, room, dyn := b.h, b.room, b.dyn
-	*b = binaural{h: h, room: room, dyn: dyn}
-	room.reset()
-	dyn.reset()
+	b.hist = [len(virtualSpeakers)][partitions][subbands + 1]complex64{}
+	b.overlap = [2]block{}
+	b.pos = 0
+	b.lfe = [earDelay]float32{}
+	b.lfePos = 0
+	b.room.reset()
+	b.dyn.reset()
 }
 
 func (b *binaural) latency() int {
@@ -76,6 +82,7 @@ func (b *binaural) process(src, dst []float32) {
 		b.room.injectEarly(src[:frames*maxSpeakers], frames)
 	}
 	out := dst[:frames*2]
+	bank := b.h.Load()
 	curSrc, curDst := src[:frames*maxSpeakers], out
 	for len(curDst) >= subbands*2 {
 		var sum [2]spectrum
@@ -89,7 +96,7 @@ func (b *binaural) process(src, dst []float32) {
 			for part := range partitions {
 				x := &b.hist[ch][(b.pos+partitions-part)%partitions]
 				for ear := range 2 {
-					h := &b.h[ch][ear][part]
+					h := &bank[ch][ear][part]
 					for k, v := range x {
 						sum[ear][k] += v * h[k]
 					}

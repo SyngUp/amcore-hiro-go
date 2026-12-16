@@ -217,19 +217,19 @@ func mp4CodecName(entry string) string {
 
 // openAudioStream dispatches dl to the live, FLAC, or MP4 decoder based on
 // stream metadata and container magic.
-func openAudioStream(dl *Download, st *StreamInfo, measure bool, active *atomic.Bool, layout spatial.Layout) (*DecodedStream, error) {
+func openAudioStream(dl *Download, st *StreamInfo, measure bool, active *atomic.Bool, layout spatial.Layout, binaural spatial.BinauralOptions) (*DecodedStream, error) {
 	if dl.live != nil {
 		return openLiveStream(dl, measure, active)
 	}
 	if isFLACStream(dl, st) {
 		return openFLACStream(dl, measure, active)
 	}
-	return openMP4Stream(dl, measure, active, layout)
+	return openMP4Stream(dl, measure, active, layout, binaural)
 }
 
 // openMP4Stream opens an .m4a as OpenMP4Stream does, measuring its spectrum
 // only where measure asks for it.
-func openMP4Stream(dl *Download, measure bool, active *atomic.Bool, layout spatial.Layout) (*DecodedStream, error) {
+func openMP4Stream(dl *Download, measure bool, active *atomic.Bool, layout spatial.Layout, binaural spatial.BinauralOptions) (*DecodedStream, error) {
 	if layout != "" && layout.Channels() == 0 {
 		return nil, spatial.ErrUnsupported
 	}
@@ -237,7 +237,7 @@ func openMP4Stream(dl *Download, measure bool, active *atomic.Bool, layout spati
 		return openLiveStream(dl, measure, active)
 	}
 	s, err := openDecoded(dl, func(r io.ReadSeeker) (audio.Decoder, error) {
-		return openMP4Decoder(r, layout)
+		return openMP4Decoder(r, layout, binaural)
 	}, measure, active)
 	if err != nil {
 		return nil, err
@@ -251,17 +251,23 @@ func openMP4Stream(dl *Download, measure bool, active *atomic.Bool, layout spati
 // OpenMP4Stream opens ALAC, AAC, AC-3 or EC-3 in MP4 and measures its
 // decoded spectrum. Fragmented tracks can play as their fragments arrive.
 func OpenMP4Stream(dl *Download) (*DecodedStream, error) {
-	return openMP4Stream(dl, true, nil, "")
+	return openMP4Stream(dl, true, nil, "", spatial.BinauralOptions{})
 }
 
 // OpenSpatialMP4Stream requires an EC-3 JOC stream. As with OpenMP4Stream,
 // the caller retains the download on failure and the stream owns it on success.
 func OpenSpatialMP4Stream(dl *Download, layout spatial.Layout) (*DecodedStream, error) {
+	return OpenSpatialMP4StreamWithOptions(dl, layout, spatial.BinauralOptions{})
+}
+
+// OpenSpatialMP4StreamWithOptions is like OpenSpatialMP4Stream with custom
+// binaural head model, room externalization, and dynamics options.
+func OpenSpatialMP4StreamWithOptions(dl *Download, layout spatial.Layout, opts spatial.BinauralOptions) (*DecodedStream, error) {
 	if dl.live != nil || layout.Channels() == 0 {
 		return nil, spatial.ErrUnsupported
 	}
 	s, err := openDecoded(dl, func(r io.ReadSeeker) (audio.Decoder, error) {
-		return spatial.OpenMP4(r, layout)
+		return spatial.OpenMP4WithOptions(r, layout, opts)
 	}, true, nil)
 	if err != nil {
 		return nil, err

@@ -144,6 +144,12 @@ func (s *Stream) SetOrientation(o Orientation) error {
 	return s.listener.SetOrientation(o)
 }
 
+// SetHeadModel hot-swaps the active SADIE II head model on a live binaural
+// stream without restarting playback. Safe for concurrent calls during Read.
+func (s *Stream) SetHeadModel(head string) error {
+	return s.out.SetHeadModel(head)
+}
+
 // SetPosition seeks in presentation samples per channel. Decode whole access
 // units to warm the IMDCT, phase filter, QMF, previous matrix, deferred OAMD
 // updates and convolution. Only the final interleaved output is trimmed.

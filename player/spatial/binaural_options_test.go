@@ -3,6 +3,7 @@ package spatial
 import (
 	"errors"
 	"math"
+	"sync"
 	"testing"
 )
 
@@ -221,4 +222,33 @@ func TestBinauralDynamicsMakeupAndTruePeakCeiling(t *testing.T) {
 	if err != nil || n != len(tail) {
 		t.Fatalf("Drain = (%d, %v), want (%d, nil)", n, err, len(tail))
 	}
+}
+
+func TestConcurrentSetHeadModelRace(t *testing.T) {
+	r, err := NewRendererWithOptions(Binaural, 48000, BinauralOptions{Head: "D2", Room: RoomNear, Dynamics: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := pointFrame(0.2, 0.3, 0.1)
+	f.PCM[0][0] = 0.5
+	dst := make([]float32, Samples*2)
+	heads := []string{"D2", "D1", "H3", "H12", "H20"}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range 40 {
+			if err := r.SetHeadModel(heads[i%len(heads)]); err != nil {
+				t.Errorf("SetHeadModel: %v", err)
+				return
+			}
+		}
+	}()
+	for range 20 {
+		if err := r.Render(f, dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wg.Wait()
 }

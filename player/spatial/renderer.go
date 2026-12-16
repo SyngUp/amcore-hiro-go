@@ -71,7 +71,7 @@ func NewRendererWithOptions(layout Layout, sampleRate int, opts BinauralOptions)
 }
 
 // SetHeadModel hot-swaps the active SADIE II head model on a binaural renderer
-// without resetting audio history.
+// without resetting audio history. It is safe to call concurrently with Render.
 func (r *Renderer) SetHeadModel(head string) error {
 	if r.ears == nil {
 		return unsupported("head model requires binaural output")
@@ -80,7 +80,7 @@ func (r *Renderer) SetHeadModel(head string) error {
 	if err != nil {
 		return err
 	}
-	r.ears.h = h
+	r.ears.h.Store(h)
 	return nil
 }
 

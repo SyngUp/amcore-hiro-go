@@ -185,3 +185,56 @@ func TestEngineRuntimeSpatialAndHeadTracker(t *testing.T) {
 		t.Fatal("WithHeadTracker + WithSpatialOutput should activate head tracking")
 	}
 }
+
+func TestEngineBinauralOptionsAndValidation(t *testing.T) {
+	e := NewEngine(Events{},
+		WithSpatialOutput(spatial.Binaural),
+		WithBinauralOptions(spatial.BinauralOptions{Head: "ku100", Room: spatial.RoomMid, Dynamics: true}),
+	)
+	defer e.Close()
+
+	got := e.BinauralOptions()
+	if got.Head != "D1" || got.Room != spatial.RoomMid || !got.Dynamics {
+		t.Fatalf("initial BinauralOptions = %+v, want D1/mid/true", got)
+	}
+	if err := e.SetBinauralOptions(spatial.BinauralOptions{Head: "H99"}); !errors.Is(err, spatial.ErrUnsupported) {
+		t.Fatalf("invalid head = %v, want ErrUnsupported", err)
+	}
+	if err := e.SetBinauralOptions(spatial.BinauralOptions{Room: "cathedral"}); !errors.Is(err, spatial.ErrUnsupported) {
+		t.Fatalf("invalid room = %v, want ErrUnsupported", err)
+	}
+	if err := e.SetBinauralOptions(spatial.BinauralOptions{Head: "h12", Room: spatial.RoomFar, Dynamics: false}); err != nil {
+		t.Fatalf("SetBinauralOptions(H12): %v", err)
+	}
+	got = e.BinauralOptions()
+	if got.Head != "H12" || got.Room != spatial.RoomFar || got.Dynamics {
+		t.Fatalf("updated BinauralOptions = %+v, want H12/far/false", got)
+	}
+
+	// CustomIR must be defensively cloned across both SetBinauralOptions and BinauralOptions.
+	custom := make([]float32, spatial.CustomHRIRLen)
+	custom[0] = 0.75
+	if err := e.SetBinauralOptions(spatial.BinauralOptions{CustomIR: custom}); err != nil {
+		t.Fatalf("SetBinauralOptions(CustomIR): %v", err)
+	}
+	custom[0] = 0.1
+	readBack := e.BinauralOptions()
+	if len(readBack.CustomIR) != spatial.CustomHRIRLen || readBack.CustomIR[0] != 0.75 {
+		t.Fatalf("CustomIR not cloned on set: got %g", readBack.CustomIR[0])
+	}
+	readBack.CustomIR[0] = 0.2
+	if e.BinauralOptions().CustomIR[0] != 0.75 {
+		t.Fatal("CustomIR not cloned on get")
+	}
+
+	// OpenSpatialMP4StreamWithOptions validates options and rejects non-JOC files.
+	b, err := os.ReadFile("../eac3/testdata/tones_48k_5p1_384k.eac3.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := downloaded(b)
+	defer d.Close()
+	if _, err := OpenSpatialMP4StreamWithOptions(d, spatial.Binaural, spatial.BinauralOptions{Head: "H12", Room: spatial.RoomNear, Dynamics: true}); !errors.Is(err, spatial.ErrNoJOC) {
+		t.Fatalf("OpenSpatialMP4StreamWithOptions(non-JOC) = %v, want ErrNoJOC", err)
+	}
+}

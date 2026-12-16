@@ -114,6 +114,7 @@ func (o BinauralOptions) Validate() (BinauralOptions, error) {
 				return BinauralOptions{}, invalid("custom HRIR contains non-finite tap")
 			}
 		}
+		out.CustomIR = slices.Clone(o.CustomIR)
 	} else {
 		id, ok := canonicalHeadID(o.Head)
 		if !ok {
