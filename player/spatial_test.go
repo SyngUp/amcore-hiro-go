@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/SyngUp/amcore-hiro-go/amsdk"
@@ -45,6 +46,32 @@ func TestSpatialSelectionAndOrdinaryFallback(t *testing.T) {
 	}
 	if p, err := New(newSongSession(t), WithSpatial("bad-layout")); p != nil || !errors.Is(err, spatial.ErrUnsupported) {
 		t.Fatal(err)
+	}
+}
+
+func TestSpatialPreservesFLAC(t *testing.T) {
+	raw, _ := makeTestFLAC(t, testFLACSpec{sampleRate: 48000, channels: 2, bitDepth: 24, frames: 48000})
+	path := filepath.Join(t.TempDir(), "stereo.flac")
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	e := NewEngine(Events{}, WithSpatialOutput(spatial.Surround714))
+	defer e.Close()
+	h, err := e.OpenFile(t.Context(), FileRequest{Path: path, TrackID: "stereo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	if !h.directEligible() || h.Format.Spatial != "" {
+		t.Fatal("spatial selection altered stereo FLAC", h.Format)
+	}
+	if _, err := e.Activate(h, ActivationRequest{Paused: true}); err != nil {
+		t.Fatal(err)
+	}
+	p := e.SignalPath()
+	if !p.Verified || p.Decoded.Codec != "flac" || p.Decoded.Channels != 2 ||
+		p.SpatialRequested != spatial.Surround714 || !p.SpatialFallback {
+		t.Fatal("unexpected FLAC signal path", p)
 	}
 }
 

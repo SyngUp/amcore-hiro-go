@@ -8,11 +8,12 @@ require (
 	github.com/ebitengine/purego v0.11.1
 	github.com/egoist/mygo v1.0.0-beta.9
 	github.com/tetratelabs/wazero v1.12.0
+	github.com/tphakala/go-flac v1.5.0
 )
 
 require (
 	github.com/tphakala/go-aac v0.7.1 // indirect
-	github.com/tphakala/simd v1.11.0 // indirect
-	golang.org/x/sys v0.48.0 // indirect
+	github.com/tphakala/simd v1.16.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
 )

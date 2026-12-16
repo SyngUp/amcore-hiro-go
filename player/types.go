@@ -16,7 +16,7 @@ type StreamInfo struct {
 	RequestedQuality string                  `json:"requestedQuality,omitempty"`
 	FallbackReason   playback.FallbackReason `json:"fallbackReason,omitempty"`
 	URL              string                  `json:"url"`
-	Type             string                  `json:"type"` // m4a: ALAC or AAC in an MP4
+	Type             string                  `json:"type"` // m4a (ALAC or AAC in MP4) or flac
 	Quality          string                  `json:"quality,omitempty"`
 	NoAtmos          bool                    `json:"noAtmos,omitempty"`
 	NoHiRes          bool                    `json:"noHiRes,omitempty"`

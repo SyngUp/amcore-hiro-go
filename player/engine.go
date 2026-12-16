@@ -728,9 +728,7 @@ func (e *Engine) OpenTrack(ctx context.Context, req TrackRequest) (*TrackHandle,
 	if st.URL == "" {
 		st.URL = req.URL
 	}
-	if st.Type == "" {
-		st.Type = "m4a"
-	}
+	st.Type = normalizeStreamType(st.Type)
 	cacheID := req.CacheID
 	if cacheID == "" {
 		cacheID = req.TrackID
@@ -812,7 +810,7 @@ func (e *Engine) decodeTrack(ctx context.Context, req TrackRequest, dl *Download
 		dl.Close()
 		return nil, err
 	}
-	dec, err := openMP4Stream(dl, measure, &e.spectrumActive, e.spatialLayout)
+	dec, err := openAudioStream(dl, st, measure, &e.spectrumActive, e.spatialLayout)
 	if err != nil {
 		// The decoder sees an empty/truncated file when the transfer fails
 		// before the movie header. Preserve the HTTP status and Retry-After.
@@ -854,8 +852,8 @@ func (e *Engine) decodeTrack(ctx context.Context, req TrackRequest, dl *Download
 	verified := dec.headerErr == nil && dec.header.Codec != ""
 	if verified {
 		switch dec.header.Codec {
-		case "alac":
-			format.Codec, format.BitDepth = "alac", dec.header.BitDepth
+		case "alac", "flac":
+			format.Codec, format.BitDepth = dec.header.Codec, dec.header.BitDepth
 			verified = dec.header.SampleRate == format.SampleRate && dec.header.Channels == format.Channels
 		case "mp4a":
 			format.Codec = "aac"
