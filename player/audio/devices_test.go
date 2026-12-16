@@ -8,6 +8,48 @@ import (
 	"time"
 )
 
+func TestSelectHeightBeforeFirstVoice(t *testing.T) {
+	setup(t)
+	mu.Lock()
+	origStereo, origMulti := openNamed, openNamedChannels
+	wantedLayout = stereoLayout
+	testMode = false
+	openNamed = func(route, time.Duration, int) (device, int, error) {
+		return nil, 0, ErrDevice // no stereo format, like a fixed-width interface
+	}
+	openNamedChannels = func(r route, _ time.Duration, rate int, l speakerLayout) (device, int, error) {
+		if r.id != "fixed" || l != layout714 || rate != 48000 {
+			return nil, 0, ErrDevice
+		}
+		return newLoggedDevice(), nullFrames(rate), nil
+	}
+	mu.Unlock()
+	defer func() {
+		mu.Lock()
+		testMode = true
+		selected, previous, status = route{}, route{}, OutputStatus{}
+		openNamed, openNamedChannels = origStereo, origMulti
+		outChannels, outLayout, wantedLayout = channels, stereoLayout, stereoLayout
+		mu.Unlock()
+	}()
+	var o Output
+	if err := o.Select(t.Context(), "fixed"); !errors.Is(err, ErrDevice) {
+		t.Fatalf("unexpected result for stereo probe: %v", err)
+	}
+	if err := o.SelectLayout(t.Context(), "fixed", uint32(layout714)); err != nil {
+		t.Fatal(err)
+	}
+	if s := Status(); s.DeviceID != "fixed" || s.Channels != 12 || s.ChannelMask != uint32(layout714) {
+		t.Fatalf("first open: %+v", s)
+	}
+	if err := o.SelectLayout(t.Context(), "missing", uint32(layout512)); !errors.Is(err, ErrDevice) {
+		t.Fatal(err)
+	}
+	if _, layout, _ := outputFormat(); layout != layout714 {
+		t.Fatalf("failed switch changed requested layout to %#x", layout)
+	}
+}
+
 // A failing open rolls back to the previously selected endpoint. Its held
 // frames stay accounted for, and cancellation cannot commit a late open.
 func TestSelectedOutputRollbackAndCancellation(t *testing.T) {

@@ -13,7 +13,7 @@ import (
 // engineOutput lets the engine negotiate a process route independently of
 // a particular operating system or audio device.
 type engineOutput interface {
-	Select(context.Context, string) error
+	SelectLayout(context.Context, string, uint32) error
 	Reserve(context.Context, string, int, int) error
 	Bind(*audio.Player, int)
 	Available() bool
@@ -47,7 +47,11 @@ func (e *Engine) SetOutput(ctx context.Context, opts OutputOptions) error {
 		return context.Canceled
 	}
 	if !opts.BitPerfect {
-		if err := e.output.Select(ctx, opts.DeviceID); err != nil {
+		mask := e.spatialLayout.ChannelMask()
+		if e.cur != nil {
+			mask = e.cur.decoded.ChannelMask
+		}
+		if err := e.output.SelectLayout(ctx, opts.DeviceID, mask); err != nil {
 			return err
 		}
 		wasDirect := e.directID != ""

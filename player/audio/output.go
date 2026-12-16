@@ -205,6 +205,9 @@ func run() {
 		}
 		if change != nil {
 			failed = nil
+			if change.initial != 0 {
+				rate, requested = defaultRate, change.initial
+			}
 		}
 		opened := rate
 		actual := requested

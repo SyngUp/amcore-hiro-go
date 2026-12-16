@@ -59,9 +59,10 @@ type route struct {
 }
 
 type routeChange struct {
-	ctx   context.Context
-	route route
-	done  chan error
+	ctx     context.Context
+	route   route
+	initial speakerLayout
+	done    chan error
 }
 
 var (
@@ -117,7 +118,19 @@ func WaitForOutput(ctx context.Context) error {
 // Select changes the shared output. A failed or canceled change restores
 // the previous route and resumes at the last heard frame.
 func (o *Output) Select(ctx context.Context, id string) error {
-	return o.change(ctx, route{id: id})
+	return o.SelectLayout(ctx, id, 0)
+}
+
+// SelectLayout is Select with a WAVE speaker mask for the first open while
+// idle. Some multichannel endpoints reject an initial stereo probe. Active
+// voices still choose the mixer format, and a zero mask keeps the last one.
+func (o *Output) SelectLayout(ctx context.Context, id string, mask uint32) error {
+	switch initial := speakerLayout(mask); initial {
+	case 0, stereoLayout, layout51, layout71, layout512, layout714:
+		return o.change(ctx, route{id: id}, initial)
+	default:
+		return errSpeakerLayout
+	}
 }
 
 // Reserve requests an exact integer hardware route, never an emulated
@@ -126,10 +139,10 @@ func (o *Output) Reserve(ctx context.Context, id string, rate, bits int) error {
 	if o == nil || id == "" || rate < lowestRate || rate > highestRate || bits != 16 && bits != 24 {
 		return ErrExclusive
 	}
-	return o.change(ctx, route{id: id, rate: rate, bits: bits, owner: o})
+	return o.change(ctx, route{id: id, rate: rate, bits: bits, owner: o}, 0)
 }
 
-func (o *Output) change(ctx context.Context, next route) error {
+func (o *Output) change(ctx context.Context, next route, initial speakerLayout) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -166,11 +179,14 @@ func (o *Output) change(ctx context.Context, next route) error {
 			}
 		}
 	}
-	if selected == next && (next.id == "" || status.Active) {
+	if len(voices) != 0 {
+		initial = 0
+	}
+	if selected == next && (next.id == "" || status.Active && (initial == 0 || initial == wantedLayout)) {
 		mu.Unlock()
 		return nil
 	}
-	job := &routeChange{ctx: ctx, route: next, done: make(chan error, 1)}
+	job := &routeChange{ctx: ctx, route: next, initial: initial, done: make(chan error, 1)}
 	pending = job
 	reopens++
 	wakeOutput()
@@ -307,6 +323,11 @@ func commitRoute(r route, job *routeChange, d device, rate int, layout speakerLa
 			previous = route{}
 		}
 		selected = r
+		if job.initial != 0 {
+			// Remember the request even on stereo fallback. Do so only on
+			// commit so failed or canceled probes cannot change a route.
+			wanted, wantedLayout = defaultRate, job.initial
+		}
 		status = info
 		job.done <- nil
 	} else {
