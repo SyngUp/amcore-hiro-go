@@ -94,12 +94,18 @@ func (w *writer) symbol(tree [][2]int16, want int) {
 
 // One LFE and one full-band object with a 0 dB gain in an authored position.
 func objectPayload(x, y, z int) []byte {
-	var w, e writer
+	var w writer
 	w.put(0, 2)
 	w.put(1, 5)
 	w.put(3, 2)
 	w.put(0, 1)
 	w.put(1, 4)
+	w.element(1, objectElement(x, y, z, 1))
+	return w.buf
+}
+
+func objectElement(x, y, z, rows int) writer {
+	var e writer
 	e.put(0, 1)
 	e.put(0, 2)
 	e.put(0, 3)
@@ -110,20 +116,21 @@ func objectPayload(x, y, z int) []byte {
 	e.put(0, 2)
 	e.put(1, 1)
 	e.put(0, 1)
-	e.put(0, 1)
-	e.put(3, 2)
-	e.put(1, 1)
-	e.put(x, 6)
-	e.put(y, 6)
-	e.put(1, 1)
-	e.put(z, 4)
-	e.put(0, 1)
-	e.put(0, 3)
-	e.put(1, 1)
-	e.put(0, 2)
-	e.put(0, 3)
-	w.element(1, e)
-	return w.buf
+	for i := range rows {
+		e.put(0, 1)
+		e.put(3, 2)
+		e.put(1, 1)
+		e.put((x+i*13)%63, 6)
+		e.put((y+i*17)%63, 6)
+		e.put(1, 1)
+		e.put((z+i*9)%16, 4)
+		e.put(0, 1)
+		e.put(0, 3)
+		e.put(1, 1)
+		e.put(0, 2)
+		e.put(0, 3)
+	}
+	return e
 }
 
 func jocPayload(dmx, seq, input int) []byte {

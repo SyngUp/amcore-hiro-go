@@ -190,7 +190,8 @@ func (r *Renderer) pan(m *Metadata, index int, o Object) gains {
 			}
 		}
 	} else {
-		if m.Trim.Warp == 1 && !m.Trim.Disabled[index] {
+		// Table 32 defines warp independently of the per-object level trims.
+		if m.Trim.Warp == 1 {
 			p.y = min(1, 2*p.y)
 		}
 		if o.Distance > 1 {

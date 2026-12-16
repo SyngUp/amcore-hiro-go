@@ -367,10 +367,18 @@ func (m *Metadata) trimElement(b *bits) error {
 				c.CenterDB = db[b.read(4)]
 			}
 			if mask&8 != 0 {
-				c.SurroundDB = db[b.read(4)]
+				code := b.read(4)
+				if code < 4 {
+					return invalid("reserved surround trim %d", code)
+				}
+				c.SurroundDB = db[code]
 			}
 			if mask&4 != 0 {
-				c.HeightDB = db[b.read(4)]
+				code := b.read(4)
+				if code < 4 {
+					return invalid("reserved height trim %d", code)
+				}
+				c.HeightDB = db[code]
 			}
 			if mask&2 != 0 {
 				c.HeightBalance = balance()

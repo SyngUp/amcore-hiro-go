@@ -111,7 +111,9 @@ func (b *binaural) process(src, dst []float32) {
 // It returns the number of interleaved float values, not frame count.
 // Speaker layouts have no tail. Repeated calls return zero.
 func (r *Renderer) Drain(dst []float32) (int, error) {
-	if r.ears == nil || !r.started {
+	// A first update scheduled past EOF still accounts for the latency
+	// of the silent input already processed by the headphone filter bank.
+	if r.ears == nil || !r.started && r.count == 0 {
 		return 0, nil
 	}
 	const n = 2 * (taps - 1)
