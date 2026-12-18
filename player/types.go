@@ -1,9 +1,8 @@
 package player
 
 import (
-	"math"
-
 	ammp4 "github.com/SyngUp/amcore-hiro-go/mp4"
+	"github.com/SyngUp/amcore-hiro-go/pcm"
 	"github.com/SyngUp/amcore-hiro-go/playback"
 	"github.com/SyngUp/amcore-hiro-go/player/spatial"
 )
@@ -149,14 +148,7 @@ func LoudnessInfo(l *ammp4.Loudness) *StreamInfo {
 // clip at peak. A peak past full scale only prevents a lift; it never turns
 // the sound down further than its gain.
 func NormalizeGain(gainDB, peak float64) float64 {
-	if gainDB == 0 && peak == 0 {
-		return 1
-	}
-	g := math.Pow(10, gainDB/20)
-	if peak > 0 {
-		g = min(g, max(1, 1/peak))
-	}
-	return g
+	return pcm.NormalizeGain(gainDB, peak)
 }
 
 // SoundCheckGain is the linear gain that loudness metadata gives a track when
