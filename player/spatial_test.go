@@ -10,6 +10,7 @@ import (
 
 	"github.com/SyngUp/amcore-hiro-go/amsdk"
 	"github.com/SyngUp/amcore-hiro-go/playback"
+	"github.com/SyngUp/amcore-hiro-go/player/headtrack"
 	"github.com/SyngUp/amcore-hiro-go/player/spatial"
 )
 
@@ -123,5 +124,117 @@ func TestProbeDolbyFilesMatchesPlayback(t *testing.T) {
 				t.Fatalf("probe %+v, opened %+v", info, h.Format)
 			}
 		})
+	}
+}
+
+func TestEngineRuntimeSpatialAndHeadTracker(t *testing.T) {
+	e := NewEngine(Events{})
+	defer e.Close()
+
+	if err := e.SetSpatialOutput("invalid-layout"); !errors.Is(err, spatial.ErrUnsupported) {
+		t.Fatalf("invalid layout = %v, want ErrUnsupported", err)
+	}
+	filter := headtrack.NewFilter(0)
+	if err := e.SetHeadTracker(filter); !errors.Is(err, spatial.ErrUnsupported) {
+		t.Fatalf("SetHeadTracker without binaural = %v, want ErrUnsupported", err)
+	}
+
+	// Switch to binaural at runtime and bind live head tracker.
+	if err := e.SetSpatialOutput(spatial.Binaural); err != nil {
+		t.Fatalf("SetSpatialOutput(Binaural): %v", err)
+	}
+	if got := e.SpatialOutput(); got != spatial.Binaural {
+		t.Fatalf("SpatialOutput = %q, want binaural", got)
+	}
+	if err := e.SetHeadTracker(filter); err != nil {
+		t.Fatalf("SetHeadTracker: %v", err)
+	}
+	if !e.HeadTracking() {
+		t.Fatal("expected HeadTracking() == true")
+	}
+	if path := e.SignalPath(); !path.HeadTracking || path.SpatialRequested != spatial.Binaural {
+		t.Fatalf("SignalPath = %+v, want HeadTracking=true SpatialRequested=binaural", path)
+	}
+
+	// SetHeadOrientation detaches the live tracker cleanly.
+	if err := e.SetHeadOrientation(spatial.Orientation{Yaw: 20}); err != nil {
+		t.Fatalf("SetHeadOrientation: %v", err)
+	}
+	if e.HeadTracking() {
+		t.Fatal("SetHeadOrientation should detach live head tracker")
+	}
+
+	// Re-attach tracker, then switch layout away from binaural: tracker detaches.
+	if err := e.SetHeadTracker(filter); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.SetSpatialOutput(spatial.Surround51); err != nil {
+		t.Fatal(err)
+	}
+	if e.HeadTracking() {
+		t.Fatal("switching away from binaural should detach head tracker")
+	}
+	if path := e.SignalPath(); path.HeadTracking || path.SpatialRequested != spatial.Surround51 {
+		t.Fatalf("SignalPath = %+v, want HeadTracking=false SpatialRequested=5.1", path)
+	}
+
+	// Option order independence: WithHeadTracker before WithSpatialOutput works.
+	e2 := NewEngine(Events{}, WithHeadTracker(filter), WithSpatialOutput(spatial.Binaural))
+	defer e2.Close()
+	if !e2.HeadTracking() {
+		t.Fatal("WithHeadTracker + WithSpatialOutput should activate head tracking")
+	}
+}
+
+func TestEngineBinauralOptionsAndValidation(t *testing.T) {
+	e := NewEngine(Events{},
+		WithSpatialOutput(spatial.Binaural),
+		WithBinauralOptions(spatial.BinauralOptions{Head: "ku100", Room: spatial.RoomMid, Dynamics: true}),
+	)
+	defer e.Close()
+
+	got := e.BinauralOptions()
+	if got.Head != "D1" || got.Room != spatial.RoomMid || !got.Dynamics {
+		t.Fatalf("initial BinauralOptions = %+v, want D1/mid/true", got)
+	}
+	if err := e.SetBinauralOptions(spatial.BinauralOptions{Head: "H99"}); !errors.Is(err, spatial.ErrUnsupported) {
+		t.Fatalf("invalid head = %v, want ErrUnsupported", err)
+	}
+	if err := e.SetBinauralOptions(spatial.BinauralOptions{Room: "cathedral"}); !errors.Is(err, spatial.ErrUnsupported) {
+		t.Fatalf("invalid room = %v, want ErrUnsupported", err)
+	}
+	if err := e.SetBinauralOptions(spatial.BinauralOptions{Head: "h12", Room: spatial.RoomFar, Dynamics: false}); err != nil {
+		t.Fatalf("SetBinauralOptions(H12): %v", err)
+	}
+	got = e.BinauralOptions()
+	if got.Head != "H12" || got.Room != spatial.RoomFar || got.Dynamics {
+		t.Fatalf("updated BinauralOptions = %+v, want H12/far/false", got)
+	}
+
+	// CustomIR must be defensively cloned across both SetBinauralOptions and BinauralOptions.
+	custom := make([]float32, spatial.CustomHRIRLen)
+	custom[0] = 0.75
+	if err := e.SetBinauralOptions(spatial.BinauralOptions{CustomIR: custom}); err != nil {
+		t.Fatalf("SetBinauralOptions(CustomIR): %v", err)
+	}
+	custom[0] = 0.1
+	readBack := e.BinauralOptions()
+	if len(readBack.CustomIR) != spatial.CustomHRIRLen || readBack.CustomIR[0] != 0.75 {
+		t.Fatalf("CustomIR not cloned on set: got %g", readBack.CustomIR[0])
+	}
+	readBack.CustomIR[0] = 0.2
+	if e.BinauralOptions().CustomIR[0] != 0.75 {
+		t.Fatal("CustomIR not cloned on get")
+	}
+
+	// OpenSpatialMP4StreamWithOptions validates options and rejects non-JOC files.
+	b, err := os.ReadFile("../eac3/testdata/tones_48k_5p1_384k.eac3.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := downloaded(b)
+	defer d.Close()
+	if _, err := OpenSpatialMP4StreamWithOptions(d, spatial.Binaural, spatial.BinauralOptions{Head: "H12", Room: spatial.RoomNear, Dynamics: true}); !errors.Is(err, spatial.ErrNoJOC) {
+		t.Fatalf("OpenSpatialMP4StreamWithOptions(non-JOC) = %v, want ErrNoJOC", err)
 	}
 }

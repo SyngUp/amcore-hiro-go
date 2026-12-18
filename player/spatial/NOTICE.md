@@ -32,14 +32,18 @@ SOFTWARE.
 
 ## Headphone impulse responses
 
-Copyright 2018, University of York. The SADIE II D2 (KEMAR) data is
-licensed under the [Apache License, Version 2.0](hrir/LICENSE).
+Copyright 2018, University of York. The SADIE II subject datasets (`D1`
+Neumann KU100, `D2` KEMAR, and human subjects `H3`–`H20`) are licensed under
+the [Apache License, Version 2.0](hrir/LICENSE).
 See the [SADIE II database](https://www.york.ac.uk/sadie-project/database.html)
 and [measurement paper](https://doi.org/10.3390/app8112029).
 
-[hrir/d2.f32](hrir/d2.f32) is a modified subset of
-[D2_48K_24bit_256tap_FIR_SOFA.sofa](https://sofacoustics.org/data/database/sadie/D2_48K_24bit_256tap_FIR_SOFA.sofa).
-Only eleven measured directions are retained, in WAVE speaker order excluding
-LFE. The two 256-sample responses per direction were converted to little-endian
-float32 without resampling. [hrir/extract.py](hrir/extract.py) checks the source
-digest and reproduces the file. No SOFA parser is linked into the player.
+[hrir/d1.f32](hrir/d1.f32), [hrir/d2.f32](hrir/d2.f32), and
+`hrir/h3.f32`–`hrir/h20.f32` are modified subsets of the corresponding
+`*_48K_24bit_256tap_FIR_SOFA.sofa` files published at
+<https://sofacoustics.org/data/database/sadie/>.
+Only eleven exact measured directions are retained per subject, in WAVE
+7.1.4 speaker order excluding LFE. The two 256-sample responses per direction
+were converted to little-endian float32 without resampling.
+[hrir/extract.py](hrir/extract.py) verifies every source SHA-256 digest and
+reproduces the files. No SOFA parser is linked into the player.

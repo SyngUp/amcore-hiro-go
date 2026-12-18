@@ -123,7 +123,7 @@ func (o options) playFile(ctx context.Context, out io.Writer) error {
 		if e.Token != 0 {
 			failure <- e.Err
 		}
-	}}, player.WithSpatialOutput(spatial.Layout(o.layout)))
+	}}, player.WithSpatialOutput(spatial.Layout(o.layout)), player.WithBinauralOptions(o.binaural))
 	defer engine.Close()
 	h, err := engine.OpenFile(ctx, player.FileRequest{Path: o.file, TrackID: "Local file"})
 	if err != nil {

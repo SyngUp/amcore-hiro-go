@@ -19,11 +19,14 @@ import (
 func localSpatial(ctx context.Context, command string, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet(command, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var dst, layout string
-	var positions bool
+	var dst, layout, head, room string
+	var positions, dynamics bool
 	if command == "render" {
 		fs.StringVar(&layout, "layout", string(spatial.Binaural), "output layout")
 		fs.StringVar(&dst, "out", "", "new WAV file")
+		fs.StringVar(&head, "head", "", "SADIE II binaural head model")
+		fs.StringVar(&room, "room", "", "binaural room externalization")
+		fs.BoolVar(&dynamics, "dynamics", false, "binaural loudness makeup and true-peak limiter")
 	} else {
 		fs.BoolVar(&positions, "positions", false, "one JSON record per OAMD update")
 	}
@@ -40,6 +43,29 @@ func localSpatial(ctx context.Context, command string, args []string, out io.Wri
 	if err != nil || path == "" || fs.NArg() != 0 || command == "render" && (dst == "" || l.Channels() == 0) {
 		return errUsage
 	}
+	var binauralOpts spatial.BinauralOptions
+	if command == "render" {
+		var hasBinauralFlag bool
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "head" || f.Name == "room" || f.Name == "dynamics" {
+				hasBinauralFlag = true
+			}
+		})
+		if hasBinauralFlag && l != spatial.Binaural {
+			return errUsage
+		}
+		if l == spatial.Binaural {
+			var verr error
+			binauralOpts, verr = spatial.BinauralOptions{
+				Head:     head,
+				Room:     spatial.BinauralRoom(room),
+				Dynamics: dynamics,
+			}.Validate()
+			if verr != nil {
+				return errUsage
+			}
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -52,7 +78,7 @@ func localSpatial(ctx context.Context, command string, args []string, out io.Wri
 	if command == "inspect" {
 		return inspect(ctx, f, enc, positions)
 	}
-	s, err := spatial.OpenMP4(f, l)
+	s, err := spatial.OpenMP4WithOptions(f, l, binauralOpts)
 	if err != nil {
 		return err
 	}
@@ -64,13 +90,29 @@ func localSpatial(ctx context.Context, command string, args []string, out io.Wri
 	if err = errors.Join(err, w.Close()); err != nil {
 		return errors.Join(err, os.Remove(dst))
 	}
-	return enc.Encode(struct {
+	type renderSummary struct {
 		Layout      spatial.Layout
 		Speakers    []string
 		SampleRate  int
 		Frames      int64
 		ChannelMask uint32
-	}{l, l.Speakers(), s.SampleRate(), n, s.ChannelMask()})
+		Head        string               `json:",omitempty"`
+		Room        spatial.BinauralRoom `json:",omitempty"`
+		Dynamics    bool                 `json:",omitempty"`
+	}
+	summary := renderSummary{
+		Layout:      l,
+		Speakers:    l.Speakers(),
+		SampleRate:  s.SampleRate(),
+		Frames:      n,
+		ChannelMask: s.ChannelMask(),
+	}
+	if l == spatial.Binaural {
+		summary.Head = binauralOpts.Head
+		summary.Room = binauralOpts.Room
+		summary.Dynamics = binauralOpts.Dynamics
+	}
+	return enc.Encode(summary)
 }
 
 type spatialSummary struct {

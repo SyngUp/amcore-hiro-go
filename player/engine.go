@@ -100,6 +100,7 @@ type TrackHandle struct {
 	source, decoded Format
 	verified        bool
 	cached          bool
+	binaural        *spatial.Stream
 	Key             string
 	TrackID         string
 	Player          *audio.Player
@@ -211,6 +212,12 @@ func WithFades() EngineOption {
 	return func(e *Engine) { e.fades = true }
 }
 
+// HeadPoseSource supplies live listener head orientations in degrees.
+// Both *headtrack.Tracker and *headtrack.Filter satisfy this interface.
+type HeadPoseSource interface {
+	Orientation() spatial.Orientation
+}
+
 // WithSpatialOutput renders EC-3 JOC to the selected layout for local
 // files, downloads, cached tracks and prefetches. With no option the engine
 // keeps discrete core playback. AAC, ALAC and live sources are unaffected.
@@ -219,14 +226,157 @@ func WithSpatialOutput(layout spatial.Layout) EngineOption {
 	return func(e *Engine) { e.spatialLayout = layout }
 }
 
-// SetHeadOrientation supplies a pose in degrees for binaural playback,
-// including prefetches and crossfades. It affects future decoding. Audio
-// already in the player or hardware buffer keeps its previous orientation.
-func (e *Engine) SetHeadOrientation(o spatial.Orientation) error {
-	if e.spatialLayout != spatial.Binaural {
+// WithHeadTracker binds a live head-pose source for binaural playback. When
+// active with spatial.Binaural, the engine switches to low-latency interactive
+// output buffering and polls src right before each rendered frame.
+func WithHeadTracker(src HeadPoseSource) EngineOption {
+	return func(e *Engine) { e.headTracker = src }
+}
+
+// WithBinauralOptions configures the SADIE II head model, room externalization,
+// and optional true-peak loudness dynamics for spatial.Binaural playback.
+func WithBinauralOptions(opts spatial.BinauralOptions) EngineOption {
+	return func(e *Engine) {
+		if norm, err := opts.Validate(); err == nil {
+			e.binauralOpts = norm
+		}
+	}
+}
+
+// BinauralOptions returns the currently configured binaural rendering options.
+func (e *Engine) BinauralOptions() spatial.BinauralOptions {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := e.binauralOpts
+	if len(out.CustomIR) > 0 {
+		out.CustomIR = slices.Clone(out.CustomIR)
+	}
+	return out
+}
+
+// SetBinauralOptions updates binaural head model, room externalization, and
+// dynamics settings at runtime. Switching only the built-in head model also
+// hot-swaps the active binaural stream immediately without restarting audio;
+// changing room, dynamics, or a custom HRIR takes effect on the next open/prefetch.
+func (e *Engine) SetBinauralOptions(opts spatial.BinauralOptions) error {
+	norm, err := opts.Validate()
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	prev := e.binauralOpts
+	changed := prev.Head != norm.Head || prev.Room != norm.Room || prev.Dynamics != norm.Dynamics || !slices.Equal(prev.CustomIR, norm.CustomIR)
+	e.binauralOpts = norm
+	if e.cur != nil && e.cur.binaural != nil && len(norm.CustomIR) == 0 && norm.Head != "" {
+		_ = e.cur.binaural.SetHeadModel(norm.Head)
+	}
+	e.mu.Unlock()
+	if changed {
+		e.ClearAhead()
+	}
+	return nil
+}
+
+// SpatialOutput returns the currently configured local EC-3 JOC render layout.
+func (e *Engine) SpatialOutput() spatial.Layout {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.spatialLayout
+}
+
+// SetSpatialOutput updates the local EC-3 JOC render layout at runtime for
+// subsequent opens and prefetches without recreating the engine. Pass "" to
+// revert to discrete core playback. Switching away from spatial.Binaural
+// detaches any active head tracker and restores normal playback buffering.
+func (e *Engine) SetSpatialOutput(layout spatial.Layout) error {
+	if layout != "" && layout.Channels() == 0 {
 		return spatial.ErrUnsupported
 	}
-	return e.listener.SetOrientation(o)
+	e.mu.Lock()
+	changed := e.spatialLayout != layout
+	e.spatialLayout = layout
+	if layout != spatial.Binaural && e.headTracker != nil {
+		e.headTracker = nil
+		e.applyHeadTrackerLocked()
+	}
+	e.mu.Unlock()
+	if changed {
+		e.ClearAhead()
+	}
+	return nil
+}
+
+// SetHeadOrientation supplies a fixed pose in degrees for binaural playback,
+// including prefetches and crossfades. Calling it detaches any active head
+// tracker and restores standard playback buffering.
+func (e *Engine) SetHeadOrientation(o spatial.Orientation) error {
+	e.mu.Lock()
+	if e.spatialLayout != spatial.Binaural {
+		e.mu.Unlock()
+		return spatial.ErrUnsupported
+	}
+	wasTracking := e.headTracker != nil
+	e.headTracker = nil
+	err := e.listener.SetOrientation(o)
+	if err == nil && wasTracking {
+		e.applyHeadTrackerLocked()
+	}
+	e.mu.Unlock()
+	return err
+}
+
+// SetHeadTracker binds or clears a live head-pose source for binaural playback.
+// Passing a non-nil source requires spatial.Binaural and switches the output
+// and stream buffer into low-latency mode (~75-105 ms glass-to-ear); passing
+// nil restores standard playback buffering.
+func (e *Engine) SetHeadTracker(src HeadPoseSource) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if src != nil && e.spatialLayout != spatial.Binaural {
+		return spatial.ErrUnsupported
+	}
+	e.headTracker = src
+	e.applyHeadTrackerLocked()
+	return nil
+}
+
+// HeadTracking reports whether live head tracking is currently active.
+func (e *Engine) HeadTracking() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.spatialLayout == spatial.Binaural && e.headTracker != nil
+}
+
+func headtrackMaxAheadFrames(sampleRate int) int {
+	return max(2*spatial.Samples, sampleRate/16)
+}
+
+func (e *Engine) applyHeadTrackerLocked() {
+	if e.spatialLayout == spatial.Binaural && e.headTracker != nil {
+		e.listener.SetSource(e.headTracker.Orientation)
+		audio.SetLatency(audio.LatencyInteractive)
+		if e.cur != nil && e.cur.decoded.Spatial == spatial.Binaural {
+			e.cur.Player.SetMaxAhead(headtrackMaxAheadFrames(e.cur.decoded.SampleRate))
+		}
+		if e.ahead != nil && e.ahead.handle != nil && e.ahead.handle.decoded.Spatial == spatial.Binaural {
+			e.ahead.handle.Player.SetMaxAhead(headtrackMaxAheadFrames(e.ahead.handle.decoded.SampleRate))
+		}
+		return
+	}
+	e.listener.SetSource(nil)
+	audio.SetLatency(audio.LatencyPlayback)
+	if e.cur != nil {
+		e.cur.Player.SetMaxAhead(0)
+	}
+	if e.ahead != nil && e.ahead.handle != nil {
+		e.ahead.handle.Player.SetMaxAhead(0)
+	}
+}
+
+func (e *Engine) spatialMode() (spatial.Layout, spatial.BinauralOptions, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.spatialLayout, e.binauralOpts, e.spatialLayout == spatial.Binaural && e.headTracker != nil
 }
 
 // WithSpectrum makes the engine measure the frequency spectrum of what it
@@ -268,7 +418,9 @@ type Engine struct {
 	httpClient *http.Client
 	userAgent  string
 
-	spatialLayout  spatial.Layout // immutable after NewEngine
+	spatialLayout  spatial.Layout          // guarded by mu
+	binauralOpts   spatial.BinauralOptions // guarded by mu
+	headTracker    HeadPoseSource          // guarded by mu
 	listener       spatial.Listener
 	cache          AudioStore
 	fades          bool
@@ -311,6 +463,11 @@ func NewEngine(events Events, opts ...EngineOption) *Engine {
 	}
 	for _, opt := range opts {
 		opt(e)
+	}
+	if e.spatialLayout == spatial.Binaural && e.headTracker != nil {
+		e.applyHeadTrackerLocked()
+	} else {
+		e.headTracker = nil
 	}
 	return e
 }
@@ -809,7 +966,8 @@ func (e *Engine) decodeTrack(ctx context.Context, req TrackRequest, dl *Download
 		dl.Close()
 		return nil, err
 	}
-	dec, err := openAudioStream(dl, st, measure, &e.spectrumActive, e.spatialLayout)
+	layout, binauralOpts, liveTrack := e.spatialMode()
+	dec, err := openAudioStream(dl, st, measure, &e.spectrumActive, layout, binauralOpts)
 	if err != nil {
 		// The decoder sees an empty/truncated file when the transfer fails
 		// before the movie header. Preserve the HTTP status and Retry-After.
@@ -837,14 +995,16 @@ func (e *Engine) decodeTrack(ctx context.Context, req TrackRequest, dl *Download
 		source.BitDepth = req.Format.BitDepth
 	}
 	format := Format{Codec: source.Codec, SampleRate: dec.SampleRate(), Channels: dec.Channels()}
+	var binauralStream *spatial.Stream
 	if objects, ok := dec.Decoder.(*spatial.Stream); ok {
-		if e.spatialLayout == spatial.Binaural {
+		if layout == spatial.Binaural {
 			if err := objects.UseListener(&e.listener); err != nil {
 				dec.Close()
 				return nil, err
 			}
+			binauralStream = objects
 		}
-		format.Spatial = e.spatialLayout
+		format.Spatial = layout
 		format.ChannelMask = dec.ChannelMask()
 		format.Codec = "ec3"
 	}
@@ -871,20 +1031,24 @@ func (e *Engine) decodeTrack(ctx context.Context, req TrackRequest, dl *Download
 		}
 		source.Channels = dec.header.Channels
 	}
-	prebuffer := 0
-	if format.Spatial != "" {
+	prebuffer, maxAhead := 0, 0
+	if format.Spatial == spatial.Binaural && liveTrack {
+		prebuffer = spatial.Samples
+		maxAhead = headtrackMaxAheadFrames(format.SampleRate)
+	} else if format.Spatial != "" {
 		// A fresh playback device can consume its entire 250 ms queue
 		// immediately. Keep two more 40 ms writes ready so the first
 		// few spatial packets never play in isolation during startup.
 		prebuffer = format.SampleRate / 3
 	}
-	p := audio.NewPlayerWithPrebuffer(stream, prebuffer)
+	p := audio.NewPlayerWithBuffer(stream, prebuffer, maxAhead)
 	dur := req.ExpectedDuration
 	if d := p.Duration(); d > 0 {
 		dur = d
 	}
 	return &TrackHandle{
 		source: source, decoded: format, verified: verified,
+		binaural: binauralStream,
 		Key:      req.Key,
 		TrackID:  req.TrackID,
 		Player:   p,

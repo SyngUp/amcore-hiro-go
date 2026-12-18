@@ -30,20 +30,31 @@ type Stream struct {
 // track. It validates the actual first pair of JOC and OAMD payloads, even
 // when the sample entry has lost its optional dec3 extension.
 func OpenMP4(r io.ReadSeeker, layout Layout) (*Stream, error) {
+	return OpenMP4WithOptions(r, layout, BinauralOptions{})
+}
+
+// OpenMP4WithOptions is like OpenMP4, configuring binaural head model, room
+// externalization, and optional dynamics when layout is Binaural.
+func OpenMP4WithOptions(r io.ReadSeeker, layout Layout, opts BinauralOptions) (*Stream, error) {
 	md, err := eac3.OpenMP4(r, eac3.MP4Options{})
 	if err != nil {
 		return nil, err
 	}
-	return NewStream(md, layout)
+	return NewStreamWithOptions(md, layout, opts)
 }
 
 // NewStream takes over the packet cursor of an existing discrete MP4 decoder,
 // resets it to the start and uses its DRC, dither and edit-list settings.
 func NewStream(md *eac3.MP4Decoder, layout Layout) (*Stream, error) {
+	return NewStreamWithOptions(md, layout, BinauralOptions{})
+}
+
+// NewStreamWithOptions is like NewStream with custom BinauralOptions.
+func NewStreamWithOptions(md *eac3.MP4Decoder, layout Layout, opts BinauralOptions) (*Stream, error) {
 	if md == nil || md.Codec() != "ec-3" {
 		return nil, ErrNoJOC
 	}
-	out, err := NewRenderer(layout, md.SampleRate())
+	out, err := NewRendererWithOptions(layout, md.SampleRate(), opts)
 	if err != nil {
 		return nil, err
 	}
@@ -74,16 +85,45 @@ func (s *Stream) Len() int64 { return s.len.Load() }
 // Listener shares the latest head pose across concurrent headphone streams.
 // Its zero value faces forward. It has no device or sensor dependencies.
 type Listener struct {
-	mu   sync.Mutex
-	pose rotation
+	mu     sync.Mutex
+	pose   rotation
+	source func() Orientation
 }
 
-// SetOrientation affects newly rendered metadata updates. Already buffered
-// PCM and previously scheduled transitions keep their original orientation.
+// SetOrientation affects newly rendered frames and queued metadata transitions.
+// Calling SetOrientation clears any dynamic pose source set by SetSource.
 func (l *Listener) SetOrientation(o Orientation) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.pose.set(o)
+	if err := l.pose.set(o); err != nil {
+		return err
+	}
+	l.source = nil
+	return nil
+}
+
+// SetSource binds a dynamic orientation provider (such as headtrack.Tracker.Orientation)
+// polled right before each rendered binaural frame. Passing nil reverts to the
+// last fixed orientation.
+func (l *Listener) SetSource(fn func() Orientation) {
+	l.mu.Lock()
+	l.source = fn
+	l.mu.Unlock()
+}
+
+func (l *Listener) current() rotation {
+	l.mu.Lock()
+	fn := l.source
+	pose := l.pose
+	l.mu.Unlock()
+	if fn == nil {
+		return pose
+	}
+	var live rotation
+	if err := live.set(fn()); err != nil {
+		return pose
+	}
+	return live
 }
 
 // UseListener binds a shared pose to a headphone stream. Call this before
@@ -102,6 +142,12 @@ func (s *Stream) SetOrientation(o Orientation) error {
 		return unsupported("head orientation requires binaural output")
 	}
 	return s.listener.SetOrientation(o)
+}
+
+// SetHeadModel hot-swaps the active SADIE II head model on a live binaural
+// stream without restarting playback. Safe for concurrent calls during Read.
+func (s *Stream) SetHeadModel(head string) error {
+	return s.out.SetHeadModel(head)
 }
 
 // SetPosition seeks in presentation samples per channel. Decode whole access
@@ -208,9 +254,7 @@ func (s *Stream) fill() error {
 		return err
 	}
 	if l := s.listener; l != nil {
-		l.mu.Lock()
-		s.out.rotation = l.pose
-		l.mu.Unlock()
+		s.out.rotation = l.current()
 	}
 	if err = s.out.Render(f, s.buf[:]); err != nil {
 		return err

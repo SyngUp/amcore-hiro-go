@@ -56,7 +56,7 @@ func TestPrebufferSeekAndShortTail(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		d := &packetGateDecoder{genDecoder{ch: 12, length: defaultRate}, make(chan struct{})}
 		close(d.gate)
-		s := newStream(d, 2*defaultRate)
+		s := newStream(d, 2*defaultRate, 0)
 		defer s.close()
 		buf := make([]float32, 12*256)
 		synctest.Wait()
@@ -96,6 +96,49 @@ func TestPrebufferReleasesPCMBeforeError(t *testing.T) {
 		got := render(32)
 		if !near(got[32], .016) || got[34] != 0 || p.Playing() || p.Err() != io.ErrUnexpectedEOF {
 			t.Fatalf("last %v, next %v, playing %v, err %v", got[32], got[34], p.Playing(), p.Err())
+		}
+	})
+}
+
+func TestStreamMaxAheadCapsReadAhead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := &genDecoder{ch: 2, length: 5 * defaultRate}
+		const maxAhead = 2560
+		s := newStream(d, 1024, maxAhead)
+		defer s.close()
+		synctest.Wait()
+
+		s.mu.Lock()
+		bufferedFrames := s.n / s.keep
+		s.mu.Unlock()
+		if bufferedFrames > maxAhead {
+			t.Fatalf("buffered %d frames, exceeds maxAhead %d", bufferedFrames, maxAhead)
+		}
+		if bufferedFrames < 1024 {
+			t.Fatalf("buffered %d frames, below prebuffer 1024", bufferedFrames)
+		}
+
+		// Reading drains and wakes the decoder without exceeding maxAhead.
+		buf := make([]float32, 2*512)
+		if n, ended := s.read(buf); n != 512 || ended {
+			t.Fatalf("read = (%d, %v), want (512, false)", n, ended)
+		}
+		synctest.Wait()
+		s.mu.Lock()
+		afterRead := s.n / s.keep
+		s.mu.Unlock()
+		if afterRead > maxAhead {
+			t.Fatalf("after read buffered %d frames, exceeds maxAhead %d", afterRead, maxAhead)
+		}
+
+		// Restoring 0 removes the cap and lets the 1-second ring fill.
+		s.setMaxAhead(0)
+		synctest.Wait()
+		s.mu.Lock()
+		uncapped := s.n / s.keep
+		s.mu.Unlock()
+		if uncapped < defaultRate-decodeBlockFrames {
+			t.Fatalf("uncapped buffered %d frames, want near %d", uncapped, defaultRate)
 		}
 	})
 }
