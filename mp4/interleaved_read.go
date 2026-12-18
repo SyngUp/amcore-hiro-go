@@ -7,8 +7,16 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 
 	mp4ff "github.com/Eyevinn/mp4ff/mp4"
+)
+
+const (
+	// maxInterleavedSamples caps the maximum number of samples per track to
+	// guard against malformed stsz/trun counts triggering unbounded allocation.
+	// 50M samples covers >230 hours of 60fps video or >290 hours of 48kHz AAC.
+	maxInterleavedSamples = 50_000_000
 )
 
 // mediaSample is a compact per-sample index record extracted during Pass 1
@@ -50,26 +58,33 @@ type parsedElstEntry struct {
 	MediaRateFraction int16
 }
 
+type sampleGroupKey struct {
+	groupingType string
+	param        uint32
+}
+
 type parsedTrack struct {
-	HandlerType    string // "vide" or "soun"
-	Codec          string // primary stsd entry fourCC (e.g. "avc1", "hvc1", "dvh1", "mp4a", "ec-3", "alac")
-	MovieTimescale uint32 // source mvhd timescale (for rescaling elst segment_duration)
-	Tkhd           parsedTkhd
-	Mdhd           parsedMdhd
-	HdlrRaw        []byte // verbatim hdlr box
-	MediaHdrRaw    []byte // verbatim vmhd or smhd box
-	DinfRaw        []byte // verbatim dinf box (optional)
-	StsdRaw        []byte // verbatim stsd box (preserves avcC/hvcC/dvcC/dvvC/colr/pasp/btrt/esds/dec3/dac3/alac)
-	UdtaRaws       [][]byte
-	Elst           []parsedElstEntry
-	HasElst        bool
-	HasCtts        bool
-	AllSync        bool // true when every sample is a sync sample (stss omitted per ISO 14496-12)
-	FirstTFDT      uint64
-	HasTFDT        bool
-	Samples        []mediaSample
-	TotalDuration  uint64
-	TotalBytes     uint64
+	HandlerType     string // "vide" or "soun"
+	Codec           string // primary stsd entry fourCC (e.g. "avc1", "hvc1", "dvh1", "mp4a", "ec-3", "alac")
+	StsdEntryCount  uint32 // entry_count declared in stsd
+	MovieTimescale  uint32 // source mvhd timescale (for rescaling elst segment_duration)
+	Tkhd            parsedTkhd
+	Mdhd            parsedMdhd
+	HdlrRaw         []byte // verbatim hdlr box
+	MediaHdrRaw     []byte // verbatim vmhd or smhd box
+	DinfRaw         []byte // verbatim dinf box (optional)
+	StsdRaw         []byte // verbatim stsd box (preserves avcC/hvcC/dvcC/dvvC/colr/pasp/btrt/esds/dec3/dac3/alac)
+	UdtaRaws        [][]byte
+	Elst            []parsedElstEntry
+	HasElst         bool
+	HasCtts         bool
+	AllSync         bool // true when every sample is a sync sample (stss omitted per ISO 14496-12)
+	FirstTFDT       uint64
+	HasTFDT         bool
+	Samples         []mediaSample
+	TotalDuration   uint64 // sum of sample decode durations in mdhd timescale
+	PresentationEnd uint64 // max(dts + cts + dur) in mdhd timescale (>= TotalDuration)
+	TotalBytes      uint64
 
 	// Preserved non-encryption sample groups (e.g. audio "roll").
 	SampleGroupOrder []*sampleGroupState
@@ -80,6 +95,47 @@ type sourceBoxSpan struct {
 	start      int64
 	size       int64
 	headerSize int64
+}
+
+type payloadRange struct {
+	start int64
+	end   int64
+}
+
+func insideAnyRange(ranges []payloadRange, off int64, size uint32) bool {
+	if off < 0 {
+		return false
+	}
+	sz := int64(size)
+	for _, r := range ranges {
+		if off >= r.start && off <= r.end && sz <= r.end-off {
+			return true
+		}
+	}
+	return false
+}
+
+// checkedMulDivRound computes round(val * num / den) in 128-bit arithmetic and
+// returns an error instead of panicking if the quotient overflows uint64.
+func checkedMulDivRound(val, num, den uint64) (uint64, error) {
+	if den == 0 {
+		return 0, errors.New("mp4: division by zero in timescale conversion")
+	}
+	if num == den || val == 0 {
+		return val, nil
+	}
+	hi, lo := bits.Mul64(val, num)
+	if hi >= den {
+		return 0, fmt.Errorf("mp4: timescale conversion overflow (%d * %d / %d)", val, num, den)
+	}
+	q, r := bits.Div64(hi, lo, den)
+	if r >= (den+1)/2 {
+		if q == math.MaxUint64 {
+			return 0, fmt.Errorf("mp4: timescale conversion rounding overflow (%d * %d / %d)", val, num, den)
+		}
+		q++
+	}
+	return q, nil
 }
 
 // readSourceTrack scans src (which may be a progressive MP4 or fragmented fMP4)
@@ -102,10 +158,10 @@ func readSourceTrack(src io.ReadSeeker, wantHandler string) (*parsedTrack, error
 	}
 
 	var (
-		moovSpan  *sourceBoxSpan
-		moofSpans []sourceBoxSpan
-		mdatSpans []sourceBoxSpan
-		allBoxes  []sourceBoxSpan
+		moovSpan   *sourceBoxSpan
+		moofSpans  []sourceBoxSpan
+		mdatRanges []payloadRange
+		allBoxes   []sourceBoxSpan
 	)
 
 	for offset := int64(0); offset < fileSize; {
@@ -162,7 +218,10 @@ func readSourceTrack(src io.ReadSeeker, wantHandler string) (*parsedTrack, error
 		case "moof":
 			moofSpans = append(moofSpans, sp)
 		case "mdat":
-			mdatSpans = append(mdatSpans, sp)
+			mdatRanges = append(mdatRanges, payloadRange{
+				start: offset + hdrSize,
+				end:   offset + size,
+			})
 		}
 
 		offset += size
@@ -188,14 +247,14 @@ func readSourceTrack(src io.ReadSeeker, wantHandler string) (*parsedTrack, error
 		return nil, fmt.Errorf("mp4: read %s moov: %w", wantHandler, err)
 	}
 
-	track, trex, sgMap, err := parseMoovTrack(moovBytes, wantHandler)
+	track, trexsByID, sgMap, err := parseMoovTrack(moovBytes, wantHandler)
 	if err != nil {
 		return nil, err
 	}
 
 	// If fragmented, index all moof/mdat fragments matching track.Tkhd.TrackID.
 	if len(moofSpans) > 0 {
-		if err := indexFragmentedSamples(src, allBoxes, track, trex, sgMap); err != nil {
+		if err := indexFragmentedSamples(src, allBoxes, mdatRanges, track, trexsByID, sgMap); err != nil {
 			return nil, err
 		}
 	}
@@ -204,22 +263,58 @@ func readSourceTrack(src io.ReadSeeker, wantHandler string) (*parsedTrack, error
 		return nil, fmt.Errorf("mp4: %s track contains no samples", wantHandler)
 	}
 
-	// Validate that every sample lies within the source file bounds.
-	var totalDur uint64
-	var totalBytes uint64
-	allSync := true
-	hasCtts := false
+	// Validate sample bounds against mdat ranges, description indices, and compute
+	// decode duration and presentation timeline end.
+	var (
+		totalDur   uint64
+		presEnd    uint64
+		totalBytes uint64
+		allSync    = true
+		hasCtts    = false
+	)
 	for i := range track.Samples {
 		s := &track.Samples[i]
-		if s.Offset < 0 || s.Offset+int64(s.Size) > fileSize {
+		if s.DescIndex < 1 || s.DescIndex > track.StsdEntryCount {
+			return nil, fmt.Errorf("mp4: %s sample %d has out-of-range sample_description_index %d (stsd count %d)",
+				wantHandler, i, s.DescIndex, track.StsdEntryCount)
+		}
+		if s.Offset < 0 || int64(s.Size) > fileSize-s.Offset {
 			return nil, fmt.Errorf("mp4: %s sample %d (offset=%d size=%d) exceeds source size %d",
 				wantHandler, i, s.Offset, s.Size, fileSize)
 		}
-		if s.DescIndex == 0 {
-			s.DescIndex = 1
+		if s.Size > 0 && !insideAnyRange(mdatRanges, s.Offset, s.Size) {
+			return nil, fmt.Errorf("mp4: %s sample %d (offset=%d size=%d) lies outside mdat payload",
+				wantHandler, i, s.Offset, s.Size)
+		}
+
+		// Compute composition end: dts + cts + dur.
+		var ptsEnd uint64
+		if s.CTS >= 0 {
+			uCTS := uint64(s.CTS)
+			if totalDur > math.MaxUint64-uCTS || totalDur+uCTS > math.MaxUint64-uint64(s.Duration) {
+				return nil, fmt.Errorf("mp4: %s presentation timestamp overflow at sample %d", wantHandler, i)
+			}
+			ptsEnd = totalDur + uCTS + uint64(s.Duration)
+		} else {
+			absNeg := uint64(-s.CTS)
+			if totalDur+uint64(s.Duration) > absNeg {
+				ptsEnd = totalDur + uint64(s.Duration) - absNeg
+			}
+		}
+		if ptsEnd > presEnd {
+			presEnd = ptsEnd
+		}
+
+		if totalDur > math.MaxUint64-uint64(s.Duration) {
+			return nil, fmt.Errorf("mp4: %s total duration overflow at sample %d", wantHandler, i)
 		}
 		totalDur += uint64(s.Duration)
+
+		if totalBytes > math.MaxUint64-uint64(s.Size) {
+			return nil, fmt.Errorf("mp4: %s total byte size overflow at sample %d", wantHandler, i)
+		}
 		totalBytes += uint64(s.Size)
+
 		if !s.IsSync {
 			allSync = false
 		}
@@ -230,7 +325,11 @@ func readSourceTrack(src io.ReadSeeker, wantHandler string) (*parsedTrack, error
 	if totalDur == 0 {
 		return nil, fmt.Errorf("mp4: %s track has zero total duration", wantHandler)
 	}
+	if presEnd < totalDur {
+		presEnd = totalDur
+	}
 	track.TotalDuration = totalDur
+	track.PresentationEnd = presEnd
 	track.TotalBytes = totalBytes
 	track.AllSync = allSync
 	track.HasCtts = hasCtts
@@ -238,7 +337,7 @@ func readSourceTrack(src io.ReadSeeker, wantHandler string) (*parsedTrack, error
 	return track, nil
 }
 
-func parseMoovTrack(moov []byte, wantHandler string) (*parsedTrack, *mp4ff.TrexBox, map[string]*sampleGroupState, error) {
+func parseMoovTrack(moov []byte, wantHandler string) (*parsedTrack, map[uint32]*mp4ff.TrexBox, map[sampleGroupKey]*sampleGroupState, error) {
 	if len(moov) < 8 || string(moov[4:8]) != "moov" {
 		return nil, nil, nil, errors.New("mp4: invalid moov box")
 	}
@@ -249,7 +348,7 @@ func parseMoovTrack(moov []byte, wantHandler string) (*parsedTrack, *mp4ff.TrexB
 
 	var (
 		movieTimescale uint32
-		trexs          []*mp4ff.TrexBox
+		trexsByID      = make(map[uint32]*mp4ff.TrexBox, 2)
 		trakSlices     [][]byte
 	)
 
@@ -272,7 +371,9 @@ func parseMoovTrack(moov []byte, wantHandler string) (*parsedTrack, *mp4ff.TrexB
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("mp4: parse mvex: %w", err)
 			}
-			trexs = append(trexs, parsed...)
+			for _, tx := range parsed {
+				trexsByID[tx.TrackID] = tx
+			}
 		}
 		off = end
 	}
@@ -285,17 +386,7 @@ func parseMoovTrack(moov []byte, wantHandler string) (*parsedTrack, *mp4ff.TrexB
 		if !matched {
 			continue
 		}
-		var matchedTrex *mp4ff.TrexBox
-		for _, tx := range trexs {
-			if tx.TrackID == track.Tkhd.TrackID {
-				matchedTrex = tx
-				break
-			}
-		}
-		if matchedTrex == nil && len(trexs) == 1 {
-			matchedTrex = trexs[0]
-		}
-		return track, matchedTrex, sgMap, nil
+		return track, trexsByID, sgMap, nil
 	}
 
 	return nil, nil, nil, fmt.Errorf("mp4: no %q track found in moov", wantHandler)
@@ -333,7 +424,7 @@ func parseMvexTrexs(mvexRaw []byte) ([]*mp4ff.TrexBox, error) {
 	return mvex.Trexs, nil
 }
 
-func tryParseTrak(trakRaw []byte, wantHandler string, movieTimescale uint32) (*parsedTrack, map[string]*sampleGroupState, bool, error) {
+func tryParseTrak(trakRaw []byte, wantHandler string, movieTimescale uint32) (*parsedTrack, map[sampleGroupKey]*sampleGroupState, bool, error) {
 	_, trakEnd, trakHdr, err := nextMP4Box(trakRaw, 0, len(trakRaw))
 	if err != nil {
 		return nil, nil, false, err
@@ -495,7 +586,6 @@ func parseTkhdBox(raw []byte) (parsedTkhd, error) {
 		out.CreationTime = uint64(binary.BigEndian.Uint32(p[4:8]))
 		out.ModificationTime = uint64(binary.BigEndian.Uint32(p[8:12]))
 		out.TrackID = binary.BigEndian.Uint32(p[12:16])
-		// p[16:20] reserved
 		out.Duration = uint64(binary.BigEndian.Uint32(p[20:24]))
 		off = 24
 	case 1:
@@ -505,13 +595,11 @@ func parseTkhdBox(raw []byte) (parsedTkhd, error) {
 		out.CreationTime = binary.BigEndian.Uint64(p[4:12])
 		out.ModificationTime = binary.BigEndian.Uint64(p[12:20])
 		out.TrackID = binary.BigEndian.Uint32(p[20:24])
-		// p[24:28] reserved
 		out.Duration = binary.BigEndian.Uint64(p[28:36])
 		off = 36
 	default:
 		return parsedTkhd{}, fmt.Errorf("unsupported tkhd version %d", ver)
 	}
-	// reserved(8) + layer(2) + alternate_group(2) + volume(2) + reserved(2) + matrix(36) + width(4) + height(4) = 60 bytes
 	if off+60 > len(p) {
 		return parsedTkhd{}, errors.New("tkhd truncated")
 	}
@@ -571,42 +659,45 @@ func parseEdtsBox(raw []byte) ([]parsedElstEntry, bool, error) {
 		return nil, false, errors.New("elst too short")
 	}
 	ver := p[0]
+	var entrySize int64
+	switch ver {
+	case 0:
+		entrySize = 12
+	case 1:
+		entrySize = 20
+	default:
+		return nil, false, fmt.Errorf("unsupported elst version %d", ver)
+	}
 	count := binary.BigEndian.Uint32(p[4:8])
 	if count == 0 {
 		return nil, false, nil
+	}
+	if int64(count)*entrySize > int64(len(p)-8) {
+		return nil, false, errors.New("elst truncated")
 	}
 	entries := make([]parsedElstEntry, 0, count)
 	off := 8
 	for i := uint32(0); i < count; i++ {
 		var e parsedElstEntry
-		switch ver {
-		case 0:
-			if off+12 > len(p) {
-				return nil, false, errors.New("elst v0 truncated")
-			}
+		if ver == 0 {
 			e.SegmentDuration = uint64(binary.BigEndian.Uint32(p[off : off+4]))
 			e.MediaTime = int64(int32(binary.BigEndian.Uint32(p[off+4 : off+8])))
 			e.MediaRateInteger = int16(binary.BigEndian.Uint16(p[off+8 : off+10]))
 			e.MediaRateFraction = int16(binary.BigEndian.Uint16(p[off+10 : off+12]))
 			off += 12
-		case 1:
-			if off+20 > len(p) {
-				return nil, false, errors.New("elst v1 truncated")
-			}
+		} else {
 			e.SegmentDuration = binary.BigEndian.Uint64(p[off : off+8])
 			e.MediaTime = int64(binary.BigEndian.Uint64(p[off+8 : off+16]))
 			e.MediaRateInteger = int16(binary.BigEndian.Uint16(p[off+16 : off+18]))
 			e.MediaRateFraction = int16(binary.BigEndian.Uint16(p[off+18 : off+20]))
 			off += 20
-		default:
-			return nil, false, fmt.Errorf("unsupported elst version %d", ver)
 		}
 		entries = append(entries, e)
 	}
 	return entries, true, nil
 }
 
-func parseStblBox(stblRaw []byte, track *parsedTrack) (map[string]*sampleGroupState, error) {
+func parseStblBox(stblRaw []byte, track *parsedTrack) (map[sampleGroupKey]*sampleGroupState, error) {
 	_, stblEnd, stblHdr, err := nextMP4Box(stblRaw, 0, len(stblRaw))
 	if err != nil {
 		return nil, err
@@ -683,41 +774,48 @@ func parseStblBox(stblRaw []byte, track *parsedTrack) (map[string]*sampleGroupSt
 		return nil, errors.New("encrypted sample entry (enca/encv/sinf) is not supported; decrypt input first")
 	}
 
-	codec, err := firstStsdEntryType(stsdRaw, stsdHdr)
+	codec, entryCount, err := inspectStsdHeader(stsdRaw, stsdHdr)
 	if err != nil {
 		return nil, err
 	}
 	track.Codec = codec
+	track.StsdEntryCount = entryCount
 	track.StsdRaw = bytes.Clone(stsdRaw)
 
-	// Normalize ALAC AudioSampleEntry if coming from Apple's fMP4 init
-	// (which declares 16-bit and 1 Hz for sample rates > 65535).
+	// Normalize ALAC AudioSampleEntry fixed header fields only when Apple's fMP4
+	// init declared placeholder values (16-bit / 1 Hz for >65535 Hz), patching
+	// only the 2+2 header bytes in place to keep all child atoms verbatim.
 	if track.HandlerType == "soun" && codec == "alac" {
-		if norm, err := normalizeALACStsdRaw(track.StsdRaw); err == nil && len(norm) > 0 {
-			track.StsdRaw = norm
+		if err := normalizeALACStsdInPlace(track.StsdRaw, stsdHdr); err != nil {
+			return nil, fmt.Errorf("normalize alac stsd: %w", err)
 		}
 	}
 
-	// Preserve non-encryption sample groups from stbl.
-	var sgMap map[string]*sampleGroupState
+	// Preserve non-encryption sample groups from stbl keyed by (groupingType, param).
+	var sgMap map[sampleGroupKey]*sampleGroupState
 	if len(sgpdBox) > 0 || len(sbgpBox) > 0 {
-		sgMap = make(map[string]*sampleGroupState, len(sgpdBox))
+		sgMap = make(map[sampleGroupKey]*sampleGroupState, len(sgpdBox)+len(sbgpBox))
 		for _, sgpd := range sgpdBox {
 			st, err := newSampleGroupStateFromInit(sgpd)
 			if err != nil {
 				return nil, fmt.Errorf("init sgpd %q: %w", sgpd.GroupingType, err)
 			}
-			sgMap[st.groupingType] = st
+			key := sampleGroupKey{groupingType: st.groupingType, param: 0}
+			sgMap[key] = st
 			track.SampleGroupOrder = append(track.SampleGroupOrder, st)
 		}
 		for _, sbgp := range sbgpBox {
 			if len(sbgp.SampleCounts) == 0 {
 				continue
 			}
-			st := sgMap[sbgp.GroupingType]
+			if len(sbgp.SampleCounts) != len(sbgp.GroupDescriptionIndices) {
+				return nil, fmt.Errorf("malformed stbl sbgp %q count mismatch", sbgp.GroupingType)
+			}
+			key := sampleGroupKey{groupingType: sbgp.GroupingType, param: sbgp.GroupingTypeParameter}
+			st := sgMap[key]
 			if st == nil {
 				st = newSampleGroupState(sbgp.GroupingType, 1, 0)
-				sgMap[sbgp.GroupingType] = st
+				sgMap[key] = st
 				track.SampleGroupOrder = append(track.SampleGroupOrder, st)
 			}
 			st.hasSbgp = true
@@ -772,31 +870,67 @@ func parseStblBox(stblRaw []byte, track *parsedTrack) (map[string]*sampleGroupSt
 	if err != nil {
 		return nil, fmt.Errorf("parse chunk offsets: %w", err)
 	}
+	if len(chunkOffsets) == 0 {
+		return nil, errors.New("stco/co64 has zero chunks")
+	}
 	stscEntries, err := parseStscBox(stscRaw)
 	if err != nil {
 		return nil, fmt.Errorf("parse stsc: %w", err)
 	}
 
-	samples := make([]mediaSample, 0, len(sizes))
-	sampleIdx := 0
+	// Validate stsc completely before expanding to prevent out-of-bounds access or
+	// silent sample-count mismatch.
+	if stscEntries[0].firstChunk != 1 {
+		return nil, fmt.Errorf("stsc first entry must start at chunk 1, got %d", stscEntries[0].firstChunk)
+	}
+	var totalPlaced uint64
+	numChunks := uint32(len(chunkOffsets))
 	for i, entry := range stscEntries {
-		if entry.firstChunk == 0 || int(entry.firstChunk) > len(chunkOffsets) {
-			return nil, fmt.Errorf("stsc first_chunk %d out of range [1..%d]", entry.firstChunk, len(chunkOffsets))
+		if entry.firstChunk == 0 || entry.firstChunk > numChunks {
+			return nil, fmt.Errorf("stsc first_chunk %d out of range [1..%d]", entry.firstChunk, numChunks)
 		}
-		lastChunk := uint32(len(chunkOffsets))
+		if i > 0 && entry.firstChunk <= stscEntries[i-1].firstChunk {
+			return nil, errors.New("stsc first_chunk not strictly increasing")
+		}
+		if entry.samplesPerChunk == 0 {
+			return nil, fmt.Errorf("stsc entry %d has zero samples_per_chunk", i)
+		}
+		if entry.sampleDescIndex < 1 || entry.sampleDescIndex > track.StsdEntryCount {
+			return nil, fmt.Errorf("stsc entry %d sample_description_index %d out of range [1..%d]",
+				i, entry.sampleDescIndex, track.StsdEntryCount)
+		}
+		lastChunk := numChunks
 		if i+1 < len(stscEntries) {
-			if stscEntries[i+1].firstChunk <= entry.firstChunk {
-				return nil, errors.New("stsc first_chunk not strictly increasing")
+			if stscEntries[i+1].firstChunk <= entry.firstChunk || stscEntries[i+1].firstChunk > numChunks {
+				return nil, fmt.Errorf("stsc next first_chunk %d invalid for chunk count %d", stscEntries[i+1].firstChunk, numChunks)
 			}
 			lastChunk = stscEntries[i+1].firstChunk - 1
 		}
-		for chunkNum := entry.firstChunk; chunkNum <= lastChunk && sampleIdx < len(sizes); chunkNum++ {
+		spanChunks := uint64(lastChunk-entry.firstChunk) + 1
+		hi, prod := bits.Mul64(spanChunks, uint64(entry.samplesPerChunk))
+		if hi != 0 || totalPlaced > math.MaxUint64-prod {
+			return nil, errors.New("stsc sample count overflow")
+		}
+		totalPlaced += prod
+	}
+	if totalPlaced != uint64(len(sizes)) {
+		return nil, fmt.Errorf("stsc/stco places %d samples, stsz lists %d", totalPlaced, len(sizes))
+	}
+
+	samples := make([]mediaSample, 0, len(sizes))
+	sampleIdx := 0
+	for i, entry := range stscEntries {
+		lastChunk := numChunks
+		if i+1 < len(stscEntries) {
+			lastChunk = stscEntries[i+1].firstChunk - 1
+		}
+		for chunkNum := entry.firstChunk; chunkNum <= lastChunk; chunkNum++ {
 			off := chunkOffsets[chunkNum-1]
 			if off > math.MaxInt64 {
 				return nil, fmt.Errorf("chunk offset %d overflows int64", off)
 			}
 			curOff := int64(off)
-			for j := uint32(0); j < entry.samplesPerChunk && sampleIdx < len(sizes); j++ {
+			for j := uint32(0); j < entry.samplesPerChunk; j++ {
 				sz := sizes[sampleIdx]
 				var cts int64
 				if len(ctsOffsets) > sampleIdx {
@@ -811,58 +945,74 @@ func parseStblBox(stblRaw []byte, track *parsedTrack) (map[string]*sampleGroupSt
 					DescIndex: entry.sampleDescIndex,
 					IsSync:    isSync,
 				})
+				if int64(sz) > math.MaxInt64-curOff {
+					return nil, fmt.Errorf("sample %d offset overflow", sampleIdx)
+				}
 				curOff += int64(sz)
 				sampleIdx++
 			}
 		}
-	}
-	if sampleIdx != len(sizes) {
-		return nil, fmt.Errorf("stsc/stco placed %d samples, stsz lists %d", sampleIdx, len(sizes))
 	}
 
 	track.Samples = samples
 	return sgMap, nil
 }
 
-func firstStsdEntryType(stsdRaw []byte, hdr int) (string, error) {
+func inspectStsdHeader(stsdRaw []byte, hdr int) (string, uint32, error) {
 	cur := hdr + 8 // version/flags(4) + entry_count(4)
 	if cur+8 > len(stsdRaw) {
-		return "", errors.New("stsd too short")
+		return "", 0, errors.New("stsd too short")
 	}
 	count := binary.BigEndian.Uint32(stsdRaw[cur-4 : cur])
 	if count == 0 {
-		return "", errors.New("stsd has zero entries")
+		return "", 0, errors.New("stsd has zero entries")
 	}
 	typ, _, _, err := nextMP4Box(stsdRaw, cur, len(stsdRaw))
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
-	return typ, nil
+	return typ, count, nil
 }
 
-func normalizeALACStsdRaw(stsdRaw []byte) ([]byte, error) {
-	box, err := mp4ff.DecodeBox(0, bytes.NewReader(stsdRaw))
+// normalizeALACStsdInPlace patches only the 2-byte SampleSize and 2-byte
+// SampleRate fixed fields inside an ALAC AudioSampleEntry when they disagree
+// with the embedded ALAC magic cookie (e.g. Apple fMP4 init declaring 16-bit
+// and 1 Hz for >65535 Hz), keeping all child atoms byte-for-byte untouched.
+func normalizeALACStsdInPlace(stsdRaw []byte, stsdHdr int) error {
+	entryStart := stsdHdr + 8
+	typ, entryEnd, entryHdr, err := nextMP4Box(stsdRaw, entryStart, len(stsdRaw))
+	if err != nil || typ != "alac" {
+		return nil
+	}
+	// AudioSampleEntry fixed header is 28 bytes after entryHdr.
+	fixedEnd := entryStart + entryHdr + 28
+	if fixedEnd > entryEnd {
+		return errors.New("alac sample entry too short")
+	}
+	children := stsdRaw[fixedEnd:entryEnd]
+	cookie, ok := findChildAtomBody(children, "alac")
+	if !ok {
+		if wave, okW := findChildAtomBody(children, "wave"); okW {
+			cookie, ok = findChildAtomBody(wave, "alac")
+		}
+	}
+	if !ok {
+		return errors.New("missing alac config atom")
+	}
+	params, rate, err := parseALACMagicCookie(cookie)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	stsd, ok := box.(*mp4ff.StsdBox)
-	if !ok || len(stsd.Children) == 0 {
-		return nil, nil
+	if params.SampleSize > 0 {
+		binary.BigEndian.PutUint16(stsdRaw[entryStart+entryHdr+18:entryStart+entryHdr+20], uint16(params.SampleSize))
 	}
-	entry, ok := stsd.Children[0].(*mp4ff.AudioSampleEntryBox)
-	if !ok || entry.Type() != "alac" {
-		return nil, nil
+	if rate > 0 {
+		for rate > math.MaxUint16 {
+			rate /= 2
+		}
+		binary.BigEndian.PutUint16(stsdRaw[entryStart+entryHdr+24:entryStart+entryHdr+26], uint16(rate))
 	}
-	params, rate, err := extractALACParamsFromAudioEntry(entry)
-	if err != nil {
-		return nil, err
-	}
-	NormalizeALACSampleEntry(entry, params.SampleSize, rate)
-	var buf bytes.Buffer
-	if err := stsd.Encode(&buf); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	return nil
 }
 
 func parseStszBox(raw []byte) ([]uint32, error) {
@@ -879,16 +1029,20 @@ func parseStszBox(raw []byte) ([]uint32, error) {
 	if count == 0 {
 		return nil, nil
 	}
-	sizes := make([]uint32, count)
+	if uint64(count) > maxInterleavedSamples {
+		return nil, fmt.Errorf("stsz sample count %d exceeds limit %d", count, maxInterleavedSamples)
+	}
 	if uniformSize > 0 {
+		sizes := make([]uint32, count)
 		for i := range sizes {
 			sizes[i] = uniformSize
 		}
 		return sizes, nil
 	}
-	if int64(12)+int64(count)*4 > int64(len(p)) {
+	if int64(count)*4 > int64(len(p)-12) {
 		return nil, errors.New("stsz truncated")
 	}
+	sizes := make([]uint32, count)
 	for i := uint32(0); i < count; i++ {
 		sizes[i] = binary.BigEndian.Uint32(p[12+i*4 : 16+i*4])
 	}
@@ -908,14 +1062,14 @@ func parseSttsBox(raw []byte, wantSamples int) ([]uint32, error) {
 		return nil, errors.New("stts too short")
 	}
 	entryCount := binary.BigEndian.Uint32(p[4:8])
-	if int64(8)+int64(entryCount)*8 > int64(len(p)) {
+	if int64(entryCount)*8 > int64(len(p)-8) {
 		return nil, errors.New("stts truncated")
 	}
 	durs := make([]uint32, 0, wantSamples)
 	for i := uint32(0); i < entryCount; i++ {
 		cnt := binary.BigEndian.Uint32(p[8+i*8 : 12+i*8])
 		delta := binary.BigEndian.Uint32(p[12+i*8 : 16+i*8])
-		if len(durs)+int(cnt) > wantSamples {
+		if uint64(cnt) > uint64(wantSamples-len(durs)) {
 			return nil, fmt.Errorf("stts sample count exceeds stsz count %d", wantSamples)
 		}
 		for range cnt {
@@ -939,7 +1093,7 @@ func parseCttsBox(raw []byte, wantSamples int) ([]int64, error) {
 	}
 	ver := p[0]
 	entryCount := binary.BigEndian.Uint32(p[4:8])
-	if int64(8)+int64(entryCount)*8 > int64(len(p)) {
+	if int64(entryCount)*8 > int64(len(p)-8) {
 		return nil, errors.New("ctts truncated")
 	}
 	offsets := make([]int64, 0, wantSamples)
@@ -952,14 +1106,11 @@ func parseCttsBox(raw []byte, wantSamples int) ([]int64, error) {
 		} else {
 			off = int64(int32(rawOff))
 		}
-		for range cnt {
-			if len(offsets) >= wantSamples {
-				break
-			}
+		limit := min(uint64(cnt), uint64(wantSamples-len(offsets)))
+		for range limit {
 			offsets = append(offsets, off)
 		}
 	}
-	// Pad trailing samples with 0 if ctts ends early (valid in some muxers).
 	for len(offsets) < wantSamples {
 		offsets = append(offsets, 0)
 	}
@@ -976,7 +1127,7 @@ func parseStssBox(raw []byte) (map[uint32]bool, error) {
 		return nil, errors.New("stss too short")
 	}
 	count := binary.BigEndian.Uint32(p[4:8])
-	if int64(8)+int64(count)*4 > int64(len(p)) {
+	if int64(count)*4 > int64(len(p)-8) {
 		return nil, errors.New("stss truncated")
 	}
 	set := make(map[uint32]bool, count)
@@ -1009,7 +1160,7 @@ func parseStscBox(raw []byte) ([]stscEntry, error) {
 	if count == 0 {
 		return nil, errors.New("empty stsc")
 	}
-	if int64(8)+int64(count)*12 > int64(len(p)) {
+	if int64(count)*12 > int64(len(p)-8) {
 		return nil, errors.New("stsc truncated")
 	}
 	entries := make([]stscEntry, count)
@@ -1034,7 +1185,7 @@ func parseStcoBox(raw []byte) ([]uint64, error) {
 		return nil, errors.New("stco too short")
 	}
 	count := binary.BigEndian.Uint32(p[4:8])
-	if int64(8)+int64(count)*4 > int64(len(p)) {
+	if int64(count)*4 > int64(len(p)-8) {
 		return nil, errors.New("stco truncated")
 	}
 	out := make([]uint64, count)
@@ -1054,7 +1205,7 @@ func parseCo64Box(raw []byte) ([]uint64, error) {
 		return nil, errors.New("co64 too short")
 	}
 	count := binary.BigEndian.Uint32(p[4:8])
-	if int64(8)+int64(count)*8 > int64(len(p)) {
+	if int64(count)*8 > int64(len(p)-8) {
 		return nil, errors.New("co64 truncated")
 	}
 	out := make([]uint64, count)
@@ -1065,31 +1216,54 @@ func parseCo64Box(raw []byte) ([]uint64, error) {
 }
 
 // indexFragmentedSamples reads each moof box from src (without reading mdat
-// payloads) and appends sample index records for track.Tkhd.TrackID.
+// payloads), tracks implicit data offsets across all trafs in order per
+// ISO/IEC 14496-12 8.8.7, verifies contiguous tfdt timelines, and appends
+// sample index records for track.Tkhd.TrackID.
 func indexFragmentedSamples(
 	src io.ReadSeeker,
 	boxes []sourceBoxSpan,
+	allMdatRanges []payloadRange,
 	track *parsedTrack,
-	trex *mp4ff.TrexBox,
-	sgMap map[string]*sampleGroupState,
+	trexsByID map[uint32]*mp4ff.TrexBox,
+	sgMap map[sampleGroupKey]*sampleGroupState,
 ) error {
-	var moofBuf []byte
+	var (
+		moofBuf     []byte
+		expectedDTS uint64
+		hasDTS      bool
+	)
+
+	// If the progressive stbl already contributed samples, seed expectedDTS.
+	for _, s := range track.Samples {
+		expectedDTS += uint64(s.Duration)
+		hasDTS = true
+	}
+
 	for i := 0; i < len(boxes); i++ {
 		if boxes[i].typ != "moof" {
 			continue
 		}
 		moofSpan := boxes[i]
-		// Find the matching mdat following this moof (before the next moof).
-		var mdatSpan *sourceBoxSpan
+		if moofSpan.size > maxHeadReserveBytes*4 {
+			return fmt.Errorf("mp4: moof box at %d too large (%d bytes)", moofSpan.start, moofSpan.size)
+		}
+
+		// Collect all mdat boxes following this moof before the next moof.
+		var segMdatRanges []payloadRange
 		for j := i + 1; j < len(boxes); j++ {
 			if boxes[j].typ == "moof" {
 				break
 			}
 			if boxes[j].typ == "mdat" {
-				cp := boxes[j]
-				mdatSpan = &cp
-				break
+				segMdatRanges = append(segMdatRanges, payloadRange{
+					start: boxes[j].start + boxes[j].headerSize,
+					end:   boxes[j].start + boxes[j].size,
+				})
 			}
+		}
+		validRanges := segMdatRanges
+		if len(validRanges) == 0 {
+			validRanges = allMdatRanges
 		}
 
 		if int64(cap(moofBuf)) < moofSpan.size {
@@ -1112,37 +1286,30 @@ func indexFragmentedSamples(
 			return fmt.Errorf("mp4: expected moof at %d, got %T", moofSpan.start, box)
 		}
 
+		// Per ISO/IEC 14496-12 8.8.7, implicit base_data_offset for the first
+		// traf is moof.start; for subsequent trafs without base_data_offset or
+		// default-base-is-moof, it is the end of the preceding traf's data.
+		implicitOffset := moofSpan.start
+
 		for _, traf := range moof.Trafs {
 			if traf == nil || traf.Tfhd == nil {
 				continue
 			}
-			if traf.Tfhd.TrackID != track.Tkhd.TrackID {
-				continue
-			}
-			if !track.HasTFDT && traf.Tfdt != nil {
-				track.FirstTFDT = traf.Tfdt.BaseMediaDecodeTime()
-				track.HasTFDT = true
-			}
-			priorSamples := uint64(len(track.Samples))
-
 			tfhd := traf.Tfhd
-			descIdx := uint32(1)
-			if trex != nil && trex.DefaultSampleDescriptionIndex > 0 {
-				descIdx = trex.DefaultSampleDescriptionIndex
-			}
-			if tfhd.HasSampleDescriptionIndex() && tfhd.SampleDescriptionIndex > 0 {
-				descIdx = tfhd.SampleDescriptionIndex
-			}
+			trafTrex := trexsByID[tfhd.TrackID]
+			isTarget := tfhd.TrackID == track.Tkhd.TrackID
 
-			baseOff := moofSpan.start
-			if tfhd.HasBaseDataOffset() {
+			var baseOff int64
+			switch {
+			case tfhd.HasBaseDataOffset():
+				if tfhd.BaseDataOffset > math.MaxInt64 {
+					return fmt.Errorf("mp4: tfhd base_data_offset %d overflows int64", tfhd.BaseDataOffset)
+				}
 				baseOff = int64(tfhd.BaseDataOffset)
-			}
-
-			var mdatDataStart, mdatDataEnd int64
-			if mdatSpan != nil {
-				mdatDataStart = mdatSpan.start + mdatSpan.headerSize
-				mdatDataEnd = mdatSpan.start + mdatSpan.size
+			case tfhd.DefaultBaseIfMoof():
+				baseOff = moofSpan.start
+			default:
+				baseOff = implicitOffset
 			}
 
 			var (
@@ -1151,21 +1318,48 @@ func indexFragmentedSamples(
 				fragCount uint64
 			)
 
+			if isTarget {
+				if traf.Tfdt != nil {
+					tfdt := traf.Tfdt.BaseMediaDecodeTime()
+					if !hasDTS {
+						track.FirstTFDT = tfdt
+						track.HasTFDT = true
+						expectedDTS = tfdt
+						hasDTS = true
+					} else if tfdt != expectedDTS {
+						return fmt.Errorf("mp4: fragmented %s track has non-contiguous tfdt %d (expected %d)",
+							track.HandlerType, tfdt, expectedDTS)
+					}
+				}
+			}
+
+			priorSamples := uint64(len(track.Samples))
+			descIdx := uint32(1)
+			if trafTrex != nil && trafTrex.DefaultSampleDescriptionIndex > 0 {
+				descIdx = trafTrex.DefaultSampleDescriptionIndex
+			}
+			if tfhd.HasSampleDescriptionIndex() {
+				descIdx = tfhd.SampleDescriptionIndex
+			}
+
 			for ti, trun := range traf.Truns {
 				if trun.HasDataOffset() {
 					curAbs = baseOff + int64(trun.DataOffset)
 					hasCurAbs = true
 				} else if ti == 0 {
-					if tfhd.HasBaseDataOffset() {
+					if tfhd.HasBaseDataOffset() || tfhd.DefaultBaseIfMoof() || implicitOffset != moofSpan.start {
 						curAbs = baseOff
 						hasCurAbs = true
-					} else if mdatSpan != nil {
-						curAbs = mdatDataStart
+					} else if len(segMdatRanges) > 0 {
+						curAbs = segMdatRanges[0].start
 						hasCurAbs = true
 					}
 				}
 				if !hasCurAbs {
-					return fmt.Errorf("mp4: fragment at %d has no data offset and no mdat", moofSpan.start)
+					if isTarget {
+						return fmt.Errorf("mp4: fragment at %d has no data offset and no mdat", moofSpan.start)
+					}
+					continue
 				}
 
 				hasPerSampleFlags := trun.HasSampleFlags()
@@ -1173,12 +1367,27 @@ func indexFragmentedSamples(
 				defaultFlags := uint32(0)
 				if tfhd.HasDefaultSampleFlags() {
 					defaultFlags = tfhd.DefaultSampleFlags
-				} else if trex != nil {
-					defaultFlags = trex.DefaultSampleFlags
+				} else if trafTrex != nil {
+					defaultFlags = trafTrex.DefaultSampleFlags
 				}
 
-				trun.AddSampleDefaultValues(tfhd, trex)
+				trun.AddSampleDefaultValues(tfhd, trafTrex)
 				trunSamples := trun.GetSamples()
+
+				if !isTarget {
+					for _, smp := range trunSamples {
+						if int64(smp.Size) > math.MaxInt64-curAbs {
+							return fmt.Errorf("mp4: non-target fragment sample offset overflow at moof %d", moofSpan.start)
+						}
+						curAbs += int64(smp.Size)
+					}
+					continue
+				}
+
+				if len(track.Samples)+len(trunSamples) > maxInterleavedSamples {
+					return fmt.Errorf("mp4: %s fragment sample count exceeds limit %d", track.HandlerType, maxInterleavedSamples)
+				}
+
 				for si, smp := range trunSamples {
 					flags := defaultFlags
 					if hasPerSampleFlags {
@@ -1199,9 +1408,8 @@ func indexFragmentedSamples(
 						}
 					}
 
-					if mdatSpan != nil && (curAbs < mdatDataStart || curAbs+int64(smp.Size) > mdatDataEnd) {
-						return fmt.Errorf("mp4: fragment sample at %d (size %d) outside mdat [%d..%d]",
-							curAbs, smp.Size, mdatDataStart, mdatDataEnd)
+					if smp.Size > 0 && !insideAnyRange(validRanges, curAbs, smp.Size) {
+						return fmt.Errorf("mp4: fragment sample at %d (size %d) outside mdat", curAbs, smp.Size)
 					}
 
 					track.Samples = append(track.Samples, mediaSample{
@@ -1212,14 +1420,27 @@ func indexFragmentedSamples(
 						DescIndex: descIdx,
 						IsSync:    isSync,
 					})
+					if int64(smp.Size) > math.MaxInt64-curAbs {
+						return fmt.Errorf("mp4: fragment sample offset overflow at moof %d", moofSpan.start)
+					}
 					curAbs += int64(smp.Size)
+					if expectedDTS > math.MaxUint64-uint64(smp.Dur) {
+						return fmt.Errorf("mp4: %s fragment decode timestamp overflow", track.HandlerType)
+					}
+					expectedDTS += uint64(smp.Dur)
+					hasDTS = true
 					fragCount++
 				}
 			}
 
-			// Merge fragment-level non-encryption sample groups (e.g. roll).
-			if err := mergeTrackFragmentSampleGroups(track, &sgMap, traf, priorSamples, fragCount); err != nil {
-				return err
+			if hasCurAbs {
+				implicitOffset = curAbs
+			}
+
+			if isTarget {
+				if err := mergeTrackFragmentSampleGroups(track, &sgMap, traf, priorSamples, fragCount); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -1228,7 +1449,7 @@ func indexFragmentedSamples(
 
 func mergeTrackFragmentSampleGroups(
 	track *parsedTrack,
-	sgMapPtr *map[string]*sampleGroupState,
+	sgMapPtr *map[sampleGroupKey]*sampleGroupState,
 	traf *mp4ff.TrafBox,
 	priorSamples, fragSamples uint64,
 ) error {
@@ -1246,10 +1467,13 @@ func mergeTrackFragmentSampleGroups(
 				continue
 			}
 			if b.Version < 1 {
-				continue
+				return fmt.Errorf("mp4: unsupported fragment sgpd v%d for %q", b.Version, b.GroupingType)
 			}
 			if fragSgpds == nil {
 				fragSgpds = make(map[string]*mp4ff.SgpdBox, 2)
+			}
+			if _, dup := fragSgpds[b.GroupingType]; dup {
+				return fmt.Errorf("mp4: duplicate fragment sgpd for %q", b.GroupingType)
 			}
 			fragSgpds[b.GroupingType] = b
 		case *mp4ff.SbgpBox:
@@ -1257,31 +1481,38 @@ func mergeTrackFragmentSampleGroups(
 				continue
 			}
 			if b.Version > 1 {
-				continue
+				return fmt.Errorf("mp4: unsupported fragment sbgp v%d for %q", b.Version, b.GroupingType)
 			}
 			fragSbgps = append(fragSbgps, b)
 		}
 	}
 
-	seenInFrag := make(map[string]bool, len(fragSbgps))
+	seenInFrag := make(map[sampleGroupKey]bool, len(fragSbgps))
 	for _, sbgp := range fragSbgps {
-		gt := sbgp.GroupingType
-		if seenInFrag[gt] || len(sbgp.SampleCounts) != len(sbgp.GroupDescriptionIndices) {
-			continue
+		key := sampleGroupKey{groupingType: sbgp.GroupingType, param: sbgp.GroupingTypeParameter}
+		if seenInFrag[key] {
+			return fmt.Errorf("mp4: duplicate fragment sbgp for %q (param %d)", sbgp.GroupingType, sbgp.GroupingTypeParameter)
 		}
-		seenInFrag[gt] = true
+		if len(sbgp.SampleCounts) != len(sbgp.GroupDescriptionIndices) {
+			return fmt.Errorf("mp4: malformed fragment sbgp %q count mismatch", sbgp.GroupingType)
+		}
+		seenInFrag[key] = true
 		if *sgMapPtr == nil {
-			*sgMapPtr = make(map[string]*sampleGroupState, 2)
+			*sgMapPtr = make(map[sampleGroupKey]*sampleGroupState, 2)
 		}
-		st := (*sgMapPtr)[gt]
+		st := (*sgMapPtr)[key]
 		if st == nil {
 			var ver byte = 1
 			var flags uint32
-			if fg := fragSgpds[gt]; fg != nil {
+			if fg := fragSgpds[sbgp.GroupingType]; fg != nil {
 				ver, flags = fg.Version, fg.Flags
 			}
-			st = newSampleGroupState(gt, ver, flags)
-			(*sgMapPtr)[gt] = st
+			st = newSampleGroupState(sbgp.GroupingType, ver, flags)
+			// Carry over init sgpd entry count if an init sgpd existed under param 0.
+			if base := (*sgMapPtr)[sampleGroupKey{groupingType: sbgp.GroupingType, param: 0}]; base != nil {
+				st.initEntryCount = base.initEntryCount
+			}
+			(*sgMapPtr)[key] = st
 			track.SampleGroupOrder = append(track.SampleGroupOrder, st)
 		}
 		if !st.hasSbgp {
@@ -1292,11 +1523,13 @@ func mergeTrackFragmentSampleGroups(
 			if priorSamples > 0 {
 				st.appendRun(priorSamples, 0)
 			}
+		} else if st.sbgpVersion != sbgp.Version || st.sbgpFlags != sbgp.Flags || st.sbgpParam != sbgp.GroupingTypeParameter {
+			return fmt.Errorf("mp4: inconsistent sbgp version/flags/param for %q", sbgp.GroupingType)
 		}
 		var covered uint64
 		for i, cnt := range sbgp.SampleCounts {
 			if cnt == 0 {
-				continue
+				return fmt.Errorf("mp4: zero sample count in fragment sbgp %q", sbgp.GroupingType)
 			}
 			idx := sbgp.GroupDescriptionIndices[i]
 			var mapped uint32
@@ -1304,21 +1537,29 @@ func mergeTrackFragmentSampleGroups(
 			case idx == 0:
 				mapped = 0
 			case idx > sbgpFragmentIndexBase:
-				fg := fragSgpds[gt]
+				fg := fragSgpds[sbgp.GroupingType]
 				localIdx := int(idx - sbgpFragmentIndexBase - 1)
 				if fg == nil || localIdx < 0 || localIdx >= len(fg.SampleGroupEntries) {
-					return fmt.Errorf("mp4: fragment sbgp %q references missing sgpd entry %d", gt, idx-sbgpFragmentIndexBase)
+					return fmt.Errorf("mp4: fragment sbgp %q references missing sgpd entry %d", sbgp.GroupingType, idx-sbgpFragmentIndexBase)
 				}
 				var err error
 				mapped, err = st.internEntry(fg.SampleGroupEntries[localIdx])
 				if err != nil {
 					return err
 				}
+			case idx == sbgpFragmentIndexBase:
+				return fmt.Errorf("mp4: invalid fragment sbgp %q group description index %d", sbgp.GroupingType, idx)
 			default:
+				if int(idx) > st.initEntryCount {
+					return fmt.Errorf("mp4: fragment sbgp %q references init sgpd entry %d of %d", sbgp.GroupingType, idx, st.initEntryCount)
+				}
 				mapped = idx
 			}
 			st.appendRun(uint64(cnt), mapped)
 			covered += uint64(cnt)
+		}
+		if covered > fragSamples {
+			return fmt.Errorf("mp4: fragment sbgp %q covers %d samples, fragment has %d", sbgp.GroupingType, covered, fragSamples)
 		}
 		if covered < fragSamples {
 			st.appendRun(fragSamples-covered, 0)
@@ -1327,7 +1568,8 @@ func mergeTrackFragmentSampleGroups(
 
 	if fragSamples > 0 {
 		for _, st := range track.SampleGroupOrder {
-			if st.hasSbgp && !seenInFrag[st.groupingType] {
+			key := sampleGroupKey{groupingType: st.groupingType, param: st.sbgpParam}
+			if st.hasSbgp && !seenInFrag[key] {
 				st.appendRun(fragSamples, 0)
 			}
 		}

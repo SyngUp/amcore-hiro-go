@@ -151,9 +151,13 @@ func buildSyntheticTrackMP4(t *testing.T, spec syntheticTrackSpec) []byte {
 		stts := encodeSttsBox(mediaSamples)
 		var ctts, stss []byte
 		if hasCtts {
-			ctts = encodeCttsBox(mediaSamples)
+			var err error
+			ctts, err = encodeCttsBox(mediaSamples)
+			if err != nil {
+				t.Fatalf("encodeCttsBox: %v", err)
+			}
 		}
-		if isVideo && !allSync {
+		if !allSync {
 			stss = encodeStssBox(mediaSamples)
 		}
 		stsc := encodeStscBox([]uint32{uint32(len(mediaSamples))}, []uint32{1})
@@ -1091,10 +1095,16 @@ func TestMuxInterleavedMP4_FFmpegRealCodecs(t *testing.T) {
 			if aStream.CodecType != "audio" || aStream.CodecName != tc.wantACodec {
 				t.Fatalf("audio stream mismatch: %+v", aStream)
 			}
-			vDur, _ := strconv.ParseFloat(vStream.Duration, 64)
-			aDur, _ := strconv.ParseFloat(aStream.Duration, 64)
-			if math.Abs(vDur-aDur) > 0.15 {
-				t.Fatalf("A/V duration drift too large: video=%.3fs audio=%.3fs", vDur, aDur)
+			vDur, err := strconv.ParseFloat(vStream.Duration, 64)
+			if err != nil {
+				t.Fatalf("parse video duration %q: %v", vStream.Duration, err)
+			}
+			aDur, err := strconv.ParseFloat(aStream.Duration, 64)
+			if err != nil {
+				t.Fatalf("parse audio duration %q: %v", aStream.Duration, err)
+			}
+			if math.Abs(vDur-aDur) > 0.06 {
+				t.Fatalf("A/V duration drift too large: video=%.6fs audio=%.6fs", vDur, aDur)
 			}
 			if tc.wantHDR {
 				if vStream.ColorPrimaries != "bt2020" || vStream.ColorTransfer != "smpte2084" || !strings.HasPrefix(vStream.ColorSpace, "bt2020") {
@@ -1134,4 +1144,278 @@ func TestMuxInterleavedMP4_FFmpegRealCodecs(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMuxInterleavedMP4_AstraRegressions(t *testing.T) {
+	baseVideoSpec := syntheticTrackSpec{
+		handlerType: "vide",
+		codec:       "avc1",
+		timescale:   30000,
+		width:       320 << 16,
+		height:      180 << 16,
+		matrix:      identityMatrix36,
+		extraBoxes:  [][]byte{makeTestBox("avcC", []byte{1, 0x64, 0, 0x1F, 0xFF})},
+		samples:     makeDeterministicSamples(12, 64, 1000, 0x10, nil, 4),
+	}
+	baseAudioSpec := syntheticTrackSpec{
+		handlerType: "soun",
+		codec:       "mp4a",
+		timescale:   48000,
+		extraBoxes:  [][]byte{makeTestBox("esds", []byte{0, 0, 0, 0, 3, 2, 0, 0})},
+		samples:     makeDeterministicSamples(20, 32, 1024, 0x80, nil, 1),
+	}
+
+	t.Run("P1_3_NonContiguousTFDTRejected", func(t *testing.T) {
+		vSpec := baseVideoSpec
+		vSpec.fragmented = true
+		vSpec.fragSize = 6
+		vBytes := buildSyntheticTrackMP4(t, vSpec)
+		// Patch second moof's tfdt to introduce a 1-second gap (+30000 ticks).
+		idx1 := bytes.Index(vBytes, []byte("tfdt"))
+		idx2 := bytes.Index(vBytes[idx1+4:], []byte("tfdt"))
+		if idx1 < 0 || idx2 < 0 {
+			t.Fatal("failed to locate two tfdt boxes")
+		}
+		pos2 := idx1 + 4 + idx2 + 8 // skip "tfdt" + ver/flags(4) -> v1 64-bit baseMediaDecodeTime
+		oldTFDT := binary.BigEndian.Uint64(vBytes[pos2 : pos2+8])
+		binary.BigEndian.PutUint64(vBytes[pos2:pos2+8], oldTFDT+30000)
+
+		aBytes := buildSyntheticTrackMP4(t, baseAudioSpec)
+		var out bytes.Buffer
+		if _, err := MuxInterleavedMP4(context.Background(), bytes.NewReader(vBytes), bytes.NewReader(aBytes), &out, InterleavedMuxOptions{}); err == nil {
+			t.Fatal("expected error for non-contiguous tfdt gap, got nil")
+		}
+	})
+
+	t.Run("P1_4_MalformedStscNoPanic", func(t *testing.T) {
+		// Craft an stsc with two entries: first_chunk=1 and first_chunk=3 when only 1 chunk exists.
+		stscPayload := make([]byte, 8+24)
+		binary.BigEndian.PutUint32(stscPayload[4:8], 2)
+		binary.BigEndian.PutUint32(stscPayload[8:12], 1)
+		binary.BigEndian.PutUint32(stscPayload[12:16], 1)
+		binary.BigEndian.PutUint32(stscPayload[16:20], 1)
+		binary.BigEndian.PutUint32(stscPayload[20:24], 3) // out of bounds for 1 chunk
+		binary.BigEndian.PutUint32(stscPayload[24:28], 1)
+		binary.BigEndian.PutUint32(stscPayload[28:32], 1)
+		badStsc := makeTestBox("stsc", stscPayload)
+
+		stsd := makeSyntheticStsd(baseVideoSpec)
+		stts := encodeSttsBox([]mediaSample{{Duration: 1000}, {Duration: 1000}})
+		stsz := encodeStszBox([]mediaSample{{Size: 16}, {Size: 16}})
+		stco := encodeStcoBox([]uint64{0}, 100)
+		stbl, _ := encodeContainerBox("stbl", stsd, stts, badStsc, stsz, stco)
+		tr := &parsedTrack{HandlerType: "vide"}
+		if _, err := parseStblBox(stbl, tr); err == nil {
+			t.Fatal("expected error for out-of-range stsc first_chunk, got nil")
+		}
+	})
+
+	t.Run("P1_5_CheckedMulDivOverflowNoPanic", func(t *testing.T) {
+		if _, err := checkedMulDivRound(math.MaxUint64-10, 48000, 1000); err == nil {
+			t.Fatal("expected overflow error from checkedMulDivRound, got nil")
+		}
+		// Verify huge v1 tfdt does not panic in resolveTrackElst.
+		vt := &parsedTrack{HandlerType: "vide", Mdhd: parsedMdhd{Timescale: 1000}, TotalDuration: 1000, HasTFDT: true, FirstTFDT: math.MaxUint64 - 10}
+		at := &parsedTrack{HandlerType: "soun", Mdhd: parsedMdhd{Timescale: 48000}, TotalDuration: 48000, HasTFDT: true, FirstTFDT: 0}
+		if _, _, err := resolveTrackElst(vt, at, 48000, true); err == nil {
+			t.Fatal("expected overflow error for huge tfdt, got nil")
+		}
+	})
+
+	t.Run("P1_6_SampleOutsideMdatAndBadDescIndex", func(t *testing.T) {
+		vBytes := buildSyntheticTrackMP4(t, baseVideoSpec)
+		aBytes := buildSyntheticTrackMP4(t, baseAudioSpec)
+
+		// Patch video stco chunk offset to 0 (points into ftyp, outside mdat).
+		badOffset := bytes.Clone(vBytes)
+		stcoPos := bytes.Index(badOffset, []byte("stco"))
+		if stcoPos < 0 {
+			t.Fatal("stco not found")
+		}
+		binary.BigEndian.PutUint32(badOffset[stcoPos+12:stcoPos+16], 0)
+		var out bytes.Buffer
+		if _, err := MuxInterleavedMP4(context.Background(), bytes.NewReader(badOffset), bytes.NewReader(aBytes), &out, InterleavedMuxOptions{}); err == nil {
+			t.Fatal("expected error when stco points outside mdat, got nil")
+		}
+
+		// Patch video stsc sample_description_index to 2 when stsd only has 1 entry.
+		badDesc := bytes.Clone(vBytes)
+		stscPos := bytes.Index(badDesc, []byte("stsc"))
+		if stscPos < 0 {
+			t.Fatal("stsc not found")
+		}
+		binary.BigEndian.PutUint32(badDesc[stscPos+20:stscPos+24], 2)
+		out.Reset()
+		if _, err := MuxInterleavedMP4(context.Background(), bytes.NewReader(badDesc), bytes.NewReader(aBytes), &out, InterleavedMuxOptions{}); err == nil {
+			t.Fatal("expected error for out-of-range sample_description_index, got nil")
+		}
+	})
+
+	t.Run("P2_1_MixedCTTSOverflowRejected", func(t *testing.T) {
+		samples := []mediaSample{
+			{CTS: int64(math.MaxInt32) + 1}, // requires unsigned v0
+			{CTS: -1},                       // requires signed v1
+		}
+		if _, err := encodeCttsBox(samples); err == nil {
+			t.Fatal("expected error when track mixes >MaxInt32 and negative CTS, got nil")
+		}
+	})
+
+	t.Run("P2_2_AudioStssPreservedWhenNonSync", func(t *testing.T) {
+		aSpec := baseAudioSpec
+		aSpec.samples = makeDeterministicSamples(20, 32, 1024, 0x80, nil, 5) // only every 5th sample is sync
+		vBytes := buildSyntheticTrackMP4(t, baseVideoSpec)
+		aBytes := buildSyntheticTrackMP4(t, aSpec)
+
+		var out bytes.Buffer
+		res, err := MuxInterleavedMP4(context.Background(), bytes.NewReader(vBytes), bytes.NewReader(aBytes), &out, InterleavedMuxOptions{})
+		if err != nil {
+			t.Fatalf("MuxInterleavedMP4: %v", err)
+		}
+		if !res.Audio.HasStss {
+			t.Fatal("expected Audio.HasStss=true for non-all-sync audio track")
+		}
+		gotAudio, err := readSourceTrack(bytes.NewReader(out.Bytes()), "soun")
+		if err != nil {
+			t.Fatalf("read back audio: %v", err)
+		}
+		for i, s := range gotAudio.Samples {
+			wantSync := i%5 == 0
+			if s.IsSync != wantSync {
+				t.Fatalf("audio sample %d IsSync=%v, want %v", i, s.IsSync, wantSync)
+			}
+		}
+	})
+
+	t.Run("P2_4_CancelOnFinalProgressDoesNotOverwriteFile", func(t *testing.T) {
+		dir := t.TempDir()
+		vPath := filepath.Join(dir, "v.mp4")
+		aPath := filepath.Join(dir, "a.m4a")
+		outPath := filepath.Join(dir, "existing.m4v")
+		if err := os.WriteFile(vPath, buildSyntheticTrackMP4(t, baseVideoSpec), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(aPath, buildSyntheticTrackMP4(t, baseAudioSpec), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sentinel := []byte("ORIGINAL_DO_NOT_OVERWRITE")
+		if err := os.WriteFile(outPath, sentinel, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		_, err := MuxInterleavedMP4File(ctx, vPath, aPath, outPath, InterleavedMuxOptions{
+			OnProgress: func(written, total uint64) {
+				if written == total {
+					cancel()
+				}
+			},
+		})
+		if err == nil {
+			t.Fatal("expected context.Canceled error, got nil")
+		}
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, sentinel) {
+			t.Fatalf("canceled mux overwrote existing file")
+		}
+	})
+
+	t.Run("Nit_1_NonPrintableBrandRejected", func(t *testing.T) {
+		vBytes := buildSyntheticTrackMP4(t, baseVideoSpec)
+		aBytes := buildSyntheticTrackMP4(t, baseAudioSpec)
+		var out bytes.Buffer
+		if _, err := MuxInterleavedMP4(context.Background(), bytes.NewReader(vBytes), bytes.NewReader(aBytes), &out, InterleavedMuxOptions{
+			MajorBrand: "mp\x004",
+		}); err == nil {
+			t.Fatal("expected error for non-printable MajorBrand, got nil")
+		}
+		if _, err := MuxInterleavedMP4(context.Background(), bytes.NewReader(vBytes), bytes.NewReader(aBytes), &out, InterleavedMuxOptions{
+			CompatibleBrands: []string{"bad"},
+		}); err == nil {
+			t.Fatal("expected error for invalid CompatibleBrand, got nil")
+		}
+	})
+
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		return
+	}
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		return
+	}
+
+	t.Run("P1_1_FFmpeg_DelayMoov_BFrames_NoTailTruncation", func(t *testing.T) {
+		dir := t.TempDir()
+		vPath := filepath.Join(dir, "v_delay_moov.mp4")
+		aPath := filepath.Join(dir, "a.m4a")
+		outPath := filepath.Join(dir, "out.m4v")
+
+		cmdV := exec.Command("ffmpeg", "-y", "-v", "error",
+			"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=3",
+			"-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "2", "-g", "30",
+			"-movflags", "frag_keyframe+delay_moov+default_base_moof", vPath)
+		if out, err := cmdV.CombinedOutput(); err != nil {
+			t.Fatalf("ffmpeg video: %v\n%s", err, string(out))
+		}
+		cmdA := exec.Command("ffmpeg", "-y", "-v", "error",
+			"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3",
+			"-c:a", "aac", "-b:a", "128k",
+			"-movflags", "frag_keyframe+empty_moov+default_base_moof", aPath)
+		if out, err := cmdA.CombinedOutput(); err != nil {
+			t.Fatalf("ffmpeg audio: %v\n%s", err, string(out))
+		}
+
+		if _, err := MuxInterleavedMP4File(context.Background(), vPath, aPath, outPath, InterleavedMuxOptions{}); err != nil {
+			t.Fatalf("MuxInterleavedMP4File: %v", err)
+		}
+		verifyFFmpegNullDecode(t, outPath)
+
+		// Count decoded video frames via ffprobe -count_frames.
+		cmdCnt := exec.Command("ffprobe", "-v", "error", "-select_streams", "v:0",
+			"-count_frames", "-show_entries", "stream=nb_read_frames,duration", "-of", "csv=p=0", outPath)
+		cntOut, err := cmdCnt.CombinedOutput()
+		if err != nil {
+			t.Fatalf("ffprobe count_frames: %v\n%s", err, string(cntOut))
+		}
+		fields := strings.Split(strings.TrimSpace(string(cntOut)), ",")
+		if len(fields) < 2 {
+			t.Fatalf("unexpected ffprobe output: %q", string(cntOut))
+		}
+		dur, err := strconv.ParseFloat(strings.TrimSpace(fields[0]), 64)
+		if err != nil {
+			t.Fatalf("parse duration %q: %v", fields[0], err)
+		}
+		frames, err := strconv.Atoi(strings.TrimSpace(fields[1]))
+		if err != nil {
+			t.Fatalf("parse frames %q: %v", fields[1], err)
+		}
+		if frames != 90 || math.Abs(dur-3.0) > 0.01 {
+			t.Fatalf("B-frame delay_moov tail truncated: got %d frames, %.6fs (want 90 frames, 3.000s)", frames, dur)
+		}
+	})
+
+	t.Run("P1_2_FFmpeg_MultiTraf_OmitTfhdOffset", func(t *testing.T) {
+		dir := t.TempDir()
+		dualPath := filepath.Join(dir, "dual_omit_tfhd.mp4")
+		outPath := filepath.Join(dir, "out_dual.mp4")
+
+		cmd := exec.Command("ffmpeg", "-y", "-v", "error",
+			"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=2",
+			"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+			"-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "24",
+			"-c:a", "aac", "-b:a", "128k",
+			"-movflags", "frag_keyframe+empty_moov+omit_tfhd_offset", dualPath)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("ffmpeg dual fMP4: %v\n%s", err, string(out))
+		}
+
+		// Pass the dual-track fMP4 as both videoSrc and audioSrc to exercise
+		// multi-traf implicit base_data_offset tracking across non-target trafs.
+		if _, err := MuxInterleavedMP4File(context.Background(), dualPath, dualPath, outPath, InterleavedMuxOptions{}); err != nil {
+			t.Fatalf("MuxInterleavedMP4File(omit_tfhd_offset): %v", err)
+		}
+		verifyFFmpegNullDecode(t, outPath)
+		verifyFFprobeInterleavedPackets(t, outPath)
+	})
 }
