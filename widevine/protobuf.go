@@ -12,6 +12,7 @@ type value struct {
 	num   uint64
 	bytes []byte
 	isNum bool
+	fixed bool
 }
 
 type fields map[int][]value
@@ -59,7 +60,7 @@ func decode(b []byte) (fields, error) {
 		}
 		at += n
 		num := int(tag >> 3)
-		if num <= 0 {
+		if num <= 0 || tag>>3 > (1<<29)-1 {
 			return nil, errors.New("widevine: protobuf: invalid field number")
 		}
 		var v value
@@ -97,6 +98,7 @@ func decode(b []byte) (fields, error) {
 		if err != nil {
 			return nil, err
 		}
+		v.fixed = tag&7 == 1 || tag&7 == 5
 		out[num] = append(out[num], v)
 	}
 	return out, nil
@@ -110,7 +112,7 @@ func (f fields) numberOf(num int) (uint64, bool) {
 }
 
 func (f fields) bytesOf(num int) ([]byte, bool) {
-	if vs := f[num]; len(vs) > 0 && !vs[0].isNum {
+	if vs := f[num]; len(vs) > 0 && !vs[0].isNum && !vs[0].fixed {
 		return vs[0].bytes, true
 	}
 	return nil, false
@@ -119,7 +121,7 @@ func (f fields) bytesOf(num int) ([]byte, bool) {
 func (f fields) allBytesOf(num int) [][]byte {
 	var out [][]byte
 	for _, v := range f[num] {
-		if !v.isNum {
+		if !v.isNum && !v.fixed {
 			out = append(out, v.bytes)
 		}
 	}

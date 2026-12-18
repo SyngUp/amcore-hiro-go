@@ -10,9 +10,11 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -42,6 +44,7 @@ type Session struct {
 	// Nonce is the 16-byte random license nonce embedded in the challenge.
 	Nonce []byte
 
+	nonce  []byte
 	device *Device
 	header *WRMHeader
 	xmlKey []byte
@@ -179,7 +182,8 @@ func (d *Device) NewSession(header *WRMHeader) (*Session, error) {
 	return &Session{
 		Challenge: []byte(envelope),
 		LAURL:     header.LAURL,
-		Nonce:     nonce,
+		Nonce:     bytes.Clone(nonce),
+		nonce:     nonce,
 		device:    d,
 		header:    header,
 		xmlKey:    aesKey,
@@ -323,22 +327,46 @@ func VerifyChallenge(challengeXML []byte) (*VerifiedChallenge, error) {
 // Keys parses a PlayReady license response (either a SOAP
 // AcquireLicenseResponse XML containing base64 <License> elements or raw
 // binary XMR bytes) and decrypts all content keys using the session device's
-// ECC-P256 encryption key.
+// ECC-P256 encryption key. Signed SOAP is authenticated. For transports
+// requiring authenticated responses, use [Session.VerifiedKeys] to prevent
+// downgrade to an unsigned response.
 func (s *Session) Keys(response []byte) ([]Key, error) {
+	return s.keys(response, false, rootIssuer)
+}
+
+// VerifiedKeys requires a signed SOAP response bound to this session.
+// It rejects unsigned SOAP and raw XMR, even when their inner MAC is valid.
+func (s *Session) VerifiedKeys(response []byte) ([]Key, error) {
+	return s.keys(response, true, rootIssuer)
+}
+
+func (s *Session) keys(response []byte, strict bool, root *ecdsa.PublicKey) ([]Key, error) {
 	if s == nil || s.device == nil || s.device.encryptionKey == nil {
 		return nil, errors.New("playready: nil session")
 	}
+	if !strict {
+		raw := bytes.TrimLeftFunc(response, unicode.IsSpace)
+		if bytes.HasPrefix(raw, []byte("XMR\x00")) {
+			return parseXMR(raw, s.device.encryptionKey, true)
+		}
+	}
+	if len(response) > 8<<20 {
+		return nil, errors.New("playready: oversized SOAP response")
+	}
 	trimmed := bytes.TrimSpace(response)
-	if len(trimmed) == 0 {
-		return nil, errors.New("playready: empty license response")
+	var xmrBlobs [][]byte
+	var err error
+	if !strict {
+		xmrBlobs, err = extractLicensesFromSOAP(trimmed)
+		if err != nil {
+			return nil, err
+		}
 	}
-	if bytes.HasPrefix(trimmed, []byte("XMR\x00")) {
-		return ParseXMR(trimmed, s.device.encryptionKey)
-	}
-
-	xmrBlobs, err := extractLicensesFromSOAP(trimmed)
-	if err != nil {
-		return nil, err
+	if xmrBlobs == nil {
+		xmrBlobs, err = verifyResponse(trimmed, s.nonce, root)
+		if err != nil {
+			return nil, err
+		}
 	}
 	var all []Key
 	for _, blob := range xmrBlobs {
@@ -354,31 +382,50 @@ func (s *Session) Keys(response []byte) ([]Key, error) {
 	return all, nil
 }
 
+// Return nil, nil on signature metadata so the caller must authenticate
+// the entire document. Never skip descendants while detecting signatures.
 func extractLicensesFromSOAP(xmlBytes []byte) ([][]byte, error) {
 	dec := xml.NewDecoder(bytes.NewReader(xmlBytes))
 	var out [][]byte
+	var body bytes.Buffer
+	var inLicense bool
+	depth := 0
 	for {
 		tok, err := dec.Token()
-		if err != nil {
+		if err == io.EOF {
 			break
 		}
-		se, ok := tok.(xml.StartElement)
-		if !ok || se.Name.Local != "License" {
-			continue
-		}
-		var b64 string
-		if err := dec.DecodeElement(&b64, &se); err != nil {
-			return nil, fmt.Errorf("playready: decode SOAP License element: %w", err)
-		}
-		b64 = strings.TrimSpace(b64)
-		if b64 == "" {
-			continue
-		}
-		raw, err := base64.StdEncoding.DecodeString(b64)
 		if err != nil {
-			return nil, fmt.Errorf("playready: decode base64 XMR license: %w", err)
+			return nil, fmt.Errorf("playready: decode SOAP: %w", err)
 		}
-		out = append(out, raw)
+		switch t := tok.(type) {
+		case xml.StartElement:
+			depth++
+			if depth > 32 || inLicense {
+				return nil, errors.New("playready: invalid SOAP nesting")
+			}
+			switch t.Name.Local {
+			case "Signature", "SignedInfo", "SignatureValue", "SigningCertificateChain":
+				return nil, nil
+			case "License":
+				inLicense = true
+				body.Reset()
+			}
+		case xml.CharData:
+			if inLicense {
+				body.Write(t)
+			}
+		case xml.EndElement:
+			depth--
+			if inLicense {
+				raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(body.String()))
+				if err != nil || len(raw) == 0 {
+					return nil, errors.New("playready: invalid base64 XMR license")
+				}
+				out = append(out, raw)
+				inLicense = false
+			}
+		}
 	}
 	if len(out) == 0 {
 		return nil, errors.New("playready: SOAP response contains no License elements")

@@ -49,6 +49,7 @@ type Device struct {
 	clientInfo map[string]string
 	key        *rsa.PrivateKey
 	clientID   []byte
+	service    *serviceCertificate
 }
 
 // ClientInfo returns a copy of the NameValue client_info metadata extracted

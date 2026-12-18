@@ -101,14 +101,24 @@ func (d *Device) NewSessionWithType(psshData []byte, licenseType int) (*Session,
 		field{3, strings.ToUpper(hex.EncodeToString(requestID))},
 	)
 	contentID := encode(field{1, widevinePssh})
-	request := encode(
-		field{1, d.clientID},
+	var request []byte
+	if d.service == nil {
+		request = encode(field{1, d.clientID})
+	}
+	request = append(request, encode(
 		field{2, contentID},
 		field{3, 1}, // NEW
 		field{4, int(now.Unix())},
 		field{6, 21}, // VERSION_2_1
 		field{7, int(mathrand.Uint32N(0xffffffff))},
-	)
+	)...)
+	if d.service != nil {
+		encrypted, err := d.service.encrypt(d.clientID, now)
+		if err != nil {
+			return nil, fmt.Errorf("widevine: protect client identity: %w", err)
+		}
+		request = append(request, encode(field{8, encrypted})...)
+	}
 	// RSASSA-PSS with SHA-1, MGF1, and a 20-byte salt.
 	hashed := sha1.Sum(request)
 	signature, err := rsa.SignPSS(rand.Reader, d.key, crypto.SHA1, hashed[:], &rsa.PSSOptions{SaltLength: 20})
