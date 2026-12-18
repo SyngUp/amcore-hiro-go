@@ -15,6 +15,14 @@ The root and player are independently versioned Go modules. Applications using o
 
 Public `ampapi` gate, flight and cache types remain compatible. New code can import `schedule` directly. `wrapper`, `ampapi` and `cdnhttp` now share priority context values: tag the context once, without copying ranks when switching transports. Share an actual gate instance if requests must share a budget.
 
+## Sharing playback behavior across hosts
+
+- In-process players can pass `player.WithLyrics(language, lookup)` and read `Player.Lyrics()` on `Changes()`. Use `lyrics.ReadPlayback` for local sidecars with optional catalog fallback. Bind the lookup to the same account and pass its context through unchanged.
+- When the player runs in a different process, forward `PlayerState.PrefetchID` alongside the current song. Feed both to one `lyrics.Queue` per session **instead of** also enabling `WithLyrics`. Install a warm result from `Update` immediately; on notification read `Current`. Cancel the session and call `Wait` before releasing its sources.
+- Hosts with their own media buffers can use `queue.Order` for occurrence-based navigation, `schedule.PrefetchReady` for admission, and `pcm` for alignment. Send the same successor to audio and lyrics. Preserve background priority and zero extra retries across RPC with `schedule.WithPrefetch`.
+- Use `playback.StereoRequest.Select` and `playback.ResolveStereoStreams` for stereo-only endpoints. The `playback/stereo` types are usable without the native player.
+- For opt-in history across IPC, decode host events with `activity.Forward` and use `PlaybackAccount.Reporter` with a revocable consent context. Close the event channel on normal exit; cancel consent on opt-out.
+
 ## Behavior to check
 
 - **Login changes.** A `Session` owns one login, not the manager's mutable default. On sign-out cancel outstanding host requests, close the player, then replace the session. With `NewData`, supply `DataConfig.Current` to reject late results and use a separate context to interrupt in-flight calls. Do not share library IDs, sync snapshots or audio cache directories across accounts.

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/playback"
+	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
 
 // DefaultUserAgent is the agent downloads use where the caller doesn't give
@@ -232,11 +233,11 @@ func (d *Download) Progress() float64 {
 	return float64(d.n) / float64(d.size)
 }
 
-// waitForWatermark blocks until at least share (0..1) of a known-size download
+// waitForWatermark blocks until the prefetch threshold of a known-size download
 // (or 2 MiB of an unknown-size download) has arrived, the download ends/closes,
 // ctx ends, or urgent is closed.
-func (d *Download) waitForWatermark(ctx context.Context, urgent <-chan struct{}, share float64) {
-	if d == nil || share <= 0 {
+func (d *Download) waitForWatermark(ctx context.Context, urgent <-chan struct{}) {
+	if d == nil {
 		return
 	}
 	const minUnknownBytes int64 = 2 << 20
@@ -245,7 +246,7 @@ func (d *Download) waitForWatermark(ctx context.Context, urgent <-chan struct{},
 			return true
 		}
 		if d.size > 0 {
-			return float64(d.n) >= float64(d.size)*share
+			return schedule.PrefetchReady(float64(d.n), float64(d.size))
 		}
 		return d.n >= minUnknownBytes
 	}

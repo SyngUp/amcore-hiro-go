@@ -2,36 +2,28 @@ package audio
 
 import (
 	"math"
-	"math/rand/v2"
 	"testing"
 	"testing/synctest"
 )
 
-func TestMatchPreview(t *testing.T) {
+func TestAlignmentUsesUnreadOriginsAndTargetRate(t *testing.T) {
 	t.Parallel()
-	r := rand.New(rand.NewPCG(20, 26))
-	ref := make([]float32, window)
-	for i := range ref {
-		ref[i] = r.Float32() - .5
+	// Put a single transient in a wrapped, one-second decoded ring.
+	track := func(rate, start, pulse int) *Player {
+		s := &stream{
+			keep: 1, seekTo: -1, ring: make([]float32, rate),
+			r: rate - 1, n: rate, pos: int64(start + rate), atEOF: true,
+		}
+		s.ring[(s.r+pulse)%rate] = 1
+		return newPlayer(s, rate, 1, s.pos)
 	}
-	target := make([]float32, window+2*lag)
-	for _, shift := range []int{-277, 0, 491} {
-		for i := range target {
-			target[i] = .05 * (r.Float32() - .5)
-		}
-		if _, ok := matchPreview(ref, target, lag); ok {
-			t.Fatal("aligned unrelated audio")
-		}
-		for i, v := range ref {
-			target[i+lag+shift] += .6 * v
-		}
-		if got, ok := matchPreview(ref, target, lag); !ok || math.Abs(got-float64(lag+shift)) > .02 {
-			t.Fatalf("shift %d: match = %f, %t", shift, got-lag, ok)
-		}
-	}
-	clear(ref)
-	if _, ok := matchPreview(ref, target, lag); ok {
-		t.Fatal("aligned silence")
+	// The old ring starts six 96 kHz frames after 1s; the staged ring
+	// starts at 750ms. Keep the fractional preview origin when rounding
+	// the 60ms shift to the target's 48 kHz frames.
+	from := track(96000, 96000+6, 9600)
+	to := track(48000, 36000, 19680)
+	if offset, ready, err := from.Alignment(to); err != nil || !ready || offset != 2880-3 {
+		t.Fatalf("alignment = %d, ready=%t, err=%v; want 2877 frames", offset, ready, err)
 	}
 }
 

@@ -714,11 +714,6 @@ func (e *Engine) AheadKey() string {
 	return e.ahead.key
 }
 
-// activePrefetchWatermark defers next-track audio downloads until the currently
-// playing download reaches 50% (or finishes/is claimed early), protecting
-// initial playback buffering on narrow 4-8 Mbps links.
-const activePrefetchWatermark = 0.5
-
 // Prefetch prepares one track ahead under key and stores it when ready. The
 // returned channel receives its error, or nil; it is buffered, so the caller
 // may ignore it. A later prefetch, or ClearAhead, cancels the one before.
@@ -737,7 +732,7 @@ func (e *Engine) Prefetch(parent context.Context, key string, prepare func(conte
 	e.mu.Unlock()
 	dropAheadSlot(e.replaceAhead(slot))
 	go func() {
-		curDL.waitForWatermark(ctx, slot.urgent, activePrefetchWatermark)
+		curDL.waitForWatermark(ctx, slot.urgent)
 		if err := ctx.Err(); err != nil {
 			e.mu.Lock()
 			if e.ahead == slot && !slot.complete {
