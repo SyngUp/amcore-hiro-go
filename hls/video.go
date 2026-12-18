@@ -31,18 +31,22 @@ func (v VideoVariant) IsVideo() bool {
 		return true
 	}
 	low := strings.ToLower(v.Codecs)
-	return strings.Contains(low, "avc1") || strings.Contains(low, "hvc1") || strings.Contains(low, "hev1") || strings.Contains(low, "dvh1")
+	return strings.Contains(low, "avc1") || strings.Contains(low, "avc3") ||
+		strings.Contains(low, "hvc1") || strings.Contains(low, "hev1") ||
+		strings.Contains(low, "dvh1") || strings.Contains(low, "dvhe")
 }
 
 // IsHEVC reports whether v uses an HEVC or Dolby Vision video codec.
 func (v VideoVariant) IsHEVC() bool {
 	low := strings.ToLower(v.Codecs)
-	return strings.Contains(low, "hvc1") || strings.Contains(low, "hev1") || strings.Contains(low, "dvh1")
+	return strings.Contains(low, "hvc1") || strings.Contains(low, "hev1") ||
+		strings.Contains(low, "dvh1") || strings.Contains(low, "dvhe")
 }
 
 // IsAVC reports whether v uses an H.264/AVC video codec.
 func (v VideoVariant) IsAVC() bool {
-	return strings.Contains(strings.ToLower(v.Codecs), "avc1")
+	low := strings.ToLower(v.Codecs)
+	return strings.Contains(low, "avc1") || strings.Contains(low, "avc3")
 }
 
 // MediaRendition is an independent rendition entry parsed from an #EXT-X-MEDIA tag.

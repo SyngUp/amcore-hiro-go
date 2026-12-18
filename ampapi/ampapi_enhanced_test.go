@@ -748,3 +748,140 @@ func TestEnrichWithAlbumPropagatesIsCompilation(t *testing.T) {
 		t.Fatalf("EnrichWithAlbum = %+v, want IsCompilation=true TrackCount=12", got)
 	}
 }
+
+func TestWebPlaybackMusicVideoAndMultiDRMLicense(t *testing.T) {
+	t.Parallel()
+	var gotPayload map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/webPlayback":
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			switch req["salableAdamId"] {
+			case "1001":
+				_, _ = w.Write([]byte(`{"songList":[{
+					"hls-playlist-url":"https://mvod.itunes.apple.com/master.m3u8",
+					"hls-key-cert-url":"https://s.mzstatic.com/cert.bin",
+					"hls-key-server-url":"https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense"
+				}]}`))
+			case "1002":
+				_, _ = w.Write([]byte(`{"songList":[{
+					"assets":[
+						{"URL":"https://mvod.itunes.apple.com/non-hls.mp4"},
+						{"URL":"https://mvod.itunes.apple.com/fallback-master.m3u8?token=1"}
+					]
+				}]}`))
+			case "1003":
+				_, _ = w.Write([]byte(`{"songList":[{"assets":[{"URL":"https://mvod.itunes.apple.com/only.mp4"}]}]}`))
+			case "1004":
+				_, _ = w.Write([]byte(`{"failureType":"3076","customerMessage":"region blocked"}`))
+			default:
+				_, _ = w.Write([]byte(`{}`))
+			}
+		case "/acquireWebPlaybackLicense":
+			_ = json.NewDecoder(r.Body).Decode(&gotPayload)
+			switch gotPayload["adamId"] {
+			case "2001":
+				_, _ = w.Write([]byte(`{"status":0,"license":"AQIDBA=="}`))
+			case "2002":
+				_, _ = w.Write([]byte(`{"status":-1001,"errorCode":"-1001","customerMessage":"device rejected"}`))
+			case "2003":
+				_, _ = w.Write([]byte(`{"status":0,"errorCode":"-1009"}`))
+			case "2004":
+				_, _ = w.Write([]byte(`{"status":3077,"customerMessage":"withdrawn"}`))
+			case "2005":
+				_, _ = w.Write([]byte(`{"failureType":"2002","customerMessage":"bad token"}`))
+			case "2006":
+				_, _ = w.Write([]byte(`{"status":0,"errorCode":"3076","customerMessage":"region blocked via errorCode"}`))
+			case "2007":
+				_, _ = w.Write([]byte(`{"status":-1,"errorCode":3077,"customerMessage":"withdrawn via errorCode"}`))
+			case "2008":
+				_, _ = w.Write([]byte(`{"status":0,"errorCode":2002,"customerMessage":"expired via errorCode"}`))
+			default:
+				_, _ = w.Write([]byte(`{"status":0}`))
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv.URL)
+
+	// WebPlaybackMusicVideo: primary hls-playlist-url.
+	mv, err := c.WebPlaybackMusicVideo(context.Background(), "mut-1", "1001")
+	if err != nil {
+		t.Fatalf("WebPlaybackMusicVideo(1001) = %v", err)
+	}
+	if mv.HLSPlaylistURL != "https://mvod.itunes.apple.com/master.m3u8" || mv.KeyCertURL != "https://s.mzstatic.com/cert.bin" {
+		t.Fatalf("WebPlaybackMusicVideo(1001) = %+v", mv)
+	}
+
+	// WebPlaybackMusicVideo: fallback to assets[].URL ending in .m3u8.
+	mv2, err := c.WebPlaybackMusicVideo(context.Background(), "mut-1", "1002")
+	if err != nil || mv2.HLSPlaylistURL != "https://mvod.itunes.apple.com/fallback-master.m3u8?token=1" {
+		t.Fatalf("WebPlaybackMusicVideo(1002) = %+v, err=%v", mv2, err)
+	}
+
+	// WebPlaybackMusicVideo: error paths.
+	if _, err := c.WebPlaybackMusicVideo(context.Background(), "mut-1", " "); err == nil {
+		t.Fatal("expected error for empty adamID")
+	}
+	if _, err := c.WebPlaybackMusicVideo(context.Background(), "mut-1", "1003"); err == nil {
+		t.Fatal("expected error when no HLS playlist is present")
+	}
+	if _, err := c.WebPlaybackMusicVideo(context.Background(), "mut-1", "1004"); !IsRegionUnavailable(err) {
+		t.Fatalf("WebPlaybackMusicVideo(3076) err = %v, want IsRegionUnavailable", err)
+	}
+	if _, err := c.WebPlaybackMusicVideo(context.Background(), "mut-1", "9999"); err == nil {
+		t.Fatal("expected error for empty songList")
+	}
+
+	// AcquireWebPlaybackLicense: PlayReady success.
+	lic, err := c.AcquireWebPlaybackLicense(context.Background(), "mut-1", "2001", KeySystemPlayReady, "data:text/plain;charset=UTF-16;base64,QQ==", []byte("pr-challenge"))
+	if err != nil || string(lic) != "\x01\x02\x03\x04" {
+		t.Fatalf("AcquireWebPlaybackLicense(PlayReady) = %x, err=%v", lic, err)
+	}
+	if gotPayload["key-system"] != KeySystemPlayReady {
+		t.Fatalf("key-system = %v, want %q", gotPayload["key-system"], KeySystemPlayReady)
+	}
+
+	// AcquireWebPlaybackLicense: structured LicenseError is non-retryable.
+	_, err = c.AcquireWebPlaybackLicense(context.Background(), "mut-1", "2002", KeySystemWidevine, "data:text/plain;base64,QQ==", []byte("wv-challenge"))
+	var licErr LicenseError
+	if !errors.As(err, &licErr) || !licErr.NonRetryable() || licErr.Status != -1001 || licErr.ErrorCode != "-1001" || licErr.KeySystem != KeySystemWidevine {
+		t.Fatalf("status=-1001 err = %T %v, want LicenseError", err, err)
+	}
+
+	// AcquireWebPlaybackLicense: status=0 with non-zero errorCode and empty license returns LicenseError.
+	_, err = c.AcquireWebPlaybackLicense(context.Background(), "mut-1", "2003", KeySystemPlayReady, "data:text/plain;base64,QQ==", []byte("pr"))
+	if !errors.As(err, &licErr) || licErr.ErrorCode != "-1009" {
+		t.Fatalf("status=0 errorCode=-1009 err = %T %v, want LicenseError", err, err)
+	}
+
+	// AcquireWebPlaybackLicense: status=3077 -> regional unavailable; failureType=2002 -> user token rejected.
+	if _, err := c.AcquireWebPlaybackLicense(context.Background(), "mut-1", "2004", KeySystemPlayReady, "uri", []byte("c")); !IsRegionUnavailable(err) {
+		t.Fatalf("status=3077 err = %v, want IsRegionUnavailable", err)
+	}
+	if _, err := c.AcquireWebPlaybackLicense(context.Background(), "mut-1", "2005", KeySystemWidevine, "uri", []byte("c")); !IsUserTokenRejected(err) {
+		t.Fatalf("failureType=2002 err = %v, want IsUserTokenRejected", err)
+	}
+	if _, err := c.AcquireWebPlaybackLicense(context.Background(), "mut-1", "2006", KeySystemPlayReady, "uri", []byte("c")); !IsRegionUnavailable(err) {
+		t.Fatalf("status=0 errorCode=3076 err = %v, want IsRegionUnavailable", err)
+	}
+	if _, err := c.AcquireWebPlaybackLicense(context.Background(), "mut-1", "2007", KeySystemPlayReady, "uri", []byte("c")); !IsRegionUnavailable(err) {
+		t.Fatalf("status=-1 errorCode=3077 err = %v, want IsRegionUnavailable", err)
+	}
+	if _, err := c.AcquireWebPlaybackLicense(context.Background(), "mut-1", "2008", KeySystemWidevine, "uri", []byte("c")); !IsUserTokenRejected(err) {
+		t.Fatalf("status=0 errorCode=2002 err = %v, want IsUserTokenRejected", err)
+	}
+	if _, err := c.AcquireWebPlaybackLicense(context.Background(), "mut-1", "", KeySystemWidevine, "uri", []byte("c")); err == nil {
+		t.Fatal("expected error for missing adamID")
+	}
+
+	// LicenseError.Error() omits empty errorCode cleanly.
+	msg := (LicenseError{KeySystem: KeySystemPlayReady, Status: -42, CustomerMessage: "denied"}).Error()
+	if strings.Contains(msg, "errorCode=") || !strings.Contains(msg, "denied") {
+		t.Fatalf("LicenseError.Error() = %q", msg)
+	}
+}

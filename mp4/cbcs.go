@@ -16,18 +16,43 @@ import (
 // subsample clear/protected ranges and crypt:skip block patterns such as 1:9
 // for FairPlay H.264/HEVC video).
 type cbcsDecrypter struct {
-	block       cipher.Block
-	defaultIV   []byte
-	cryptBlocks int
-	skipBlocks  int
+	block           cipher.Block
+	defaultIV       []byte
+	cryptBlocks     int
+	skipBlocks      int
+	chainSubsamples bool // ISO/IEC 23001-7 §10.2 cbc1 continuous-chain compact-scatter
 }
 
 // FastPath reports that CBCSDecrypter uses hardware-accelerated AES-CBC.
 func (d *cbcsDecrypter) FastPath() bool { return true }
 
-// NewCBCSDecrypter creates an ISO/IEC 23001-7 CBCS SampleDecrypter.
+// NewCBCSDecrypter creates an ISO/IEC 23001-7 §10.4.2 CBCS [SampleDecrypter].
 // defaultIV may be empty, 8 bytes (zero-padded to 16), or 16 bytes.
-// When cryptByteBlock == 0 or skipByteBlock == 0, full-region CBC is used.
+// When cryptByteBlock == 0 or skipByteBlock == 0, full-region CBC is used with
+// the IV reset at the start of every protected subsample range.
+func NewCBCSDecrypter(key, defaultIV []byte, cryptByteBlock, skipByteBlock byte) (SampleDecrypter, error) {
+	return newCBCSDecrypter(key, defaultIV, cryptByteBlock, skipByteBlock)
+}
+
+// NewSampleDecrypter constructs the matching ISO/IEC 23001-7 CBCS, CBC1, or
+// CENC [SampleDecrypter] from the encryption parameters parsed out of an fMP4
+// init segment.
+func NewSampleDecrypter(enc InitEncryption, key []byte) (SampleDecrypter, error) {
+	switch enc.Scheme {
+	case "", "cbcs":
+		return newCBCSDecrypter(key, enc.DefaultConstantIV, enc.DefaultCryptByteBlock, enc.DefaultSkipByteBlock)
+	case "cbc1":
+		return newCBC1Decrypter(key, enc.DefaultConstantIV)
+	case "cenc":
+		if len(enc.DefaultConstantIV) > 0 {
+			return NewCENCDecrypterWithDefaultIV(key, enc.DefaultConstantIV)
+		}
+		return NewCENCDecrypter(key)
+	default:
+		return nil, fmt.Errorf("mp4: unsupported encryption scheme %q", enc.Scheme)
+	}
+}
+
 func newCBCSDecrypter(key, defaultIV []byte, cryptByteBlock, skipByteBlock byte) (*cbcsDecrypter, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
@@ -42,6 +67,17 @@ func newCBCSDecrypter(key, defaultIV []byte, cryptByteBlock, skipByteBlock byte)
 		cryptBlocks: int(cryptByteBlock),
 		skipBlocks:  int(skipByteBlock),
 	}, nil
+}
+
+// newCBC1Decrypter creates an ISO/IEC 23001-7 §10.2 cbc1 decrypter that chains
+// AES-128-CBC continuously across subsample boundaries (compact-scatter).
+func newCBC1Decrypter(key, defaultIV []byte) (*cbcsDecrypter, error) {
+	d, err := newCBCSDecrypter(key, defaultIV, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	d.chainSubsamples = true
+	return d, nil
 }
 
 // DecryptSample decrypts sample in place using CBCS subsample and pattern rules.
@@ -60,9 +96,9 @@ func (d *cbcsDecrypter) DecryptSample(sample []byte, enc SampleEncryption) error
 		d.decryptRegion(sample, fullIV)
 		return nil
 	}
-	if d.cryptBlocks == 0 && d.skipBlocks == 0 && len(enc.SubSamples) > 1 {
-		// Unpatterned CBCS: senc subsample ranges may split a 16-byte CBC
-		// block across boundaries. Compact every encrypted region into one
+	if d.chainSubsamples && d.cryptBlocks == 0 && d.skipBlocks == 0 && len(enc.SubSamples) > 1 {
+		// ISO/IEC 23001-7 §10.2 cbc1: senc subsample ranges may split a 16-byte
+		// CBC block across boundaries. Compact every encrypted region into one
 		// continuous stream, decrypt it as a single CBC chain, then scatter
 		// the result back so all clear regions stay byte-identical.
 		encrypted := make([]byte, 0, len(sample))

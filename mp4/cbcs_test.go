@@ -287,7 +287,7 @@ func TestCBCSSubsampleCompactScatter(t *testing.T) {
 	blk, _ := aes.NewCipher(key)
 	ct := bytes.Clone(plain)
 	cipher.NewCBCEncrypter(blk, iv).CryptBlocks(ct, ct[:32])
-	dec, err := newCBCSDecrypter(key, iv, 0, 0)
+	dec, err := NewSampleDecrypter(InitEncryption{Scheme: "cbc1", DefaultConstantIV: iv}, key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -554,5 +554,171 @@ func TestStreamAndFragmentsRejectOrphanMoofAndKeepConstantIVAudioHotPath(t *test
 	m := box.(*mp4ff.MoofBox)
 	if err := parseMoofSenc(m, InitEncryption{Scheme: "cbcs", DefaultPerSampleIVSize: 0, DefaultConstantIV: make([]byte, 16)}); err != nil {
 		t.Fatalf("constant-IV cbcs audio hot path parsed senc unexpectedly: %v", err)
+	}
+}
+
+func TestNewCBCSDecrypterAndNewSampleDecrypter(t *testing.T) {
+	t.Parallel()
+	key := bytes.Repeat([]byte{0x42}, 16)
+	iv := bytes.Repeat([]byte{0x24}, 16)
+	plain := make([]byte, 48)
+	for i := range plain {
+		plain[i] = byte(i + 1)
+	}
+
+	// Exported NewCBCSDecrypter validation and roundtrip.
+	if _, err := NewCBCSDecrypter([]byte("short"), iv, 1, 9); err == nil {
+		t.Fatal("expected error for short CBCS key")
+	}
+	if _, err := NewCBCSDecrypter(key, []byte{1, 2, 3}, 1, 9); err == nil {
+		t.Fatal("expected error for invalid CBCS default IV length")
+	}
+	cbcsDec, err := NewCBCSDecrypter(key, iv, 1, 9)
+	if err != nil {
+		t.Fatalf("NewCBCSDecrypter: %v", err)
+	}
+	buf := encryptCBCSRegionForTest(key, iv, plain, 1, 9)
+	if err := cbcsDec.DecryptSample(buf, SampleEncryption{}); err != nil {
+		t.Fatalf("CBCS DecryptSample: %v", err)
+	}
+	if !bytes.Equal(buf, plain) {
+		t.Fatalf("CBCS roundtrip mismatch")
+	}
+
+	// NewSampleDecrypter for CBCS (explicit and empty scheme).
+	for _, scheme := range []string{"cbcs", ""} {
+		dec, err := NewSampleDecrypter(InitEncryption{
+			Scheme:                scheme,
+			DefaultConstantIV:     iv,
+			DefaultCryptByteBlock: 1,
+			DefaultSkipByteBlock:  9,
+		}, key)
+		if err != nil {
+			t.Fatalf("NewSampleDecrypter(%q): %v", scheme, err)
+		}
+		got := encryptCBCSRegionForTest(key, iv, plain, 1, 9)
+		if err := dec.DecryptSample(got, SampleEncryption{}); err != nil || !bytes.Equal(got, plain) {
+			t.Fatalf("NewSampleDecrypter(%q) roundtrip err=%v match=%v", scheme, err, bytes.Equal(got, plain))
+		}
+	}
+
+	// NewSampleDecrypter for CENC (both with and without DefaultConstantIV).
+	blk, _ := aes.NewCipher(key)
+	cencCT := bytes.Clone(plain)
+	cipher.NewCTR(blk, iv).XORKeyStream(cencCT, cencCT)
+
+	cencWithIV, err := NewSampleDecrypter(InitEncryption{Scheme: "cenc", DefaultConstantIV: iv}, key)
+	if err != nil {
+		t.Fatalf("NewSampleDecrypter(cenc+defaultIV): %v", err)
+	}
+	gotCENC := bytes.Clone(cencCT)
+	if err := cencWithIV.DecryptSample(gotCENC, SampleEncryption{}); err != nil || !bytes.Equal(gotCENC, plain) {
+		t.Fatalf("CENC default IV roundtrip err=%v match=%v", err, bytes.Equal(gotCENC, plain))
+	}
+
+	cencPerSample, err := NewSampleDecrypter(InitEncryption{Scheme: "cenc"}, key)
+	if err != nil {
+		t.Fatalf("NewSampleDecrypter(cenc): %v", err)
+	}
+	gotCENC = bytes.Clone(cencCT)
+	if err := cencPerSample.DecryptSample(gotCENC, SampleEncryption{IV: iv}); err != nil || !bytes.Equal(gotCENC, plain) {
+		t.Fatalf("CENC per-sample IV roundtrip err=%v match=%v", err, bytes.Equal(gotCENC, plain))
+	}
+
+	if _, err := NewSampleDecrypter(InitEncryption{Scheme: "unknown"}, key); err == nil {
+		t.Fatal("expected error for unsupported encryption scheme")
+	}
+}
+
+func TestCBCSInteropWithMP4FFMultiSubsample(t *testing.T) {
+	t.Parallel()
+	key := bytes.Repeat([]byte{0x31}, 16)
+	iv := bytes.Repeat([]byte{0x77}, 16)
+
+	cases := []struct {
+		name       string
+		cryptBlock byte
+		skipBlock  byte
+		subsamples []mp4ff.SubSamplePattern
+	}{
+		{
+			name:       "unpatterned_0_0_two_aligned_subsamples",
+			cryptBlock: 0,
+			skipBlock:  0,
+			subsamples: []mp4ff.SubSamplePattern{
+				{BytesOfClearData: 4, BytesOfProtectedData: 32},
+				{BytesOfClearData: 5, BytesOfProtectedData: 48},
+			},
+		},
+		{
+			name:       "unpatterned_0_0_with_partial_tail",
+			cryptBlock: 0,
+			skipBlock:  0,
+			subsamples: []mp4ff.SubSamplePattern{
+				{BytesOfClearData: 4, BytesOfProtectedData: 35},
+				{BytesOfClearData: 6, BytesOfProtectedData: 20},
+			},
+		},
+		{
+			name:       "patterned_1_9_multi_subsample",
+			cryptBlock: 1,
+			skipBlock:  9,
+			subsamples: []mp4ff.SubSamplePattern{
+				{BytesOfClearData: 5, BytesOfProtectedData: 200},
+				{BytesOfClearData: 4, BytesOfProtectedData: 48},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			total := 0
+			for _, s := range tc.subsamples {
+				total += int(s.BytesOfClearData) + int(s.BytesOfProtectedData)
+			}
+			plain := make([]byte, total)
+			for i := range plain {
+				plain[i] = byte((i*37 + 11) & 0xff)
+			}
+			tenc := &mp4ff.TencBox{
+				DefaultIsProtected:    1,
+				DefaultCryptByteBlock: tc.cryptBlock,
+				DefaultSkipByteBlock:  tc.skipBlock,
+				DefaultConstantIV:     iv,
+			}
+			encrypted := bytes.Clone(plain)
+			if err := mp4ff.EncryptSampleCbcs(encrypted, key, iv, tc.subsamples, tenc); err != nil {
+				t.Fatalf("mp4ff.EncryptSampleCbcs: %v", err)
+			}
+
+			for _, ctor := range []struct {
+				label string
+				dec   func() (SampleDecrypter, error)
+			}{
+				{"NewCBCSDecrypter", func() (SampleDecrypter, error) {
+					return NewCBCSDecrypter(key, iv, tc.cryptBlock, tc.skipBlock)
+				}},
+				{"NewSampleDecrypter", func() (SampleDecrypter, error) {
+					return NewSampleDecrypter(InitEncryption{
+						Scheme:                "cbcs",
+						DefaultConstantIV:     iv,
+						DefaultCryptByteBlock: tc.cryptBlock,
+						DefaultSkipByteBlock:  tc.skipBlock,
+					}, key)
+				}},
+			} {
+				dec, err := ctor.dec()
+				if err != nil {
+					t.Fatalf("%s: %v", ctor.label, err)
+				}
+				got := bytes.Clone(encrypted)
+				if err := dec.DecryptSample(got, SampleEncryption{SubSamples: tc.subsamples}); err != nil {
+					t.Fatalf("%s DecryptSample: %v", ctor.label, err)
+				}
+				if !bytes.Equal(got, plain) {
+					t.Fatalf("%s mismatch against mp4ff EncryptSampleCbcs", ctor.label)
+				}
+			}
+		})
 	}
 }
