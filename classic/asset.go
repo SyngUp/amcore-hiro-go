@@ -73,7 +73,7 @@ type AssetDescription struct {
 	Protocol      string   `json:"protocol"`
 	Flavor        string   `json:"flavor"`
 	QualityTier   string   `json:"quality_tier"`
-	Resolution    string   `json:"resolution"`
+	Resolution    string   `json:"resolution,omitempty"`
 	FileSize      int64    `json:"file_size,omitempty"`
 	FileExtension string   `json:"file_extension"`
 	Kind          string   `json:"kind"`
@@ -96,12 +96,12 @@ var (
 		"480p":  {"480p", "sdmv", "hdmv", "720p", "1080p"},
 		"sd":    {"sdmv", "480p", "hdmv", "720p", "1080p"},
 	}
-	videoFlavorMeta = map[string][2]string{
-		"1080p": {"1080p", "1920x1080"},
-		"hdmv":  {"720p", "1280x720"},
-		"720p":  {"720p", "1280x720"},
-		"480p":  {"480p", "720x480"},
-		"sdmv":  {"sd", "640x480"},
+	videoFlavorTier = map[string]string{
+		"1080p": "1080p",
+		"hdmv":  "720p",
+		"720p":  "720p",
+		"480p":  "480p",
+		"sdmv":  "sd",
 	}
 	audioFlavorOrder = []string{"hq", "plus", "lwhq", "aac", "lw", "lq", "slw"}
 )
@@ -111,7 +111,7 @@ func (a ClassicAsset) IsVideo() bool {
 	ext := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(a.FileExtension)), ".")
 	kind := strings.ToLower(strings.TrimSpace(a.Kind))
 	flavor := strings.ToLower(strings.TrimSpace(a.Flavor))
-	_, knownFlavor := videoFlavorMeta[flavor]
+	_, knownFlavor := videoFlavorTier[flavor]
 	return ext == "m4v" || strings.Contains(kind, "video") || knownFlavor
 }
 
@@ -674,17 +674,17 @@ func (a ClassicAsset) TrackKinds() []string {
 }
 
 // DescribeClassicAsset returns a structured summary of asset including its
-// canonical quality tier, expected resolution for known video flavors, and
+// canonical quality tier, authoritative metadata resolution when present, and
 // resolved sinf track kinds ("video", "audio", "subtitle").
 func DescribeClassicAsset(asset ClassicAsset) AssetDescription {
 	tier := strings.TrimSpace(asset.Flavor)
 	if tier == "" {
 		tier = "classic"
 	}
-	res := ""
-	if meta, ok := videoFlavorMeta[strings.ToLower(tier)]; ok {
-		tier, res = meta[0], meta[1]
+	if mapped, ok := videoFlavorTier[strings.ToLower(tier)]; ok {
+		tier = mapped
 	}
+	res := metadataResolution(asset.Metadata)
 	resolved := resolveSinfTracks(asset.Sinfs, asset.IsVideo())
 	rank := map[string]int{"video": 0, "audio": 1, "subtitle": 2}
 	sort.SliceStable(resolved, func(i, j int) bool {
@@ -758,4 +758,24 @@ func anyToInt64(v any) int64 {
 		}
 	}
 	return 0
+}
+
+// metadataResolution returns "WxH" only when authoritative pixel dimensions are
+// explicitly present in Apple asset metadata.
+func metadataResolution(meta map[string]any) string {
+	if meta == nil {
+		return ""
+	}
+	w := anyToInt64(meta["width"])
+	if w <= 0 {
+		w = anyToInt64(meta["videoWidth"])
+	}
+	h := anyToInt64(meta["height"])
+	if h <= 0 {
+		h = anyToInt64(meta["videoHeight"])
+	}
+	if w > 0 && h > 0 {
+		return fmt.Sprintf("%dx%d", w, h)
+	}
+	return ""
 }

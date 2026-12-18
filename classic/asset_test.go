@@ -33,8 +33,13 @@ func TestClassicAssetExtractionSelectionAndChunks(t *testing.T) {
 		t.Fatalf("ordered = %+v, %v", ordered, err)
 	}
 	desc := DescribeClassicAsset(assets[1])
-	if desc.QualityTier != "1080p" || desc.Resolution != "1920x1080" {
-		t.Fatalf("describe = %+v", desc)
+	if desc.QualityTier != "1080p" || desc.Resolution != "" {
+		t.Fatalf("describe without authoritative dims = %+v, want QualityTier=1080p and empty Resolution", desc)
+	}
+	withDims := assets[1]
+	withDims.Metadata = map[string]any{"width": 1920, "height": 1080}
+	if descDims := DescribeClassicAsset(withDims); descDims.Resolution != "1920x1080" {
+		t.Fatalf("describe with authoritative dims = %+v, want 1920x1080", descDims)
 	}
 	payload := make([]byte, 200)
 	for i := range payload {
