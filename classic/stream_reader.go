@@ -17,6 +17,7 @@ const (
 	defaultInitialProbeBytes int64 = 256 << 10
 	defaultRandomBlockSize   int64 = 512 << 10
 	defaultMaxCachedBlocks         = 16
+	defaultMaxRandomFetch    int64 = 64 << 20
 	maxTopLevelBoxScans            = 1024
 )
 
@@ -71,6 +72,9 @@ type RandomAccessOptions struct {
 	// MaxCachedBlocks caps the number of decrypted blocks retained in memory
 	// (default 16).
 	MaxCachedBlocks int
+	// MaxFetchBytes bounds a single sample-aligned upstream Range fetch
+	// (default max(BlockSize*4, 64 MiB)).
+	MaxFetchBytes int64
 	// KeepEncryptedBoxes leaves sample entry tags (drms/drmi/p608), sinf, and
 	// ftyp brands untouched instead of patching them to cleartext MP4 boxes.
 	KeepEncryptedBoxes bool
@@ -247,6 +251,7 @@ type RandomAccessReader struct {
 	fileSize      int64
 	blockSize     int64
 	maxBlocks     int
+	maxFetchBytes int64
 	samples       []streamSample
 	patched       []patchedRegion
 	trackCodecs   map[string][]string
@@ -301,6 +306,20 @@ func OpenRandomAccess(ctx context.Context, src RangeSource, fileSize int64, keys
 		return patched[i].start < patched[j].start
 	})
 
+	// Validate that every encrypted sample lies completely within container
+	// bounds and does not overlap the ftyp/moov header regions.
+	for _, s := range samples {
+		if s.offset < 0 || s.size < 0 || s.offset > fileSize || s.size > fileSize-s.offset {
+			return nil, fmt.Errorf("classic: sample [%d,+%d) out of container bounds (size=%d)", s.offset, s.size, fileSize)
+		}
+		sEnd := s.offset + s.size
+		for _, reg := range patched {
+			if s.size > 0 && s.offset < reg.end && sEnd > reg.start {
+				return nil, fmt.Errorf("classic: sample [%d,+%d) overlaps header region [%d,%d)", s.offset, s.size, reg.start, reg.end)
+			}
+		}
+	}
+
 	blockSize := opts.BlockSize
 	if blockSize <= 0 {
 		blockSize = defaultRandomBlockSize
@@ -309,12 +328,20 @@ func OpenRandomAccess(ctx context.Context, src RangeSource, fileSize int64, keys
 	if maxBlocks <= 0 {
 		maxBlocks = defaultMaxCachedBlocks
 	}
+	maxFetch := opts.MaxFetchBytes
+	if maxFetch <= 0 {
+		maxFetch = defaultMaxRandomFetch
+		if blockSize*4 > maxFetch {
+			maxFetch = blockSize * 4
+		}
+	}
 
 	return &RandomAccessReader{
 		src:           src,
 		fileSize:      fileSize,
 		blockSize:     blockSize,
 		maxBlocks:     maxBlocks,
+		maxFetchBytes: maxFetch,
 		samples:       samples,
 		patched:       patched,
 		trackCodecs:   InspectTrackCodecs(moovPatched),
@@ -494,6 +521,10 @@ func (r *RandomAccessReader) loadDecryptedWindow(ctx context.Context, winStart, 
 		if lastEnd := last.offset + last.size; lastEnd > fetchEnd {
 			fetchEnd = lastEnd
 		}
+	}
+
+	if fetchEnd-fetchStart > r.maxFetchBytes {
+		return nil, fmt.Errorf("classic: aligned window [%d,%d) (%d bytes) exceeds fetch limit %d", fetchStart, fetchEnd, fetchEnd-fetchStart, r.maxFetchBytes)
 	}
 
 	raw, err := readRangeExact(ctx, r.src, r.fileSize, fetchStart, fetchEnd-fetchStart)

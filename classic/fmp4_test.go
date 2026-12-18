@@ -79,6 +79,11 @@ func TestFMP4SegmenterEncryptedAndSeek(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DecodeFile video fMP4: %v", err)
 	}
+	for _, issue := range vFile.CheckBrands() {
+		if issue.Severity == mp4ff.BrandError {
+			t.Fatalf("video fMP4 CheckBrands error: %v", issue)
+		}
+	}
 	if vFile.Init == nil || vFile.Init.Moov == nil || vFile.Init.Moov.Mvex == nil {
 		t.Fatalf("video fMP4 missing init/moov/mvex")
 	}
@@ -135,6 +140,11 @@ func TestFMP4SegmenterEncryptedAndSeek(t *testing.T) {
 	aFile, err := mp4ff.DecodeFile(bytes.NewReader(aStream.Bytes()))
 	if err != nil {
 		t.Fatalf("DecodeFile audio fMP4: %v", err)
+	}
+	for _, issue := range aFile.CheckBrands() {
+		if issue.Severity == mp4ff.BrandError {
+			t.Fatalf("audio fMP4 CheckBrands error: %v", issue)
+		}
 	}
 	trexA := aFile.Init.Moov.Mvex.Trex
 	var gotAudioSamples []mp4ff.FullSample
@@ -197,4 +207,173 @@ func TestFMP4SegmenterMissingKeyAndConcurrentReads(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestFMP4SegmenterReviewRegressions(t *testing.T) {
+	t.Parallel()
+
+	vKey := bytes.Repeat([]byte{0x12}, 16)
+	vIV := bytes.Repeat([]byte{0x34}, 16)
+	aKey := bytes.Repeat([]byte{0x56}, 16)
+	aIV := bytes.Repeat([]byte{0x78}, 16)
+	keys := map[string]TrackKey{
+		"video": {Key: vKey, IV: vIV},
+		"audio": {Key: aKey, IV: aIV},
+	}
+
+	// 1. MaxSegmentBytes bounds segment fetch and payload memory.
+	t.Run("max_segment_bytes", func(t *testing.T) {
+		t.Parallel()
+		enc, _, _ := buildSyntheticClassicAVContainer(t, false, vKey, vIV, aKey, aIV)
+		seg, err := OpenFMP4Segmenter(context.Background(), ReaderAtSource(bytes.NewReader(enc)), int64(len(enc)), keys, FMP4Options{
+			TargetSegmentDur: 100 * time.Millisecond,
+			MaxSegmentBytes:  1024,
+		})
+		if err != nil {
+			t.Fatalf("OpenFMP4Segmenter: %v", err)
+		}
+		if _, _, err := seg.ReadSegmentPair(context.Background(), 0, 1); err == nil {
+			t.Fatalf("expected error when segment exceeds MaxSegmentBytes")
+		}
+	})
+
+	// 2. HEVC constraint flags MIME formatting (no hardcoded .B0).
+	t.Run("hevc_mime_constraints", func(t *testing.T) {
+		t.Parallel()
+		vse := mp4ff.NewVisualSampleEntryBox("hvc1")
+		hvcc := &mp4ff.HvcCBox{}
+		hvcc.GeneralProfileIDC = 1
+		hvcc.GeneralProfileCompatibilityFlags = 0x60000000
+		hvcc.GeneralLevelIDC = 30
+		hvcc.GeneralConstraintIndicatorFlags = 0x900000000000
+		vse.AddChild(hvcc)
+		got, err := visualMIMEType(vse)
+		if err != nil {
+			t.Fatalf("visualMIMEType: %v", err)
+		}
+		if want := `video/mp4; codecs="hvc1.1.6.L30.90"`; got != want {
+			t.Fatalf("HEVC MIME = %q, want %q", got, want)
+		}
+	})
+
+	// 3. Non-MPEG-4 Audio OTI (e.g. MP3 0x6B) emits mp4a.6B without .2 suffix.
+	t.Run("mp4a_non_mpeg4_oti", func(t *testing.T) {
+		t.Parallel()
+		ase := mp4ff.NewAudioSampleEntryBox("mp4a")
+		esds := &mp4ff.EsdsBox{
+			ESDescriptor: mp4ff.ESDescriptor{
+				DecConfigDescriptor: &mp4ff.DecoderConfigDescriptor{
+					ObjectType: 0x6B,
+				},
+			},
+		}
+		ase.AddChild(esds)
+		got, err := audioMIMEType(ase)
+		if err != nil {
+			t.Fatalf("audioMIMEType: %v", err)
+		}
+		if want := `audio/mp4; codecs="mp4a.6B"`; got != want {
+			t.Fatalf("audio MIME = %q, want %q", got, want)
+		}
+	})
+
+	// 4. Tail moov with size==0 and extended 64-bit size==1 decodes cleanly.
+	t.Run("tail_moov_open_and_ext64", func(t *testing.T) {
+		t.Parallel()
+		enc, _, _ := buildSyntheticClassicAVContainer(t, true, vKey, vIV, aKey, aIV)
+		moovBox, ok := findRawBox(enc, 0, len(enc), "moov")
+		if !ok {
+			t.Fatalf("missing moov")
+		}
+		// Variant A: size=0 open-ended tail moov.
+		openMoov := append([]byte(nil), enc...)
+		openMoov[moovBox.start+0] = 0
+		openMoov[moovBox.start+1] = 0
+		openMoov[moovBox.start+2] = 0
+		openMoov[moovBox.start+3] = 0
+		if _, err := OpenFMP4Segmenter(context.Background(), ReaderAtSource(bytes.NewReader(openMoov)), int64(len(openMoov)), keys, FMP4Options{}); err != nil {
+			t.Fatalf("OpenFMP4Segmenter(size=0 tail moov): %v", err)
+		}
+
+		// Variant B: size=1 64-bit extended header tail moov (mdat offsets unchanged because moov is at tail).
+		extMoov := make([]byte, 0, len(enc)+8)
+		extMoov = append(extMoov, enc[:moovBox.start]...)
+		var hdr16 [16]byte
+		hdr16[3] = 1
+		copy(hdr16[4:8], "moov")
+		extSize := uint64(moovBox.end - moovBox.start + 8)
+		hdr16[8] = byte(extSize >> 56)
+		hdr16[9] = byte(extSize >> 48)
+		hdr16[10] = byte(extSize >> 40)
+		hdr16[11] = byte(extSize >> 32)
+		hdr16[12] = byte(extSize >> 24)
+		hdr16[13] = byte(extSize >> 16)
+		hdr16[14] = byte(extSize >> 8)
+		hdr16[15] = byte(extSize)
+		extMoov = append(extMoov, hdr16[:]...)
+		extMoov = append(extMoov, enc[moovBox.payload:moovBox.end]...)
+		if _, err := OpenFMP4Segmenter(context.Background(), ReaderAtSource(bytes.NewReader(extMoov)), int64(len(extMoov)), keys, FMP4Options{}); err != nil {
+			t.Fatalf("OpenFMP4Segmenter(ext64 tail moov): %v", err)
+		}
+	})
+
+	// 5. Reject first video sample non-sync (stss omits sample 1).
+	t.Run("reject_non_sync_first_sample", func(t *testing.T) {
+		t.Parallel()
+		enc, _, _ := buildSyntheticClassicAVContainer(t, false, vKey, vIV, aKey, aIV)
+		// Mutate first stss entry from 1 to 2.
+		idx := bytes.Index(enc, []byte("stss"))
+		if idx < 0 {
+			t.Fatalf("missing stss")
+		}
+		// stss payload: 4B ver/flags, 4B count, 4B sample#1.
+		enc[idx+4+4+4+3] = 2
+		if _, err := OpenFMP4Segmenter(context.Background(), ReaderAtSource(bytes.NewReader(enc)), int64(len(enc)), keys, FMP4Options{}); err == nil {
+			t.Fatalf("expected error when first video sample is not sync")
+		}
+	})
+
+	// 6. Reject out-of-bounds stco in RandomAccessReader and FMP4Segmenter.
+	t.Run("reject_oob_stco", func(t *testing.T) {
+		t.Parallel()
+		enc, _, _ := buildSyntheticClassicAVContainer(t, false, vKey, vIV, aKey, aIV)
+		idx := bytes.Index(enc, []byte("stco"))
+		if idx < 0 {
+			t.Fatalf("missing stco")
+		}
+		// Overwrite first chunk offset with 0x7fffffff (way past fileSize).
+		offPos := idx + 4 + 4 + 4
+		enc[offPos+0] = 0x7f
+		enc[offPos+1] = 0xff
+		enc[offPos+2] = 0xff
+		enc[offPos+3] = 0xff
+		if _, err := OpenRandomAccess(context.Background(), ReaderAtSource(bytes.NewReader(enc)), int64(len(enc)), keys, RandomAccessOptions{}); err == nil {
+			t.Fatalf("expected RandomAccessReader error on out-of-bounds stco")
+		}
+		if _, err := OpenFMP4Segmenter(context.Background(), ReaderAtSource(bytes.NewReader(enc)), int64(len(enc)), keys, FMP4Options{}); err == nil {
+			t.Fatalf("expected FMP4Segmenter error on out-of-bounds stco")
+		}
+	})
+
+	// 7. PTS-based seeking with B-frame CTO + elst edit list.
+	t.Run("pts_seek_with_elst", func(t *testing.T) {
+		t.Parallel()
+		// Video timescale 90000, elst media_time=3000, frame 0: dts=0 cto=3000 -> pts=0;
+		// frame 4 (2nd keyframe): dts=12000 cto=3000 -> pts=12000 (133.33ms).
+		// Add CTO=6000 on frame 4? Here frame 4 already has pts=12000 (133.33ms).
+		// Check that 130ms selects segment 0, 134ms selects segment 1!
+		enc, _, _ := buildSyntheticClassicAVContainer(t, false, vKey, vIV, aKey, aIV)
+		seg, err := OpenFMP4Segmenter(context.Background(), ReaderAtSource(bytes.NewReader(enc)), int64(len(enc)), keys, FMP4Options{
+			TargetSegmentDur: 100 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("OpenFMP4Segmenter: %v", err)
+		}
+		if got := seg.SegmentIndexForTime(130 * time.Millisecond); got != 0 {
+			t.Fatalf("SegmentIndexForTime(130ms) = %d, want 0", got)
+		}
+		if got := seg.SegmentIndexForTime(134 * time.Millisecond); got != 1 {
+			t.Fatalf("SegmentIndexForTime(134ms) = %d, want 1", got)
+		}
+	})
 }

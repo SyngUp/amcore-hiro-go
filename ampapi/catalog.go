@@ -76,6 +76,7 @@ type Song struct {
 	HiResLossless             bool
 	AudioTraits               []string
 	URL                       string
+	PreviewURL                string
 }
 
 // IsMusicVideo reports whether s represents a catalog or library music video.
@@ -352,6 +353,9 @@ type rawSong struct {
 		} `json:"extendedAssetUrls"`
 		AudioTraits []string `json:"audioTraits"`
 		URL         string   `json:"url"`
+		Previews    []struct {
+			URL string `json:"url"`
+		} `json:"previews"`
 	} `json:"attributes"`
 	Relationships struct {
 		Albums struct {
@@ -533,6 +537,12 @@ func mapSong(raw rawSong) Song {
 	if a.ExtendedAssetUrls != nil {
 		s.ExtendedAssetURLsKnown = true
 		s.EnhancedHLS = a.ExtendedAssetUrls.EnhancedHLS
+	}
+	for _, p := range a.Previews {
+		if u := strings.TrimSpace(p.URL); u != "" {
+			s.PreviewURL = u
+			break
+		}
 	}
 	if len(raw.Relationships.Albums.Data) > 0 {
 		al := raw.Relationships.Albums.Data[0]
