@@ -372,6 +372,7 @@ func (p *Player) Start(fadeIn time.Duration) error {
 			return errors.New("audio: cannot restart a forward-only stream")
 		}
 		v.pinnedRate = 0
+		v.pinnedLayout = 0
 		v.src.seek(0)
 		v.reset(0)
 	}
@@ -454,6 +455,7 @@ func (p *Player) Stop() {
 		v.link.cancel()
 	}
 	v.pinnedRate = 0
+	v.pinnedLayout = 0
 	if v.seekable() {
 		v.src.seek(0)
 		v.reset(0)

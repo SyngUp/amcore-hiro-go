@@ -147,6 +147,7 @@ func (h *TrackHandle) Close() {
 // does. Info is the stream's metadata; URL, request headers and the expected
 // duration stay out of what the cache keeps.
 type TrackRequest struct {
+	Store            AudioStore // optional per-request override, including cache probes
 	Key              string
 	TrackID          string
 	CacheID          string
@@ -872,6 +873,9 @@ func (e *Engine) OpenTrack(ctx context.Context, req TrackRequest) (*TrackHandle,
 	e.mu.Lock()
 	client, agent, cache, measure, closed := e.httpClient, e.userAgent, e.cache, e.spectrum, e.closed
 	e.mu.Unlock()
+	if req.Store != nil {
+		cache = req.Store
+	}
 	if closed {
 		return nil, context.Canceled
 	}
@@ -1425,16 +1429,18 @@ func (e *Engine) Seek(position time.Duration) (TrackState, error) {
 			}
 			e.seeking = false
 			play := e.playing || !e.fade.Silent()
-			e.mu.Unlock()
+			// Publish the new cursor before an in-flight rendition can
+			// take ownership of the next mixer frame.
 			cur.Player.Seek(target)
+			e.mu.Unlock()
 			if play {
 				cur.Player.Play()
 			}
 		})
 		return out, nil
 	}
-	e.mu.Unlock()
 	cur.Player.Seek(target)
+	e.mu.Unlock()
 	return out, nil
 }
 

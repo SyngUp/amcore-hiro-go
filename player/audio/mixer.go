@@ -45,7 +45,7 @@ func wantedFormat() (int, speakerLayout) {
 	}
 	for i := len(voices) - 1; i >= 0; i-- {
 		if v := voices[i]; v.playing && !v.closed {
-			wanted, wantedLayout = v.outputRate(), v.layout
+			wanted, wantedLayout = v.outputRate(), v.outputLayout()
 			break
 		}
 	}
@@ -186,6 +186,7 @@ type voice struct {
 
 	link, queued *Transition
 	pinnedRate   int
+	pinnedLayout speakerLayout
 
 	onEnd   []endListener
 	nextEnd uint64
@@ -214,6 +215,7 @@ type voice struct {
 	// output's (ll, rl, lr, rr), ramping to target.
 	gain, target, step [4]float32
 	rampLeft           int
+	joinRamp           int // one-shot complementary rendition handoff
 
 	// Sample-time cosine fade-in requested by PlayFadeIn: fadeInDur is
 	// converted to fadeFrames at the active output sampleRate when mixing
@@ -474,10 +476,12 @@ func (v *voice) retarget(t [4]float32) {
 		return
 	}
 	v.target = t
+	ramp := max(rampFrames, v.joinRamp)
+	v.joinRamp = 0
 	for i := range t {
-		v.step[i] = (t[i] - v.gain[i]) / float32(rampFrames)
+		v.step[i] = (t[i] - v.gain[i]) / float32(ramp)
 	}
-	v.rampLeft = rampFrames
+	v.rampLeft = ramp
 }
 
 // mix adds the voice's next frames to out, which the output mixes from
