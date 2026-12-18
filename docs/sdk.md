@@ -212,3 +212,21 @@ Direct output requires verified 16- or 24-bit stereo ALAC or FLAC, unity gain, n
 In shared mode `Engine.SetDSP` accepts a parametric `audio.Equalizer` with up to 32 bands and a per-voice `NewProcessor` factory. Each voice owns its filter state, including during a crossfade. Processors run after resampling. Stereo uses `Process`. Multichannel output calls `audio.LayoutProcessor.ProcessLayout` with interleaved samples in speaker-mask order and bypasses stereo-only processors. Processors must never block, retain a buffer or call into the player. A zero `DSPConfig` restores bypass.
 
 For a short-lived command, call `audio.WaitForOutput(ctx)` after natural completion and before closing the engine. The end callback runs when the mixer finishes, while samples may still be queued at the device. Gapless handoffs can proceed on the mixer clock without waiting.
+
+## Standalone license clients
+
+The [Widevine](../widevine/doc.go) and [PlayReady](../playready/doc.go) packages leave transport and credentials to the caller. The default FairPlay path is unchanged. Keep device blobs, challenges and responses out of logs.
+
+### Widevine privacy mode
+
+Send `widevine.ServiceCertificateChallenge()` to the configured service and pass its binary response to `device.WithServiceCertificate(response, expectedProvider)`. Configure the expected provider ID independently of the response. The method accepts a directly root-signed RSA service certificate, either bare or inside a service-certificate message. It checks the signature, provider, validity period and service usage.
+
+Create sessions on the returned device copy. Every request from that copy encrypts the client identity with fresh key material. The original device still sends the client identity in the clear inside the request. If the certificate expires, refresh it and create a new copy. Treat any verification failure as an error.
+
+### PlayReady response authentication
+
+After `playready.ParsePRD`, call `device.VerifyCertificateChain()` before starting a session. Parsing alone checks the device format and local key pairing. The extra check authenticates the device keys through the Microsoft root. For a standalone CHAI blob, `playready.VerifyBCertChain` returns the verified chain. Check the leaf type and key usage for the intended operation. These checks do not fetch revocation lists.
+
+Use `session.VerifiedKeys(response)` for the [signed SOAP response format](https://learn.microsoft.com/playready/overview/license-server). It requires a matching license nonce and verifies the response signing certificate chain, the signature over SignedInfo, the digest of LicenseResponse and the integrity of each enclosed XMR license. It supports the default-namespace PlayReady profile with one local `#SignedData` reference and no transforms. A response for another session fails even if its signature is valid.
+
+The compatibility method `session.Keys` verifies signed SOAP but also accepts unsigned SOAP and raw XMR. Choose the required policy before receiving the response. Never retry a failed strict check through the compatibility method.
