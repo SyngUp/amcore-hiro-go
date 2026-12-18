@@ -171,14 +171,14 @@ func MuxInterleavedMP4(ctx context.Context, videoSrc, audioSrc io.ReadSeeker, ds
 	}
 
 	// Pass 1: parse headers and index sample offsets without buffering media payloads.
-	videoTrack, err := readSourceTrack(videoSrc, "vide")
+	videoTrack, err := readSourceTrack(ctx, videoSrc, "vide")
 	if err != nil {
 		return nil, fmt.Errorf("mp4: read video track: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	audioTrack, err := readSourceTrack(audioSrc, "soun")
+	audioTrack, err := readSourceTrack(ctx, audioSrc, "soun")
 	if err != nil {
 		return nil, fmt.Errorf("mp4: read audio track: %w", err)
 	}
@@ -467,26 +467,24 @@ func planInterleavedChunks(ctx context.Context, video, audio *parsedTrack, windo
 	}
 
 	// slotCutoff computes ceil(slot * winNS * ts / 1e9) without cumulative rounding drift.
-	slotCutoff := func(s, ts uint64) (uint64, error) {
+	slotCutoff := func(s, ts uint64) uint64 {
 		hi, lo := bits.Mul64(s, winNS)
 		if hi != 0 {
-			return math.MaxUint64, nil
+			return math.MaxUint64
 		}
-		c, err := checkedMulDivRound(lo, ts, 1_000_000_000)
+		c, err := checkedMulDivCeil(lo, ts, 1_000_000_000)
 		if err != nil {
-			return math.MaxUint64, nil
+			return math.MaxUint64
 		}
 		if c == 0 {
 			c = 1
 		}
-		return c, nil
+		return c
 	}
 
 	// nextSlotFor computes the smallest slot whose cutoff > dts so huge sample
 	// durations or tiny windows never spin through empty slots.
 	nextSlotFor := func(dts, ts uint64) uint64 {
-		// Need slot * winNS * ts / 1e9 > dts  =>  slot > dts * 1e9 / (winNS * ts)
-		// Compute targetNS = floor(dts * 1e9 / ts), then slot = targetNS/winNS + 1.
 		hi, lo := bits.Mul64(dts, 1_000_000_000)
 		if hi >= ts {
 			return math.MaxUint64
@@ -497,6 +495,16 @@ func planInterleavedChunks(ctx context.Context, video, audio *parsedTrack, windo
 			s = 1
 		}
 		return s
+	}
+
+	// videoIsEarlier compares vDTS/vTS <= aDTS/aTS exactly in 128-bit arithmetic.
+	videoIsEarlier := func() bool {
+		vHi, vLo := bits.Mul64(vDTS, aTS)
+		aHi, aLo := bits.Mul64(aDTS, vTS)
+		if vHi != aHi {
+			return vHi < aHi
+		}
+		return vLo <= aLo
 	}
 
 	for vi < len(video.Samples) || ai < len(audio.Samples) {
@@ -521,8 +529,8 @@ func planInterleavedChunks(ctx context.Context, video, audio *parsedTrack, windo
 			slot = minNext
 		}
 
-		vCutoff, _ := slotCutoff(slot, vTS)
-		aCutoff, _ := slotCutoff(slot, aTS)
+		vCutoff := slotCutoff(slot, vTS)
+		aCutoff := slotCutoff(slot, aTS)
 
 		progressed := false
 		if vi < len(video.Samples) {
@@ -549,14 +557,14 @@ func planInterleavedChunks(ctx context.Context, video, audio *parsedTrack, windo
 			}
 		}
 
-		// Safety guard against rounding edge where nextSlotFor lands on cutoff == dts.
+		// Safety guard for sub-tick rounding edge: advance ONLY the chronologically
+		// earlier track so tiny windows never degenerate into 1:1 sample-index pairing.
 		if !progressed {
-			if vi < len(video.Samples) {
+			if vi < len(video.Samples) && (ai >= len(audio.Samples) || videoIsEarlier()) {
 				vDTS += uint64(video.Samples[vi].Duration)
 				appendTrackChunks(true, video.Samples, vi, vi+1)
 				vi++
-			}
-			if ai < len(audio.Samples) {
+			} else if ai < len(audio.Samples) {
 				aDTS += uint64(audio.Samples[ai].Duration)
 				appendTrackChunks(false, audio.Samples, ai, ai+1)
 				ai++
@@ -603,9 +611,10 @@ func solveFaststartLayout(
 		movieTimescale = 1000
 	}
 
-	// Only align relative fMP4 tfdt offsets when neither track carries an
-	// explicit edit list; otherwise honor each track's own edit list.
-	allowTFDTAlign := !video.HasElst && !audio.HasElst && video.HasTFDT && audio.HasTFDT
+	// Align relative fMP4 tfdt start offsets whenever both tracks carry tfdt,
+	// preserving any existing per-track edit list (such as AAC priming or
+	// B-frame composition delay) and prepending the relative empty edit if needed.
+	allowTFDTAlign := video.HasTFDT && audio.HasTFDT
 
 	videoElst, videoTkhdDur, err := resolveTrackElst(video, audio, movieTimescale, allowTFDTAlign)
 	if err != nil {
@@ -670,18 +679,48 @@ func solveFaststartLayout(
 }
 
 func resolveTrackElst(track, peer *parsedTrack, movieTimescale uint32, allowTFDTAlign bool) ([]parsedElstEntry, uint64, error) {
+	presEnd := track.PresentationEnd
+	if presEnd == 0 {
+		presEnd = track.TotalDuration
+	}
+
+	// Compute relative starting delay between track.FirstTFDT and peer.FirstTFDT
+	// in movieTimescale units when both tracks carry fMP4 tfdt timestamps.
+	var relDelay uint64
+	if allowTFDTAlign && (track.FirstTFDT > 0 || peer.FirstTFDT > 0) {
+		trackStart, err := checkedMulDivRound(track.FirstTFDT, uint64(movieTimescale), uint64(track.Mdhd.Timescale))
+		if err != nil {
+			return nil, 0, err
+		}
+		peerStart, err := checkedMulDivRound(peer.FirstTFDT, uint64(movieTimescale), uint64(peer.Mdhd.Timescale))
+		if err != nil {
+			return nil, 0, err
+		}
+		if trackStart > peerStart {
+			relDelay = trackStart - peerStart
+		}
+	}
+
 	if track.HasElst && len(track.Elst) > 0 {
 		srcMovieTS := track.MovieTimescale
 		if srcMovieTS == 0 {
 			srcMovieTS = track.Mdhd.Timescale
 		}
-		out := make([]parsedElstEntry, len(track.Elst))
+		out := make([]parsedElstEntry, 0, len(track.Elst)+1)
 		var (
 			totalEditDur uint64
 			srcCumDur    uint64
 			dstCumDur    uint64
 		)
-		for i, e := range track.Elst {
+		if relDelay > 0 {
+			out = append(out, parsedElstEntry{
+				SegmentDuration:  relDelay,
+				MediaTime:        -1,
+				MediaRateInteger: 1,
+			})
+			totalEditDur = relDelay
+		}
+		for _, e := range track.Elst {
 			if e.MediaTime < -1 {
 				return nil, 0, fmt.Errorf("unsupported negative edit list media_time %d", e.MediaTime)
 			}
@@ -690,11 +729,10 @@ func resolveTrackElst(track, peer *parsedTrack, movieTimescale uint32, allowTFDT
 					return nil, 0, errors.New("unsupported zero-duration empty edit list entry")
 				}
 			} else {
-				mt := uint64(e.MediaTime)
-				presEnd := track.PresentationEnd
-				if presEnd == 0 {
-					presEnd = track.TotalDuration
+				if e.MediaRateInteger != 1 || e.MediaRateFraction != 0 {
+					return nil, 0, fmt.Errorf("unsupported edit list media_rate %d.%d", e.MediaRateInteger, e.MediaRateFraction)
 				}
+				mt := uint64(e.MediaTime)
 				if mt >= presEnd {
 					return nil, 0, fmt.Errorf("edit list media_time %d >= presentation duration %d", mt, presEnd)
 				}
@@ -711,12 +749,23 @@ func resolveTrackElst(track, peer *parsedTrack, movieTimescale uint32, allowTFDT
 						return nil, 0, errors.New("edit list presentation duration rounds to zero")
 					}
 					e.SegmentDuration = segDur
-					out[i] = e
+					out = append(out, e)
 					if totalEditDur > math.MaxUint64-e.SegmentDuration {
 						return nil, 0, errors.New("edit list total duration overflow")
 					}
 					totalEditDur += e.SegmentDuration
 					continue
+				}
+				// Validate that a finite media edit does not significantly exceed
+				// the available presentation span (allow 10ms + 1 tick rounding slack).
+				reqMedia, err := checkedMulDivRound(e.SegmentDuration, uint64(track.Mdhd.Timescale), uint64(srcMovieTS))
+				if err != nil {
+					return nil, 0, err
+				}
+				availMedia := presEnd - mt
+				slack := uint64(track.Mdhd.Timescale)/100 + 2
+				if reqMedia > availMedia+slack {
+					return nil, 0, fmt.Errorf("edit list segment duration (%d ticks) exceeds available media (%d ticks)", reqMedia, availMedia)
 				}
 			}
 
@@ -736,39 +785,71 @@ func resolveTrackElst(track, peer *parsedTrack, movieTimescale uint32, allowTFDT
 				}
 				dstCumDur = newCum
 			}
-			out[i] = e
+			// Drop sub-tick empty edits that rounded down to zero after timescale
+			// conversion so we never emit an illegal {SegmentDuration:0, MediaTime:-1}.
+			if e.MediaTime == -1 && e.SegmentDuration == 0 {
+				continue
+			}
+			// Merge consecutive leading empty edits (e.g. relDelay + existing empty edit).
+			if e.MediaTime == -1 && len(out) > 0 && out[len(out)-1].MediaTime == -1 {
+				if out[len(out)-1].SegmentDuration > math.MaxUint64-e.SegmentDuration ||
+					totalEditDur > math.MaxUint64-e.SegmentDuration {
+					return nil, 0, errors.New("edit list total duration overflow")
+				}
+				out[len(out)-1].SegmentDuration += e.SegmentDuration
+				totalEditDur += e.SegmentDuration
+				continue
+			}
+			out = append(out, e)
 			if totalEditDur > math.MaxUint64-e.SegmentDuration {
 				return nil, 0, errors.New("edit list total duration overflow")
 			}
 			totalEditDur += e.SegmentDuration
 		}
-		return out, totalEditDur, nil
-	}
-
-	if allowTFDTAlign && (track.FirstTFDT > 0 || peer.FirstTFDT > 0) {
-		trackStart, err := checkedMulDivRound(track.FirstTFDT, uint64(movieTimescale), uint64(track.Mdhd.Timescale))
-		if err != nil {
-			return nil, 0, err
-		}
-		peerStart, err := checkedMulDivRound(peer.FirstTFDT, uint64(movieTimescale), uint64(peer.Mdhd.Timescale))
-		if err != nil {
-			return nil, 0, err
-		}
-		if trackStart > peerStart {
-			emptyDur := trackStart - peerStart
-			mediaDur, err := checkedMulDivRound(track.TotalDuration, uint64(movieTimescale), uint64(track.Mdhd.Timescale))
+		if len(out) == 0 {
+			dur, err := checkedMulDivRound(track.TotalDuration, uint64(movieTimescale), uint64(track.Mdhd.Timescale))
 			if err != nil {
 				return nil, 0, err
 			}
-			if emptyDur > math.MaxUint64-mediaDur {
-				return nil, 0, errors.New("tfdt alignment duration overflow")
-			}
-			entries := []parsedElstEntry{
-				{SegmentDuration: emptyDur, MediaTime: -1, MediaRateInteger: 1},
-				{SegmentDuration: mediaDur, MediaTime: 0, MediaRateInteger: 1},
-			}
-			return entries, emptyDur + mediaDur, nil
+			return nil, dur, nil
 		}
+		return out, totalEditDur, nil
+	}
+
+	if relDelay > 0 {
+		// Preserve exact composition start time and all trailing frames when a
+		// B-frame track has positive MinPTS (e.g. empty_moov without elst):
+		// place relDelay + MinPTS in the leading empty edit and start the media
+		// edit at media_time = MinPTS spanning presEnd - MinPTS.
+		var (
+			emptyDur  = relDelay
+			mediaTime int64
+			mediaSpan = presEnd
+		)
+		if track.MinPTS > 0 && uint64(track.MinPTS) < presEnd {
+			minPTSMovie, err := checkedMulDivRound(uint64(track.MinPTS), uint64(movieTimescale), uint64(track.Mdhd.Timescale))
+			if err != nil {
+				return nil, 0, err
+			}
+			if emptyDur > math.MaxUint64-minPTSMovie {
+				return nil, 0, errors.New("tfdt alignment empty edit overflow")
+			}
+			emptyDur += minPTSMovie
+			mediaTime = track.MinPTS
+			mediaSpan = presEnd - uint64(track.MinPTS)
+		}
+		mediaDur, err := checkedMulDivRound(mediaSpan, uint64(movieTimescale), uint64(track.Mdhd.Timescale))
+		if err != nil {
+			return nil, 0, err
+		}
+		if emptyDur > math.MaxUint64-mediaDur {
+			return nil, 0, errors.New("tfdt alignment duration overflow")
+		}
+		entries := []parsedElstEntry{
+			{SegmentDuration: emptyDur, MediaTime: -1, MediaRateInteger: 1},
+			{SegmentDuration: mediaDur, MediaTime: mediaTime, MediaRateInteger: 1},
+		}
+		return entries, emptyDur + mediaDur, nil
 	}
 
 	dur, err := checkedMulDivRound(track.TotalDuration, uint64(movieTimescale), uint64(track.Mdhd.Timescale))
@@ -802,20 +883,26 @@ func buildStaticTrackTables(track *parsedTrack, chunks trackChunkTable) (staticT
 	}
 	out.stsc = encodeStscBox(chunks.sampleCnts, chunks.descIdxs)
 	out.stsz = encodeStszBox(track.Samples)
-	for _, sg := range track.SampleGroupOrder {
-		if sgpd := sg.buildSgpd(); sgpd != nil {
-			var buf bytes.Buffer
-			if err := sgpd.Encode(&buf); err != nil {
-				return staticTrackTables{}, fmt.Errorf("encode sgpd %q: %w", sg.groupingType, err)
+	for _, gt := range track.SampleGroups.sgpdOrder {
+		if dt := track.SampleGroups.sgpdByType[gt]; dt != nil {
+			if sgpd := dt.buildSgpd(); sgpd != nil {
+				var buf bytes.Buffer
+				if err := sgpd.Encode(&buf); err != nil {
+					return staticTrackTables{}, fmt.Errorf("encode sgpd %q: %w", gt, err)
+				}
+				out.sgs = append(out.sgs, buf.Bytes())
 			}
-			out.sgs = append(out.sgs, buf.Bytes())
 		}
-		if sbgp := sg.buildSbgp(); sbgp != nil {
-			var buf bytes.Buffer
-			if err := sbgp.Encode(&buf); err != nil {
-				return staticTrackTables{}, fmt.Errorf("encode sbgp %q: %w", sg.groupingType, err)
+	}
+	for _, key := range track.SampleGroups.sbgpOrder {
+		if mt := track.SampleGroups.sbgpByKey[key]; mt != nil {
+			if sbgp := mt.buildSbgp(); sbgp != nil {
+				var buf bytes.Buffer
+				if err := sbgp.Encode(&buf); err != nil {
+					return staticTrackTables{}, fmt.Errorf("encode sbgp %q: %w", key.groupingType, err)
+				}
+				out.sgs = append(out.sgs, buf.Bytes())
 			}
-			out.sgs = append(out.sgs, buf.Bytes())
 		}
 	}
 	return out, nil

@@ -542,11 +542,11 @@ func TestMuxInterleavedMP4_SyntheticMatrix(t *testing.T) {
 			}
 
 			// Parse output tracks back and verify every sample payload, timing, and matrix.
-			outVideo, err := readSourceTrack(bytes.NewReader(muxed), "vide")
+			outVideo, err := readSourceTrack(context.Background(), bytes.NewReader(muxed), "vide")
 			if err != nil {
 				t.Fatalf("read back video track: %v", err)
 			}
-			outAudio, err := readSourceTrack(bytes.NewReader(muxed), "soun")
+			outAudio, err := readSourceTrack(context.Background(), bytes.NewReader(muxed), "soun")
 			if err != nil {
 				t.Fatalf("read back audio track: %v", err)
 			}
@@ -643,11 +643,11 @@ func TestMuxInterleavedMP4_Co64AndExtendedMdat(t *testing.T) {
 	}
 
 	// 2. Synthetic >4 GiB layout fixed-point test (no 4 GiB disk I/O needed).
-	vt, err := readSourceTrack(bytes.NewReader(vBytes), "vide")
+	vt, err := readSourceTrack(context.Background(), bytes.NewReader(vBytes), "vide")
 	if err != nil {
 		t.Fatalf("readSourceTrack(vide): %v", err)
 	}
-	at, err := readSourceTrack(bytes.NewReader(aBytes), "soun")
+	at, err := readSourceTrack(context.Background(), bytes.NewReader(aBytes), "soun")
 	if err != nil {
 		t.Fatalf("readSourceTrack(soun): %v", err)
 	}
@@ -840,11 +840,11 @@ func TestMuxInterleavedMP4_WriteTagsRoundtrip(t *testing.T) {
 			if !bytes.Contains(rawAfter, dvcCBox) || !bytes.Contains(rawAfter, colrBox) {
 				t.Fatal("WriteTags stripped dvcC or colr box")
 			}
-			outVideo, err := readSourceTrack(bytes.NewReader(rawAfter), "vide")
+			outVideo, err := readSourceTrack(context.Background(), bytes.NewReader(rawAfter), "vide")
 			if err != nil {
 				t.Fatalf("read back video after WriteTags: %v", err)
 			}
-			outAudio, err := readSourceTrack(bytes.NewReader(rawAfter), "soun")
+			outAudio, err := readSourceTrack(context.Background(), bytes.NewReader(rawAfter), "soun")
 			if err != nil {
 				t.Fatalf("read back audio after WriteTags: %v", err)
 			}
@@ -1205,7 +1205,7 @@ func TestMuxInterleavedMP4_AstraRegressions(t *testing.T) {
 		stco := encodeStcoBox([]uint64{0}, 100)
 		stbl, _ := encodeContainerBox("stbl", stsd, stts, badStsc, stsz, stco)
 		tr := &parsedTrack{HandlerType: "vide"}
-		if _, err := parseStblBox(stbl, tr); err == nil {
+		if err := parseStblBox(stbl, tr, 1024); err == nil {
 			t.Fatal("expected error for out-of-range stsc first_chunk, got nil")
 		}
 	})
@@ -1275,7 +1275,7 @@ func TestMuxInterleavedMP4_AstraRegressions(t *testing.T) {
 		if !res.Audio.HasStss {
 			t.Fatal("expected Audio.HasStss=true for non-all-sync audio track")
 		}
-		gotAudio, err := readSourceTrack(bytes.NewReader(out.Bytes()), "soun")
+		gotAudio, err := readSourceTrack(context.Background(), bytes.NewReader(out.Bytes()), "soun")
 		if err != nil {
 			t.Fatalf("read back audio: %v", err)
 		}
@@ -1417,5 +1417,297 @@ func TestMuxInterleavedMP4_AstraRegressions(t *testing.T) {
 		}
 		verifyFFmpegNullDecode(t, outPath)
 		verifyFFprobeInterleavedPackets(t, outPath)
+	})
+}
+
+// shiftVideoTFDTInFMP4 walks top-level moof boxes in raw and adds deltaTicks to
+// the tfdt of every traf whose tfhd.track_id == targetTrackID.
+func shiftVideoTFDTInFMP4(t *testing.T, raw []byte, targetTrackID uint32, deltaTicks uint64) []byte {
+	t.Helper()
+	out := bytes.Clone(raw)
+	for off := 0; off < len(out); {
+		typ, end, hdr, err := nextMP4Box(out, off, len(out))
+		if err != nil {
+			t.Fatalf("walk top-level box: %v", err)
+		}
+		if typ == "moof" {
+			for mOff := off + hdr; mOff < end; {
+				mTyp, mEnd, mHdr, err := nextMP4Box(out, mOff, end)
+				if err != nil {
+					t.Fatalf("walk moof: %v", err)
+				}
+				if mTyp == "traf" {
+					var tid uint32
+					var tfdtOff, tfdtEnd, tfdtHdr int
+					for tOff := mOff + mHdr; tOff < mEnd; {
+						tTyp, tEnd, tHdr, err := nextMP4Box(out, tOff, mEnd)
+						if err != nil {
+							t.Fatalf("walk traf: %v", err)
+						}
+						switch tTyp {
+						case "tfhd":
+							tid = binary.BigEndian.Uint32(out[tOff+tHdr+4 : tOff+tHdr+8])
+						case "tfdt":
+							tfdtOff, tfdtEnd, tfdtHdr = tOff, tEnd, tHdr
+						}
+						tOff = tEnd
+					}
+					if tid == targetTrackID && tfdtOff > 0 {
+						ver := out[tfdtOff+tfdtHdr]
+						if ver == 1 && tfdtOff+tfdtHdr+12 <= tfdtEnd {
+							cur := binary.BigEndian.Uint64(out[tfdtOff+tfdtHdr+4 : tfdtOff+tfdtHdr+12])
+							binary.BigEndian.PutUint64(out[tfdtOff+tfdtHdr+4:tfdtOff+tfdtHdr+12], cur+deltaTicks)
+						} else if ver == 0 && tfdtOff+tfdtHdr+8 <= tfdtEnd {
+							cur := uint64(binary.BigEndian.Uint32(out[tfdtOff+tfdtHdr+4 : tfdtOff+tfdtHdr+8]))
+							binary.BigEndian.PutUint32(out[tfdtOff+tfdtHdr+4:tfdtOff+tfdtHdr+8], uint32(cur+deltaTicks))
+						}
+					}
+				}
+				mOff = mEnd
+			}
+		}
+		off = end
+	}
+	return out
+}
+
+func TestMuxInterleavedMP4_AstraRound2Regressions(t *testing.T) {
+	t.Run("P2_3_TinyInterleaveWindowDoesNotDrift", func(t *testing.T) {
+		vt := &parsedTrack{
+			HandlerType: "vide",
+			Mdhd:        parsedMdhd{Timescale: 90000},
+			Samples:     make([]mediaSample, 100),
+		}
+		for i := range vt.Samples {
+			vt.Samples[i] = mediaSample{Size: 100, Duration: 3000, DescIndex: 1, IsSync: true}
+		}
+		at := &parsedTrack{
+			HandlerType: "soun",
+			Mdhd:        parsedMdhd{Timescale: 48000},
+			Samples:     make([]mediaSample, 100),
+		}
+		for i := range at.Samples {
+			at.Samples[i] = mediaSample{Size: 50, Duration: 1024, DescIndex: 1, IsSync: true}
+		}
+		for _, win := range []time.Duration{time.Nanosecond, time.Microsecond, 10 * time.Microsecond} {
+			plan, err := planInterleavedChunks(context.Background(), vt, at, win)
+			if err != nil {
+				t.Fatalf("planInterleavedChunks(%v): %v", win, err)
+			}
+			// Track last video and audio DTS as chunks appear physically in mdat;
+			// while both tracks remain active, adjacent V/A chunks must stay within
+			// one video frame (~33.3ms) + one audio frame (~21.3ms) < 60ms.
+			var vDTS, aDTS uint64
+			var lastVSec, lastASec float64
+			var haveV, haveA bool
+			vDone, aDone := 0, 0
+			for _, ch := range plan.chunks {
+				if ch.isVideo {
+					lastVSec = float64(vDTS) / 90000.0
+					haveV = true
+					for i := ch.startIdx; i < ch.endIdx; i++ {
+						vDTS += uint64(vt.Samples[i].Duration)
+						vDone++
+					}
+				} else {
+					lastASec = float64(aDTS) / 48000.0
+					haveA = true
+					for i := ch.startIdx; i < ch.endIdx; i++ {
+						aDTS += uint64(at.Samples[i].Duration)
+						aDone++
+					}
+				}
+				if haveV && haveA && vDone < len(vt.Samples) && aDone < len(at.Samples) {
+					if diff := math.Abs(lastVSec - lastASec); diff > 0.06 {
+						t.Fatalf("win=%v drifted: video=%.4fs audio=%.4fs diff=%.4fs", win, lastVSec, lastASec, diff)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("P2_4_SubTickEmptyEditDroppedAndOverlongFiniteEditRejected", func(t *testing.T) {
+		vt := &parsedTrack{
+			HandlerType:     "vide",
+			MovieTimescale:  1_000_000,
+			Mdhd:            parsedMdhd{Timescale: 90000},
+			TotalDuration:   90000,
+			PresentationEnd: 90000,
+			HasElst:         true,
+			Elst: []parsedElstEntry{
+				{SegmentDuration: 1, MediaTime: -1, MediaRateInteger: 1},        // rounds to 0 at 48kHz -> dropped
+				{SegmentDuration: 1_000_000, MediaTime: 0, MediaRateInteger: 1}, // 1s media
+			},
+		}
+		at := &parsedTrack{HandlerType: "soun", Mdhd: parsedMdhd{Timescale: 48000}, TotalDuration: 48000}
+		entries, _, err := resolveTrackElst(vt, at, 48000, false)
+		if err != nil {
+			t.Fatalf("resolveTrackElst(sub-tick empty): %v", err)
+		}
+		for _, e := range entries {
+			if e.MediaTime == -1 && e.SegmentDuration == 0 {
+				t.Fatalf("emitted illegal zero-duration empty edit: %+v", entries)
+			}
+		}
+
+		// Overlong finite edit: 1s media with 60s finite edit must be rejected.
+		vtBad := *vt
+		vtBad.MovieTimescale = 1000
+		vtBad.Elst = []parsedElstEntry{{SegmentDuration: 60000, MediaTime: 89999, MediaRateInteger: 1}}
+		if _, _, err := resolveTrackElst(&vtBad, at, 48000, false); err == nil {
+			t.Fatal("expected error for 60s finite edit on 1s media, got nil")
+		}
+	})
+
+	t.Run("P2_5_TrexZeroSampleDescIndexRejected", func(t *testing.T) {
+		vSpec := syntheticTrackSpec{
+			handlerType: "vide",
+			codec:       "avc1",
+			timescale:   30000,
+			width:       320 << 16,
+			height:      180 << 16,
+			matrix:      identityMatrix36,
+			extraBoxes:  [][]byte{makeTestBox("avcC", []byte{1, 0x64, 0, 0x1F, 0xFF})},
+			fragmented:  true,
+			fragSize:    4,
+			samples:     makeDeterministicSamples(4, 32, 1000, 0x11, nil, 1),
+		}
+		vBytes := buildSyntheticTrackMP4(t, vSpec)
+		// Patch trex.default_sample_description_index to 0.
+		trexPos := bytes.Index(vBytes, []byte("trex"))
+		if trexPos < 0 {
+			t.Fatal("trex not found")
+		}
+		binary.BigEndian.PutUint32(vBytes[trexPos+12:trexPos+16], 0)
+		if _, err := readSourceTrack(context.Background(), bytes.NewReader(vBytes), "vide"); err == nil {
+			t.Fatal("expected error for trex default_sample_description_index=0, got nil")
+		}
+	})
+
+	t.Run("P2_6_UniformStszExceedingFileSizeRejected", func(t *testing.T) {
+		payload := make([]byte, 12)
+		binary.BigEndian.PutUint32(payload[4:8], 1024)       // uniform sample_size = 1024
+		binary.BigEndian.PutUint32(payload[8:12], 1_000_000) // 1 GB declared in a 4 KiB file
+		stsz := makeTestBox("stsz", payload)
+		if _, err := parseStszBox(stsz, 4096); err == nil {
+			t.Fatal("expected error when uniform stsz total bytes exceed file size")
+		}
+	})
+
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		return
+	}
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		return
+	}
+
+	probeVideoStartAndFrames := func(t *testing.T, path string) (float64, int) {
+		t.Helper()
+		cmd := exec.Command("ffprobe", "-v", "error", "-select_streams", "v:0",
+			"-count_frames", "-show_entries", "stream=start_time,nb_read_frames", "-of", "csv=p=0", path)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("ffprobe %s: %v\n%s", path, err, string(out))
+		}
+		parts := strings.Split(strings.TrimSpace(string(out)), ",")
+		if len(parts) < 2 {
+			t.Fatalf("unexpected ffprobe output: %q", string(out))
+		}
+		startSec, err := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
+		if err != nil {
+			t.Fatalf("parse start_time %q: %v", parts[0], err)
+		}
+		frames, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+		if err != nil {
+			t.Fatalf("parse nb_read_frames %q: %v", parts[1], err)
+		}
+		return startSec, frames
+	}
+
+	t.Run("P1_1_and_P1_2_FFmpeg_BFrames_ShiftedTFDT", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			movflags string
+		}{
+			{name: "EmptyMoov_NoElst", movflags: "frag_keyframe+empty_moov+default_base_moof"},
+			{name: "DelayMoov_WithElst", movflags: "frag_keyframe+delay_moov+default_base_moof"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				origPath := filepath.Join(dir, "orig.mp4")
+				shiftedPath := filepath.Join(dir, "shifted.mp4")
+				outPath := filepath.Join(dir, "muxed.mp4")
+
+				cmd := exec.Command("ffmpeg", "-y", "-v", "error",
+					"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=3",
+					"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3",
+					"-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "2", "-g", "30",
+					"-c:a", "aac", "-b:a", "128k",
+					"-movflags", tc.movflags, origPath)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("ffmpeg generate: %v\n%s", err, string(out))
+				}
+
+				raw, err := os.ReadFile(origPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				vt, err := readSourceTrack(context.Background(), bytes.NewReader(raw), "vide")
+				if err != nil {
+					t.Fatalf("readSourceTrack(vide): %v", err)
+				}
+				// Shift all video tfdt by +1 second (video timescale ticks).
+				shifted := shiftVideoTFDTInFMP4(t, raw, vt.Tkhd.TrackID, uint64(vt.Mdhd.Timescale))
+				if err := os.WriteFile(shiftedPath, shifted, 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				wantStart, wantFrames := probeVideoStartAndFrames(t, shiftedPath)
+				if wantFrames != 90 {
+					t.Fatalf("unexpected input frame count %d (want 90)", wantFrames)
+				}
+
+				if _, err := MuxInterleavedMP4File(context.Background(), shiftedPath, shiftedPath, outPath, InterleavedMuxOptions{}); err != nil {
+					t.Fatalf("MuxInterleavedMP4File: %v", err)
+				}
+				verifyFFmpegNullDecode(t, outPath)
+
+				gotStart, gotFrames := probeVideoStartAndFrames(t, outPath)
+				if gotFrames != wantFrames {
+					t.Fatalf("%s frame count mismatch: got %d, want %d", tc.name, gotFrames, wantFrames)
+				}
+				if math.Abs(gotStart-wantStart) > 0.005 {
+					t.Fatalf("%s video start_time mismatch: got %.6fs, want %.6fs", tc.name, gotStart, wantStart)
+				}
+			})
+		}
+	})
+
+	t.Run("P2_1_FFmpeg_QuickTime_ALAC_v1_v2", func(t *testing.T) {
+		dir := t.TempDir()
+		vPath := filepath.Join(dir, "v.mp4")
+		cmdV := exec.Command("ffmpeg", "-y", "-v", "error",
+			"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=1",
+			"-c:v", "libx264", "-pix_fmt", "yuv420p", vPath)
+		if out, err := cmdV.CombinedOutput(); err != nil {
+			t.Fatalf("ffmpeg video: %v\n%s", err, string(out))
+		}
+
+		for _, rate := range []string{"48000", "96000"} {
+			t.Run("MOV_ALAC_"+rate, func(t *testing.T) {
+				aPath := filepath.Join(dir, "alac_"+rate+".mov")
+				outPath := filepath.Join(dir, "out_alac_"+rate+".mov")
+				cmdA := exec.Command("ffmpeg", "-y", "-v", "error",
+					"-f", "lavfi", "-i", "sine=frequency=440:sample_rate="+rate+":duration=1",
+					"-c:a", "alac", aPath)
+				if out, err := cmdA.CombinedOutput(); err != nil {
+					t.Fatalf("ffmpeg alac mov %s: %v\n%s", rate, err, string(out))
+				}
+				if _, err := MuxInterleavedMP4File(context.Background(), vPath, aPath, outPath, InterleavedMuxOptions{}); err != nil {
+					t.Fatalf("MuxInterleavedMP4File(ALAC %s MOV): %v", rate, err)
+				}
+				verifyFFmpegNullDecode(t, outPath)
+			})
+		}
 	})
 }
