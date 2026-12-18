@@ -79,10 +79,10 @@ func (r StereoRequest) Select(ctx context.Context, hints AudioHints, opts Enhanc
 			}
 			return nil, SelectionResult{}, err
 		}
-		if policy.Mode == Strict && c.quality == stereo.HiRes && selected.Variant.SampleRate <= losslessMaxRate {
+		result := c.stereoSelection(selected.Variant)
+		if policy.Mode == Strict && result.ActualQuality != wanted {
 			return nil, SelectionResult{}, ErrQualityUnavailable
 		}
-		result := c.stereoSelection(selected.Variant)
 		result.RequestedQuality = wanted
 		if result.ActualQuality != wanted {
 			result.FallbackReason = FallbackUnavailable
@@ -124,7 +124,7 @@ func stereoStreams(variants []hls.AudioVariant, policy QualityPolicy) []stereo.S
 		}
 		s := c.stereoSelection(v)
 		// Older HE tracks use audio-stereo-64, matching both AAC selectors.
-		if slot == stereo.High && s.BitRate > 0 && s.BitRate <= 64000 {
+		if slot != s.ActualQuality {
 			continue
 		}
 		out = append(out, stereo.Stream{
@@ -151,8 +151,8 @@ func (c candidate) stereoSelection(v hls.AudioVariant) SelectionResult {
 		codec = "ac3"
 	}
 	quality := c.quality
-	if codec == "alac" {
-		quality = stereo.SlotForSignal("", codec, v.SampleRate, 0)
+	if codec == "alac" || quality == stereo.High {
+		quality = stereo.SlotForSignal("", codec, v.SampleRate, v.BitRate())
 	}
 	return SelectionResult{
 		ActualQuality: quality,

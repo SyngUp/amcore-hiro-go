@@ -356,7 +356,9 @@ func (p *Player) startLocked(parent context.Context, pos, reason int) error {
 	stopped := p.engine.Stop() // unschedule the transition but keep a claimable decoder
 	p.endActivityLocked(stopped.Position, reason)
 	plan := p.next
-	if plan == nil || plan.pos != pos {
+	// A plan still waiting for the download watermark has no work to
+	// reuse. Start foreground resolution instead of waking a background job.
+	if plan == nil || plan.pos != pos || !plan.admitted {
 		p.engine.ClearAhead()
 		plan = nil
 	}
@@ -449,10 +451,12 @@ func (p *Player) prefetchLocked() {
 		// This callback runs only after the audio watermark opens. An early
 		// manual claim may already have made this plan the current song.
 		p.mu.Lock()
-		if p.next == plan && !p.closed {
-			plan.admitted = true
-			p.notifyLocked()
+		if p.next != plan || p.closed {
+			p.mu.Unlock()
+			return nil, context.Canceled
 		}
+		plan.admitted = true
+		p.notifyLocked()
 		p.mu.Unlock()
 		return p.prepare(ctx, plan.key, song, true)
 	})

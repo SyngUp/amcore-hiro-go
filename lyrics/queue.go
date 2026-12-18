@@ -27,6 +27,7 @@ type Queue struct {
 	lookup  Lookup
 	notify  func()
 	workers sync.WaitGroup
+	remote  bool
 
 	mu             sync.Mutex
 	current, ahead *request
@@ -51,6 +52,15 @@ func NewQueue(ctx context.Context, lookup Lookup, notify func()) *Queue {
 	return &Queue{ctx: ctx, lookup: lookup, notify: notify}
 }
 
+// NewRemoteQueue is for transports where priority is fixed when a request
+// is sent. Claiming a pending prediction cancels and reissues it in the
+// foreground; a completed prediction is still reused synchronously.
+func NewRemoteQueue(ctx context.Context, lookup Lookup, notify func()) *Queue {
+	q := NewQueue(ctx, lookup, notify)
+	q.remote = true
+	return q
+}
+
 // Update follows the latest player state. A warm hit is returned immediately
 // for presentation alongside the track change, without an extra notification.
 // Repeated snapshots are cheap. An empty SongID retires both slots.
@@ -69,11 +79,12 @@ func (q *Queue) Update(s Playback) []ResolvedLine {
 		if q.ahead.matches(s.SongID, s.Language) {
 			q.current, q.ahead = q.ahead, nil
 			switch {
-			case q.current.lines == nil:
+			case q.current.lines == nil && !q.remote:
 				q.current.promoter.PromoteFromContext(q.ctx)
 			case len(q.current.lines) > 0:
 				hit = q.current.lines
 			default:
+				q.current.cancel()
 				q.current = q.start(s.SongID, s.Language, false)
 			}
 		} else if s.SongID != "" && !s.Loading {

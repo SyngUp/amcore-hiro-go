@@ -122,6 +122,30 @@ func TestQueueForegroundFallback(t *testing.T) {
 	}
 }
 
+func TestQueueClaimRestartsUnpromotableRemoteRead(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var stopped atomic.Bool
+		q := NewRemoteQueue(ctx, func(ctx context.Context, id, _ string) ([]ResolvedLine, error) {
+			if _, ahead := schedule.PriorityFromContext(ctx); ahead {
+				<-ctx.Done()
+				stopped.Store(true)
+				return nil, ctx.Err()
+			}
+			return []ResolvedLine{{Text: id}}, nil
+		}, nil)
+		q.Update(Playback{SongID: "1", AheadID: "2"})
+		synctest.Wait()
+		q.Update(Playback{SongID: "2", Loading: true})
+		synctest.Wait()
+		if _, lines, _ := q.Current(); !stopped.Load() || len(lines) != 1 || lines[0].Text != "2" {
+			t.Fatalf("foreground is still waiting on the remote prefetch: %v", lines)
+		}
+	})
+}
+
 func TestQueueRetryAfterInFlightFailure(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

@@ -111,6 +111,29 @@ func TestStereoInventoryRoundTripsExactSlots(t *testing.T) {
 	}
 }
 
+func TestStereoLegacy64CannotSatisfyHigh(t *testing.T) {
+	t.Parallel()
+	const master = "https://audio.apple.com/master"
+	opts := EnhancedSelectOptions{
+		DeviceManifest: func(context.Context) (string, error) { return master, nil },
+		FetchText: func(_ context.Context, uri string) (string, error) {
+			if uri == master {
+				return makeMasterPlaylist(`#EXT-X-STREAM-INF:AUDIO="audio-stereo-64",BANDWIDTH=70000`, "he"), nil
+			}
+			return makeMediaPlaylist("audio.mp4"), nil
+		},
+	}
+	for _, req := range []StereoRequest{{Slot: "high"}, {Level: "high", Mode: Strict}} {
+		if _, _, err := req.Select(t.Context(), AudioHints{}, opts); !errors.Is(err, ErrQualityUnavailable) {
+			t.Errorf("%+v accepted legacy 64 kbps: %v", req, err)
+		}
+	}
+	_, got, err := (StereoRequest{Level: "high"}).Select(t.Context(), AudioHints{}, opts)
+	if err != nil || got.ActualQuality != "efficient" || got.FallbackReason != FallbackUnavailable {
+		t.Fatalf("legacy fallback: %+v, %v", got, err)
+	}
+}
+
 func TestStereoSelectionFallbackAndStrictHints(t *testing.T) {
 	t.Parallel()
 	const catalog, device = "https://audio.apple.com/master", "https://audio.apple.com/device"
