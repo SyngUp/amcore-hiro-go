@@ -10,6 +10,10 @@
 //   - Single-pass streaming decryption + cache-hot multi-core bitstream
 //     verification directly into progressive faststart M4A containers
 //     ([ProgressiveMuxer], [DecryptToProgressiveM4A], [NormalizeALACSampleEntry]).
+//   - Pure-Go dual-track audio/video progressive faststart MP4 muxing with
+//     time-window chunk interleaving, automatic 64-bit co64/mdat promotion,
+//     and lossless codec/HDR/Dolby Vision sample description preservation
+//     ([MuxInterleavedMP4], [MuxInterleavedMP4File]).
 //   - Hardware-accelerated ETSI TS 102 366 AC-3/E-AC-3 CRC-16 ([AC3CRC16],
 //     [AC3CRC16Update]), Dolby & AAC bitstream validation ([VerifyDolbyPacket],
 //     [VerifyAACPacket], [AACConfigFromAudioEntry], [ScanNonALACPackets]), and
