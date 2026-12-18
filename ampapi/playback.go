@@ -405,37 +405,47 @@ func (c *Client) AcquireWebPlaybackLicense(ctx context.Context, mediaUserToken, 
 		}
 		return nil, err
 	}
-	if out.Status != 0 {
-		if out.Status == 2002 {
-			return nil, PlaybackError{
+	errCode := normalizeFailureType(out.ErrorCode)
+	if errCode == "0" {
+		errCode = ""
+	}
+	msg := strings.TrimSpace(out.CustomerMessage)
+	classifyLicenseRejection := func(status int, code string) error {
+		switch {
+		case status == 2002:
+			return PlaybackError{
 				Endpoint:        "acquireWebPlaybackLicense",
 				FailureType:     "2002",
-				CustomerMessage: strings.TrimSpace(out.CustomerMessage),
+				CustomerMessage: msg,
 			}
-		}
-		if out.Status == 3076 || out.Status == 3077 {
-			return nil, PlaybackError{
+		case status == 3076 || status == 3077:
+			return PlaybackError{
 				Endpoint:        "acquireWebPlaybackLicense",
-				FailureType:     strconv.Itoa(out.Status),
-				CustomerMessage: strings.TrimSpace(out.CustomerMessage),
+				FailureType:     strconv.Itoa(status),
+				CustomerMessage: msg,
+			}
+		case code == "2002" || code == "3076" || code == "3077":
+			return PlaybackError{
+				Endpoint:        "acquireWebPlaybackLicense",
+				FailureType:     code,
+				CustomerMessage: msg,
+			}
+		default:
+			return LicenseError{
+				KeySystem:       keySystem,
+				Status:          status,
+				ErrorCode:       code,
+				CustomerMessage: msg,
 			}
 		}
-		return nil, LicenseError{
-			KeySystem:       keySystem,
-			Status:          out.Status,
-			ErrorCode:       normalizeFailureType(out.ErrorCode),
-			CustomerMessage: strings.TrimSpace(out.CustomerMessage),
-		}
+	}
+	if out.Status != 0 {
+		return nil, classifyLicenseRejection(out.Status, errCode)
 	}
 	lic := strings.TrimSpace(out.License)
 	if lic == "" {
-		if errCode := normalizeFailureType(out.ErrorCode); errCode != "" && errCode != "0" {
-			return nil, LicenseError{
-				KeySystem:       keySystem,
-				Status:          out.Status,
-				ErrorCode:       errCode,
-				CustomerMessage: strings.TrimSpace(out.CustomerMessage),
-			}
+		if errCode != "" {
+			return nil, classifyLicenseRejection(out.Status, errCode)
 		}
 		return nil, errors.New("ampapi: Apple Music acquireWebPlaybackLicense returned no license")
 	}

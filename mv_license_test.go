@@ -19,6 +19,7 @@ func TestManagerWebPlaybackMusicVideoAndAcquireDRMLicense(t *testing.T) {
 	t.Parallel()
 	var wpHits atomic.Int32
 	var licHits atomic.Int32
+	var refreshAttempts atomic.Int32
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -46,6 +47,12 @@ func TestManagerWebPlaybackMusicVideoAndAcquireDRMLicense(t *testing.T) {
 				_, _ = w.Write([]byte(`{"status":0,"license":"AQIDBA=="}`))
 			case "1600002":
 				_, _ = w.Write([]byte(`{"status":3077,"customerMessage":"unavailable"}`))
+			case "1600004":
+				_, _ = w.Write([]byte(`{"status":0,"errorCode":"3076","customerMessage":"region blocked"}`))
+			case "1600005":
+				_, _ = w.Write([]byte(`{"status":-1,"errorCode":3077,"customerMessage":"withdrawn"}`))
+			case "1600006":
+				_, _ = w.Write([]byte(`{"status":0,"errorCode":2002,"customerMessage":"expired"}`))
 			default:
 				_, _ = w.Write([]byte(`{"status":-1001,"errorCode":"-1001","customerMessage":"rejected"}`))
 			}
@@ -56,6 +63,7 @@ func TestManagerWebPlaybackMusicVideoAndAcquireDRMLicense(t *testing.T) {
 	defer srv.Close()
 
 	amp := ampapi.NewClient(ampapi.Config{
+		HTTPClient:            srv.Client(),
 		APIBase:               srv.URL,
 		WebPlaybackURL:        srv.URL + "/webPlayback",
 		WebPlaybackLicenseURL: srv.URL + "/acquireWebPlaybackLicense",
@@ -89,8 +97,14 @@ func TestManagerWebPlaybackMusicVideoAndAcquireDRMLicense(t *testing.T) {
 		Storefront:     "143462-9,29",
 		Cookies:        &account.CookieJar{},
 	}
+	offlineStoreHTTP := &http.Client{
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			refreshAttempts.Add(1)
+			return nil, errors.New("offline-store-refresh")
+		}),
+	}
 	cl, err := NewClient(prof, sess, ClientOptions{
-		HTTPClient:       srv.Client(),
+		HTTPClient:       offlineStoreHTTP,
 		AMPClient:        amp,
 		DisableStoreGate: true,
 	})
@@ -125,6 +139,12 @@ func TestManagerWebPlaybackMusicVideoAndAcquireDRMLicense(t *testing.T) {
 	if _, err := mgr.AcquireDRMLicense(ctx, "1600002", ampapi.KeySystemPlayReady, "uri", []byte("c")); !errors.Is(err, ErrRegionalUnavailable) {
 		t.Fatalf("AcquireDRMLicense(3077) err = %v, want ErrRegionalUnavailable", err)
 	}
+	if _, err := mgr.AcquireDRMLicense(ctx, "1600004", ampapi.KeySystemPlayReady, "uri", []byte("c")); !errors.Is(err, ErrRegionalUnavailable) {
+		t.Fatalf("AcquireDRMLicense(status=0 errorCode=3076) err = %v, want ErrRegionalUnavailable", err)
+	}
+	if _, err := mgr.AcquireDRMLicense(ctx, "1600005", ampapi.KeySystemPlayReady, "uri", []byte("c")); !errors.Is(err, ErrRegionalUnavailable) {
+		t.Fatalf("AcquireDRMLicense(status=-1 errorCode=3077) err = %v, want ErrRegionalUnavailable", err)
+	}
 	_, err = mgr.AcquireDRMLicense(ctx, "1600003", ampapi.KeySystemWidevine, "uri", []byte("c"))
 	var licErr ampapi.LicenseError
 	if !errors.As(err, &licErr) || licErr.Status != -1001 {
@@ -136,7 +156,17 @@ func TestManagerWebPlaybackMusicVideoAndAcquireDRMLicense(t *testing.T) {
 	if _, err := mgr.WebPlaybackMusicVideo(WithRegion(context.Background(), "us"), "1600001"); !errors.Is(err, ErrAccountNotFound) {
 		t.Fatalf("WebPlaybackMusicVideo(unknown region) err = %v, want ErrAccountNotFound", err)
 	}
-	if wpHits.Load() < 2 || licHits.Load() < 3 {
+
+	// status=0, errorCode=2002 must trigger token refresh retry rather than returning LicenseError.
+	if _, err := mgr.AcquireDRMLicense(ctx, "1600006", ampapi.KeySystemWidevine, "uri", []byte("c")); err == nil {
+		t.Fatal("expected error for status=0 errorCode=2002")
+	} else if errors.As(err, &licErr) {
+		t.Fatalf("status=0 errorCode=2002 must not return LicenseError, got %v", err)
+	}
+	if refreshAttempts.Load() == 0 {
+		t.Fatal("status=0 errorCode=2002 did not trigger media-user-token refresh retry")
+	}
+	if wpHits.Load() < 2 || licHits.Load() < 5 {
 		t.Fatalf("unexpected hit counts wp=%d lic=%d", wpHits.Load(), licHits.Load())
 	}
 }

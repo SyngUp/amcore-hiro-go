@@ -99,9 +99,24 @@ func (p EncryptedMediaPlaylist) KeyFor(format string) (DRMKey, bool) {
 	return DRMKey{}, false
 }
 
+// KeyFor returns the active DRMKey matching format (case-insensitive) for this
+// segment, or (DRMKey{}, false) when the segment is unencrypted (e.g. after
+// #EXT-X-KEY:METHOD=NONE) or does not carry a key for format.
+func (s Segment) KeyFor(format string) (DRMKey, bool) {
+	want := strings.ToLower(strings.TrimSpace(format))
+	for _, k := range s.DRMKeys {
+		if strings.EqualFold(k.Format, want) {
+			return k, true
+		}
+	}
+	return DRMKey{}, false
+}
+
 // ParseEncryptedMediaPlaylist parses a multi-DRM HLS media playlist (such as
 // Apple Music's separate video and audio MV renditions), retaining FairPlay,
 // PlayReady, and Widevine #EXT-X-KEY entries alongside #EXT-X-MAP and segments.
+// Per RFC 8216 §4.3.2.4, each segment records the active keys in effect for
+// that segment, handling key/IV rotation and #EXT-X-KEY:METHOD=NONE clears.
 func ParseEncryptedMediaPlaylist(body, baseURL string) (EncryptedMediaPlaylist, error) {
 	sc := bufio.NewScanner(strings.NewReader(body))
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
@@ -117,6 +132,33 @@ func ParseEncryptedMediaPlaylist(body, baseURL string) (EncryptedMediaPlaylist, 
 	var mediaSeq int64
 
 	seenKeys := make(map[string]struct{})
+	activeKeys := make(map[string]DRMKey)
+	var activeOrder []string
+
+	snapshotActiveKeys := func() ([]DRMKey, DRMKey, bool) {
+		if len(activeOrder) == 0 {
+			return nil, DRMKey{}, false
+		}
+		keys := make([]DRMKey, 0, len(activeOrder))
+		var primary DRMKey
+		hasPrimary := false
+		for _, fmtID := range activeOrder {
+			k, ok := activeKeys[fmtID]
+			if !ok {
+				continue
+			}
+			keys = append(keys, k)
+			if !hasPrimary || strings.EqualFold(k.Format, FairPlayKeyFormat) {
+				primary = k
+				hasPrimary = true
+			}
+		}
+		if len(keys) == 0 {
+			return nil, DRMKey{}, false
+		}
+		return keys, primary, true
+	}
+
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		switch {
@@ -136,13 +178,25 @@ func ParseEncryptedMediaPlaylist(body, baseURL string) (EncryptedMediaPlaylist, 
 		case strings.HasPrefix(line, "#EXT-X-KEY:"):
 			attrs := ParseAttrs(strings.TrimPrefix(line, "#EXT-X-KEY:"))
 			if strings.EqualFold(attrs["METHOD"], "NONE") {
+				format := strings.ToLower(strings.TrimSpace(attrs["KEYFORMAT"]))
+				if format == "" {
+					clear(activeKeys)
+					activeOrder = nil
+				} else if _, ok := activeKeys[format]; ok {
+					delete(activeKeys, format)
+					activeOrder = slices.DeleteFunc(activeOrder, func(s string) bool { return s == format })
+				}
 				continue
 			}
 			key, ok := parseDRMKey(attrs)
 			if !ok {
 				continue
 			}
-			dedup := key.Format + "|" + key.URI
+			if _, exists := activeKeys[key.Format]; !exists {
+				activeOrder = append(activeOrder, key.Format)
+			}
+			activeKeys[key.Format] = key
+			dedup := key.Format + "|" + key.Method + "|" + key.URI + "|" + key.IV
 			if _, dup := seenKeys[dedup]; !dup {
 				seenKeys[dedup] = struct{}{}
 				out.Keys = append(out.Keys, key)
@@ -182,8 +236,10 @@ func ParseEncryptedMediaPlaylist(body, baseURL string) (EncryptedMediaPlaylist, 
 		default:
 			segURI := ResolveURL(baseURL, line)
 			resolveImplicitByteRange(pendingRange, segURI, out.Segments, currentMapURI, currentMapRange)
-			out.Segments = append(out.Segments, Segment{
+			segKeys, primaryKey, hasKey := snapshotActiveKeys()
+			seg := Segment{
 				URI:             segURI,
+				DRMKeys:         segKeys,
 				MapURI:          currentMapURI,
 				MapRange:        currentMapRange,
 				ByteRange:       pendingRange,
@@ -191,7 +247,13 @@ func ParseEncryptedMediaPlaylist(body, baseURL string) (EncryptedMediaPlaylist, 
 				MediaSequence:   mediaSeq + seqOffset,
 				ProgramDateTime: pendingPDT,
 				Discontinuity:   pendingDiscont,
-			})
+			}
+			if hasKey {
+				seg.KeyURI = primaryKey.URI
+				seg.KeyIV = primaryKey.IV
+				seg.KeyMethod = primaryKey.Method
+			}
+			out.Segments = append(out.Segments, seg)
 			seqOffset++
 			pendingDur = 0
 			pendingRange = nil
@@ -312,7 +374,9 @@ func (v VideoVariant) RequiresHardwareDRM() bool {
 
 // OrderMVVideoVariants orders HLS video variants according to opts so callers
 // can attempt the highest-ranked compatible rendition first and fall back
-// deterministically on license rejection or transfer failure.
+// deterministically on license rejection or transfer failure. Variants
+// exceeding opts.Quality, opts.Allow4K, or hardware DRM capability caps are
+// excluded; [ErrNoVariants] is returned when none satisfy the constraints.
 func OrderMVVideoVariants(variants []VideoVariant, opts MVSelectOptions) ([]VideoVariant, error) {
 	tier := strings.ToLower(strings.TrimSpace(opts.Quality))
 	if tier == "" {
@@ -369,7 +433,7 @@ func OrderMVVideoVariants(variants []VideoVariant, opts MVSelectOptions) ([]Vide
 		}
 	}
 	if len(candidates) == 0 {
-		candidates = slices.Clone(videos)
+		return nil, ErrNoVariants
 	}
 
 	codecScore := func(v VideoVariant) int {
@@ -454,17 +518,91 @@ func SelectMVAudioRendition(master *MasterPlaylist, v VideoVariant, policy Video
 		policy = VideoAudioAAC
 	}
 
+	type audioGroupCodecs struct {
+		hasEC3  bool
+		hasAC3  bool
+		hasAAC  bool
+		hasALAC bool
+		hasFLAC bool
+	}
+	groupCodecs := make(map[string]audioGroupCodecs)
+	for _, mv := range master.Variants {
+		if mv.Audio == "" || mv.Codecs == "" {
+			continue
+		}
+		gc := groupCodecs[mv.Audio]
+		for _, rawTok := range strings.Split(mv.Codecs, ",") {
+			tok := strings.ToLower(strings.TrimSpace(rawTok))
+			switch {
+			case tok == "ec-3" || strings.HasPrefix(tok, "ec-3.") || tok == "ec+3" || strings.HasPrefix(tok, "ec+3."):
+				gc.hasEC3 = true
+			case tok == "ac-3" || strings.HasPrefix(tok, "ac-3."):
+				gc.hasAC3 = true
+			case strings.HasPrefix(tok, "mp4a"):
+				gc.hasAAC = true
+			case tok == "alac":
+				gc.hasALAC = true
+			case tok == "flac":
+				gc.hasFLAC = true
+			}
+		}
+		groupCodecs[mv.Audio] = gc
+	}
+	channelCount := func(ch string) int {
+		head, _, _ := strings.Cut(strings.TrimSpace(ch), "/")
+		n, err := strconv.Atoi(strings.TrimSpace(head))
+		if err != nil || n < 0 {
+			return 0
+		}
+		return n
+	}
+
 	isAtmos := func(r MediaRendition) bool {
+		if r.IsSpatialDownmix() {
+			return false
+		}
+		gc := groupCodecs[r.GroupID]
+		if gc.hasEC3 {
+			return true
+		}
+		if strings.Contains(strings.ToLower(r.Channels), "joc") {
+			return true
+		}
+		if gc.hasAC3 || gc.hasAAC || gc.hasALAC || gc.hasFLAC {
+			return false
+		}
 		g := strings.ToLower(r.GroupID)
-		c := strings.ToLower(r.Channels)
-		return (strings.Contains(g, "atmos") || strings.Contains(g, "ec3") || strings.Contains(g, "ec-3") || strings.Contains(c, "joc")) && !r.IsSpatialDownmix()
+		return strings.Contains(g, "atmos") || strings.Contains(g, "ec3") || strings.Contains(g, "ec-3") || strings.Contains(g, "eac3")
 	}
 	isAC3 := func(r MediaRendition) bool {
+		if r.IsSpatialDownmix() || isAtmos(r) {
+			return false
+		}
+		gc := groupCodecs[r.GroupID]
+		if gc.hasAC3 {
+			return true
+		}
+		if gc.hasAAC || gc.hasEC3 || gc.hasALAC || gc.hasFLAC {
+			return false
+		}
 		g := strings.ToLower(r.GroupID)
-		return (strings.Contains(g, "ac3") || strings.Contains(g, "ac-3")) && !isAtmos(r) && !r.IsSpatialDownmix()
+		if strings.Contains(g, "ac3") || strings.Contains(g, "ac-3") {
+			return true
+		}
+		return channelCount(r.Channels) >= 6
 	}
 	isStereoAAC := func(r MediaRendition) bool {
-		return !isAtmos(r) && !isAC3(r) && !r.IsSpatialDownmix()
+		if r.IsSpatialDownmix() || isAtmos(r) || isAC3(r) {
+			return false
+		}
+		gc := groupCodecs[r.GroupID]
+		if gc.hasAAC {
+			return true
+		}
+		if gc.hasALAC || gc.hasFLAC {
+			return false
+		}
+		return channelCount(r.Channels) <= 2
 	}
 
 	score := func(r MediaRendition) int {

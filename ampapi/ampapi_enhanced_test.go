@@ -791,6 +791,12 @@ func TestWebPlaybackMusicVideoAndMultiDRMLicense(t *testing.T) {
 				_, _ = w.Write([]byte(`{"status":3077,"customerMessage":"withdrawn"}`))
 			case "2005":
 				_, _ = w.Write([]byte(`{"failureType":"2002","customerMessage":"bad token"}`))
+			case "2006":
+				_, _ = w.Write([]byte(`{"status":0,"errorCode":"3076","customerMessage":"region blocked via errorCode"}`))
+			case "2007":
+				_, _ = w.Write([]byte(`{"status":-1,"errorCode":3077,"customerMessage":"withdrawn via errorCode"}`))
+			case "2008":
+				_, _ = w.Write([]byte(`{"status":0,"errorCode":2002,"customerMessage":"expired via errorCode"}`))
 			default:
 				_, _ = w.Write([]byte(`{"status":0}`))
 			}
@@ -859,6 +865,15 @@ func TestWebPlaybackMusicVideoAndMultiDRMLicense(t *testing.T) {
 	}
 	if _, err := c.AcquireWebPlaybackLicense(context.Background(), "mut-1", "2005", KeySystemWidevine, "uri", []byte("c")); !IsUserTokenRejected(err) {
 		t.Fatalf("failureType=2002 err = %v, want IsUserTokenRejected", err)
+	}
+	if _, err := c.AcquireWebPlaybackLicense(context.Background(), "mut-1", "2006", KeySystemPlayReady, "uri", []byte("c")); !IsRegionUnavailable(err) {
+		t.Fatalf("status=0 errorCode=3076 err = %v, want IsRegionUnavailable", err)
+	}
+	if _, err := c.AcquireWebPlaybackLicense(context.Background(), "mut-1", "2007", KeySystemPlayReady, "uri", []byte("c")); !IsRegionUnavailable(err) {
+		t.Fatalf("status=-1 errorCode=3077 err = %v, want IsRegionUnavailable", err)
+	}
+	if _, err := c.AcquireWebPlaybackLicense(context.Background(), "mut-1", "2008", KeySystemWidevine, "uri", []byte("c")); !IsUserTokenRejected(err) {
+		t.Fatalf("status=0 errorCode=2002 err = %v, want IsUserTokenRejected", err)
 	}
 	if _, err := c.AcquireWebPlaybackLicense(context.Background(), "mut-1", "", KeySystemWidevine, "uri", []byte("c")); err == nil {
 		t.Fatal("expected error for missing adamID")

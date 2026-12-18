@@ -90,6 +90,7 @@ type Segment struct {
 	KeyURI          string
 	KeyIV           string
 	KeyMethod       string
+	DRMKeys         []DRMKey
 	MapURI          string
 	MapRange        *ByteRange
 	ByteRange       *ByteRange

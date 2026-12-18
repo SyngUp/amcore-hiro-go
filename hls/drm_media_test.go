@@ -194,3 +194,112 @@ func TestOrderMVVideoVariantsHardwareDRMAndPolicies(t *testing.T) {
 		t.Fatalf("720p H.264 order = %+v, err=%v", gotAVC, err)
 	}
 }
+
+func TestOrderMVVideoVariantsEnforcesCapsStrictly(t *testing.T) {
+	t.Parallel()
+	only4K := []VideoVariant{
+		{URI: "https://cdn/hevc-4k.m3u8", Width: 3832, Height: 1608, Codecs: "hvc1.1.6.L150.B0", Bandwidth: 18_000_000, VideoRange: "SDR"},
+	}
+	if got, err := OrderMVVideoVariants(only4K, MVSelectOptions{
+		Quality: "best",
+		Allow4K: false,
+	}); err != ErrNoVariants || len(got) != 0 {
+		t.Fatalf("Allow4K=false with 4K-only returned (%+v, %v), want (nil, ErrNoVariants)", got, err)
+	}
+
+	only1080 := []VideoVariant{
+		{URI: "https://cdn/avc-1080.m3u8", Width: 1920, Height: 1080, Codecs: "avc1.640028", Bandwidth: 8_000_000, VideoRange: "SDR"},
+	}
+	if got, err := OrderMVVideoVariants(only1080, MVSelectOptions{
+		Quality: "720p",
+	}); err != ErrNoVariants || len(got) != 0 {
+		t.Fatalf("Quality=720p with 1080p-only returned (%+v, %v), want (nil, ErrNoVariants)", got, err)
+	}
+}
+
+func TestParseEncryptedMediaPlaylistPerSegmentKeyScope(t *testing.T) {
+	t.Parallel()
+	prRaw := []byte("playready-pro")
+	wvRaw := []byte("widevine-pssh")
+	prURI := "data:text/plain;charset=UTF-16;base64," + base64.StdEncoding.EncodeToString(prRaw)
+	wvURI := "data:text/plain;base64," + base64.StdEncoding.EncodeToString(wvRaw)
+	body := `#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="` + prURI + `",IV=0x00000000000000000000000000000001,KEYFORMAT="com.microsoft.playready"
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="` + wvURI + `",IV=0x00000000000000000000000000000011,KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:6.0,
+seg1.m4s
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="` + prURI + `",IV=0x00000000000000000000000000000002,KEYFORMAT="com.microsoft.playready"
+#EXTINF:6.0,
+seg2.m4s
+#EXT-X-KEY:METHOD=NONE
+#EXTINF:6.0,
+seg3.m4s
+`
+	pl, err := ParseEncryptedMediaPlaylist(body, "https://mvod.example/v/media.m3u8")
+	if err != nil {
+		t.Fatalf("ParseEncryptedMediaPlaylist: %v", err)
+	}
+	if len(pl.Segments) != 3 {
+		t.Fatalf("segments = %d, want 3", len(pl.Segments))
+	}
+	if len(pl.Keys) != 3 {
+		t.Fatalf("playlist keys = %d, want 3 (same PlayReady URI with rotated IV must be retained): %+v", len(pl.Keys), pl.Keys)
+	}
+	if pl.Segments[0].KeyURI != prURI || pl.Segments[0].KeyIV != "0x00000000000000000000000000000001" || pl.Segments[0].KeyMethod != "SAMPLE-AES" {
+		t.Fatalf("seg1 key = (%q, %q, %q)", pl.Segments[0].KeyURI, pl.Segments[0].KeyIV, pl.Segments[0].KeyMethod)
+	}
+	if k, ok := pl.Segments[0].KeyFor(PlayReadyKeyFormat); !ok || k.IV != "0x00000000000000000000000000000001" {
+		t.Fatalf("seg1 PlayReady key = %+v ok=%v", k, ok)
+	}
+	if k, ok := pl.Segments[0].KeyFor(WidevineKeyFormat); !ok || k.IV != "0x00000000000000000000000000000011" {
+		t.Fatalf("seg1 Widevine key = %+v ok=%v", k, ok)
+	}
+	if pl.Segments[1].KeyURI != prURI || pl.Segments[1].KeyIV != "0x00000000000000000000000000000002" {
+		t.Fatalf("seg2 key = (%q, %q), want rotated IV", pl.Segments[1].KeyURI, pl.Segments[1].KeyIV)
+	}
+	if k, ok := pl.Segments[1].KeyFor(PlayReadyKeyFormat); !ok || k.IV != "0x00000000000000000000000000000002" {
+		t.Fatalf("seg2 PlayReady key = %+v ok=%v", k, ok)
+	}
+	if k, ok := pl.Segments[1].KeyFor(WidevineKeyFormat); !ok || k.IV != "0x00000000000000000000000000000011" {
+		t.Fatalf("seg2 Widevine key should remain active = %+v ok=%v", k, ok)
+	}
+	if pl.Segments[2].KeyURI != "" || pl.Segments[2].KeyIV != "" || pl.Segments[2].KeyMethod != "" || len(pl.Segments[2].DRMKeys) != 0 {
+		t.Fatalf("seg3 after METHOD=NONE still has key = (%q, %q, %q, %+v)", pl.Segments[2].KeyURI, pl.Segments[2].KeyIV, pl.Segments[2].KeyMethod, pl.Segments[2].DRMKeys)
+	}
+	if _, ok := pl.Segments[2].KeyFor(PlayReadyKeyFormat); ok {
+		t.Fatal("seg3 after METHOD=NONE must not have PlayReady key")
+	}
+	if _, ok := pl.Segments[2].KeyFor(WidevineKeyFormat); ok {
+		t.Fatal("seg3 after METHOD=NONE must not have Widevine key")
+	}
+}
+
+func TestSelectMVAudioRenditionGenericGroupIDsUseCodecsAndChannels(t *testing.T) {
+	t.Parallel()
+	master := &MasterPlaylist{
+		Media: []MediaRendition{
+			{Type: "AUDIO", GroupID: "audio-1", Name: "Surround", URI: "https://cdn/ac3.m3u8", Channels: "6", Default: true},
+			{Type: "AUDIO", GroupID: "audio-2", Name: "Stereo", URI: "https://cdn/aac.m3u8", Channels: "2"},
+			{Type: "AUDIO", GroupID: "audio-3", Name: "Spatial", URI: "https://cdn/atmos.m3u8", Channels: "16/JOC"},
+		},
+		Variants: []VideoVariant{
+			{URI: "https://cdn/v1.m3u8", Width: 1920, Height: 1080, Codecs: "hvc1.1.6.L120.B0,ac-3", Audio: "audio-1"},
+			{URI: "https://cdn/v2.m3u8", Width: 1920, Height: 1080, Codecs: "hvc1.1.6.L120.B0,mp4a.40.2", Audio: "audio-2"},
+			{URI: "https://cdn/v3.m3u8", Width: 1920, Height: 1080, Codecs: "hvc1.1.6.L120.B0,ec-3", Audio: "audio-3"},
+		},
+	}
+
+	// Even when the chosen video variant references audio-1 (ac-3), AAC policy must pick audio-2.
+	if r, ok := SelectMVAudioRendition(master, master.Variants[0], VideoAudioAAC); !ok || r.URI != "https://cdn/aac.m3u8" {
+		t.Fatalf("AAC policy with generic groups = %+v ok=%v, want aac.m3u8", r, ok)
+	}
+	// Even when the chosen video variant references audio-2 (mp4a), AC-3 policy must pick audio-1.
+	if r, ok := SelectMVAudioRendition(master, master.Variants[1], VideoAudioAC3); !ok || r.URI != "https://cdn/ac3.m3u8" {
+		t.Fatalf("AC3 policy with generic groups = %+v ok=%v, want ac3.m3u8", r, ok)
+	}
+	if r, ok := SelectMVAudioRendition(master, master.Variants[1], VideoAudioAtmos); !ok || r.URI != "https://cdn/atmos.m3u8" {
+		t.Fatalf("Atmos policy with generic groups = %+v ok=%v, want atmos.m3u8", r, ok)
+	}
+}
