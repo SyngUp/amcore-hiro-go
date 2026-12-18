@@ -66,6 +66,10 @@ type MVSelectOptions struct {
 	AllowPlayReadySL3000 bool
 	// AllowWidevineL1 controls whether variants admitting Widevine hardware DRM (L1) are eligible.
 	AllowWidevineL1 bool
+	// Declare standard devices too, so a hardware restriction on one
+	// KEYFORMAT does not exclude another device that can play the variant.
+	AllowPlayReadySL2000 bool
+	AllowWidevineL3      bool
 }
 
 // DRMKey holds one #EXT-X-KEY declaration from a multi-DRM HLS media playlist.
@@ -353,18 +357,57 @@ func (v VideoVariant) IsSDR() bool {
 
 // AllowsPlayReadySL3000 reports whether v's ALLOWED-CPC declares PlayReady SL3000.
 func (v VideoVariant) AllowsPlayReadySL3000() bool {
-	cpc := strings.ToLower(strings.TrimSpace(v.AllowedCPC))
-	return strings.Contains(cpc, "playready") && strings.Contains(cpc, "sl3000")
+	_, match := v.cpc(PlayReadyKeyFormat, "SL3000")
+	return match
 }
 
 // AllowsWidevineHardware reports whether v's ALLOWED-CPC declares Widevine L1/hardware DRM.
 func (v VideoVariant) AllowsWidevineHardware() bool {
-	cpc := strings.ToLower(strings.TrimSpace(v.AllowedCPC))
-	return strings.Contains(cpc, "widevine_hardware") || (strings.Contains(cpc, WidevineKeyFormat) && strings.Contains(cpc, "hardware"))
+	_, match := v.cpc(WidevineKeyFormat, "WIDEVINE_HARDWARE", "HARDWARE")
+	return match
 }
 
-// RequiresHardwareDRM reports whether v requires hardware-level DRM (PlayReady SL3000
-// or Widevine L1/hardware) as advertised by ALLOWED-CPC or HDCP-LEVEL=TYPE-1.
+// ALLOWED-CPC scopes slash-separated labels to one KEYFORMAT. A UUID
+// KEYFORMAT itself contains colons; split only at the final colon.
+func (v VideoVariant) cpc(format string, labels ...string) (listed, match bool) {
+	for entry := range strings.SplitSeq(v.AllowedCPC, ",") {
+		i := strings.LastIndexByte(entry, ':')
+		if i < 0 || !strings.EqualFold(strings.TrimSpace(entry[:i]), format) {
+			continue
+		}
+		listed = true
+		for label := range strings.SplitSeq(entry[i+1:], "/") {
+			for _, want := range labels {
+				if strings.EqualFold(strings.TrimSpace(label), want) {
+					return true, true
+				}
+			}
+		}
+	}
+	return listed, false
+}
+
+// AllowsDRM checks a single device against this variant's protection
+// requirements. An absent KEYFORMAT imposes no CPC restriction; the
+// media playlist must still supply a key for that format.
+func (v VideoVariant) AllowsDRM(format string, hardware bool) bool {
+	if !hardware && strings.EqualFold(strings.TrimSpace(v.HDCP), "TYPE-1") {
+		return false
+	}
+	switch format {
+	case PlayReadyKeyFormat:
+		listed, standard := v.cpc(format, "SL2000")
+		return !listed || standard || hardware && v.AllowsPlayReadySL3000()
+	case WidevineKeyFormat:
+		listed, standard := v.cpc(format, "WIDEVINE_SOFTWARE", "SOFTWARE")
+		return !listed || standard || hardware && v.AllowsWidevineHardware()
+	default:
+		return false
+	}
+}
+
+// RequiresHardwareDRM reports whether v advertises a hardware restriction.
+// Use AllowsDRM to check a specific device in a mixed-format playlist.
 func (v VideoVariant) RequiresHardwareDRM() bool {
 	if v.AllowsPlayReadySL3000() || v.AllowsWidevineHardware() {
 		return true
@@ -413,12 +456,16 @@ func OrderMVVideoVariants(variants []VideoVariant, opts MVSelectOptions) ([]Vide
 		if !v.IsVideo() || strings.TrimSpace(v.URI) == "" {
 			continue
 		}
-		if v.RequiresHardwareDRM() {
-			canPR := opts.AllowPlayReadySL3000 && (v.AllowsPlayReadySL3000() || !v.AllowsWidevineHardware())
-			canWV := opts.AllowWidevineL1 && (v.AllowsWidevineHardware() || !v.AllowsPlayReadySL3000())
-			if !canPR && !canWV {
+		pr := opts.AllowPlayReadySL2000 || opts.AllowPlayReadySL3000
+		wv := opts.AllowWidevineL3 || opts.AllowWidevineL1
+		if !pr && !wv {
+			// Legacy callers provide no device information for software DRM.
+			if v.RequiresHardwareDRM() {
 				continue
 			}
+		} else if !(pr && v.AllowsDRM(PlayReadyKeyFormat, opts.AllowPlayReadySL3000) ||
+			wv && v.AllowsDRM(WidevineKeyFormat, opts.AllowWidevineL1)) {
+			continue
 		}
 		videos = append(videos, v)
 	}
