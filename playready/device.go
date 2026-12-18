@@ -20,7 +20,7 @@ var SystemID = [16]byte{
 // SystemIDString is the hyphenated string form of [SystemID].
 const SystemIDString = "9a04f079-9840-4286-ab92-e65be0885f95"
 
-// Device holds a parsed and verified PlayReady Device (.prd v2 or v3): its
+// Device holds a parsed PlayReady Device (.prd v2 or v3): its
 // BCERT certificate chain, security level, manufacturer metadata, and ECC-P256
 // private keys. A Device is immutable and safe for concurrent use.
 type Device struct {
@@ -83,7 +83,8 @@ func ParsePRDBase64(b64 string) (*Device, error) {
 //
 // ParsePRD parses the embedded BCERT chain, validates the security level
 // (SL150/SL2000/SL3000), and verifies that the ECC-P256 private key(s) match
-// the leaf certificate's public key(s).
+// the leaf certificate's public key(s). Call [Device.VerifyCertificateChain]
+// to authenticate the chain before use.
 func ParsePRD(raw []byte) (*Device, error) {
 	if len(raw) < 8 || raw[0] != 'P' || raw[1] != 'R' || raw[2] != 'D' {
 		return nil, errors.New("playready: invalid PRD header")

@@ -111,7 +111,7 @@ func buildTestBCertChain(t *testing.T, secLevel, certType uint32, mfg Manufactur
 	sigInput := make([]byte, 0, signedLen)
 	sigInput = append(sigInput, 'C', 'E', 'R', 'T')
 	sigInput = binary.BigEndian.AppendUint32(sigInput, 1)
-	sigInput = binary.BigEndian.AppendUint32(sigInput, 0) // patched below
+	sigInput = binary.BigEndian.AppendUint32(sigInput, uint32(signedLen+144)) // fixed P-256 signature object
 	sigInput = binary.BigEndian.AppendUint32(sigInput, uint32(signedLen))
 	sigInput = append(sigInput, body...)
 
@@ -126,7 +126,6 @@ func buildTestBCertChain(t *testing.T, secLevel, certType uint32, mfg Manufactur
 	sigPayload = append(sigPayload, encodeP256Point(&issuer.PublicKey)...)
 
 	cert := append(sigInput, appendBCertObj(nil, 1, bcertObjSignature, sigPayload)...)
-	binary.BigEndian.PutUint32(cert[8:12], uint32(len(cert)))
 
 	// Wrap in CHAI header.
 	totalChainLen := 20 + len(cert)
