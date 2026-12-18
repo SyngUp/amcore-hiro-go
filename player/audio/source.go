@@ -142,8 +142,10 @@ func (s *stream) reserveTail(frames float64) bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.target = max(s.target, int(frames)*s.keep)
-	s.cond.Signal()
+	if target := int(frames) * s.keep; target > s.target {
+		s.target = target
+		s.cond.Signal()
+	}
 	return true
 }
 

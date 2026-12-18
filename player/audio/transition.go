@@ -209,3 +209,10 @@ func (v *voice) outputRate() int {
 	}
 	return min(max(int(math.Round(v.rate)), lowestRate), highestRate)
 }
+
+func (v *voice) outputLayout() speakerLayout {
+	if v.pinnedLayout != 0 {
+		return v.pinnedLayout
+	}
+	return v.layout
+}
