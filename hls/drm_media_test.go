@@ -168,20 +168,31 @@ func TestOrderMVVideoVariantsMixedCPC(t *testing.T) {
 		t.Fatalf("Widevine hardware restriction hid PlayReady HD: %+v, %v", got, err)
 	}
 	for _, tc := range []struct {
-		name  string
-		cpc   string
-		opts  MVSelectOptions
-		allow bool
+		name   string
+		cpc    string
+		hdcp   string
+		width  int
+		height int
+		opts   MVSelectOptions
+		allow  bool
 	}{
-		{"standard PlayReady", hd.AllowedCPC, MVSelectOptions{AllowPlayReadySL2000: true}, true},
-		{"software Widevine", hd.AllowedCPC, MVSelectOptions{AllowWidevineL3: true}, false},
-		{"hardware Widevine", hd.AllowedCPC, MVSelectOptions{AllowWidevineL1: true}, true},
-		{"multiple labels", WidevineKeyFormat + ":WIDEVINE_HARDWARE/WIDEVINE_SOFTWARE," + PlayReadyKeyFormat + ":SL3000", MVSelectOptions{AllowWidevineL3: true}, true},
-		{"unknown label", PlayReadyKeyFormat + ":SL20000", MVSelectOptions{AllowPlayReadySL2000: true}, false},
-		{"unlisted format", PlayReadyKeyFormat + ":SL3000", MVSelectOptions{AllowWidevineL3: true}, true},
+		{"standard PlayReady", hd.AllowedCPC, "TYPE-0", 1912, 804, MVSelectOptions{AllowPlayReadySL2000: true}, true},
+		{"software Widevine 1080p TYPE-0", hd.AllowedCPC, "TYPE-0", 1912, 804, MVSelectOptions{AllowWidevineL3: true}, true},
+		{"software Widevine 1080p TYPE-1", hd.AllowedCPC, "TYPE-1", 1912, 804, MVSelectOptions{AllowWidevineL3: true}, false},
+		{"software Widevine 1080p SL3000", PlayReadyKeyFormat + ":SL3000," + WidevineKeyFormat + ":WIDEVINE_HARDWARE", "TYPE-0", 1912, 804, MVSelectOptions{AllowWidevineL3: true}, false},
+		{"software Widevine 1440p hardware", WidevineKeyFormat + ":WIDEVINE_HARDWARE", "", 2560, 1440, MVSelectOptions{AllowWidevineL3: true}, false},
+		{"software Widevine 4K hardware", WidevineKeyFormat + ":WIDEVINE_HARDWARE", "", 3840, 2160, MVSelectOptions{AllowWidevineL3: true, Allow4K: true}, false},
+		{"hardware Widevine", hd.AllowedCPC, "TYPE-0", 1912, 804, MVSelectOptions{AllowWidevineL1: true}, true},
+		{"multiple labels", WidevineKeyFormat + ":WIDEVINE_HARDWARE/WIDEVINE_SOFTWARE," + PlayReadyKeyFormat + ":SL3000", "TYPE-0", 1912, 804, MVSelectOptions{AllowWidevineL3: true}, true},
+		{"unknown PlayReady label", PlayReadyKeyFormat + ":SL20000", "TYPE-0", 1912, 804, MVSelectOptions{AllowPlayReadySL2000: true}, false},
+		{"unknown Widevine label", WidevineKeyFormat + ":WIDEVINE_UNKNOWN", "TYPE-0", 1912, 804, MVSelectOptions{AllowWidevineL3: true}, false},
+		{"unlisted format", PlayReadyKeyFormat + ":SL3000", "TYPE-0", 1912, 804, MVSelectOptions{AllowWidevineL3: true}, true},
 	} {
 		v := hd
 		v.AllowedCPC = tc.cpc
+		v.HDCP = tc.hdcp
+		v.Width = tc.width
+		v.Height = tc.height
 		got, err := OrderMVVideoVariants([]VideoVariant{sd, v}, tc.opts)
 		if err != nil || (len(got) == 2) != tc.allow {
 			t.Errorf("%s: got %+v, %v", tc.name, got, err)
@@ -190,6 +201,9 @@ func TestOrderMVVideoVariantsMixedCPC(t *testing.T) {
 	hd.HDCP = "TYPE-1"
 	if hd.AllowsDRM(PlayReadyKeyFormat, false) {
 		t.Error("ignored output protection requirement")
+	}
+	if hd.AllowsDRM(WidevineKeyFormat, false) {
+		t.Error("Widevine L3 ignored HDCP TYPE-1 output protection requirement")
 	}
 }
 

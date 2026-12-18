@@ -400,7 +400,20 @@ func (v VideoVariant) AllowsDRM(format string, hardware bool) bool {
 		return !listed || standard || hardware && v.AllowsPlayReadySL3000()
 	case WidevineKeyFormat:
 		listed, standard := v.cpc(format, "WIDEVINE_SOFTWARE", "SOFTWARE")
-		return !listed || standard || hardware && v.AllowsWidevineHardware()
+		if !listed || standard {
+			return true
+		}
+		if !v.AllowsWidevineHardware() {
+			return false
+		}
+		if hardware {
+			return true
+		}
+		// Apple Music labels 576p/720p/1080p HDCP=TYPE-0 variants with
+		// WIDEVINE_HARDWARE in ALLOWED-CPC while still issuing Widevine L3
+		// licenses for them; only HDCP=TYPE-1 / SL3000 / 1440p+ hardware
+		// tiers reject L3 (-42604).
+		return v.EffectiveHeight() <= 1080 && v.Height <= 1200 && !v.AllowsPlayReadySL3000()
 	default:
 		return false
 	}
