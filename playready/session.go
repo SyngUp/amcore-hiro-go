@@ -3,13 +3,16 @@ package playready
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"math/big"
 	"strings"
+	"time"
 )
 
 const (
@@ -17,7 +20,17 @@ const (
 	nsProtocols          = "http://schemas.microsoft.com/DRM/2007/03/protocols"
 	nsMessages           = "http://schemas.microsoft.com/DRM/2007/03/protocols/messages"
 	nsXMLDSig            = "http://www.w3.org/2000/09/xmldsig#"
+	nsXMLEnc             = "http://www.w3.org/2001/04/xmlenc#"
 )
+
+// wmrmServerPublicKey is the standard PlayReady WMRM license server public
+// key published in the PlayReady protocol. It is not a device credential.
+var wmrmServerPublicKey = func() *ecdsa.PublicKey {
+	curve := elliptic.P256()
+	x, _ := new(big.Int).SetString("c8b6af16ee941aadaa5389b4af2c10e356be42af175ef3face93254e7b0b3d9b", 16)
+	y, _ := new(big.Int).SetString("982b27b5cb2341326e56aa857dbfd5c634ce2cf9ea74fca8f2af5957efeea562", 16)
+	return &ecdsa.PublicKey{Curve: curve, X: x, Y: y}
+}()
 
 // Session holds a signed PlayReady SOAP AcquireLicense challenge and the
 // device state required to decrypt the XMR license response.
@@ -31,6 +44,9 @@ type Session struct {
 
 	device *Device
 	header *WRMHeader
+	xmlKey []byte
+	xmlIV  []byte
+	xmlPub [64]byte
 }
 
 // NewSessionFromInitData parses initData (PSSH box, PlayReady Object, or
@@ -44,7 +60,10 @@ func (d *Device) NewSessionFromInitData(initData []byte) (*Session, error) {
 }
 
 // NewSession constructs a signed PlayReady SOAP AcquireLicense challenge for
-// header using d's BCERT chain and ECC-P256 signing key.
+// header using d's BCERT chain and ECC-P256 signing key. The challenge follows
+// the PlayReady protocol version matching the WRMHEADER (version 5 for 4.3,
+// version 4 for 4.2, and version 1 otherwise) and includes the AES-128-CBC
+// encrypted client data and ECC-256 encrypted WMRM session key material.
 func (d *Device) NewSession(header *WRMHeader) (*Session, error) {
 	if d == nil || d.signingKey == nil || d.encryptionKey == nil {
 		return nil, errors.New("playready: nil device")
@@ -58,18 +77,67 @@ func (d *Device) NewSession(header *WRMHeader) (*Session, error) {
 		return nil, err
 	}
 	nonceB64 := base64.StdEncoding.EncodeToString(nonce)
-	certChainB64 := base64.StdEncoding.EncodeToString(d.rawCertChain)
-	signPubB64 := base64.StdEncoding.EncodeToString(encodeP256Point(&d.signingKey.PublicKey))
 
+	// Per-session XML encryption key: a fresh P-256 key pair whose public X
+	// coordinate supplies the AES-128 IV (first 16 bytes) and key (last 16).
+	sessionKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("playready: generate session key: %w", err)
+	}
+	var xBytes [32]byte
+	sessionKey.PublicKey.X.FillBytes(xBytes[:])
+	aesIV := bytes.Clone(xBytes[:16])
+	aesKey := bytes.Clone(xBytes[16:])
+	var pubBytes [64]byte
+	copy(pubBytes[:32], xBytes[:])
+	sessionKey.PublicKey.Y.FillBytes(pubBytes[32:])
+
+	clientDataXML := buildClientDataXML(d.rawCertChain)
+	encryptedClient, err := aesCBCEncryptPKCS7(aesKey, aesIV, []byte(clientDataXML))
+	if err != nil {
+		return nil, fmt.Errorf("playready: encrypt client data: %w", err)
+	}
+	clientData := append(append([]byte(nil), aesIV...), encryptedClient...)
+
+	wrmserverData, err := elgamalEncryptPoint(wmrmServerPublicKey, &sessionKey.PublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("playready: encrypt session key for WMRM server: %w", err)
+	}
+
+	protocolVersion := playReadyProtocolVersion(header.Version)
 	laElem := fmt.Sprintf(
 		`<LA xmlns="%s" Id="SignedData" xml:space="preserve">`+
-			`<Version>1</Version>`+
+			`<Version>%d</Version>`+
 			`<ContentHeader>%s</ContentHeader>`+
 			`<CLIENTINFO><CLIENTVERSION>%s</CLIENTVERSION></CLIENTINFO>`+
 			`<LicenseNonce>%s</LicenseNonce>`+
-			`<Data><CertificateChains><CertificateChain>%s</CertificateChain></CertificateChains></Data>`+
+			`<ClientTime>%d</ClientTime>`+
+			`<EncryptedData xmlns="%s" Type="%sElement">`+
+			`<EncryptionMethod Algorithm="%saes128-cbc"></EncryptionMethod>`+
+			`<KeyInfo xmlns="%s">`+
+			`<EncryptedKey xmlns="%s">`+
+			`<EncryptionMethod Algorithm="%s#ecc256"></EncryptionMethod>`+
+			`<KeyInfo xmlns="%s"><KeyName>WMRMServer</KeyName></KeyInfo>`+
+			`<CipherData><CipherValue>%s</CipherValue></CipherData>`+
+			`</EncryptedKey>`+
+			`</KeyInfo>`+
+			`<CipherData><CipherValue>%s</CipherValue></CipherData>`+
+			`</EncryptedData>`+
 			`</LA>`,
-		nsProtocols, header.RawXML, defaultClientVersion, nonceB64, certChainB64,
+		nsProtocols,
+		protocolVersion,
+		header.RawXML,
+		defaultClientVersion,
+		nonceB64,
+		time.Now().Unix(),
+		nsXMLEnc, nsXMLEnc,
+		nsXMLEnc,
+		nsXMLDSig,
+		nsXMLEnc,
+		nsProtocols,
+		nsXMLDSig,
+		base64.StdEncoding.EncodeToString(wrmserverData),
+		base64.StdEncoding.EncodeToString(clientData),
 	)
 
 	laDigest := sha256.Sum256([]byte(laElem))
@@ -78,13 +146,13 @@ func (d *Device) NewSession(header *WRMHeader) (*Session, error) {
 	signedInfo := fmt.Sprintf(
 		`<SignedInfo xmlns="%s">`+
 			`<CanonicalizationMethod Algorithm="http://www.w3.org/TR/2001/REC-xml-c14n-20010315"></CanonicalizationMethod>`+
-			`<SignatureMethod Algorithm="http://schemas.microsoft.com/DRM/2007/03/protocols#ecdsa-sha256"></SignatureMethod>`+
+			`<SignatureMethod Algorithm="%s#ecdsa-sha256"></SignatureMethod>`+
 			`<Reference URI="#SignedData">`+
-			`<DigestMethod Algorithm="http://schemas.microsoft.com/DRM/2007/03/protocols#sha256"></DigestMethod>`+
+			`<DigestMethod Algorithm="%s#sha256"></DigestMethod>`+
 			`<DigestValue>%s</DigestValue>`+
 			`</Reference>`+
 			`</SignedInfo>`,
-		nsXMLDSig, laDigestB64,
+		nsXMLDSig, nsProtocols, nsProtocols, laDigestB64,
 	)
 
 	sigRaw, err := signECDSARaw(d.signingKey, []byte(signedInfo))
@@ -92,6 +160,7 @@ func (d *Device) NewSession(header *WRMHeader) (*Session, error) {
 		return nil, fmt.Errorf("playready: sign AcquireLicense challenge: %w", err)
 	}
 	sigB64 := base64.StdEncoding.EncodeToString(sigRaw)
+	signPubB64 := base64.StdEncoding.EncodeToString(encodeP256Point(&d.signingKey.PublicKey))
 
 	envelope := fmt.Sprintf(
 		`<?xml version="1.0" encoding="utf-8"?>`+
@@ -113,7 +182,29 @@ func (d *Device) NewSession(header *WRMHeader) (*Session, error) {
 		Nonce:     nonce,
 		device:    d,
 		header:    header,
+		xmlKey:    aesKey,
+		xmlIV:     aesIV,
+		xmlPub:    pubBytes,
 	}, nil
+}
+
+func playReadyProtocolVersion(headerVersion string) int {
+	switch strings.TrimSpace(headerVersion) {
+	case "4.3.0.0":
+		return 5
+	case "4.2.0.0":
+		return 4
+	default:
+		return 1
+	}
+}
+
+func buildClientDataXML(certChain []byte) string {
+	return fmt.Sprintf(
+		`<Data><CertificateChains><CertificateChain> %s </CertificateChain></CertificateChains>`+
+			`<Features><Feature Name="AESCBC"></Feature><REE><AESCBCS></AESCBCS></REE></Features></Data>`,
+		base64.StdEncoding.EncodeToString(certChain),
+	)
 }
 
 // VerifiedChallenge contains the verified elements extracted from a PlayReady
@@ -183,6 +274,10 @@ func VerifyChallenge(challengeXML []byte) (*VerifiedChallenge, error) {
 		return nil, errors.New("playready: challenge LA digest mismatch")
 	}
 
+	sigRaw, err := base64.StdEncoding.DecodeString(parsed.SignatureValue)
+	if err != nil {
+		return nil, fmt.Errorf("playready: decode challenge SignatureValue: %w", err)
+	}
 	pubRaw, err := base64.StdEncoding.DecodeString(parsed.PublicKey)
 	if err != nil {
 		return nil, fmt.Errorf("playready: decode challenge PublicKey: %w", err)
@@ -190,11 +285,6 @@ func VerifyChallenge(challengeXML []byte) (*VerifiedChallenge, error) {
 	pub, err := decodeP256Point(pubRaw)
 	if err != nil {
 		return nil, err
-	}
-
-	sigRaw, err := base64.StdEncoding.DecodeString(parsed.SignatureValue)
-	if err != nil {
-		return nil, fmt.Errorf("playready: decode challenge SignatureValue: %w", err)
 	}
 	if !verifyECDSARaw(pub, signedInfoSlice, sigRaw) {
 		return nil, errors.New("playready: invalid challenge ECDSA-P256 signature")
@@ -242,7 +332,7 @@ func (s *Session) Keys(response []byte) ([]Key, error) {
 	if len(trimmed) == 0 {
 		return nil, errors.New("playready: empty license response")
 	}
-	if bytes.HasPrefix(trimmed, []byte("XMR ")) {
+	if bytes.HasPrefix(trimmed, []byte("XMR\x00")) {
 		return ParseXMR(trimmed, s.device.encryptionKey)
 	}
 

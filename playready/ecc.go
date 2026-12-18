@@ -141,23 +141,60 @@ func elgamalDecrypt(priv *ecdsa.PrivateKey, ciphertext []byte) ([]byte, error) {
 	return out, nil
 }
 
+// elgamalEncryptPoint encrypts a valid P-256 message point under recipientPub
+// with PlayReady's ECC-P256 ElGamal scheme (P1 = k*G, P2 = M + k*R) and
+// returns the 128-byte big-endian encoding P1.x || P1.y || P2.x || P2.y.
+func elgamalEncryptPoint(recipientPub, messagePoint *ecdsa.PublicKey) ([]byte, error) {
+	if recipientPub == nil || !elliptic.P256().IsOnCurve(recipientPub.X, recipientPub.Y) {
+		return nil, errors.New("playready: invalid recipient P-256 public key")
+	}
+	if messagePoint == nil || !elliptic.P256().IsOnCurve(messagePoint.X, messagePoint.Y) {
+		return nil, errors.New("playready: invalid plaintext P-256 point")
+	}
+	ephem, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	curve := elliptic.P256()
+	p1x, p1y := ephem.PublicKey.X, ephem.PublicKey.Y
+	sx, sy := curve.ScalarMult(recipientPub.X, recipientPub.Y, ephem.D.Bytes())
+	p2x, p2y := curve.Add(messagePoint.X, messagePoint.Y, sx, sy)
+	if p2x == nil || p2y == nil {
+		return nil, errors.New("playready: degenerate ElGamal ciphertext")
+	}
+	out := make([]byte, 128)
+	p1x.FillBytes(out[0:32])
+	p1y.FillBytes(out[32:64])
+	p2x.FillBytes(out[64:96])
+	p2y.FillBytes(out[96:128])
+	return out, nil
+}
+
 // elgamalEncrypt encrypts a 16-byte content key (with an optional 16-byte
 // integrity key prefix) under recipient's P-256 public key using PlayReady's
 // ECC-P256 ElGamal scheme. It adjusts the top byte(s) of the integrity prefix
 // if needed so the 32-byte X coordinate maps to a valid point on P-256.
 func elgamalEncrypt(pub *ecdsa.PublicKey, integrityKey, contentKey []byte) ([]byte, error) {
+	out, _, err := elgamalEncryptWithIntegrity(pub, integrityKey, contentKey)
+	return out, err
+}
+
+// elgamalEncryptWithIntegrity is elgamalEncrypt returning the final 16-byte
+// integrity key encoded in the plaintext point (which may differ from
+// integrityKey by one byte so that the 32-byte plaintext maps onto P-256).
+func elgamalEncryptWithIntegrity(pub *ecdsa.PublicKey, integrityKey, contentKey []byte) ([]byte, []byte, error) {
 	if pub == nil || !elliptic.P256().IsOnCurve(pub.X, pub.Y) {
-		return nil, errors.New("playready: invalid recipient P-256 public key")
+		return nil, nil, errors.New("playready: invalid recipient P-256 public key")
 	}
 	if len(contentKey) != 16 {
-		return nil, fmt.Errorf("playready: content key must be 16 bytes, got %d", len(contentKey))
+		return nil, nil, fmt.Errorf("playready: content key must be 16 bytes, got %d", len(contentKey))
 	}
 	var plain [32]byte
 	if len(integrityKey) == 16 {
 		copy(plain[:16], integrityKey)
 	} else {
 		if _, err := rand.Read(plain[:16]); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	copy(plain[16:], contentKey)
@@ -187,13 +224,13 @@ func elgamalEncrypt(pub *ecdsa.PublicKey, integrityKey, contentKey []byte) ([]by
 		plain[0]++
 	}
 	if mx == nil {
-		return nil, errors.New("playready: failed to map key payload onto P-256")
+		return nil, nil, errors.New("playready: failed to map key payload onto P-256")
 	}
 
 	// Pick random ephemeral scalar k in [1, N-1].
 	ephem, err := ecdsa.GenerateKey(curve, rand.Reader)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	p1x, p1y := ephem.PublicKey.X, ephem.PublicKey.Y
 	sx, sy := curve.ScalarMult(pub.X, pub.Y, ephem.D.Bytes())
@@ -204,5 +241,5 @@ func elgamalEncrypt(pub *ecdsa.PublicKey, integrityKey, contentKey []byte) ([]by
 	p1y.FillBytes(out[32:64])
 	p2x.FillBytes(out[64:96])
 	p2y.FillBytes(out[96:128])
-	return out, nil
+	return out, bytes.Clone(plain[:16]), nil
 }

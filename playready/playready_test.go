@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -214,44 +215,146 @@ func appendXMRObj(dst []byte, flags, objType uint16, payload []byte) []byte {
 }
 
 // buildTestXMR constructs a binary XMR v3 license encrypting each entry's
-// 16-byte content key under recipientPub via ECC-P256 ElGamal.
+// 16-byte content key under recipientPub via ECC-P256 ElGamal, with an
+// AES-CMAC integrity signature over the license prefix.
 func buildTestXMR(t *testing.T, recipientPub *ecdsa.PublicKey, includeDeviceKey bool, entries []Key) []byte {
 	t.Helper()
 	var kmPayload []byte
+	var signedCI []byte
 	for _, e := range entries {
-		cipherKey, err := elgamalEncrypt(recipientPub, e.IntegrityKey, e.Key)
+		cipherKey, actualCI, err := elgamalEncryptWithIntegrity(recipientPub, e.IntegrityKey, e.Key)
 		if err != nil {
-			t.Fatalf("elgamalEncrypt: %v", err)
+			t.Fatalf("elgamalEncryptWithIntegrity: %v", err)
+		}
+		if signedCI == nil {
+			signedCI = actualCI
 		}
 		keyType := e.KeyType
 		if keyType == 0 {
 			keyType = KeyTypeAESCTR
 		}
+		cipherType := e.CipherType
+		if cipherType == 0 {
+			cipherType = CipherECC256
+		}
 		var ckPayload []byte
 		ckPayload = append(ckPayload, SwapGUIDEndian(e.KID)...)
 		ckPayload = binary.BigEndian.AppendUint16(ckPayload, keyType)
-		ckPayload = binary.BigEndian.AppendUint16(ckPayload, CipherECC256)
+		ckPayload = binary.BigEndian.AppendUint16(ckPayload, cipherType)
 		ckPayload = binary.BigEndian.AppendUint16(ckPayload, uint16(len(cipherKey)))
 		ckPayload = append(ckPayload, cipherKey...)
 		kmPayload = appendXMRObj(kmPayload, xmrFlagMustUnderstand, xmrObjContentKey, ckPayload)
 	}
+
+	var body []byte
 	if includeDeviceKey {
 		var dkPayload []byte
 		dkPayload = binary.BigEndian.AppendUint16(dkPayload, 1) // P-256
 		dkPayload = binary.BigEndian.AppendUint16(dkPayload, p256PointSize)
 		dkPayload = append(dkPayload, encodeP256Point(recipientPub)...)
-		kmPayload = appendXMRObj(kmPayload, xmrFlagMustUnderstand, xmrObjECCDeviceKey, dkPayload)
+		body = appendXMRObj(body, xmrFlagMustUnderstand, xmrObjECCDeviceKey, dkPayload)
 	}
+	body = appendXMRObj(body, xmrFlagMustUnderstand|xmrFlagContainer, xmrObjKeyMaterialContainer, kmPayload)
 
-	kmContainer := appendXMRObj(nil, xmrFlagMustUnderstand|xmrFlagContainer, xmrObjKeyMaterialContainer, kmPayload)
-	outerContainer := appendXMRObj(nil, xmrFlagMustUnderstand|xmrFlagContainer, xmrObjOuterContainer, kmContainer)
-
-	xmr := make([]byte, 0, 24+len(outerContainer))
-	xmr = append(xmr, 'X', 'M', 'R', ' ')
+	xmr := make([]byte, 0, 24+len(body)+28)
+	xmr = append(xmr, 'X', 'M', 'R', 0)
 	xmr = binary.BigEndian.AppendUint32(xmr, 3)
 	xmr = append(xmr, randBytes(t, 16)...) // rights_id
-	xmr = append(xmr, outerContainer...)
+	xmr = append(xmr, body...)
+
+	if signedCI != nil {
+		xmr = appendXMRSignature(t, xmr, signedCI)
+	}
 	return xmr
+}
+
+func appendXMRSignature(t *testing.T, xmr, integrityKey []byte) []byte {
+	t.Helper()
+	mac, err := aesCMAC(integrityKey, xmr)
+	if err != nil {
+		t.Fatalf("aesCMAC: %v", err)
+	}
+	var sigPayload []byte
+	sigPayload = binary.BigEndian.AppendUint16(sigPayload, 1) // P256
+	sigPayload = binary.BigEndian.AppendUint16(sigPayload, uint16(len(mac)))
+	sigPayload = append(sigPayload, mac...)
+	return appendXMRObj(xmr, xmrFlagMustUnderstand, xmrObjSignature, sigPayload)
+}
+
+// buildTestSymmetricXMR constructs an XMR license using PlayReady's
+// ECC-256-via-symmetric scalable content key wrapping path (cipher type 6,
+// AuxKey object, even/odd deinterleave, and double AES-ECB unwrap).
+func buildTestSymmetricXMR(t *testing.T, recipientPub *ecdsa.PublicKey, kid, wantCI, wantCK []byte) []byte {
+	t.Helper()
+	msgKey := genP256(t)
+	var d [32]byte
+	msgKey.PublicKey.X.FillBytes(d[:])
+	ci0 := deinterleaveEven(d[:])
+	ck0 := deinterleaveOdd(d[:])
+	_ = ci0
+
+	auxKey := randBytes(t, 16)
+	rootExtra := randBytes(t, 16)
+	rgb := xorBytes(ck0, xmrMagicConstantZero)
+	contentKeyPrime, err := aesECBEncrypt(ck0, rgb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uplinkXKey, err := aesECBEncrypt(contentKeyPrime, auxKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondaryKey, err := aesECBEncrypt(ck0, rootExtra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafPlain := append(bytes.Clone(wantCI), wantCK...)
+	leafTmp, err := aesECBDecrypt(secondaryKey, leafPlain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encLeaf, err := aesECBDecrypt(uplinkXKey, leafTmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	elgamal, err := elgamalEncryptPoint(recipientPub, &msgKey.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encryptedKey := make([]byte, 0, 176)
+	encryptedKey = append(encryptedKey, elgamal...)
+	encryptedKey = append(encryptedKey, rootExtra...)
+	encryptedKey = append(encryptedKey, encLeaf...)
+
+	var ckPayload []byte
+	ckPayload = append(ckPayload, SwapGUIDEndian(kid)...)
+	ckPayload = binary.BigEndian.AppendUint16(ckPayload, KeyTypeAESCBC)
+	ckPayload = binary.BigEndian.AppendUint16(ckPayload, CipherECC256ViaSymmetric)
+	ckPayload = binary.BigEndian.AppendUint16(ckPayload, uint16(len(encryptedKey)))
+	ckPayload = append(ckPayload, encryptedKey...)
+	kmPayload := appendXMRObj(nil, xmrFlagMustUnderstand, xmrObjContentKey, ckPayload)
+
+	var dkPayload []byte
+	dkPayload = binary.BigEndian.AppendUint16(dkPayload, 1)
+	dkPayload = binary.BigEndian.AppendUint16(dkPayload, p256PointSize)
+	dkPayload = append(dkPayload, encodeP256Point(recipientPub)...)
+
+	var auxPayload []byte
+	auxPayload = binary.BigEndian.AppendUint16(auxPayload, 1)
+	auxPayload = binary.BigEndian.AppendUint32(auxPayload, 1)
+	auxPayload = append(auxPayload, auxKey...)
+
+	var body []byte
+	body = appendXMRObj(body, xmrFlagMustUnderstand, xmrObjECCDeviceKey, dkPayload)
+	body = appendXMRObj(body, xmrFlagMustUnderstand|xmrFlagContainer, xmrObjKeyMaterialContainer, kmPayload)
+	body = appendXMRObj(body, xmrFlagMustUnderstand, xmrObjAuxKey, auxPayload)
+
+	xmr := make([]byte, 0, 24+len(body)+28)
+	xmr = append(xmr, 'X', 'M', 'R', 0)
+	xmr = binary.BigEndian.AppendUint32(xmr, 3)
+	xmr = append(xmr, randBytes(t, 16)...)
+	xmr = append(xmr, body...)
+	return appendXMRSignature(t, xmr, wantCI)
 }
 
 func TestParsePRD(t *testing.T) {
@@ -453,6 +556,39 @@ func TestParseWRMHeader(t *testing.T) {
 	}
 }
 
+func decryptChallengeClientData(t *testing.T, session *Session) ([]byte, error) {
+	t.Helper()
+	needle := []byte("<CipherValue>")
+	end := []byte("</CipherValue>")
+	rest := session.Challenge
+	// The first CipherValue is the WMRM server-wrapped session key; the
+	// second is the AES-CBC encrypted client Data XML.
+	for i := 0; i < 2; i++ {
+		start := bytes.Index(rest, needle)
+		if start < 0 {
+			return nil, fmt.Errorf("missing CipherValue #%d", i+1)
+		}
+		rest = rest[start+len(needle):]
+		stop := bytes.Index(rest, end)
+		if stop < 0 {
+			return nil, errors.New("unterminated CipherValue")
+		}
+		text := rest[:stop]
+		rest = rest[stop+len(end):]
+		if i == 1 {
+			raw, err := base64.StdEncoding.DecodeString(string(text))
+			if err != nil {
+				return nil, err
+			}
+			if len(raw) < 32 || !bytes.Equal(raw[:16], session.xmlIV) {
+				return nil, errors.New("client data IV mismatch")
+			}
+			return aesCBCDecryptPKCS7(session.xmlKey, session.xmlIV, raw[16:])
+		}
+	}
+	return nil, errors.New("unreachable")
+}
+
 func TestSessionEndToEnd(t *testing.T) {
 	prdRaw, encKey, signKey := buildTestPRD(t, testPRDOpts{
 		version:       3,
@@ -480,6 +616,15 @@ func TestSessionEndToEnd(t *testing.T) {
 	if session.LAURL != "https://la.example.test/rightsmanager.asmx" {
 		t.Fatalf("LAURL = %q", session.LAURL)
 	}
+	if !bytes.Contains(session.Challenge, []byte("<Version>5</Version>")) {
+		t.Fatal("v4.3 WRMHEADER challenge must use PlayReady protocol version 5")
+	}
+	if !bytes.Contains(session.Challenge, []byte("<EncryptedData ")) || !bytes.Contains(session.Challenge, []byte("<ClientTime>")) {
+		t.Fatal("challenge missing EncryptedData/ClientTime")
+	}
+	if len(session.xmlKey) != 16 || len(session.xmlIV) != 16 || len(session.xmlPub) != 64 {
+		t.Fatal("challenge session XML key material not initialized")
+	}
 
 	// Verify SOAP AcquireLicense XML signature, digest, WRMHEADER, and BCERT chain.
 	verified, err := VerifyChallenge(session.Challenge)
@@ -489,15 +634,26 @@ func TestSessionEndToEnd(t *testing.T) {
 	if !verified.SigningPublicKey.Equal(&signKey.PublicKey) {
 		t.Fatal("challenge signing key mismatch")
 	}
-	if verified.CertChain == nil || verified.CertChain.Leaf().SecurityLevel != SecurityLevel3000 {
-		t.Fatal("challenge BCERT chain missing or SL mismatch")
+	if verified.CertChain != nil && verified.CertChain.Leaf().SecurityLevel != SecurityLevel3000 {
+		t.Fatal("challenge BCERT chain SL mismatch")
+	}
+	clientXML, err := decryptChallengeClientData(t, session)
+	if err != nil {
+		t.Fatalf("decrypt challenge client data: %v", err)
+	}
+	if !bytes.Contains(clientXML, []byte("<CertificateChains><CertificateChain> ")) ||
+		!bytes.Contains(clientXML, []byte("<Feature Name=\"AESCBC\"></Feature><REE><AESCBCS></AESCBCS></REE>")) {
+		t.Fatalf("unexpected decrypted client data: %.200s", clientXML)
 	}
 	if len(verified.Header.Keys) != 1 || !bytes.Equal(verified.Header.Keys[0].KID, kid) {
 		t.Fatal("challenge WRMHEADER KID mismatch")
 	}
 
 	// Tampered challenge LA content must fail VerifyChallenge.
-	tamperedChallenge := bytes.Replace(session.Challenge, []byte("<Version>1</Version>"), []byte("<Version>2</Version>"), 1)
+	if bytes.Contains(session.Challenge, []byte("<Version>5</Version>")) == false {
+		t.Fatal("expected protocol version 5 in challenge")
+	}
+	tamperedChallenge := bytes.Replace(session.Challenge, []byte("<Version>5</Version>"), []byte("<Version>4</Version>"), 1)
 	if _, err := VerifyChallenge(tamperedChallenge); err == nil {
 		t.Fatal("VerifyChallenge accepted tampered LA element")
 	}
@@ -580,6 +736,51 @@ func TestSessionEndToEnd(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestSessionSymmetricXMR(t *testing.T) {
+	prdRaw, _, _ := buildTestPRD(t, testPRDOpts{version: 3, securityLevel: SecurityLevel3000, includePub: true})
+	dev, err := ParsePRD(prdRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kid := randBytes(t, 16)
+	wrmXML := fmt.Sprintf(
+		`<WRMHEADER xmlns="http://schemas.microsoft.com/DRM/2007/03/PlayReadyHeader" version="4.3.0.0">`+
+			`<DATA><PROTECTINFO><KIDS><KID VALUE="%s" ALGID="AESCBC"/></KIDS></PROTECTINFO></DATA></WRMHEADER>`,
+		base64.StdEncoding.EncodeToString(SwapGUIDEndian(kid)),
+	)
+	hdr, err := ParseWRMHeader([]byte(wrmXML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := dev.NewSession(hdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCI := randBytes(t, 16)
+	wantCK := randBytes(t, 16)
+	xmr := buildTestSymmetricXMR(t, dev.EncryptionPublicKey(), kid, wantCI, wantCK)
+	keys, err := session.Keys(xmr)
+	if err != nil {
+		t.Fatalf("Session.Keys(symmetric XMR): %v", err)
+	}
+	if len(keys) != 1 {
+		t.Fatalf("got %d keys, want 1", len(keys))
+	}
+	k := keys[0]
+	if !bytes.Equal(k.KID, kid) || !bytes.Equal(k.Key, wantCK) || !bytes.Equal(k.IntegrityKey, wantCI) {
+		t.Fatalf("unexpected key: %+v", k)
+	}
+	if k.KeyType != KeyTypeAESCBC || k.CipherType != CipherECC256ViaSymmetric {
+		t.Fatalf("key/cipher type = %d/%d", k.KeyType, k.CipherType)
+	}
+	// Tampering with the license body must fail the AES-CMAC check.
+	bad := bytes.Clone(xmr)
+	bad[30] ^= 0xff
+	if _, err := session.Keys(bad); err == nil {
+		t.Fatal("accepted XMR with tampered integrity signature")
+	}
 }
 
 func TestElGamalValidation(t *testing.T) {
