@@ -159,6 +159,40 @@ video.mp4
 	}
 }
 
+func TestOrderMVVideoVariantsMixedCPC(t *testing.T) {
+	t.Parallel()
+	hd := VideoVariant{URI: "hd", Width: 1912, Height: 804, AllowedCPC: PlayReadyKeyFormat + ":SL2000," + WidevineKeyFormat + ":WIDEVINE_HARDWARE"}
+	sd := VideoVariant{URI: "sd", Width: 862, Height: 362}
+	got, err := OrderMVVideoVariants([]VideoVariant{sd, hd}, MVSelectOptions{AllowPlayReadySL3000: true})
+	if err != nil || len(got) != 2 || got[0].URI != "hd" {
+		t.Fatalf("Widevine hardware restriction hid PlayReady HD: %+v, %v", got, err)
+	}
+	for _, tc := range []struct {
+		name  string
+		cpc   string
+		opts  MVSelectOptions
+		allow bool
+	}{
+		{"standard PlayReady", hd.AllowedCPC, MVSelectOptions{AllowPlayReadySL2000: true}, true},
+		{"software Widevine", hd.AllowedCPC, MVSelectOptions{AllowWidevineL3: true}, false},
+		{"hardware Widevine", hd.AllowedCPC, MVSelectOptions{AllowWidevineL1: true}, true},
+		{"multiple labels", WidevineKeyFormat + ":WIDEVINE_HARDWARE/WIDEVINE_SOFTWARE," + PlayReadyKeyFormat + ":SL3000", MVSelectOptions{AllowWidevineL3: true}, true},
+		{"unknown label", PlayReadyKeyFormat + ":SL20000", MVSelectOptions{AllowPlayReadySL2000: true}, false},
+		{"unlisted format", PlayReadyKeyFormat + ":SL3000", MVSelectOptions{AllowWidevineL3: true}, true},
+	} {
+		v := hd
+		v.AllowedCPC = tc.cpc
+		got, err := OrderMVVideoVariants([]VideoVariant{sd, v}, tc.opts)
+		if err != nil || (len(got) == 2) != tc.allow {
+			t.Errorf("%s: got %+v, %v", tc.name, got, err)
+		}
+	}
+	hd.HDCP = "TYPE-1"
+	if hd.AllowsDRM(PlayReadyKeyFormat, false) {
+		t.Error("ignored output protection requirement")
+	}
+}
+
 func TestOrderMVVideoVariantsHardwareDRMAndPolicies(t *testing.T) {
 	t.Parallel()
 	variants := []VideoVariant{
