@@ -108,6 +108,7 @@ type Player struct {
 	queue         songQueue
 	serial        uint64
 	loading       context.CancelFunc
+	switchCancel  context.CancelFunc
 	paused        bool
 	finished      bool
 	token         uint64
@@ -284,11 +285,12 @@ func (p *Player) prepare(ctx context.Context, key string, song amsdk.Song, ahead
 		return nil, err
 	}
 	req.Ahead = ahead
-	return p.engine.prepareSong(ctx, p.life, p.session, key, req, p.opts.recovery)
+	return p.engine.prepareSong(ctx, p.life, p.session, key, req, p.opts.recovery, nil)
 }
 
 // startLocked temporarily releases mu while opening the selected occurrence.
 func (p *Player) startLocked(parent context.Context, pos, reason int) error {
+	p.cancelSwitchLocked()
 	if p.loading != nil {
 		p.loading()
 	}
@@ -423,6 +425,7 @@ func (p *Player) adoptLocked() bool {
 		return false
 	}
 	p.queue.pos, p.token, p.next, p.aheadErr = p.next.pos, s.Token, nil, nil
+	p.cancelSwitchLocked()
 	p.endActivityLocked(p.reporting.Duration, activity.EndNaturalEnd)
 	p.startActivityLocked(s.Position, s.Duration, false)
 	return true
@@ -443,6 +446,7 @@ func (p *Player) ended(ev EndedEvent) {
 		return
 	}
 	p.endActivityLocked(ev.Position, activity.EndNaturalEnd)
+	p.cancelSwitchLocked()
 	if pos := p.nextLocked(); pos >= 0 {
 		p.startLocked(p.life, pos, activity.EndNaturalEnd) // asynchronous errors surface in State
 	} else {
@@ -459,6 +463,7 @@ func (p *Player) failed(ev ErrorEvent) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.checkLocked() == nil && p.token == ev.Token {
+		p.cancelSwitchLocked()
 		p.endActivityLocked(ev.Position, activity.EndOther)
 		p.engine.ClearAhead()
 		p.err, p.next, p.aheadErr = ev.Err, nil, nil
@@ -587,6 +592,7 @@ func (p *Player) Seek(position time.Duration) error {
 }
 
 func (p *Player) resetLocked() {
+	p.cancelSwitchLocked()
 	if p.loading != nil {
 		p.loading()
 	}

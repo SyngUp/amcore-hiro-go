@@ -52,6 +52,17 @@ func (f *Fader) apply(now time.Time) {
 func (f *Fader) Attach(out *audio.Player, level float64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.attachLocked(out, level)
+}
+
+func (f *Fader) attachGain(out *audio.Player, level, gain float64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.gain = gain
+	f.attachLocked(out, level)
+}
+
+func (f *Fader) attachLocked(out *audio.Player, level float64) {
 	f.gen++
 	f.out, f.from, f.to, f.dur = out, level, level, 0
 	f.apply(time.Now())
