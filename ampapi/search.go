@@ -142,6 +142,8 @@ func (opts SearchOptions) request(sf, term string) RequestOptions {
 				q.Set("include[songs]", "albums,artists")
 			case "albums":
 				q.Set("include[albums]", "artists")
+			case "music-videos":
+				q.Set("include[music-videos]", "albums,artists")
 			}
 		}
 		if opts.MediaUserToken != "" {

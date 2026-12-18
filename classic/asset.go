@@ -67,8 +67,9 @@ type ChunkVerificationReport struct {
 	Errors        []string `json:"errors,omitempty"`
 }
 
-// AssetDescription is a summary of a ClassicAsset for variant listing / dry-run output.
-type assetDescription struct {
+// AssetDescription is a summary of a ClassicAsset for variant listing and
+// quality probing.
+type AssetDescription struct {
 	Protocol      string   `json:"protocol"`
 	Flavor        string   `json:"flavor"`
 	QualityTier   string   `json:"quality_tier"`
@@ -660,14 +661,28 @@ func VerifyClassicReader(r io.Reader, chunks *ChunksInfo, expectedMD5 string, ex
 	return report, nil
 }
 
-// DescribeClassicAsset returns a structured summary of asset.
-func describeClassicAsset(asset ClassicAsset) assetDescription {
-	tier := asset.Flavor
+// QualityTier returns the canonical video quality tier ("1080p", "720p",
+// "480p", "sd") for known video flavors, or the trimmed raw flavor otherwise.
+func (a ClassicAsset) QualityTier() string {
+	return DescribeClassicAsset(a).QualityTier
+}
+
+// TrackKinds returns the ordered track types present in a's sinf entries
+// (e.g. "video", "audio", "subtitle").
+func (a ClassicAsset) TrackKinds() []string {
+	return DescribeClassicAsset(a).Tracks
+}
+
+// DescribeClassicAsset returns a structured summary of asset including its
+// canonical quality tier, expected resolution for known video flavors, and
+// resolved sinf track kinds ("video", "audio", "subtitle").
+func DescribeClassicAsset(asset ClassicAsset) AssetDescription {
+	tier := strings.TrimSpace(asset.Flavor)
 	if tier == "" {
 		tier = "classic"
 	}
 	res := ""
-	if meta, ok := videoFlavorMeta[strings.ToLower(asset.Flavor)]; ok {
+	if meta, ok := videoFlavorMeta[strings.ToLower(tier)]; ok {
 		tier, res = meta[0], meta[1]
 	}
 	resolved := resolveSinfTracks(asset.Sinfs, asset.IsVideo())
@@ -695,7 +710,7 @@ func describeClassicAsset(asset ClassicAsset) assetDescription {
 			ext = "m4a"
 		}
 	}
-	return assetDescription{
+	return AssetDescription{
 		Protocol: "classic", Flavor: asset.Flavor, QualityTier: tier, Resolution: res,
 		FileSize: asset.FileSize, FileExtension: ext, Kind: asset.Kind,
 		Tracks: tracks, HasChunks: asset.Chunks != nil,

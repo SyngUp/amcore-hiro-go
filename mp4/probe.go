@@ -18,6 +18,17 @@ type AudioStreamInfo struct {
 	Channels   int
 }
 
+// VideoStreamInfo summarizes container-level video stream parameters extracted
+// via zero-load ReadAt box header walks (without reading udta/covr or mdat).
+// When the sample entry is encrypted ("drmi" / "encv") and carries sinf/frma,
+// Codec holds the original clear 4CC (e.g. "avc1" or "hvc1") and Encrypted is true.
+type VideoStreamInfo struct {
+	Codec     string
+	Width     int
+	Height    int
+	Encrypted bool
+}
+
 const (
 	maxCatalogIDAtomBytes     = 64
 	maxReadableLyricsAtomSize = 4 << 20
@@ -26,6 +37,10 @@ const (
 // ErrNoAudioTrack is returned by [ProbeAudioInfo] when an MP4 container has no
 // sound track sample entry.
 var ErrNoAudioTrack = errors.New("mp4: no audio sample entry")
+
+// ErrNoVideoTrack is returned by [ProbeVideoInfo] when an MP4 container has no
+// video track sample entry.
+var ErrNoVideoTrack = errors.New("mp4: no video sample entry")
 
 // ProbeAudioInfo walks only MP4 box headers (moov -> trak -> mdia ->
 // hdlr/minf -> stbl -> stsd -> AudioSampleEntry and ALAC magic cookie) via
@@ -40,6 +55,158 @@ func ProbeAudioInfo(r io.ReaderAt, size int64) (AudioStreamInfo, error) {
 		return AudioStreamInfo{}, ErrNoAudioTrack
 	}
 	return entries[0], nil
+}
+
+// ProbeVideoInfo walks only MP4 box headers (moov -> trak -> mdia ->
+// hdlr/minf -> stbl -> stsd -> VisualSampleEntry and optional sinf/frma) via
+// ReadAt so large udta/covr artwork atoms and mdat payloads are never loaded.
+func ProbeVideoInfo(r io.ReaderAt, size int64) (VideoStreamInfo, error) {
+	entries, err := readVideoEntriesAt(r, size)
+	if err != nil {
+		return VideoStreamInfo{}, err
+	}
+	if len(entries) == 0 {
+		return VideoStreamInfo{}, ErrNoVideoTrack
+	}
+	return entries[0], nil
+}
+
+func readVideoEntriesAt(r io.ReaderAt, size int64) ([]VideoStreamInfo, error) {
+	boxes, err := readTopLevelMP4Boxes(r, size)
+	if err != nil {
+		return nil, fmt.Errorf("mp4: read boxes: %w", err)
+	}
+	var (
+		moov    topLevelMP4Box
+		hasMoov bool
+	)
+	for _, box := range boxes {
+		if box.typ == "moov" {
+			moov, hasMoov = box, true
+			break
+		}
+	}
+	if !hasMoov {
+		return nil, errors.New("mp4: missing moov box")
+	}
+
+	var entries []VideoStreamInfo
+	moovStart := moov.start + moov.headerSize
+	moovEnd := moov.start + moov.size
+	for off := moovStart; off < moovEnd; {
+		trakStart, trakEnd, trakHdr, ok, err := nextMP4BoxAt(r, off, moovEnd)
+		if err != nil {
+			return nil, fmt.Errorf("mp4: read boxes: %w", err)
+		}
+		if !ok {
+			break
+		}
+		off = trakEnd
+		var typ [4]byte
+		if _, err := r.ReadAt(typ[:], trakStart+4); err != nil {
+			return nil, fmt.Errorf("mp4: read boxes: %w", err)
+		}
+		if string(typ[:]) != "trak" {
+			continue
+		}
+		trakEntries, err := readTrakVideoEntriesAt(r, trakStart+trakHdr, trakEnd)
+		if err != nil {
+			return nil, fmt.Errorf("mp4: read boxes: %w", err)
+		}
+		entries = append(entries, trakEntries...)
+	}
+	return entries, nil
+}
+
+func readTrakVideoEntriesAt(r io.ReaderAt, start, end int64) ([]VideoStreamInfo, error) {
+	mdiaStart, mdiaEnd, mdiaHdr, ok, err := findMP4ChildBoxAt(r, start, end, "mdia")
+	if err != nil || !ok {
+		return nil, err
+	}
+	hdlrStart, hdlrEnd, hdlrHdr, hasHdlr, err := findMP4ChildBoxAt(r, mdiaStart+mdiaHdr, mdiaEnd, "hdlr")
+	if err != nil || !hasHdlr || hdlrStart+hdlrHdr+12 > hdlrEnd {
+		return nil, err
+	}
+	var h [4]byte
+	if _, err := r.ReadAt(h[:], hdlrStart+hdlrHdr+8); err != nil {
+		return nil, err
+	}
+	if string(h[:]) != "vide" {
+		return nil, nil
+	}
+	minfStart, minfEnd, minfHdr, ok, err := findMP4ChildBoxAt(r, mdiaStart+mdiaHdr, mdiaEnd, "minf")
+	if err != nil || !ok {
+		return nil, err
+	}
+	stblStart, stblEnd, stblHdr, ok, err := findMP4ChildBoxAt(r, minfStart+minfHdr, minfEnd, "stbl")
+	if err != nil || !ok {
+		return nil, err
+	}
+	stsdStart, stsdEnd, stsdHdr, ok, err := findMP4ChildBoxAt(r, stblStart+stblHdr, stblEnd, "stsd")
+	if err != nil || !ok {
+		return nil, err
+	}
+	body := stsdStart + stsdHdr
+	if body+8 > stsdEnd {
+		return nil, errInvalidTopLevelMP4
+	}
+	var countBuf [4]byte
+	if _, err := r.ReadAt(countBuf[:], body+4); err != nil {
+		return nil, err
+	}
+	count := binary.BigEndian.Uint32(countBuf[:])
+	var out []VideoStreamInfo
+	off := body + 8
+	for i := uint32(0); i < count && off < stsdEnd; i++ {
+		eStart, eEnd, eHdr, ok, err := nextMP4BoxAt(r, off, stsdEnd)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			break
+		}
+		off = eEnd
+		var typ [4]byte
+		if _, err := r.ReadAt(typ[:], eStart+4); err != nil {
+			return nil, err
+		}
+		info := VideoStreamInfo{Codec: string(typ[:])}
+		// VisualSampleEntry fixed body (78 bytes after box header, ISO/IEC 14496-12 §12.1.3.2):
+		//   24..26: width (uint16)
+		//   26..28: height (uint16)
+		if eStart+eHdr+28 <= eEnd {
+			var dims [4]byte
+			if _, err := r.ReadAt(dims[:], eStart+eHdr+24); err != nil {
+				return nil, err
+			}
+			info.Width = int(binary.BigEndian.Uint16(dims[0:2]))
+			info.Height = int(binary.BigEndian.Uint16(dims[2:4]))
+		}
+		if (info.Codec == "drmi" || info.Codec == "encv") && eStart+eHdr+78 < eEnd {
+			info.Encrypted = true
+			if orig, ok := readSinfFrmaAt(r, eStart+eHdr+78, eEnd); ok {
+				info.Codec = orig
+			}
+		}
+		out = append(out, info)
+	}
+	return out, nil
+}
+
+func readSinfFrmaAt(r io.ReaderAt, start, end int64) (string, bool) {
+	sinfStart, sinfEnd, sinfHdr, ok, err := findMP4ChildBoxAt(r, start, end, "sinf")
+	if err != nil || !ok {
+		return "", false
+	}
+	frmaStart, frmaEnd, frmaHdr, ok, err := findMP4ChildBoxAt(r, sinfStart+sinfHdr, sinfEnd, "frma")
+	if err != nil || !ok || frmaStart+frmaHdr+4 > frmaEnd {
+		return "", false
+	}
+	var orig [4]byte
+	if _, err := r.ReadAt(orig[:], frmaStart+frmaHdr); err != nil {
+		return "", false
+	}
+	return string(orig[:]), true
 }
 
 func readAudioEntriesAt(r io.ReaderAt, size int64) ([]AudioStreamInfo, error) {

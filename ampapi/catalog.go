@@ -28,9 +28,12 @@ type ArtworkColors struct {
 	TextColor4 string
 }
 
-// Song holds normalized catalog song metadata.
+// Song holds normalized catalog song or music-video metadata.
 type Song struct {
-	ID                        string
+	ID string
+	// Kind is empty (or TypeSong) for audio songs and TypeVideo ("music-video")
+	// for music videos. Use [Song.IsMusicVideo] / [Song.MediaKind] to inspect it.
+	Kind                      URLType
 	Name                      string
 	ArtistName                string
 	Artists                   []string
@@ -73,6 +76,19 @@ type Song struct {
 	HiResLossless             bool
 	AudioTraits               []string
 	URL                       string
+}
+
+// IsMusicVideo reports whether s represents a catalog or library music video.
+func (s Song) IsMusicVideo() bool {
+	return s.Kind == TypeVideo
+}
+
+// MediaKind returns TypeVideo for music videos and TypeSong otherwise.
+func (s Song) MediaKind() URLType {
+	if s.Kind == TypeVideo {
+		return TypeVideo
+	}
+	return TypeSong
 }
 
 // DisplayArtwork returns the song's own artwork and palette, or its album's
@@ -476,7 +492,11 @@ func mapPlaylistSummary(pl rawPlaylist) Collection {
 func mapSong(raw rawSong) Song {
 	a := raw.Attributes
 	id := raw.ID
-	if raw.Type == "library-songs" && a.PlayParams != nil {
+	var kind URLType
+	if raw.Type == "music-videos" || raw.Type == "library-music-videos" {
+		kind = TypeVideo
+	}
+	if (raw.Type == "library-songs" || raw.Type == "library-music-videos") && a.PlayParams != nil {
 		if a.PlayParams.CatalogID != "" {
 			id = string(a.PlayParams.CatalogID)
 		} else if IsCatalogID(a.PlayParams.ReportingID) {
@@ -487,6 +507,7 @@ func mapSong(raw rawSong) Song {
 	plainLyricsOnly := a.HasLyrics && a.HasTimeSyncedLyrics != nil && !*a.HasTimeSyncedLyrics
 	s := Song{
 		ID:                 id,
+		Kind:               kind,
 		Name:               a.Name,
 		ArtistName:         a.ArtistName,
 		Artists:            rawArtistNames(raw.Relationships.Artists.Data),
@@ -516,6 +537,9 @@ func mapSong(raw rawSong) Song {
 	if len(raw.Relationships.Albums.Data) > 0 {
 		al := raw.Relationships.Albums.Data[0]
 		s.AlbumID = al.ID
+		if s.AlbumName == "" {
+			s.AlbumName = al.Attributes.Name
+		}
 		s.AlbumArtist = al.Attributes.ArtistName
 		s.IsCompilation = al.Attributes.IsCompilation
 		if !al.Attributes.IsCompilation {
@@ -698,6 +722,74 @@ func (c *Client) SongsBatch(ctx context.Context, storefront string, ids []string
 	return out, nil
 }
 
+// MusicVideo reads one catalog music video (with albums/artists relationships).
+func (c *Client) MusicVideo(ctx context.Context, storefront, id string) (Song, error) {
+	var resp struct {
+		Data []rawSong `json:"data"`
+	}
+	params := c.catalogQuery(url.Values{
+		"include": {"albums,artists"},
+	})
+	endpoint := fmt.Sprintf("%s/v1/catalog/%s/music-videos/%s", c.apiBase, url.PathEscape(storefront), url.PathEscape(id))
+	if err := c.get(ctx, endpoint, params, &resp); err != nil {
+		return Song{}, err
+	}
+	if len(resp.Data) == 0 {
+		return Song{}, &RequestError{StatusCode: http.StatusNotFound, Path: fmt.Sprintf("/v1/catalog/%s/music-videos/%s", storefront, id)}
+	}
+	raw := resp.Data[0]
+	if raw.Type == "" {
+		raw.Type = "music-videos"
+	}
+	s := mapSong(raw)
+	s.Kind = TypeVideo
+	return s, nil
+}
+
+// MusicVideosBatch fetches catalog music videos in chunked requests of up to
+// 300 IDs each (including albums and artists). Results are returned in the
+// order of unique requested IDs (missing IDs omitted).
+func (c *Client) MusicVideosBatch(ctx context.Context, storefront string, ids []string) ([]Song, error) {
+	unique := dedupeNonEmptyStrings(ids)
+	if len(unique) == 0 {
+		return nil, nil
+	}
+
+	byID := make(map[string]Song, len(unique))
+	for start := 0; start < len(unique); start += maxSongBatchSize {
+		end := min(start+maxSongBatchSize, len(unique))
+		chunk := unique[start:end]
+		var resp struct {
+			Data []rawSong `json:"data"`
+		}
+		params := c.catalogQuery(url.Values{
+			"ids":     {strings.Join(chunk, ",")},
+			"include": {"albums,artists"},
+		})
+		endpoint := fmt.Sprintf("%s/v1/catalog/%s/music-videos", c.apiBase, url.PathEscape(storefront))
+		if err := c.get(ctx, endpoint, params, &resp); err != nil {
+			return nil, err
+		}
+		for _, raw := range resp.Data {
+			if raw.Type != "" && raw.Type != "music-videos" {
+				continue
+			}
+			raw.Type = "music-videos"
+			s := mapSong(raw)
+			s.Kind = TypeVideo
+			byID[raw.ID] = s
+		}
+	}
+
+	out := make([]Song, 0, len(byID))
+	for _, id := range unique {
+		if s, ok := byID[id]; ok {
+			out = append(out, s)
+		}
+	}
+	return out, nil
+}
+
 // Album fetches a catalog album and all pages of its tracks.
 func (c *Client) Album(ctx context.Context, storefront, id string) (Collection, error) {
 	var resp struct {
@@ -709,6 +801,9 @@ func (c *Client) Album(ctx context.Context, storefront, id string) (Collection, 
 		"extend":         {"artistUrl"},
 		"extend[songs]":  {"extendedAssetUrls"},
 	})
+	if c.includeMusicVideos {
+		params.Set("include[music-videos]", "artists")
+	}
 	endpoint := fmt.Sprintf("%s/v1/catalog/%s/albums/%s", c.apiBase, storefront, id)
 	if err := c.get(ctx, endpoint, params, &resp); err != nil {
 		return Collection{}, err
@@ -741,6 +836,9 @@ func (c *Client) AlbumsBatch(ctx context.Context, storefront string, ids []strin
 			"extend":         {"artistUrl"},
 			"extend[songs]":  {"extendedAssetUrls"},
 		})
+		if c.includeMusicVideos {
+			params.Set("include[music-videos]", "artists")
+		}
 		if err := c.get(ctx, endpoint, params, &resp); err != nil {
 			if IsNotFound(err) {
 				continue
@@ -783,11 +881,13 @@ func (c *Client) buildAlbumCollection(ctx context.Context, album rawAlbum) (Coll
 	tracks := make([]Song, 0, len(rawTracks))
 	discCount := 0
 	for _, raw := range rawTracks {
-		if raw.Type != "songs" {
+		if raw.Type != "songs" && (!c.includeMusicVideos || raw.Type != "music-videos") {
 			continue
 		}
 		s := mapSong(raw)
-		s.ExtendedAssetURLsResolved = true
+		if !s.IsMusicVideo() {
+			s.ExtendedAssetURLsResolved = true
+		}
 		s.AlbumID = album.ID
 		s.AlbumName = firstNonEmpty(s.AlbumName, album.Attributes.Name)
 		s.AlbumArtist = album.Attributes.ArtistName
@@ -841,6 +941,9 @@ func (c *Client) Playlist(ctx context.Context, storefront, id, mediaUserToken st
 		Data []rawPlaylist `json:"data"`
 	}
 	params := c.catalogQuery(url.Values{"include[songs]": {"artists"}})
+	if c.includeMusicVideos {
+		params.Set("include[music-videos]", "artists")
+	}
 	endpoint := fmt.Sprintf("%s/v1/catalog/%s/playlists/%s", c.apiBase, storefront, id)
 	if err := c.get(ctx, endpoint, params, &resp); err != nil {
 		return Collection{}, err
@@ -855,7 +958,7 @@ func (c *Client) Playlist(ctx context.Context, storefront, id, mediaUserToken st
 	}
 	tracks := make([]Song, 0, len(rawTracks))
 	for _, raw := range rawTracks {
-		if raw.Type != "songs" {
+		if raw.Type != "songs" && (!c.includeMusicVideos || raw.Type != "music-videos") {
 			continue
 		}
 		tracks = append(tracks, mapSong(raw))
@@ -1146,6 +1249,9 @@ func (c *Client) StationNextTracks(ctx context.Context, id, mediaUserToken strin
 		"include[songs]": {"artists,albums"},
 		"limit":          {strconv.Itoa(limit)},
 	})
+	if c.includeMusicVideos {
+		params.Set("include[music-videos]", "artists,albums")
+	}
 	var out struct {
 		Data []rawSong `json:"data"`
 	}
@@ -1160,7 +1266,13 @@ func (c *Client) StationNextTracks(ctx context.Context, id, mediaUserToken strin
 	}
 	tracks := make([]Song, 0, len(out.Data))
 	for _, raw := range out.Data {
-		if raw.Type != "songs" && raw.Type != "library-songs" {
+		switch raw.Type {
+		case "songs", "library-songs":
+		case "music-videos", "library-music-videos":
+			if !c.includeMusicVideos {
+				continue
+			}
+		default:
 			continue
 		}
 		tracks = append(tracks, mapSong(raw))

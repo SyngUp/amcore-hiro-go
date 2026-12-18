@@ -36,6 +36,11 @@ type Config struct {
 	// of sending the built-in catalog ("en-US") and lyrics ("en") defaults.
 	// Explicit languages and cached lyrics languages still take precedence.
 	OmitDefaultLanguage bool
+	// IncludeMusicVideos keeps embedded music-video items when expanding
+	// catalog albums, playlists, and track-based stations (tagged with
+	// Song.Kind == TypeVideo). Defaults to false to preserve audio-only
+	// collection callers.
+	IncludeMusicVideos bool
 	// TokenTTL caps developer token reuse (default 12 hours). An earlier
 	// provider expiry or JWT exp claim takes precedence.
 	TokenTTL               time.Duration
@@ -61,6 +66,7 @@ type Client struct {
 	logger              *slog.Logger
 	language            string
 	omitDefaultLanguage bool
+	includeMusicVideos  bool
 	tokenTTL            time.Duration
 	gate                *RequestGate
 	retryDelay          func(http.Header) time.Duration
@@ -149,6 +155,7 @@ func NewClient(cfg Config) *Client {
 		logger:                logger,
 		language:              lang,
 		omitDefaultLanguage:   cfg.OmitDefaultLanguage,
+		includeMusicVideos:    cfg.IncludeMusicVideos,
 		tokenTTL:              ttl,
 		gate:                  gate,
 		retryDelay:            retryDelay,
