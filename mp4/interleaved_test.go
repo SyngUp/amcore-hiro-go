@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	mp4ff "github.com/Eyevinn/mp4ff/mp4"
 )
 
 // buildSyntheticMP4Track constructs a minimal but ISO-compliant single-track
@@ -1557,6 +1559,14 @@ func TestMuxInterleavedMP4_AstraRound2Regressions(t *testing.T) {
 		if _, _, err := resolveTrackElst(&vtBad, at, 48000, false); err == nil {
 			t.Fatal("expected error for 60s finite edit on 1s media, got nil")
 		}
+
+		// Sub-tick finite media edit (1us @ 1MHz -> 0 @ 48kHz) must be rejected
+		// instead of emitting segment_duration=0 (which reads back as indefinite).
+		vtSubTick := *vt
+		vtSubTick.Elst = []parsedElstEntry{{SegmentDuration: 1, MediaTime: 0, MediaRateInteger: 1}}
+		if _, _, err := resolveTrackElst(&vtSubTick, at, 48000, false); err == nil {
+			t.Fatal("expected error when finite media edit rounds down to zero, got nil")
+		}
 	})
 
 	t.Run("P2_5_TrexZeroSampleDescIndexRejected", func(t *testing.T) {
@@ -1708,6 +1718,124 @@ func TestMuxInterleavedMP4_AstraRound2Regressions(t *testing.T) {
 				}
 				verifyFFmpegNullDecode(t, outPath)
 			})
+		}
+	})
+
+	t.Run("P1_FFmpeg_LowMovieTimescale24_32Frames", func(t *testing.T) {
+		dir := t.TempDir()
+		vPath := filepath.Join(dir, "v_ts24.mp4")
+		aPath := filepath.Join(dir, "a.m4a")
+		outPath := filepath.Join(dir, "out_ts24.mp4")
+
+		cmdV := exec.Command("ffmpeg", "-y", "-v", "error",
+			"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30",
+			"-frames:v", "32", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "2",
+			"-movie_timescale", "24", vPath)
+		if out, err := cmdV.CombinedOutput(); err != nil {
+			t.Fatalf("ffmpeg video ts24: %v\n%s", err, string(out))
+		}
+		cmdA := exec.Command("ffmpeg", "-y", "-v", "error",
+			"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.1",
+			"-c:a", "aac", "-b:a", "128k", aPath)
+		if out, err := cmdA.CombinedOutput(); err != nil {
+			t.Fatalf("ffmpeg audio: %v\n%s", err, string(out))
+		}
+		if _, err := MuxInterleavedMP4File(context.Background(), vPath, aPath, outPath, InterleavedMuxOptions{}); err != nil {
+			t.Fatalf("MuxInterleavedMP4File(movie_timescale=24): %v", err)
+		}
+		verifyFFmpegNullDecode(t, outPath)
+		_, gotFrames := probeVideoStartAndFrames(t, outPath)
+		if gotFrames != 32 {
+			t.Fatalf("got %d frames, want 32", gotFrames)
+		}
+	})
+}
+
+func TestMuxInterleavedMP4_SampleGroupEdgeCases(t *testing.T) {
+	t.Run("FragmentSgpdV2DefaultIndexNotOutOfBounds", func(t *testing.T) {
+		var groups trackSampleGroups
+		traf := &mp4ff.TrafBox{}
+		traf.AddChild(&mp4ff.SgpdBox{
+			Version:                      2,
+			GroupingType:                 "roll",
+			DefaultLength:                2,
+			DefaultGroupDescriptionIndex: 2, // points to 2nd local entry
+			SampleGroupEntries: []mp4ff.SampleGroupEntry{
+				&mp4ff.RollSampleGroupEntry{RollDistance: -1},
+				&mp4ff.RollSampleGroupEntry{RollDistance: -2},
+			},
+		})
+		if err := mergeTrackFragmentSampleGroups(&groups, traf, 0, 4); err != nil {
+			t.Fatalf("mergeTrackFragmentSampleGroups: %v", err)
+		}
+		dt := groups.sgpdByType["roll"]
+		if dt == nil {
+			t.Fatal("missing roll sgpd")
+		}
+		sgpd := dt.buildSgpd()
+		if sgpd == nil || len(sgpd.SampleGroupEntries) != 1 {
+			t.Fatalf("expected 1 interned sgpd entry, got %+v", sgpd)
+		}
+		if int(sgpd.DefaultGroupDescriptionIndex) > len(sgpd.SampleGroupEntries) {
+			t.Fatalf("sgpd default_group_description_index %d exceeds entry count %d",
+				sgpd.DefaultGroupDescriptionIndex, len(sgpd.SampleGroupEntries))
+		}
+		mt := groups.sbgpByKey[sampleGroupKey{groupingType: "roll", param: 0}]
+		if mt == nil || len(mt.sampleCounts) != 1 || mt.sampleCounts[0] != 4 || mt.groupIndices[0] != 1 {
+			t.Fatalf("unexpected sbgp mapping: %+v", mt)
+		}
+	})
+
+	t.Run("CrossParamZeroPaddingPreserved", func(t *testing.T) {
+		var groups trackSampleGroups
+		makeTraf := func(param uint32, dist int16) *mp4ff.TrafBox {
+			traf := &mp4ff.TrafBox{}
+			traf.AddChild(&mp4ff.SgpdBox{
+				Version:            1,
+				GroupingType:       "roll",
+				DefaultLength:      2,
+				SampleGroupEntries: []mp4ff.SampleGroupEntry{&mp4ff.RollSampleGroupEntry{RollDistance: dist}},
+			})
+			traf.AddChild(&mp4ff.SbgpBox{
+				Version:                 1,
+				GroupingType:            "roll",
+				GroupingTypeParameter:   param,
+				SampleCounts:            []uint32{2},
+				GroupDescriptionIndices: []uint32{sbgpFragmentIndexBase + 1},
+			})
+			return traf
+		}
+		// 3 fragments x 2 samples with params 0 -> 7 -> 0.
+		if err := mergeTrackFragmentSampleGroups(&groups, makeTraf(0, -1), 0, 2); err != nil {
+			t.Fatalf("frag 0: %v", err)
+		}
+		if err := mergeTrackFragmentSampleGroups(&groups, makeTraf(7, -2), 2, 2); err != nil {
+			t.Fatalf("frag 1: %v", err)
+		}
+		if err := mergeTrackFragmentSampleGroups(&groups, makeTraf(0, -3), 4, 2); err != nil {
+			t.Fatalf("frag 2: %v", err)
+		}
+
+		expand := func(mt *sampleGroupMapTable) []uint32 {
+			var out []uint32
+			for i, c := range mt.sampleCounts {
+				for range c {
+					out = append(out, mt.groupIndices[i])
+				}
+			}
+			return out
+		}
+		got0 := expand(groups.sbgpByKey[sampleGroupKey{groupingType: "roll", param: 0}])
+		got7 := expand(groups.sbgpByKey[sampleGroupKey{groupingType: "roll", param: 7}])
+		want0 := []uint32{1, 1, 0, 0, 3, 3}
+		want7 := []uint32{0, 0, 2, 2, 0, 0}
+		if len(got0) != len(want0) || len(got7) != len(want7) {
+			t.Fatalf("length mismatch: got0=%v got7=%v", got0, got7)
+		}
+		for i := range want0 {
+			if got0[i] != want0[i] || got7[i] != want7[i] {
+				t.Fatalf("mapping mismatch: got0=%v (want %v), got7=%v (want %v)", got0, want0, got7, want7)
+			}
 		}
 	})
 }

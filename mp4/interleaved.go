@@ -757,13 +757,19 @@ func resolveTrackElst(track, peer *parsedTrack, movieTimescale uint32, allowTFDT
 					continue
 				}
 				// Validate that a finite media edit does not significantly exceed
-				// the available presentation span (allow 10ms + 1 tick rounding slack).
+				// the available presentation span. Allow at least one source movie
+				// tick (since muxers such as FFmpeg round segment_duration up to
+				// whole source movie ticks) plus 10ms / 2 ticks slack.
 				reqMedia, err := checkedMulDivRound(e.SegmentDuration, uint64(track.Mdhd.Timescale), uint64(srcMovieTS))
 				if err != nil {
 					return nil, 0, err
 				}
+				srcTickMedia, err := checkedMulDivCeil(1, uint64(track.Mdhd.Timescale), uint64(srcMovieTS))
+				if err != nil {
+					return nil, 0, err
+				}
 				availMedia := presEnd - mt
-				slack := uint64(track.Mdhd.Timescale)/100 + 2
+				slack := max(uint64(track.Mdhd.Timescale)/100+2, srcTickMedia+2)
 				if reqMedia > availMedia+slack {
 					return nil, 0, fmt.Errorf("edit list segment duration (%d ticks) exceeds available media (%d ticks)", reqMedia, availMedia)
 				}
@@ -789,6 +795,11 @@ func resolveTrackElst(track, peer *parsedTrack, movieTimescale uint32, allowTFDT
 			// conversion so we never emit an illegal {SegmentDuration:0, MediaTime:-1}.
 			if e.MediaTime == -1 && e.SegmentDuration == 0 {
 				continue
+			}
+			// Reject finite media edits that round down to zero so they are never
+			// re-interpreted as indefinite edits (segment_duration == 0) on re-read.
+			if e.MediaTime >= 0 && e.SegmentDuration == 0 {
+				return nil, 0, errors.New("edit list finite segment duration rounds to zero")
 			}
 			// Merge consecutive leading empty edits (e.g. relDelay + existing empty edit).
 			if e.MediaTime == -1 && len(out) > 0 && out[len(out)-1].MediaTime == -1 {
@@ -841,6 +852,9 @@ func resolveTrackElst(track, peer *parsedTrack, movieTimescale uint32, allowTFDT
 		mediaDur, err := checkedMulDivRound(mediaSpan, uint64(movieTimescale), uint64(track.Mdhd.Timescale))
 		if err != nil {
 			return nil, 0, err
+		}
+		if mediaDur == 0 {
+			return nil, 0, errors.New("tfdt alignment media duration rounds to zero")
 		}
 		if emptyDur > math.MaxUint64-mediaDur {
 			return nil, 0, errors.New("tfdt alignment duration overflow")

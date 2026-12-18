@@ -138,6 +138,9 @@ func (t *sampleGroupDescTable) buildSgpd() *mp4ff.SgpdBox {
 		DefaultGroupDescriptionIndex: t.defaultGroupID,
 		SampleGroupEntries:           t.entries,
 	}
+	if int(box.DefaultGroupDescriptionIndex) > len(t.entries) {
+		box.DefaultGroupDescriptionIndex = 0
+	}
 	if box.Version < 1 {
 		box.Version = 1
 	}
@@ -1741,25 +1744,32 @@ func mergeTrackFragmentSampleGroups(
 		dt := groups.sgpdByType[gt]
 		if dt == nil {
 			var ver byte = 1
-			var flags, defID uint32
+			var flags uint32
 			if fg != nil {
-				ver, flags, defID = fg.Version, fg.Flags, fg.DefaultGroupDescriptionIndex
+				ver, flags = fg.Version, fg.Flags
 			}
-			dt = newSampleGroupDescTable(gt, ver, flags, defID)
+			// Do not inherit fragment-local DefaultGroupDescriptionIndex into the
+			// global sgpd table because internEntry remaps indices and fragment
+			// defaults are materialized into explicit sbgp runs below.
+			dt = newSampleGroupDescTable(gt, ver, flags, 0)
 			groups.sgpdByType[gt] = dt
 			groups.sgpdOrder = append(groups.sgpdOrder, gt)
 		}
 		return dt
 	}
 
-	// Handle fragment sgpd boxes with DefaultGroupDescriptionIndex > 0 even when
-	// no sbgp box accompanies them (ISO/IEC 14496-12 sgpd v2 default grouping).
-	sbgpTypes := make(map[string]bool, len(fragSbgps))
+	seenInFrag := make(map[sampleGroupKey]bool, len(fragSbgps)+len(fragSgpds))
+
+	// Handle fragment sgpd boxes with DefaultGroupDescriptionIndex > 0 when no
+	// explicit param=0 sbgp accompanies them (ISO/IEC 14496-12 sgpd v2 default).
+	hasExplicitParam0 := make(map[string]bool, len(fragSbgps))
 	for _, sbgp := range fragSbgps {
-		sbgpTypes[sbgp.GroupingType] = true
+		if sbgp.GroupingTypeParameter == 0 {
+			hasExplicitParam0[sbgp.GroupingType] = true
+		}
 	}
 	for gt, fg := range fragSgpds {
-		if fg.DefaultGroupDescriptionIndex == 0 || sbgpTypes[gt] {
+		if fg.DefaultGroupDescriptionIndex == 0 || hasExplicitParam0[gt] {
 			continue
 		}
 		dt := ensureDescTable(gt, fg)
@@ -1803,11 +1813,10 @@ func mergeTrackFragmentSampleGroups(
 				groups.sbgpOrder = append(groups.sbgpOrder, key)
 			}
 			mt.appendRun(fragSamples, mapped)
-			sbgpTypes[gt] = true
+			seenInFrag[key] = true
 		}
 	}
 
-	seenInFrag := make(map[sampleGroupKey]bool, len(fragSbgps))
 	for _, sbgp := range fragSbgps {
 		key := sampleGroupKey{groupingType: sbgp.GroupingType, param: sbgp.GroupingTypeParameter}
 		if seenInFrag[key] {
@@ -1835,8 +1844,15 @@ func mergeTrackFragmentSampleGroups(
 			}
 			groups.sbgpByKey[key] = mt
 			groups.sbgpOrder = append(groups.sbgpOrder, key)
-		} else if mt.version != sbgp.Version || mt.flags != sbgp.Flags {
-			return fmt.Errorf("mp4: inconsistent sbgp version/flags for %q", sbgp.GroupingType)
+		} else if mt.flags != sbgp.Flags {
+			return fmt.Errorf("mp4: inconsistent sbgp flags for %q", sbgp.GroupingType)
+		} else if mt.version != sbgp.Version {
+			// Allow upgrading param=0 implicit v0 mapping to explicit v1.
+			if key.param == 0 && mt.version == 0 && sbgp.Version == 1 {
+				mt.version = 1
+			} else if !(key.param == 0 && mt.version == 1 && sbgp.Version == 0) {
+				return fmt.Errorf("mp4: inconsistent sbgp version for %q", sbgp.GroupingType)
+			}
 		}
 
 		var covered uint64
@@ -1881,7 +1897,7 @@ func mergeTrackFragmentSampleGroups(
 
 	if fragSamples > 0 {
 		for _, key := range groups.sbgpOrder {
-			if !seenInFrag[key] && !(key.param == 0 && sbgpTypes[key.groupingType]) {
+			if !seenInFrag[key] {
 				groups.sbgpByKey[key].appendRun(fragSamples, 0)
 			}
 		}
