@@ -1,0 +1,532 @@
+package hls
+
+import (
+	"bufio"
+	"encoding/base64"
+	"fmt"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+const (
+	// PlayReadyKeyFormat is the HLS KEYFORMAT value for Microsoft PlayReady.
+	PlayReadyKeyFormat = "com.microsoft.playready"
+	// WidevineKeyFormat is the HLS KEYFORMAT UUID URI for Google Widevine.
+	WidevineKeyFormat = "urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"
+)
+
+// VideoCodecPolicy selects the preferred video codec family for HLS music videos.
+type VideoCodecPolicy string
+
+const (
+	// VideoCodecHEVC prefers HEVC (hvc1/hev1/dvh1), falling back to H.264/AVC.
+	VideoCodecHEVC VideoCodecPolicy = "hevc"
+	// VideoCodecH264 prefers H.264/AVC (avc1/avc3), falling back to HEVC.
+	VideoCodecH264 VideoCodecPolicy = "h264"
+)
+
+// VideoDynamicRange selects the preferred video dynamic range when HEVC is used.
+type VideoDynamicRange string
+
+const (
+	// VideoRangeHDR prefers HDR10/HLG (non-Dolby Vision) and falls back to SDR.
+	VideoRangeHDR VideoDynamicRange = "hdr"
+	// VideoRangeDV prefers Dolby Vision, then HDR10/HLG, then SDR.
+	VideoRangeDV VideoDynamicRange = "dv"
+	// VideoRangeSDR prefers standard dynamic range only, avoiding HDR/DV when SDR exists.
+	VideoRangeSDR VideoDynamicRange = "sdr"
+)
+
+// VideoAudioPolicy selects the preferred independent audio rendition for HLS music videos.
+type VideoAudioPolicy string
+
+const (
+	// VideoAudioAAC prefers stereo AAC (mp4a).
+	VideoAudioAAC VideoAudioPolicy = "aac"
+	// VideoAudioAtmos prefers Dolby Atmos (ec-3), falling back to AC-3 then AAC.
+	VideoAudioAtmos VideoAudioPolicy = "atmos"
+	// VideoAudioAC3 prefers Dolby Digital (ac-3), falling back to AAC.
+	VideoAudioAC3 VideoAudioPolicy = "ac3"
+)
+
+// MVSelectOptions configures [OrderMVVideoVariants].
+type MVSelectOptions struct {
+	// Quality is the maximum resolution tier: "best", "2160p"/"4k", "1080p",
+	// "720p", "480p", or "sd". Empty defaults to "best".
+	Quality string
+	// Codec selects HEVC vs H.264 preference. Empty defaults to VideoCodecHEVC.
+	Codec VideoCodecPolicy
+	// DynamicRange selects HDR/DV/SDR preference for HEVC variants. Empty defaults to VideoRangeHDR.
+	DynamicRange VideoDynamicRange
+	// Allow4K controls whether variants above 1080p are eligible.
+	Allow4K bool
+	// AllowPlayReadySL3000 controls whether variants admitting PlayReady SL3000 are eligible.
+	AllowPlayReadySL3000 bool
+	// AllowWidevineL1 controls whether variants admitting Widevine hardware DRM (L1) are eligible.
+	AllowWidevineL1 bool
+}
+
+// DRMKey holds one #EXT-X-KEY declaration from a multi-DRM HLS media playlist.
+type DRMKey struct {
+	Format   string // Normalized KEYFORMAT (e.g. PlayReadyKeyFormat, WidevineKeyFormat, FairPlayKeyFormat)
+	Method   string // METHOD (e.g. SAMPLE-AES, SAMPLE-AES-CTR)
+	URI      string // Raw URI attribute
+	IV       string // Optional IV attribute
+	InitData []byte // Decoded base64 payload for data: URIs
+}
+
+// EncryptedMediaPlaylist holds the parsed initialization map, segments, and
+// multi-DRM #EXT-X-KEY declarations of an HLS video or audio media playlist.
+type EncryptedMediaPlaylist struct {
+	InitURI   string
+	InitRange *ByteRange
+	Segments  []Segment
+	Keys      []DRMKey
+	Duration  float64
+	EndList   bool
+}
+
+// KeyFor returns the first DRMKey matching format (case-insensitive).
+func (p EncryptedMediaPlaylist) KeyFor(format string) (DRMKey, bool) {
+	want := strings.ToLower(strings.TrimSpace(format))
+	for _, k := range p.Keys {
+		if strings.EqualFold(k.Format, want) {
+			return k, true
+		}
+	}
+	return DRMKey{}, false
+}
+
+// ParseEncryptedMediaPlaylist parses a multi-DRM HLS media playlist (such as
+// Apple Music's separate video and audio MV renditions), retaining FairPlay,
+// PlayReady, and Widevine #EXT-X-KEY entries alongside #EXT-X-MAP and segments.
+func ParseEncryptedMediaPlaylist(body, baseURL string) (EncryptedMediaPlaylist, error) {
+	sc := bufio.NewScanner(strings.NewReader(body))
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+
+	var out EncryptedMediaPlaylist
+	var currentMapURI string
+	var currentMapRange *ByteRange
+	var pendingDur float64
+	var pendingRange *ByteRange
+	var pendingPDT string
+	var pendingDiscont bool
+	var seqOffset int64
+	var mediaSeq int64
+
+	seenKeys := make(map[string]struct{})
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		switch {
+		case line == "":
+			continue
+		case strings.HasPrefix(line, "#EXT-X-MEDIA-SEQUENCE:"):
+			raw := strings.TrimSpace(strings.TrimPrefix(line, "#EXT-X-MEDIA-SEQUENCE:"))
+			if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n >= 0 {
+				mediaSeq = n
+			}
+		case line == "#EXT-X-ENDLIST":
+			out.EndList = true
+		case line == "#EXT-X-DISCONTINUITY":
+			pendingDiscont = true
+		case strings.HasPrefix(line, "#EXT-X-PROGRAM-DATE-TIME:"):
+			pendingPDT = strings.TrimSpace(strings.TrimPrefix(line, "#EXT-X-PROGRAM-DATE-TIME:"))
+		case strings.HasPrefix(line, "#EXT-X-KEY:"):
+			attrs := ParseAttrs(strings.TrimPrefix(line, "#EXT-X-KEY:"))
+			if strings.EqualFold(attrs["METHOD"], "NONE") {
+				continue
+			}
+			key, ok := parseDRMKey(attrs)
+			if !ok {
+				continue
+			}
+			dedup := key.Format + "|" + key.URI
+			if _, dup := seenKeys[dedup]; !dup {
+				seenKeys[dedup] = struct{}{}
+				out.Keys = append(out.Keys, key)
+			}
+		case strings.HasPrefix(line, "#EXT-X-MAP:"):
+			attrs := ParseAttrs(strings.TrimPrefix(line, "#EXT-X-MAP:"))
+			var brPtr *ByteRange
+			if raw := attrs["BYTERANGE"]; raw != "" {
+				if br, err := ParseByteRange(raw); err == nil {
+					brCopy := br
+					brPtr = &brCopy
+				}
+			}
+			if u := attrs["URI"]; u != "" {
+				resolved := ResolveURL(baseURL, u)
+				currentMapURI = resolved
+				currentMapRange = brPtr
+				if out.InitURI == "" {
+					out.InitURI = resolved
+					out.InitRange = brPtr
+				}
+			}
+		case strings.HasPrefix(line, "#EXTINF:"):
+			raw := strings.TrimPrefix(line, "#EXTINF:")
+			raw, _, _ = strings.Cut(raw, ",")
+			if f, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil && f > 0 && !math.IsNaN(f) && !math.IsInf(f, 0) {
+				pendingDur = f
+				out.Duration += f
+			}
+		case strings.HasPrefix(line, "#EXT-X-BYTERANGE:"):
+			raw := strings.TrimPrefix(line, "#EXT-X-BYTERANGE:")
+			if br, err := ParseByteRange(raw); err == nil {
+				pendingRange = &br
+			}
+		case strings.HasPrefix(line, "#"):
+			continue
+		default:
+			segURI := ResolveURL(baseURL, line)
+			resolveImplicitByteRange(pendingRange, segURI, out.Segments, currentMapURI, currentMapRange)
+			out.Segments = append(out.Segments, Segment{
+				URI:             segURI,
+				MapURI:          currentMapURI,
+				MapRange:        currentMapRange,
+				ByteRange:       pendingRange,
+				Duration:        pendingDur,
+				MediaSequence:   mediaSeq + seqOffset,
+				ProgramDateTime: pendingPDT,
+				Discontinuity:   pendingDiscont,
+			})
+			seqOffset++
+			pendingDur = 0
+			pendingRange = nil
+			pendingPDT = ""
+			pendingDiscont = false
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return EncryptedMediaPlaylist{}, err
+	}
+	if out.InitURI == "" && len(out.Segments) == 0 {
+		return EncryptedMediaPlaylist{}, ErrNoSegments
+	}
+	return out, nil
+}
+
+func parseDRMKey(attrs map[string]string) (DRMKey, bool) {
+	uri := strings.TrimSpace(attrs["URI"])
+	if uri == "" {
+		return DRMKey{}, false
+	}
+	format := strings.ToLower(strings.TrimSpace(attrs["KEYFORMAT"]))
+	switch {
+	case format == PlayReadyKeyFormat:
+	case format == WidevineKeyFormat:
+	case format == FairPlayKeyFormat || (format == "" && strings.HasPrefix(uri, "skd://")):
+		format = FairPlayKeyFormat
+	case format == "" && strings.HasPrefix(uri, "data:") && strings.Contains(uri, "base64,"):
+		if strings.Contains(strings.ToUpper(uri), "UTF-16") {
+			format = PlayReadyKeyFormat
+		} else {
+			format = WidevineKeyFormat
+		}
+	default:
+		if format == "" {
+			return DRMKey{}, false
+		}
+	}
+	var initData []byte
+	if _, b64, ok := strings.Cut(uri, "base64,"); ok {
+		if raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64)); err == nil && len(raw) > 0 {
+			initData = raw
+		}
+	}
+	return DRMKey{
+		Format:   format,
+		Method:   strings.TrimSpace(attrs["METHOD"]),
+		URI:      uri,
+		IV:       strings.TrimSpace(attrs["IV"]),
+		InitData: initData,
+	}, true
+}
+
+// EffectiveHeight classifies a video variant into a canonical vertical tier
+// (2160, 1080, 720, 480, 360) while accounting for wide aspect-ratio masters
+// (for example 2.39:1 4K at 3832x1608).
+func (v VideoVariant) EffectiveHeight() int {
+	switch {
+	case v.Height >= 2000 || v.Width >= 3200:
+		return 2160
+	case v.Height >= 1000 || v.Width >= 1600:
+		return 1080
+	case v.Height >= 680 || v.Width >= 1100:
+		return 720
+	case v.Height >= 440 || v.Width >= 700:
+		return 480
+	case v.Height > 0:
+		return v.Height
+	default:
+		return 0
+	}
+}
+
+// IsDolbyVision reports whether v declares a Dolby Vision video codec (dvh1/dvhe).
+func (v VideoVariant) IsDolbyVision() bool {
+	low := strings.ToLower(v.Codecs)
+	return strings.Contains(low, "dvh1") || strings.Contains(low, "dvhe")
+}
+
+// IsHDR reports whether v declares HDR10 (PQ) or HLG without Dolby Vision.
+func (v VideoVariant) IsHDR() bool {
+	if v.IsDolbyVision() {
+		return false
+	}
+	vr := strings.ToUpper(strings.TrimSpace(v.VideoRange))
+	return vr == "PQ" || vr == "HLG"
+}
+
+// IsSDR reports whether v is standard dynamic range.
+func (v VideoVariant) IsSDR() bool {
+	return !v.IsDolbyVision() && !v.IsHDR()
+}
+
+// AllowsPlayReadySL3000 reports whether v's ALLOWED-CPC declares PlayReady SL3000.
+func (v VideoVariant) AllowsPlayReadySL3000() bool {
+	cpc := strings.ToLower(strings.TrimSpace(v.AllowedCPC))
+	return strings.Contains(cpc, "playready") && strings.Contains(cpc, "sl3000")
+}
+
+// AllowsWidevineHardware reports whether v's ALLOWED-CPC declares Widevine L1/hardware DRM.
+func (v VideoVariant) AllowsWidevineHardware() bool {
+	cpc := strings.ToLower(strings.TrimSpace(v.AllowedCPC))
+	return strings.Contains(cpc, "widevine_hardware") || (strings.Contains(cpc, WidevineKeyFormat) && strings.Contains(cpc, "hardware"))
+}
+
+// RequiresHardwareDRM reports whether v requires hardware-level DRM (PlayReady SL3000
+// or Widevine L1/hardware) as advertised by ALLOWED-CPC or HDCP-LEVEL=TYPE-1.
+func (v VideoVariant) RequiresHardwareDRM() bool {
+	if v.AllowsPlayReadySL3000() || v.AllowsWidevineHardware() {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(v.HDCP), "TYPE-1")
+}
+
+// OrderMVVideoVariants orders HLS video variants according to opts so callers
+// can attempt the highest-ranked compatible rendition first and fall back
+// deterministically on license rejection or transfer failure.
+func OrderMVVideoVariants(variants []VideoVariant, opts MVSelectOptions) ([]VideoVariant, error) {
+	tier := strings.ToLower(strings.TrimSpace(opts.Quality))
+	if tier == "" {
+		tier = "best"
+	}
+	maxTierHeight := 0
+	switch tier {
+	case "best", "4k", "2160p":
+		maxTierHeight = 2160
+	case "1080p":
+		maxTierHeight = 1080
+	case "720p":
+		maxTierHeight = 720
+	case "480p", "sd":
+		maxTierHeight = 480
+	default:
+		return nil, fmt.Errorf("hls: unknown video quality %q", opts.Quality)
+	}
+	if !opts.Allow4K && maxTierHeight > 1080 {
+		maxTierHeight = 1080
+	}
+
+	codecPref := opts.Codec
+	if codecPref == "" {
+		codecPref = VideoCodecHEVC
+	}
+	rangePref := opts.DynamicRange
+	if rangePref == "" {
+		rangePref = VideoRangeHDR
+	}
+
+	var videos []VideoVariant
+	for _, v := range variants {
+		if !v.IsVideo() || strings.TrimSpace(v.URI) == "" {
+			continue
+		}
+		if v.RequiresHardwareDRM() {
+			canPR := opts.AllowPlayReadySL3000 && (v.AllowsPlayReadySL3000() || !v.AllowsWidevineHardware())
+			canWV := opts.AllowWidevineL1 && v.AllowsWidevineHardware()
+			if !canPR && !canWV {
+				continue
+			}
+		}
+		videos = append(videos, v)
+	}
+	if len(videos) == 0 {
+		return nil, ErrNoVariants
+	}
+
+	var candidates []VideoVariant
+	for _, v := range videos {
+		if v.EffectiveHeight() <= maxTierHeight {
+			candidates = append(candidates, v)
+		}
+	}
+	if len(candidates) == 0 {
+		candidates = slices.Clone(videos)
+	}
+
+	codecScore := func(v VideoVariant) int {
+		if codecPref == VideoCodecH264 {
+			if v.IsAVC() {
+				return 2
+			}
+			return 0
+		}
+		if v.IsHEVC() {
+			return 2
+		}
+		if v.IsAVC() {
+			return 1
+		}
+		return 0
+	}
+	rangeScore := func(v VideoVariant) int {
+		switch rangePref {
+		case VideoRangeDV:
+			if v.IsDolbyVision() {
+				return 3
+			}
+			if v.IsHDR() {
+				return 2
+			}
+			return 1
+		case VideoRangeSDR:
+			if v.IsSDR() {
+				return 3
+			}
+			if v.IsHDR() {
+				return 2
+			}
+			return 1
+		default: // VideoRangeHDR: HDR10/HLG > SDR > DV (avoids Profile 5 tint mismatch on non-DV players)
+			if v.IsHDR() {
+				return 3
+			}
+			if v.IsSDR() {
+				return 2
+			}
+			return 1
+		}
+	}
+
+	slices.SortStableFunc(candidates, func(a, b VideoVariant) int {
+		if ah, bh := a.EffectiveHeight(), b.EffectiveHeight(); ah != bh {
+			return bh - ah
+		}
+		if ac, bc := codecScore(a), codecScore(b); ac != bc {
+			return bc - ac
+		}
+		if ar, br := rangeScore(a), rangeScore(b); ar != br {
+			return br - ar
+		}
+		if a.Width*a.Height != b.Width*b.Height {
+			return b.Width*b.Height - a.Width*a.Height
+		}
+		if a.FrameRate != b.FrameRate {
+			if b.FrameRate > a.FrameRate {
+				return 1
+			}
+			return -1
+		}
+		return b.Bandwidth - a.Bandwidth
+	})
+	return candidates, nil
+}
+
+// SelectMVAudioRendition chooses an independent #EXT-X-MEDIA audio rendition
+// for an HLS music video according to policy (AAC stereo, Atmos E-AC-3, or AC-3).
+func SelectMVAudioRendition(master *MasterPlaylist, v VideoVariant, policy VideoAudioPolicy) (MediaRendition, bool) {
+	if master == nil {
+		return MediaRendition{}, false
+	}
+	all := master.AudioRenditions("")
+	if len(all) == 0 {
+		return MediaRendition{}, false
+	}
+	if policy == "" {
+		policy = VideoAudioAAC
+	}
+
+	isAtmos := func(r MediaRendition) bool {
+		g := strings.ToLower(r.GroupID)
+		c := strings.ToLower(r.Channels)
+		return (strings.Contains(g, "atmos") || strings.Contains(g, "ec3") || strings.Contains(c, "joc")) && !r.IsSpatialDownmix()
+	}
+	isAC3 := func(r MediaRendition) bool {
+		g := strings.ToLower(r.GroupID)
+		return strings.Contains(g, "ac3") && !isAtmos(r) && !r.IsSpatialDownmix()
+	}
+	isStereoAAC := func(r MediaRendition) bool {
+		return !isAtmos(r) && !isAC3(r) && !r.IsSpatialDownmix()
+	}
+
+	score := func(r MediaRendition) int {
+		switch policy {
+		case VideoAudioAtmos:
+			if isAtmos(r) {
+				return 4
+			}
+			if isAC3(r) {
+				return 3
+			}
+			if isStereoAAC(r) {
+				return 2
+			}
+			return 1
+		case VideoAudioAC3:
+			if isAC3(r) {
+				return 4
+			}
+			if isStereoAAC(r) {
+				return 3
+			}
+			if isAtmos(r) {
+				return 2
+			}
+			return 1
+		default: // VideoAudioAAC
+			if isStereoAAC(r) {
+				if v.Audio != "" && r.GroupID == v.Audio {
+					return 5
+				}
+				return 4
+			}
+			if isAC3(r) {
+				return 2
+			}
+			if isAtmos(r) {
+				return 2
+			}
+			return 1
+		}
+	}
+
+	best := all[0]
+	for _, r := range all[1:] {
+		if sr, sb := score(r), score(best); sr != sb {
+			if sr > sb {
+				best = r
+			}
+			continue
+		}
+		if r.BitrateHint() != best.BitrateHint() {
+			if r.BitrateHint() > best.BitrateHint() {
+				best = r
+			}
+			continue
+		}
+		if r.Default != best.Default {
+			if r.Default {
+				best = r
+			}
+			continue
+		}
+		if r.Autoselect && !best.Autoselect {
+			best = r
+		}
+	}
+	return best, true
+}

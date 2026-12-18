@@ -17,7 +17,49 @@ const (
 	playUserHeader = "X-Apple-Music-User-Token"
 	// DefaultLyricsScript is the standard Latin transliteration script parameter.
 	DefaultLyricsScript = "en-Latn"
+
+	// KeySystemFairPlay identifies Apple FairPlay Streaming on acquireWebPlaybackLicense.
+	KeySystemFairPlay = "com.apple.fps"
+	// KeySystemPlayReady identifies Microsoft PlayReady on acquireWebPlaybackLicense.
+	KeySystemPlayReady = "com.microsoft.playready"
+	// KeySystemWidevine identifies Google Widevine on acquireWebPlaybackLicense.
+	KeySystemWidevine = "com.widevine.alpha"
 )
+
+// LicenseError reports an explicit rejection returned by Apple's
+// acquireWebPlaybackLicense endpoint (non-zero status or errorCode).
+type LicenseError struct {
+	KeySystem       string
+	Status          int
+	ErrorCode       string
+	CustomerMessage string
+}
+
+func (e LicenseError) Error() string {
+	sys := e.KeySystem
+	if sys == "" {
+		sys = "drm"
+	}
+	if e.CustomerMessage != "" {
+		return fmt.Sprintf("ampapi: acquireWebPlaybackLicense (%s) rejected (status=%d errorCode=%s: %s)", sys, e.Status, e.ErrorCode, e.CustomerMessage)
+	}
+	if e.ErrorCode != "" {
+		return fmt.Sprintf("ampapi: acquireWebPlaybackLicense (%s) rejected (status=%d errorCode=%s)", sys, e.Status, e.ErrorCode)
+	}
+	return fmt.Sprintf("ampapi: acquireWebPlaybackLicense (%s) rejected (status=%d)", sys, e.Status)
+}
+
+// NonRetryable reports true: retrying the exact same device/key-system rejection
+// yields the same server verdict.
+func (LicenseError) NonRetryable() bool { return true }
+
+// WebPlaybackVideo describes the HLS master playlist and key metadata returned
+// by Apple's webPlayback endpoint for a catalog music video.
+type WebPlaybackVideo struct {
+	HLSPlaylistURL string
+	KeyCertURL     string
+	KeyServerURL   string
+}
 
 var (
 	// ErrNoLyrics indicates Apple returned a lyrics response with no TTML or text payload.
@@ -273,20 +315,72 @@ func (c *Client) WebPlaybackFairPlayAssets(ctx context.Context, mediaUserToken, 
 	return assets, nil
 }
 
-// AcquireWebPlaybackFairPlayLicense exchanges a FairPlay SPC for a CKC license
-// against Apple's acquireWebPlaybackLicense endpoint using key-system
-// "com.apple.fps" and mediaUserToken.
-func (c *Client) AcquireWebPlaybackFairPlayLicense(ctx context.Context, mediaUserToken, adamID, keyURI string, spc []byte) ([]byte, error) {
+// WebPlaybackMusicVideo requests Apple's webPlayback endpoint for catalog music
+// video adamID and returns its HLS master playlist URL.
+func (c *Client) WebPlaybackMusicVideo(ctx context.Context, mediaUserToken, adamID string) (WebPlaybackVideo, error) {
 	adamID = strings.TrimSpace(adamID)
+	if adamID == "" {
+		return WebPlaybackVideo{}, NonRetryableError("empty adamID")
+	}
+	var out struct {
+		FailureType     json.RawMessage `json:"failureType"`
+		CustomerMessage string          `json:"customerMessage"`
+		SongList        *[]struct {
+			HLSPlaylistURL string `json:"hls-playlist-url"`
+			KeyCertURL     string `json:"hls-key-cert-url"`
+			KeyServerURL   string `json:"hls-key-server-url"`
+			Assets         []struct {
+				URL string `json:"URL"`
+			} `json:"assets"`
+		} `json:"songList"`
+	}
+	payload := map[string]any{
+		"salableAdamId": adamID,
+	}
+	if err := c.PostWebPlayback(ctx, c.webPlaybackURL, mediaUserToken, payload, &out); err != nil {
+		return WebPlaybackVideo{}, fmt.Errorf("webPlayback music video: %w", err)
+	}
+	if err := CheckPlaybackError(out.FailureType, out.CustomerMessage); err != nil {
+		return WebPlaybackVideo{}, err
+	}
+	if out.SongList == nil || len(*out.SongList) == 0 {
+		return WebPlaybackVideo{}, errors.New("webPlayback music video: empty songList response")
+	}
+	for _, song := range *out.SongList {
+		master := strings.TrimSpace(song.HLSPlaylistURL)
+		if master == "" {
+			for _, a := range song.Assets {
+				if u := strings.TrimSpace(a.URL); u != "" && isWebPlaybackHLSURL(u) {
+					master = u
+					break
+				}
+			}
+		}
+		if master != "" {
+			return WebPlaybackVideo{
+				HLSPlaylistURL: master,
+				KeyCertURL:     strings.TrimSpace(song.KeyCertURL),
+				KeyServerURL:   strings.TrimSpace(song.KeyServerURL),
+			}, nil
+		}
+	}
+	return WebPlaybackVideo{}, NonRetryableError("Apple Music webPlayback returned no HLS playlist for music video")
+}
+
+// AcquireWebPlaybackLicense exchanges a FairPlay, PlayReady, or Widevine
+// challenge against Apple's acquireWebPlaybackLicense endpoint.
+func (c *Client) AcquireWebPlaybackLicense(ctx context.Context, mediaUserToken, adamID, keySystem, keyURI string, challenge []byte) ([]byte, error) {
+	adamID = strings.TrimSpace(adamID)
+	keySystem = strings.TrimSpace(keySystem)
 	keyURI = strings.TrimSpace(keyURI)
-	if adamID == "" || keyURI == "" || len(spc) == 0 {
-		return nil, NonRetryableError("acquireWebPlaybackLicense requires adamID, keyURI, and SPC")
+	if adamID == "" || keySystem == "" || keyURI == "" || len(challenge) == 0 {
+		return nil, NonRetryableError("acquireWebPlaybackLicense requires adamID, keySystem, keyURI, and challenge")
 	}
 	payload := map[string]any{
 		"adamId":         adamID,
-		"challenge":      base64.StdEncoding.EncodeToString(spc),
+		"challenge":      base64.StdEncoding.EncodeToString(challenge),
 		"isLibrary":      false,
-		"key-system":     "com.apple.fps",
+		"key-system":     keySystem,
 		"uri":            keyURI,
 		"user-initiated": true,
 	}
@@ -323,17 +417,29 @@ func (c *Client) AcquireWebPlaybackFairPlayLicense(ctx context.Context, mediaUse
 				CustomerMessage: strings.TrimSpace(out.CustomerMessage),
 			}
 		}
-		return nil, fmt.Errorf("ampapi: Apple Music acquireWebPlaybackLicense rejected SPC (status=%d errorCode=%v)", out.Status, out.ErrorCode)
+		return nil, LicenseError{
+			KeySystem:       keySystem,
+			Status:          out.Status,
+			ErrorCode:       normalizeFailureType(out.ErrorCode),
+			CustomerMessage: strings.TrimSpace(out.CustomerMessage),
+		}
 	}
 	lic := strings.TrimSpace(out.License)
 	if lic == "" {
 		return nil, errors.New("ampapi: Apple Music acquireWebPlaybackLicense returned no license")
 	}
-	ckc, err := base64.StdEncoding.DecodeString(lic)
+	raw, err := base64.StdEncoding.DecodeString(lic)
 	if err != nil {
-		return nil, fmt.Errorf("decode acquireWebPlaybackLicense CKC: %w", err)
+		return nil, fmt.Errorf("decode acquireWebPlaybackLicense payload: %w", err)
 	}
-	return ckc, nil
+	return raw, nil
+}
+
+// AcquireWebPlaybackFairPlayLicense exchanges a FairPlay SPC for a CKC license
+// against Apple's acquireWebPlaybackLicense endpoint using key-system
+// "com.apple.fps" and mediaUserToken.
+func (c *Client) AcquireWebPlaybackFairPlayLicense(ctx context.Context, mediaUserToken, adamID, keyURI string, spc []byte) ([]byte, error) {
+	return c.AcquireWebPlaybackLicense(ctx, mediaUserToken, adamID, KeySystemFairPlay, keyURI, spc)
 }
 
 func parseFailureType(raw json.RawMessage) string {
