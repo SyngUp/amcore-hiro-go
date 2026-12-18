@@ -460,7 +460,7 @@ func patchClassicCodecBoxes(buf []byte, handlers []string, allowedTracks map[int
 			allowed[h] = true
 		}
 	}
-	entryMap := map[string]string{"drms": "mp4a", "drmi": "avc1", "p608": "c608"}
+	entryMap := map[string]string{"drms": "mp4a", "drmi": "avc1", "encv": "avc1", "enca": "mp4a", "p608": "c608"}
 	for _, b := range iterRawBoxes(buf, moov.payload, moov.end) {
 		if b.typ != "trak" {
 			continue
@@ -486,11 +486,15 @@ func patchClassicCodecBoxes(buf []byte, handlers []string, allowedTracks map[int
 				break
 			}
 			seen++
+			children := classicSampleEntryChildren(buf, handler, e.payload, e.end)
 			if newTag, ok := entryMap[e.typ]; ok {
+				if orig := classicSampleEntryOriginalFormat(buf, children); orig != "" {
+					newTag = orig
+				}
 				copy(buf[e.start+4:e.start+8], newTag)
 				counts[newTag]++
 			}
-			for _, c := range classicSampleEntryChildren(buf, handler, e.payload, e.end) {
+			for _, c := range children {
 				if c.typ == "sinf" {
 					copy(buf[c.start+4:c.start+8], "free")
 					clear(buf[c.payload:c.end])
@@ -500,6 +504,32 @@ func patchClassicCodecBoxes(buf []byte, handlers []string, allowedTracks map[int
 		}
 	}
 	return counts
+}
+
+// classicSampleEntryOriginalFormat extracts the 4-byte original codec tag from
+// sinf/frma inside an encrypted sample entry (for example "hvc1" or "avc1").
+func classicSampleEntryOriginalFormat(buf []byte, children []rawBox) string {
+	for _, c := range children {
+		if c.typ != "sinf" {
+			continue
+		}
+		frma, ok := findRawBox(buf, c.payload, c.end, "frma")
+		if !ok || frma.payload+4 > frma.end {
+			continue
+		}
+		tag := buf[frma.payload : frma.payload+4]
+		valid := true
+		for _, b := range tag {
+			if b < 0x20 || b > 0x7e {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			return string(tag)
+		}
+	}
+	return ""
 }
 
 // patchClassicFtyp rewrites protected "M4P " brands in an ftyp box to "M4A "

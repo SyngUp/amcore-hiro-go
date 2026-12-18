@@ -21,6 +21,19 @@ const (
 	AdvisoryClean    ItunesAdvisory = 2
 )
 
+// ItunesMediaType represents the iTunes Media Type atom (stik).
+type ItunesMediaType uint8
+
+const (
+	MediaTypeNone       ItunesMediaType = 0
+	MediaTypeMusic      ItunesMediaType = 1
+	MediaTypeAudiobook  ItunesMediaType = 2
+	MediaTypeMusicVideo ItunesMediaType = 6
+	MediaTypeMovie      ItunesMediaType = 9
+	MediaTypeTVShow     ItunesMediaType = 10
+	MediaTypePodcast    ItunesMediaType = 21
+)
+
 // ImageFormat identifies the iTunes covr data atom type indicator.
 type ImageFormat uint32
 
@@ -63,7 +76,8 @@ type TrackTags struct {
 	AlbumArtistSort string
 	ComposerSort    string
 	Advisory        ItunesAdvisory
-	Compilation     bool // cpil (encoded as 1-byte signed BE 0x01 when true)
+	MediaType       ItunesMediaType // stik (encoded as 1-byte signed BE when non-zero)
+	Compilation     bool            // cpil (encoded as 1-byte signed BE 0x01 when true)
 
 	// Apple Music / iTunes numeric identifiers (32-bit or 64-bit).
 	AlbumID      int64 // plID (encoded as 64-bit big-endian integer)
@@ -466,6 +480,9 @@ func populatedStandardAtomTypes(tags TrackTags) []string {
 	if tags.Advisory != AdvisoryNone {
 		out = append(out, "rtng")
 	}
+	if tags.MediaType != MediaTypeNone {
+		out = append(out, "stik")
+	}
 	if tags.Compilation {
 		out = append(out, "cpil")
 	}
@@ -525,6 +542,9 @@ func encodeTrackTagAtoms(tags TrackTags) [][]byte {
 	addText("soco", tags.ComposerSort)
 	if tags.Advisory != AdvisoryNone {
 		atoms = append(atoms, encodeIlstDataAtom("rtng", itunesDataTypeSignedBE, []byte{byte(tags.Advisory)}))
+	}
+	if tags.MediaType != MediaTypeNone {
+		atoms = append(atoms, encodeIlstDataAtom("stik", itunesDataTypeSignedBE, []byte{byte(tags.MediaType)}))
 	}
 	if tags.Compilation {
 		atoms = append(atoms, encodeIlstDataAtom("cpil", itunesDataTypeSignedBE, []byte{1}))
@@ -992,6 +1012,10 @@ func ParseIlstBox(ilstBox []byte) (TrackTags, error) {
 				case 2:
 					tags.Advisory = AdvisoryClean
 				}
+			}
+		case "stik":
+			if len(payload) >= 1 {
+				tags.MediaType = ItunesMediaType(payload[0])
 			}
 		case "cpil":
 			if len(payload) >= 1 {

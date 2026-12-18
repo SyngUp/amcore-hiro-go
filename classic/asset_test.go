@@ -32,9 +32,14 @@ func TestClassicAssetExtractionSelectionAndChunks(t *testing.T) {
 	if err != nil || ordered[0].Flavor != "SDMV" || ordered[1].Flavor != "1080p" {
 		t.Fatalf("ordered = %+v, %v", ordered, err)
 	}
-	desc := describeClassicAsset(assets[1])
-	if desc.QualityTier != "1080p" || desc.Resolution != "1920x1080" {
-		t.Fatalf("describe = %+v", desc)
+	desc := DescribeClassicAsset(assets[1])
+	if desc.QualityTier != "1080p" || desc.Resolution != "" {
+		t.Fatalf("describe without authoritative dims = %+v, want QualityTier=1080p and empty Resolution", desc)
+	}
+	withDims := assets[1]
+	withDims.Metadata = map[string]any{"width": 1920, "height": 1080}
+	if descDims := DescribeClassicAsset(withDims); descDims.Resolution != "1920x1080" {
+		t.Fatalf("describe with authoritative dims = %+v, want 1920x1080", descDims)
 	}
 	payload := make([]byte, 200)
 	for i := range payload {
@@ -55,7 +60,7 @@ func TestClassicAssetExtractionSelectionAndChunks(t *testing.T) {
 	if len(extracted) != 1 || len(extracted[0].Sinfs) != 1 || extracted[0].Sinfs[0].ID != 1 {
 		t.Fatalf("string sinf id not parsed: %+v", extracted)
 	}
-	if tracks := describeClassicAsset(extracted[0]).Tracks; len(tracks) != 1 || tracks[0] != "video" {
+	if tracks := DescribeClassicAsset(extracted[0]).Tracks; len(tracks) != 1 || tracks[0] != "video" {
 		t.Fatalf("string sinf id tracks = %v", tracks)
 	}
 

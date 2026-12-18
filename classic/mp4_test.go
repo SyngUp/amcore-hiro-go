@@ -490,3 +490,33 @@ func TestDecryptMP4PatchesM4PFtypZeroesSinfAndStreamsBitIdentically(t *testing.T
 		t.Fatal("DecryptMP4Stream tail non-seekable mismatch")
 	}
 }
+
+func TestPatchClassicCodecBoxesPreservesFrmaHEVC(t *testing.T) {
+	t.Parallel()
+	hdlrP := make([]byte, 16)
+	copy(hdlrP[8:12], "vide")
+	hdlr := makeTestBox("hdlr", hdlrP)
+	frma := makeTestBox("frma", []byte("hvc1"))
+	sinf := makeTestBox("sinf", frma)
+	entryBody := append(make([]byte, 78), sinf...)
+	entry := makeTestBox("drmi", entryBody)
+	stsdP := make([]byte, 8)
+	binary.BigEndian.PutUint32(stsdP[4:8], 1)
+	stsd := makeTestBox("stsd", append(stsdP, entry...))
+	stbl := makeTestBox("stbl", stsd)
+	minf := makeTestBox("minf", stbl)
+	mdia := makeTestBox("mdia", append(hdlr, minf...))
+	trak := makeTestBox("trak", mdia)
+	moov := makeTestBox("moov", trak)
+
+	counts := patchClassicCodecBoxes(moov, nil, nil)
+	if counts["hvc1"] != 1 || counts["avc1"] != 0 || counts["free"] != 1 {
+		t.Fatalf("patchClassicCodecBoxes counts = %+v, want hvc1=1 avc1=0 free=1", counts)
+	}
+	if !bytes.Contains(moov, []byte("hvc1")) {
+		t.Fatalf("expected patched moov to contain hvc1 sample entry")
+	}
+	if bytes.Contains(moov, []byte("drmi")) || bytes.Contains(moov, []byte("sinf")) {
+		t.Fatalf("expected drmi and sinf to be rewritten")
+	}
+}
