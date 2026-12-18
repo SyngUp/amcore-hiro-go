@@ -25,9 +25,30 @@ type cbcsDecrypter struct {
 // FastPath reports that CBCSDecrypter uses hardware-accelerated AES-CBC.
 func (d *cbcsDecrypter) FastPath() bool { return true }
 
-// NewCBCSDecrypter creates an ISO/IEC 23001-7 CBCS SampleDecrypter.
+// NewCBCSDecrypter creates an ISO/IEC 23001-7 CBCS [SampleDecrypter].
 // defaultIV may be empty, 8 bytes (zero-padded to 16), or 16 bytes.
 // When cryptByteBlock == 0 or skipByteBlock == 0, full-region CBC is used.
+func NewCBCSDecrypter(key, defaultIV []byte, cryptByteBlock, skipByteBlock byte) (SampleDecrypter, error) {
+	return newCBCSDecrypter(key, defaultIV, cryptByteBlock, skipByteBlock)
+}
+
+// NewSampleDecrypter constructs the matching ISO/IEC 23001-7 CBCS or CENC
+// [SampleDecrypter] from the encryption parameters parsed out of an fMP4 init
+// segment.
+func NewSampleDecrypter(enc InitEncryption, key []byte) (SampleDecrypter, error) {
+	switch enc.Scheme {
+	case "", "cbcs":
+		return newCBCSDecrypter(key, enc.DefaultConstantIV, enc.DefaultCryptByteBlock, enc.DefaultSkipByteBlock)
+	case "cenc":
+		if len(enc.DefaultConstantIV) > 0 {
+			return NewCENCDecrypterWithDefaultIV(key, enc.DefaultConstantIV)
+		}
+		return NewCENCDecrypter(key)
+	default:
+		return nil, fmt.Errorf("mp4: unsupported encryption scheme %q", enc.Scheme)
+	}
+}
+
 func newCBCSDecrypter(key, defaultIV []byte, cryptByteBlock, skipByteBlock byte) (*cbcsDecrypter, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
