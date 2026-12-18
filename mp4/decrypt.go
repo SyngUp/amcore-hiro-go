@@ -1327,11 +1327,20 @@ func DecryptSamples(dec SampleDecrypter, samples [][]byte, encs []SampleEncrypti
 // parseMoofSenc parses unread senc boxes in moof using encInfo's default
 // per-sample IV size.
 func parseMoofSenc(moof *mp4ff.MoofBox, encInfo InitEncryption) error {
-	if moof == nil || (encInfo.Scheme != "cenc" && encInfo.DefaultPerSampleIVSize == 0) {
+	if moof == nil {
 		return nil
 	}
+	allowZeroIV := encInfo.Scheme == "cenc" || encInfo.Scheme == "cbcs" || encInfo.Scheme == "cbc2"
 	for _, traf := range moof.Trafs {
 		if ok, parsed := traf.ContainsSencBox(); ok && !parsed {
+			if encInfo.DefaultPerSampleIVSize == 0 && encInfo.Scheme != "cenc" {
+				// CBCS/CBC2 constant-IV tracks use senc for per-sample
+				// subsample maps when the subsample flag is set; a senc
+				// without subsamples carries no usable info with ivSize 0.
+				if !allowZeroIV || traf.Senc == nil || traf.Senc.Flags&0x2 == 0 {
+					continue
+				}
+			}
 			if err := traf.ParseReadSenc(encInfo.DefaultPerSampleIVSize, moof.StartPos); err != nil {
 				return fmt.Errorf("mp4: parse senc: %w", err)
 			}
@@ -1344,47 +1353,7 @@ func parseMoofSenc(moof *mp4ff.MoofBox, encInfo InitEncryption) error {
 // into dst (reusing its backing array). The boolean return reports whether the
 // fragment's samples are encrypted.
 func extractFragmentEncryption(moof *mp4ff.MoofBox, sampleCount int, encInfo InitEncryption, dst []SampleEncryption) ([]SampleEncryption, bool, error) {
-	if moof == nil || sampleCount == 0 {
-		return nil, false, nil
-	}
-	encs := dst[:0]
-	sawSenc := false
-	for _, traf := range moof.Trafs {
-		if traf.Senc == nil {
-			continue
-		}
-		if len(traf.Senc.IVs) == 0 && encInfo.Scheme != "cenc" {
-			continue
-		}
-		sawSenc = true
-		for i, iv := range traf.Senc.IVs {
-			e := SampleEncryption{IV: iv}
-			if len(e.IV) == 0 && len(encInfo.DefaultConstantIV) > 0 {
-				e.IV = encInfo.DefaultConstantIV
-			}
-			if len(traf.Senc.SubSamples) > i {
-				e.SubSamples = traf.Senc.SubSamples[i]
-			}
-			encs = append(encs, e)
-		}
-	}
-	if sawSenc {
-		if len(encs) != sampleCount {
-			return nil, false, fmt.Errorf("senc has %d entries for %d samples", len(encs), sampleCount)
-		}
-		return encs, true, nil
-	}
-	if encInfo.Scheme == "cenc" {
-		if len(encInfo.DefaultConstantIV) > 0 {
-			for range sampleCount {
-				encs = append(encs, SampleEncryption{IV: encInfo.DefaultConstantIV})
-			}
-			return encs, true, nil
-		}
-		// Clear / unencrypted fragment in a mixed CENC stream: pass through untouched.
-		return nil, false, nil
-	}
-	return nil, true, nil
+	return extractCBCSFragmentEncryption(moof, sampleCount, encInfo, dst)
 }
 
 // writeBoxHeader serializes a 32-bit or 64-bit ISO BMFF box header into dst

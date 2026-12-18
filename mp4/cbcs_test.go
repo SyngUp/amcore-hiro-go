@@ -116,6 +116,73 @@ func TestCBCSDecrypterPatternAndSubsamples(t *testing.T) {
 	}
 }
 
+func TestDecryptStreamConstantIVCBCSSubsamples(t *testing.T) {
+	key := bytes.Repeat([]byte{0x51}, 16)
+	iv := bytes.Repeat([]byte{0x62}, 16)
+
+	init := mp4ff.CreateEmptyInit()
+	trak := init.AddEmptyTrack(48000, "audio", "und")
+	trak.Mdia.Minf.Stbl.Stsd.AddChild(makeEncryptedAudioEntry("alac", "cbcs", bytes.Repeat([]byte{0x73}, 16), 0, iv, 1, 9))
+	var in bytes.Buffer
+	if err := init.Encode(&in); err != nil {
+		t.Fatal(err)
+	}
+
+	clearPart := []byte{0x00, 0x00, 0x00, 0x01, 0x65}
+	protectedPlain := make([]byte, 32)
+	for i := range protectedPlain {
+		protectedPlain[i] = byte(0x80 + i)
+	}
+	plain := append(bytes.Clone(clearPart), protectedPlain...)
+	cipherPart := encryptCBCSRegionForTest(key, iv, protectedPlain, 1, 9)
+	sample := append(bytes.Clone(clearPart), cipherPart...)
+
+	// senc v0 flags=2: one sample, one subsample (clear prefix + protected range), constant IV.
+	var sencP []byte
+	sencP = binary.BigEndian.AppendUint32(sencP, 2)
+	sencP = binary.BigEndian.AppendUint32(sencP, 1)
+	sencP = binary.BigEndian.AppendUint16(sencP, 1)
+	sencP = binary.BigEndian.AppendUint16(sencP, uint16(len(clearPart)))
+	sencP = binary.BigEndian.AppendUint32(sencP, uint32(len(protectedPlain)))
+	senc := makeRawBox("senc", sencP)
+
+	var tfhdP [8]byte
+	binary.BigEndian.PutUint32(tfhdP[4:8], 1)
+	tfhd := makeRawBox("tfhd", tfhdP[:])
+	buildTrun := func(dataOff int32) []byte {
+		var p [16]byte
+		binary.BigEndian.PutUint32(p[0:4], 0x000201)
+		binary.BigEndian.PutUint32(p[4:8], 1)
+		binary.BigEndian.PutUint32(p[8:12], uint32(dataOff))
+		binary.BigEndian.PutUint32(p[12:16], uint32(len(sample)))
+		return makeRawBox("trun", p[:])
+	}
+	placeholderMoof := makeRawBox("moof", makeRawBox("traf", append(append(bytes.Clone(tfhd), senc...), buildTrun(0)...)))
+	moof := makeRawBox("moof", makeRawBox("traf", append(append(tfhd, senc...), buildTrun(int32(len(placeholderMoof)+8))...)))
+	seg := append(moof, makeRawBox("mdat", sample)...)
+	in.Write(seg)
+
+	dec, err := newCBCSDecrypter(key, iv, 1, 9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := DecryptStream(context.Background(), &in, &out, func(int, bool) (SampleDecrypter, error) {
+		return dec, nil
+	}, StreamOptions{}); err != nil {
+		t.Fatalf("DecryptStream: %v", err)
+	}
+	var got []byte
+	walkRawBoxes(out.Bytes(), 0, out.Len(), func(boxType string, _, payload, end int) {
+		if boxType == "mdat" {
+			got = out.Bytes()[payload:end]
+		}
+	})
+	if !bytes.Equal(got, plain) {
+		t.Fatalf("DecryptStream constant-IV CBCS subsample mismatch: got %x want %x", got, plain)
+	}
+}
+
 func TestDecryptSegmentMultiMoof(t *testing.T) {
 	key := make([]byte, 16)
 	iv1 := make([]byte, 16)
