@@ -10,6 +10,7 @@ import (
 	"crypto/sha1"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"time"
@@ -111,8 +112,22 @@ func verifyServiceCertificate(raw []byte, provider string, root *rsa.PublicKey) 
 	if len(cert[8]) > 0 {
 		allowed := false
 		for _, usage := range cert[8] {
-			if usage.isNum && (usage.num == 1 || usage.num == 2) {
-				allowed = true
+			// Repeated enums may mix scalar and packed records. Validate
+			// the entire field even after finding a permitted service.
+			if usage.fixed {
+				return nil, errors.New("invalid wire type for service types")
+			}
+			if usage.isNum {
+				allowed = allowed || usage.num == 1 || usage.num == 2
+				continue
+			}
+			for packed := usage.bytes; len(packed) > 0; {
+				v, n := binary.Uvarint(packed)
+				if n <= 0 {
+					return nil, errors.New("invalid packed service types")
+				}
+				allowed = allowed || v == 1 || v == 2
+				packed = packed[n:]
 			}
 		}
 		if !allowed {

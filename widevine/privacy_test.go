@@ -41,6 +41,15 @@ func TestServiceCertificate(t *testing.T) {
 		return encode(field{1, data}, field{2, sig})
 	}
 	cert := sign()
+	for _, packed := range [][]field{
+		{{8, []byte{1}}},
+		{{8, 3}, {8, []byte{4, 2}}},
+		{{8, []byte{0x80, 1}}, {8, []byte{1}}},
+	} {
+		if _, err := d.withServiceCertificate(sign(packed...), provider, &root.PublicKey); err != nil {
+			t.Errorf("packed service types: %v", err)
+		}
+	}
 	if _, err := d.WithServiceCertificate(cert, provider); err == nil {
 		t.Fatal("accepted untrusted root")
 	}
@@ -52,7 +61,9 @@ func TestServiceCertificate(t *testing.T) {
 	for name, b := range map[string][]byte{
 		"missing": nil, "tampered": tampered, "wrong type": encode(field{1, 2}, field{2, cert}),
 		"duplicate": sign(field{7, provider}), "expired": sign(field{12, 1}), "wrong usage": sign(field{8, 3}),
-		"unsupported algorithm": sign(field{9, 2}), "unsigned": encode(field{1, 3}, field{2, serial}),
+		"packed wrong usage":     sign(field{8, []byte{3, 4}}),
+		"truncated packed usage": sign(field{8, 1}, field{8, []byte{2, 0x80}}),
+		"unsupported algorithm":  sign(field{9, 2}), "unsigned": encode(field{1, 3}, field{2, serial}),
 	} {
 		if got, err := d.withServiceCertificate(b, provider, &root.PublicKey); err == nil || got != nil {
 			t.Errorf("accepted %s", name)

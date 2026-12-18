@@ -81,6 +81,10 @@ type xmrScan struct {
 // ParseXMR parses a binary PlayReady XMR license and decrypts its ECC-P256
 // ElGamal-wrapped content keys using encKey.
 func ParseXMR(raw []byte, encKey *ecdsa.PrivateKey) ([]Key, error) {
+	return parseXMR(raw, encKey, false)
+}
+
+func parseXMR(raw []byte, encKey *ecdsa.PrivateKey, allowPadding bool) ([]Key, error) {
 	if encKey == nil {
 		return nil, errors.New("playready: nil encryption private key")
 	}
@@ -97,7 +101,7 @@ func ParseXMR(raw []byte, encKey *ecdsa.PrivateKey) ([]Key, error) {
 	// bytes 8..24: 16-byte rights_id
 
 	scan := &xmrScan{sigOffset: -1}
-	if err := walkXMRObjects(raw[24:], 24, encKey, scan); err != nil {
+	if err := walkXMRObjects(raw[24:], 24, allowPadding, scan); err != nil {
 		return nil, err
 	}
 	if len(scan.contentKeys) == 0 {
@@ -127,15 +131,20 @@ func ParseXMR(raw []byte, encKey *ecdsa.PrivateKey) ([]Key, error) {
 	return keys, nil
 }
 
-func walkXMRObjects(data []byte, base int, encKey *ecdsa.PrivateKey, scan *xmrScan) error {
+func walkXMRObjects(data []byte, base int, allowPadding bool, scan *xmrScan) error {
 	for at := 0; at < len(data); {
+		// Only the legacy raw transport permits whitespace after a complete
+		// top-level object. The MAC itself may end in a whitespace byte.
+		if allowPadding && scan.signature != nil && len(bytes.TrimSpace(data[at:])) == 0 {
+			return nil
+		}
 		if at+8 > len(data) {
 			return errors.New("playready: truncated XMR object header")
 		}
 		flags := binary.BigEndian.Uint16(data[at : at+2])
 		objType := binary.BigEndian.Uint16(data[at+2 : at+4])
 		objLen := int(binary.BigEndian.Uint32(data[at+4 : at+8]))
-		if objLen < 8 || at+objLen > len(data) {
+		if objLen < 8 || objLen > len(data)-at {
 			return fmt.Errorf("playready: invalid XMR object 0x%04x length %d", objType, objLen)
 		}
 		payload := data[at+8 : at+objLen]
@@ -143,7 +152,7 @@ func walkXMRObjects(data []byte, base int, encKey *ecdsa.PrivateKey, scan *xmrSc
 		at += objLen
 
 		if flags&xmrFlagContainer != 0 || objType == xmrObjOuterContainer || objType == xmrObjKeyMaterialContainer || objType == xmrObjPlaybackPolicy {
-			if err := walkXMRObjects(payload, objAbs+8, encKey, scan); err != nil {
+			if err := walkXMRObjects(payload, objAbs+8, false, scan); err != nil {
 				return err
 			}
 			continue

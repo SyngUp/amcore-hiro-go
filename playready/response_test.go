@@ -14,15 +14,23 @@ import (
 // encoding uses inherited namespaces and empty-element shorthand.
 func testResponse(t *testing.T, signer *ecdsa.PrivateKey, chain, nonce []byte, licenses ...[]byte) []byte {
 	t.Helper()
+	return testResponseWithNamespaces(t, signer, chain, nonce, "", licenses...)
+}
+
+func testResponseWithNamespaces(t *testing.T, signer *ecdsa.PrivateKey, chain, nonce []byte, inherited string, licenses ...[]byte) []byte {
+	t.Helper()
 	b64 := base64.StdEncoding.EncodeToString
 	var list strings.Builder
 	for _, license := range licenses {
 		fmt.Fprintf(&list, `<License>%s</License>`, b64(license))
 	}
 	data := fmt.Sprintf(`<LicenseResponse xmlns="%s" Id="SignedData"><Version>1</Version><Licenses>%s</Licenses><LicenseNonce>%s</LicenseNonce><ResponseID>abcd</ResponseID><SigningCertificateChain>%s</SigningCertificateChain></LicenseResponse>`, nsProtocols, list.String(), b64(nonce), b64(chain))
-	digest := sha256.Sum256([]byte(data))
+	canonical := func(fragment, ns string) []byte {
+		return []byte(strings.Replace(fragment, `xmlns="`+ns+`"`, `xmlns="`+ns+`"`+inherited, 1))
+	}
+	digest := sha256.Sum256(canonical(data, nsProtocols))
 	info := fmt.Sprintf(`<SignedInfo xmlns="%s"><CanonicalizationMethod Algorithm="http://www.w3.org/TR/2001/REC-xml-c14n-20010315"></CanonicalizationMethod><SignatureMethod Algorithm="%s#ecdsa-sha256"></SignatureMethod><Reference URI="#SignedData"><DigestMethod Algorithm="%s#sha256"></DigestMethod><DigestValue>%s</DigestValue></Reference></SignedInfo>`, nsXMLDSig, nsProtocols, nsProtocols, b64(digest[:]))
-	sig, err := signECDSARaw(signer, []byte(info))
+	sig, err := signECDSARaw(signer, canonical(info, nsXMLDSig))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,13 +66,26 @@ func TestSignedSOAP(t *testing.T) {
 			t.Fatalf("strict=%t: %v", strict, err)
 		}
 	}
+	t.Run("inclusive C14N", func(t *testing.T) {
+		const inherited = ` xmlns:a="urn:inner" xmlns:soap="` + nsSOAP + `" xmlns:z="urn:z"`
+		xml := testResponseWithNamespaces(t, signer, chain, nonce, inherited, xmr)
+		xml = bytes.Replace(xml, []byte("<soap:Envelope "), []byte(`<soap:Envelope xmlns:z="urn:z" xmlns:a="urn:outer" `), 1)
+		xml = bytes.Replace(xml, []byte("<soap:Body>"), []byte(`<soap:Body xmlns:a="urn:inner">`), 1)
+		if keys, err := s.keys(xml, true, &root.PublicKey); err != nil || len(keys) != 1 {
+			t.Fatalf("inherited namespaces: %v", err)
+		}
+		changed := bytes.Replace(xml, []byte("urn:inner"), []byte("urn:other"), 1)
+		if _, err := s.keys(changed, true, &root.PublicKey); err == nil {
+			t.Fatal("accepted modified inherited namespace")
+		}
+	})
 	for _, fn := range []func([]byte) ([]Key, error){s.Keys, s.VerifiedKeys} {
 		if _, err := fn(raw); err == nil {
 			t.Fatal("accepted untrusted signed response")
 		}
 	}
 	unsigned := []byte("<Response><License>" + base64.StdEncoding.EncodeToString(xmr) + "</License></Response>")
-	for _, legacy := range [][]byte{xmr, unsigned} {
+	for _, legacy := range [][]byte{xmr, unsigned, append([]byte(" \t"), xmr...), append(bytes.Clone(xmr), '\n'), append(append([]byte(" "), xmr...), '\r', '\n')} {
 		if _, err := s.Keys(legacy); err != nil {
 			t.Fatal(err)
 		}
@@ -103,5 +124,23 @@ func TestSignedSOAP(t *testing.T) {
 				t.Errorf("accepted %s, strict=%t", name, strict)
 			}
 		}
+	}
+}
+
+func TestRawXMRPaddingBoundary(t *testing.T) {
+	// A final LF in the declared MAC belongs to the signature. Only the
+	// following CRLF is transport padding.
+	mac := bytes.Repeat([]byte{'\n'}, 16)
+	obj := appendXMRObj(nil, xmrFlagMustUnderstand, xmrObjSignature, append([]byte{0, 1, 0, 16}, mac...))
+	padded := append(bytes.Clone(obj), '\r', '\n')
+	var scan xmrScan
+	if err := walkXMRObjects(padded, 24, true, &scan); err != nil || !bytes.Equal(scan.signature, mac) {
+		t.Fatalf("MAC boundary: %v", err)
+	}
+	if err := walkXMRObjects(padded, 24, false, &xmrScan{}); err == nil {
+		t.Fatal("accepted padding inside a nested object")
+	}
+	if err := walkXMRObjects(append(padded, 'x'), 24, true, &xmrScan{}); err == nil {
+		t.Fatal("accepted non-whitespace trailer")
 	}
 }

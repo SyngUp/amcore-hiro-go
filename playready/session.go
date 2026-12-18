@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -343,9 +344,11 @@ func (s *Session) keys(response []byte, strict bool, root *ecdsa.PublicKey) ([]K
 	if s == nil || s.device == nil || s.device.encryptionKey == nil {
 		return nil, errors.New("playready: nil session")
 	}
-	if !strict && bytes.HasPrefix(response, []byte("XMR\x00")) {
-		// A binary MAC may itself end in a whitespace byte.
-		return ParseXMR(response, s.device.encryptionKey)
+	if !strict {
+		raw := bytes.TrimLeftFunc(response, unicode.IsSpace)
+		if bytes.HasPrefix(raw, []byte("XMR\x00")) {
+			return parseXMR(raw, s.device.encryptionKey, true)
+		}
 	}
 	if len(response) > 8<<20 {
 		return nil, errors.New("playready: oversized SOAP response")

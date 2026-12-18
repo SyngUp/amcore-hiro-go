@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strings"
 )
 
@@ -48,12 +50,51 @@ var responseProfile = map[string]responseElement{
 }
 
 type signedResponse struct {
-	data, info bytes.Buffer
+	data, info signedFragment
 	fields     map[string][]byte
 	licenses   [][]byte
 }
 
 var escapeText = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "\r", "&#xD;")
+
+// A PlayReady signer can sign standalone fragments before building the
+// envelope, or canonicalize the nodes in the final document. Inclusive
+// C14N 1.0 adds the in-scope namespace axis at each fragment root.
+type signedFragment struct {
+	bytes.Buffer
+	nsOffset  int
+	inherited string
+}
+
+var escapeNamespace = strings.NewReplacer("&", "&amp;", "<", "&lt;", `"`, "&quot;", "\t", "&#x9;", "\n", "&#xA;", "\r", "&#xD;")
+
+func (f *signedFragment) inherit(ancestors []xml.StartElement) {
+	scope := map[string]string{}
+	for _, elem := range ancestors {
+		for _, attr := range elem.Attr {
+			if attr.Name.Space == "xmlns" && attr.Name.Local != "xml" {
+				scope[attr.Name.Local] = attr.Value
+			}
+		}
+	}
+	var decl strings.Builder
+	for _, prefix := range slices.Sorted(maps.Keys(scope)) {
+		decl.WriteString(` xmlns:` + prefix + `="` + escapeNamespace.Replace(scope[prefix]) + `"`)
+	}
+	f.nsOffset = f.Len()
+	f.inherited = decl.String()
+}
+
+func (f *signedFragment) inclusive() []byte {
+	b := f.Bytes()
+	if f.inherited == "" {
+		return b
+	}
+	out := make([]byte, 0, len(b)+len(f.inherited))
+	out = append(out, b[:f.nsOffset]...)
+	out = append(out, f.inherited...)
+	return append(out, b[f.nsOffset:]...)
+}
 
 // Canonicalize the two standalone default-namespace fragments while
 // collecting values in the very same pass. No arbitrary references,
@@ -65,8 +106,8 @@ func parseSignedResponse(raw []byte) (*signedResponse, error) {
 	result := &signedResponse{fields: make(map[string][]byte)}
 	seen := make(map[string]bool)
 	dec := xml.NewDecoder(bytes.NewReader(raw))
-	var stack []string
-	var fragment *bytes.Buffer
+	var stack []xml.StartElement
+	var fragment *signedFragment
 	var text bytes.Buffer
 	var scalar bool
 	for {
@@ -86,7 +127,7 @@ func parseSignedResponse(raw []byte) (*signedResponse, error) {
 			}
 			parent := ""
 			if len(stack) > 0 {
-				parent = stack[len(stack)-1]
+				parent = stack[len(stack)-1].Name.Local
 			}
 			spec, known := responseProfile[name]
 			if known {
@@ -116,7 +157,7 @@ func parseSignedResponse(raw []byte) (*signedResponse, error) {
 				if spec.attr != "" && a.Name == (xml.Name{Local: spec.attr}) && a.Value == spec.value {
 					continue
 				}
-				if fragment != nil || strings.EqualFold(a.Name.Local, "id") {
+				if fragment != nil || a.Name.Space == "http://www.w3.org/XML/1998/namespace" || strings.EqualFold(a.Name.Local, "id") {
 					return nil, fmt.Errorf("playready: unsupported attribute on %s", name)
 				}
 			}
@@ -134,6 +175,7 @@ func parseSignedResponse(raw []byte) (*signedResponse, error) {
 				fragment.WriteString("<" + name)
 				if start {
 					fragment.WriteString(` xmlns="` + ns + `"`)
+					fragment.inherit(stack)
 				}
 				if spec.attr != "" {
 					fragment.WriteString(" " + spec.attr + `="` + spec.value + `"`)
@@ -145,7 +187,7 @@ func parseSignedResponse(raw []byte) (*signedResponse, error) {
 				scalar = true
 				text.Reset()
 			}
-			stack = append(stack, name)
+			stack = append(stack, t.Copy())
 		case xml.CharData:
 			if len(stack) == 0 && len(bytes.TrimSpace(t)) != 0 {
 				return nil, errors.New("playready: data outside SOAP")
@@ -198,9 +240,16 @@ func verifyResponse(raw, nonce []byte, root *ecdsa.PublicKey) ([][]byte, error) 
 	if err != nil {
 		return nil, err
 	}
+	// Use the same namespace context for both checks. Never mix a
+	// standalone digest with an in-document SignedInfo, or vice versa.
+	info := r.info.Bytes()
 	digest := sha256.Sum256(r.data.Bytes())
 	if !bytes.Equal(digest[:], r.fields["DigestValue"]) {
-		return nil, errors.New("playready: LicenseResponse digest mismatch")
+		digest = sha256.Sum256(r.data.inclusive())
+		if !bytes.Equal(digest[:], r.fields["DigestValue"]) {
+			return nil, errors.New("playready: LicenseResponse digest mismatch")
+		}
+		info = r.info.inclusive()
 	}
 	if len(nonce) != 16 || !bytes.Equal(nonce, r.fields["LicenseNonce"]) {
 		return nil, errors.New("playready: license nonce mismatch")
@@ -214,7 +263,7 @@ func verifyResponse(raw, nonce []byte, root *ecdsa.PublicKey) ([][]byte, error) 
 		return nil, errors.New("playready: invalid response certificate type")
 	}
 	for _, key := range leaf.Keys {
-		if key.HasUsage(KeyUsageSignResponse) && verifyECDSARaw(key.PublicKey, r.info.Bytes(), r.fields["SignatureValue"]) {
+		if key.HasUsage(KeyUsageSignResponse) && verifyECDSARaw(key.PublicKey, info, r.fields["SignatureValue"]) {
 			return r.licenses, nil
 		}
 	}
