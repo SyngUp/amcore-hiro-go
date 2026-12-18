@@ -556,3 +556,76 @@ func TestStreamAndFragmentsRejectOrphanMoofAndKeepConstantIVAudioHotPath(t *test
 		t.Fatalf("constant-IV cbcs audio hot path parsed senc unexpectedly: %v", err)
 	}
 }
+
+func TestNewCBCSDecrypterAndNewSampleDecrypter(t *testing.T) {
+	t.Parallel()
+	key := bytes.Repeat([]byte{0x42}, 16)
+	iv := bytes.Repeat([]byte{0x24}, 16)
+	plain := make([]byte, 48)
+	for i := range plain {
+		plain[i] = byte(i + 1)
+	}
+
+	// Exported NewCBCSDecrypter validation and roundtrip.
+	if _, err := NewCBCSDecrypter([]byte("short"), iv, 1, 9); err == nil {
+		t.Fatal("expected error for short CBCS key")
+	}
+	if _, err := NewCBCSDecrypter(key, []byte{1, 2, 3}, 1, 9); err == nil {
+		t.Fatal("expected error for invalid CBCS default IV length")
+	}
+	cbcsDec, err := NewCBCSDecrypter(key, iv, 1, 9)
+	if err != nil {
+		t.Fatalf("NewCBCSDecrypter: %v", err)
+	}
+	buf := encryptCBCSRegionForTest(key, iv, plain, 1, 9)
+	if err := cbcsDec.DecryptSample(buf, SampleEncryption{}); err != nil {
+		t.Fatalf("CBCS DecryptSample: %v", err)
+	}
+	if !bytes.Equal(buf, plain) {
+		t.Fatalf("CBCS roundtrip mismatch")
+	}
+
+	// NewSampleDecrypter for CBCS (explicit and empty scheme).
+	for _, scheme := range []string{"cbcs", ""} {
+		dec, err := NewSampleDecrypter(InitEncryption{
+			Scheme:                scheme,
+			DefaultConstantIV:     iv,
+			DefaultCryptByteBlock: 1,
+			DefaultSkipByteBlock:  9,
+		}, key)
+		if err != nil {
+			t.Fatalf("NewSampleDecrypter(%q): %v", scheme, err)
+		}
+		got := encryptCBCSRegionForTest(key, iv, plain, 1, 9)
+		if err := dec.DecryptSample(got, SampleEncryption{}); err != nil || !bytes.Equal(got, plain) {
+			t.Fatalf("NewSampleDecrypter(%q) roundtrip err=%v match=%v", scheme, err, bytes.Equal(got, plain))
+		}
+	}
+
+	// NewSampleDecrypter for CENC (both with and without DefaultConstantIV).
+	blk, _ := aes.NewCipher(key)
+	cencCT := bytes.Clone(plain)
+	cipher.NewCTR(blk, iv).XORKeyStream(cencCT, cencCT)
+
+	cencWithIV, err := NewSampleDecrypter(InitEncryption{Scheme: "cenc", DefaultConstantIV: iv}, key)
+	if err != nil {
+		t.Fatalf("NewSampleDecrypter(cenc+defaultIV): %v", err)
+	}
+	gotCENC := bytes.Clone(cencCT)
+	if err := cencWithIV.DecryptSample(gotCENC, SampleEncryption{}); err != nil || !bytes.Equal(gotCENC, plain) {
+		t.Fatalf("CENC default IV roundtrip err=%v match=%v", err, bytes.Equal(gotCENC, plain))
+	}
+
+	cencPerSample, err := NewSampleDecrypter(InitEncryption{Scheme: "cenc"}, key)
+	if err != nil {
+		t.Fatalf("NewSampleDecrypter(cenc): %v", err)
+	}
+	gotCENC = bytes.Clone(cencCT)
+	if err := cencPerSample.DecryptSample(gotCENC, SampleEncryption{IV: iv}); err != nil || !bytes.Equal(gotCENC, plain) {
+		t.Fatalf("CENC per-sample IV roundtrip err=%v match=%v", err, bytes.Equal(gotCENC, plain))
+	}
+
+	if _, err := NewSampleDecrypter(InitEncryption{Scheme: "unknown"}, key); err == nil {
+		t.Fatal("expected error for unsupported encryption scheme")
+	}
+}

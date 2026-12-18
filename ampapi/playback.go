@@ -41,7 +41,10 @@ func (e LicenseError) Error() string {
 		sys = "drm"
 	}
 	if e.CustomerMessage != "" {
-		return fmt.Sprintf("ampapi: acquireWebPlaybackLicense (%s) rejected (status=%d errorCode=%s: %s)", sys, e.Status, e.ErrorCode, e.CustomerMessage)
+		if e.ErrorCode != "" {
+			return fmt.Sprintf("ampapi: acquireWebPlaybackLicense (%s) rejected (status=%d errorCode=%s: %s)", sys, e.Status, e.ErrorCode, e.CustomerMessage)
+		}
+		return fmt.Sprintf("ampapi: acquireWebPlaybackLicense (%s) rejected (status=%d: %s)", sys, e.Status, e.CustomerMessage)
 	}
 	if e.ErrorCode != "" {
 		return fmt.Sprintf("ampapi: acquireWebPlaybackLicense (%s) rejected (status=%d errorCode=%s)", sys, e.Status, e.ErrorCode)
@@ -426,6 +429,14 @@ func (c *Client) AcquireWebPlaybackLicense(ctx context.Context, mediaUserToken, 
 	}
 	lic := strings.TrimSpace(out.License)
 	if lic == "" {
+		if errCode := normalizeFailureType(out.ErrorCode); errCode != "" && errCode != "0" {
+			return nil, LicenseError{
+				KeySystem:       keySystem,
+				Status:          out.Status,
+				ErrorCode:       errCode,
+				CustomerMessage: strings.TrimSpace(out.CustomerMessage),
+			}
+		}
 		return nil, errors.New("ampapi: Apple Music acquireWebPlaybackLicense returned no license")
 	}
 	raw, err := base64.StdEncoding.DecodeString(lic)

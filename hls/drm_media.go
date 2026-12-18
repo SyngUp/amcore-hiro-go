@@ -214,13 +214,16 @@ func parseDRMKey(attrs map[string]string) (DRMKey, bool) {
 		return DRMKey{}, false
 	}
 	format := strings.ToLower(strings.TrimSpace(attrs["KEYFORMAT"]))
+	lowURI := strings.ToLower(uri)
+	isDataURI := strings.HasPrefix(lowURI, "data:")
+	b64Idx := strings.Index(lowURI, "base64,")
 	switch {
 	case format == PlayReadyKeyFormat:
 	case format == WidevineKeyFormat:
-	case format == FairPlayKeyFormat || (format == "" && strings.HasPrefix(uri, "skd://")):
+	case format == FairPlayKeyFormat || (format == "" && strings.HasPrefix(lowURI, "skd://")):
 		format = FairPlayKeyFormat
-	case format == "" && strings.HasPrefix(uri, "data:") && strings.Contains(uri, "base64,"):
-		if strings.Contains(strings.ToUpper(uri), "UTF-16") {
+	case format == "" && isDataURI && b64Idx >= 0:
+		if strings.Contains(lowURI, "utf-16") {
 			format = PlayReadyKeyFormat
 		} else {
 			format = WidevineKeyFormat
@@ -231,8 +234,9 @@ func parseDRMKey(attrs map[string]string) (DRMKey, bool) {
 		}
 	}
 	var initData []byte
-	if _, b64, ok := strings.Cut(uri, "base64,"); ok {
-		if raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64)); err == nil && len(raw) > 0 {
+	if isDataURI && b64Idx >= 0 {
+		b64 := strings.TrimSpace(uri[b64Idx+len("base64,"):])
+		if raw, err := base64.StdEncoding.DecodeString(b64); err == nil && len(raw) > 0 {
 			initData = raw
 		}
 	}
@@ -347,7 +351,7 @@ func OrderMVVideoVariants(variants []VideoVariant, opts MVSelectOptions) ([]Vide
 		}
 		if v.RequiresHardwareDRM() {
 			canPR := opts.AllowPlayReadySL3000 && (v.AllowsPlayReadySL3000() || !v.AllowsWidevineHardware())
-			canWV := opts.AllowWidevineL1 && v.AllowsWidevineHardware()
+			canWV := opts.AllowWidevineL1 && (v.AllowsWidevineHardware() || !v.AllowsPlayReadySL3000())
 			if !canPR && !canWV {
 				continue
 			}
@@ -453,11 +457,11 @@ func SelectMVAudioRendition(master *MasterPlaylist, v VideoVariant, policy Video
 	isAtmos := func(r MediaRendition) bool {
 		g := strings.ToLower(r.GroupID)
 		c := strings.ToLower(r.Channels)
-		return (strings.Contains(g, "atmos") || strings.Contains(g, "ec3") || strings.Contains(c, "joc")) && !r.IsSpatialDownmix()
+		return (strings.Contains(g, "atmos") || strings.Contains(g, "ec3") || strings.Contains(g, "ec-3") || strings.Contains(c, "joc")) && !r.IsSpatialDownmix()
 	}
 	isAC3 := func(r MediaRendition) bool {
 		g := strings.ToLower(r.GroupID)
-		return strings.Contains(g, "ac3") && !isAtmos(r) && !r.IsSpatialDownmix()
+		return (strings.Contains(g, "ac3") || strings.Contains(g, "ac-3")) && !isAtmos(r) && !r.IsSpatialDownmix()
 	}
 	isStereoAAC := func(r MediaRendition) bool {
 		return !isAtmos(r) && !isAC3(r) && !r.IsSpatialDownmix()
