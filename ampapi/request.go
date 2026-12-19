@@ -307,12 +307,12 @@ func (c *Client) DoRaw(ctx context.Context, opts RequestOptions) ([]byte, http.H
 		}
 		if onEdge && resp.StatusCode >= 300 {
 			excerpt, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyExcerptBytes))
+			_ = resp.Body.Close()
 			if shouldFallbackFromEdge(resp.StatusCode, excerpt) {
 				if resp.StatusCode == http.StatusTooManyRequests {
 					delay := min(max(c.retryDelay(resp.Header), time.Second), MaxCooldown)
 					c.edgeCooldownUntil.Store(time.Now().Add(delay).UnixNano())
 				}
-				_ = resp.Body.Close()
 				switchToPrimary("status", resp.StatusCode)
 				continue
 			}
