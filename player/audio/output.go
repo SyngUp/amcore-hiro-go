@@ -20,7 +20,7 @@ type device interface {
 // A flusher is a device that can stop at once: flush fades out what it
 // plays over a few tens of milliseconds and drops what it holds, and what
 // is written next is heard as soon as it is written. It returns how long
-// what it played went on being heard, fading. Only macOS's can.
+// what it played went on being heard, fading.
 type flusher interface {
 	flush() (faded time.Duration, err error)
 }
@@ -245,8 +245,9 @@ func run() {
 			}
 			continue
 		}
-		if err != nil && route.id != "" {
-			// Never drain a pinned or exclusive stream into the silent fallback.
+		if err != nil && (route.id != "" || runtime.GOOS == "js") {
+			// Never drain a pinned route or a browser awaiting user
+			// activation into the silent fallback.
 			setErr(err)
 			select {
 			case <-wake:

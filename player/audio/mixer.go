@@ -25,6 +25,7 @@ var (
 // The most recently requested output, under mu. Remember its layout
 // across pauses even when the open device could only accept stereo.
 var (
+	fixedMixRate int // system contexts with a single negotiated rate (Web Audio)
 	wanted       = defaultRate
 	wantedLayout = stereoLayout
 )
@@ -40,6 +41,9 @@ func wantedRate() int {
 
 // wantedFormat returns the requested rate and speaker layout. Under mu.
 func wantedFormat() (int, speakerLayout) {
+	if fixedMixRate != 0 {
+		return fixedMixRate, stereoLayout
+	}
 	if selected.rate > 0 {
 		return selected.rate, stereoLayout
 	}

@@ -20,6 +20,7 @@ const DefaultUserAgent = "amcore-player/1.0"
 // DownloadOptions are how a download reaches its server. Header is copied;
 // Client nil is http.DefaultClient, and UserAgent empty is DefaultUserAgent.
 type DownloadOptions struct {
+	Open      playback.OpenStream
 	Client    *http.Client
 	Header    http.Header
 	UserAgent string

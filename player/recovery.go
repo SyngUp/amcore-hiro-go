@@ -101,10 +101,11 @@ func (d *Download) fetch(ctx context.Context, url string, opts DownloadOptions) 
 			if e != nil {
 				return e
 			}
-			if st == nil || st.URL == "" || (st.Size > 0 && d.size > 0 && st.Size != d.size) {
+			if st == nil || (st.URL == "" && st.Open == nil) || (st.Size > 0 && d.size > 0 && st.Size != d.size) {
 				return ErrStreamChanged
 			}
 			url, opts.Header, etag = st.URL, st.Headers.Clone(), ""
+			opts.Open = st.Open
 			opts.Recovery.Refresh = nil
 		}
 	}
@@ -114,28 +115,39 @@ func (d *Download) fetch(ctx context.Context, url string, opts DownloadOptions) 
 // (e.g. a newly signed in-process stream), compare the entire downloaded
 // prefix in bounded chunks before exposing even one additional byte.
 func (d *Download) transfer(ctx context.Context, url string, opts DownloadOptions, etag *string, buf []byte) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return err
+	header := opts.Header.Clone()
+	if header == nil {
+		header = make(http.Header)
 	}
-	if opts.Header != nil {
-		req.Header = opts.Header.Clone()
+	if header.Get("User-Agent") == "" {
+		header.Set("User-Agent", cmp.Or(opts.UserAgent, DefaultUserAgent))
 	}
-	if req.Header.Get("User-Agent") == "" {
-		req.Header.Set("User-Agent", cmp.Or(opts.UserAgent, DefaultUserAgent))
-	}
-	req.Header.Set("Accept-Encoding", "identity")
-	req.Header.Del("Range")
-	req.Header.Del("If-Range")
+	header.Set("Accept-Encoding", "identity")
+	header.Del("Range")
+	header.Del("If-Range")
 	offset := d.n
 	partial := offset > 0 && *etag != ""
 	if partial {
-		req.Header.Set("Range", "bytes="+strconv.FormatInt(offset, 10)+"-")
-		req.Header.Set("If-Range", *etag)
+		header.Set("Range", "bytes="+strconv.FormatInt(offset, 10)+"-")
+		header.Set("If-Range", *etag)
 	}
-	res, err := cmp.Or(opts.Client, http.DefaultClient).Do(req)
+	var res *http.Response
+	var err error
+	if opts.Open != nil {
+		res, err = opts.Open(ctx, header)
+	} else {
+		req, e := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if e != nil {
+			return e
+		}
+		req.Header = header
+		res, err = cmp.Or(opts.Client, http.DefaultClient).Do(req)
+	}
 	if err != nil {
 		return err
+	}
+	if res == nil || res.Body == nil {
+		return errors.New("player: stream opened without a body")
 	}
 	defer res.Body.Close()
 	total := res.ContentLength

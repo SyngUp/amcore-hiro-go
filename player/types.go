@@ -112,6 +112,7 @@ func TrackRequestFromStream(key, trackID string, st *playback.Stream) TrackReque
 		CacheID:          playback.ScopedID(st.CacheScope, trackID),
 		Quality:          st.Quality,
 		URL:              st.URL,
+		Open:             st.Open,
 		Headers:          st.Headers.Clone(),
 		ExpectedDuration: st.Duration,
 		Info:             StreamInfoFromPlayback(st),

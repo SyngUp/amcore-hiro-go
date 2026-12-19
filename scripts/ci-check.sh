@@ -104,6 +104,8 @@ run_lint_build() {
   echo "=== Cross-platform build check ==="
   (
     export GOWORK="$GOWORK_FILE"
+    echo "--- player Web Audio (js/wasm) ---"
+    (cd "$ROOT/player" && GOOS=js GOARCH=wasm go vet . ./audio && GOOS=js GOARCH=wasm go build . ./audio)
     for target in linux/amd64 linux/arm64 darwin/arm64 darwin/amd64 windows/amd64 windows/arm64; do
       os="${target%/*}"
       arch="${target#*/}"

@@ -23,6 +23,12 @@ Public `ampapi` gate, flight and cache types remain compatible. New code can imp
 - Use `playback.StereoRequest.Select` and `playback.ResolveStereoStreams` for stereo-only endpoints. The `playback/stereo` types are usable without the native player.
 - For opt-in history across IPC, decode host events with `activity.Forward` and use `PlaybackAccount.Reporter` with a revocable consent context. Close the event channel on normal exit; cancel consent on opt-out.
 
+### In-process and browser output
+
+- For finite media a custom `player.Session` can return a `playback.Stream` with an `Open` callback instead of a URL. Bind it to the exact resolved representation; a retry can reopen it, and a refresh replaces it. Pass cancellation through to the reader. Return a full 200 response for sequential sources, or honor the supplied Range and validator for a partial response. Live playlists still require a URL.
+- For js/wasm, serve the JavaScript returned by `audio.BrowserWorklet()` alongside the application. Call `audio.UnlockBrowser(moduleURL)` in the user gesture, then `audio.WaitBrowser(ctx)` in a goroutine before playback. A blank URL uses a blob when allowed. Keep one context across queues and call `audio.CloseBrowser()` on page shutdown. The shared mixer resamples to the AudioContext rate; this is not a claim about the hardware rate.
+- Use `audio.BrowserSinkSupported()` before presenting output selection. The list contains only endpoints the browser exposes. A pending browser permission or device promise must never block the UI callback.
+
 ## Behavior to check
 
 - **Login changes.** A `Session` owns one login, not the manager's mutable default. On sign-out cancel outstanding host requests, close the player, then replace the session. With `NewData`, supply `DataConfig.Current` to reject late results and use a separate context to interrupt in-flight calls. Do not share library IDs, sync snapshots or audio cache directories across accounts.

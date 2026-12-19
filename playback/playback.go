@@ -52,10 +52,16 @@ type Request struct {
 	Hints   AudioHints // optional catalog facts, ignored in Strict mode
 }
 
-// Stream is everything a player needs to open a resolved track. URL is
-// normally amhelper's loopback URL. Headers is nil for those URLs; it is
-// retained for players and tests that open a direct stream.
+// OpenStream opens one finite transfer without publishing a URL. Each call
+// gets fresh request headers (including any Range) and must honor cancellation.
+// The caller closes the response body. A source without range support returns
+// a full 200 response; the player verifies any previously consumed prefix.
+type OpenStream func(context.Context, http.Header) (*http.Response, error)
+
+// Stream describes a resolved track. For finite streams Open, if set, takes
+// precedence over URL. It is local to the session and never serialized.
 type Stream struct {
+	Open OpenStream `json:"-"`
 	// CacheScope is opaque. Prefix shared audio cache keys with ScopedID.
 	CacheScope       string
 	RequestedQuality string
