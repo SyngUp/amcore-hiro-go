@@ -146,17 +146,16 @@ func TestCacheKeepsOnlyKnownNames(t *testing.T) {
 	}
 }
 
-// A song the cache won't keep sets aside no more memory than maxPrealloc,
-// whatever size the API says it is, which it set aside in full before.
+// A size claimed by an upstream server must not reserve an entire song.
 func TestStreamSizeIsNotTrusted(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("short")) }))
 	defer srv.Close()
 	dl := StartDownload(context.Background(), srv.URL, 1<<40, nil, nil, DownloadOptions{})
 	defer dl.Close()
 	dl.mu.Lock()
-	n := cap(dl.data)
+	n := len(dl.data) * memoryPage
 	dl.mu.Unlock()
-	if n > maxPrealloc {
+	if n > memoryPage {
 		t.Errorf("set aside %d bytes", n)
 	}
 }

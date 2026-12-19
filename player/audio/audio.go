@@ -419,7 +419,7 @@ func (p *Player) Pause() {
 // out and drops what it holds, and every player goes back to where it was
 // heard, so that playing again goes on from there, at once. It reports
 // whether the output can, and pauses nothing if it can't: with no device
-// open, or one that can't drop what it holds, as all but macOS's.
+// open, or one that can't drop what it holds.
 func (p *Player) PauseAtOnce() bool {
 	mu.Lock()
 	defer mu.Unlock()
@@ -734,7 +734,7 @@ const (
 	// stop and change as soon as they are asked to, as games and
 	// interfaces want. It is the default.
 	LatencyInteractive Latency = iota
-	// LatencyPlayback mixes about 250 ms ahead, for apps that play music
+	// LatencyPlayback mixes about 250 ms ahead (400 ms on Web Audio), for music
 	// and other long audio: it plays on through the moments the system
 	// keeps an app waiting, as macOS does while its appearance changes,
 	// where the interactive latency runs dry and is heard to stop. Plays,

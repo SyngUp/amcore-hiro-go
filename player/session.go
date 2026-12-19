@@ -58,7 +58,7 @@ func (e *Engine) prepareSong(ctx, lifetime context.Context, s Session, key strin
 		if resolveErr != nil {
 			return nil, resolveErr
 		}
-		if st == nil || st.URL == "" {
+		if st == nil || (st.URL == "" && st.Open == nil) {
 			return nil, errors.New("player: session returned no stream")
 		}
 		if st.CacheScope != "" && st.CacheScope != scope {

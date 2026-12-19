@@ -9,11 +9,14 @@ import (
 
 	"github.com/SyngUp/amcore-hiro-go/activity"
 	"github.com/SyngUp/amcore-hiro-go/amsdk"
+	"github.com/SyngUp/amcore-hiro-go/lyrics"
 	"github.com/SyngUp/amcore-hiro-go/playback"
 	"github.com/SyngUp/amcore-hiro-go/player/spatial"
 )
 
 type options struct {
+	lyrics     lyrics.Lookup
+	language   string
 	activity   Activity
 	quality    string
 	policy     playback.QualityPolicy
@@ -69,6 +72,13 @@ func WithNext(f func(current int, queue []amsdk.Song) int) Option {
 // This also disables scheduled joins and crossfades.
 func WithoutPrefetch() Option { return func(o *options) { o.noAhead = true } }
 
+// WithLyrics follows the selected song and the engine's actual successor.
+// The lookup must be scoped to the same session and honor cancellation.
+// Read Player.Lyrics on Changes. WithoutPrefetch disables lookahead only.
+func WithLyrics(language string, lookup lyrics.Lookup) Option {
+	return func(o *options) { o.language, o.lyrics = language, lookup }
+}
+
 // WithCrossfade requests a positive overlap instead of gapless playback.
 func WithCrossfade(overlap time.Duration) Option {
 	return func(o *options) { o.overlap = overlap }
@@ -91,6 +101,9 @@ type PlayerState struct {
 	Repeat          RepeatMode
 	Loading, Closed bool
 	Err, AheadErr   error
+	// PrefetchID lets a host providing lyrics across a process boundary
+	// follow the admitted successor without predicting the queue again.
+	PrefetchID string
 }
 
 // Player owns a queue and an Engine. It never changes the account or library.
@@ -102,6 +115,7 @@ type Player struct {
 	life    context.Context
 	cancel  context.CancelFunc
 	changes chan struct{}
+	lyrics  *lyrics.Queue
 
 	// Serialize commands and engine commits, not resolution or downloads.
 	mu            sync.Mutex
@@ -121,8 +135,9 @@ type Player struct {
 }
 
 type successor struct {
-	pos int // -1 records a host decision to stop after this occurrence
-	key string
+	pos      int // -1 records a host decision to stop after this occurrence
+	key      string
+	admitted bool
 }
 
 // New borrows a session. No audio cache is created unless requested.
@@ -145,6 +160,15 @@ func New(s Session, opts ...Option) (*Player, error) {
 		return nil, spatial.ErrUnsupported
 	}
 	p.engine.SetHTTPClient(s.HTTPClient())
+	if p.opts.lyrics != nil {
+		p.lyrics = lyrics.NewQueue(p.life, p.opts.lyrics, func() {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if !p.closed {
+				p.signalLocked()
+			}
+		})
+	}
 	go func() {
 		select {
 		case <-s.Done():
@@ -168,10 +192,41 @@ func (p *Player) Engine() *Engine { return p.engine }
 func (p *Player) Changes() <-chan struct{} { return p.changes }
 
 func (p *Player) notifyLocked() {
+	if p.lyrics != nil {
+		var state lyrics.Playback
+		if p.queue.pos >= 0 && p.err == nil {
+			state = lyrics.Playback{SongID: p.queue.song(p.queue.pos).CatalogID, Language: p.opts.language,
+				Loading: p.loading != nil, AheadID: p.prefetchIDLocked()}
+		}
+		p.lyrics.Update(state)
+	}
+	p.signalLocked()
+}
+
+func (p *Player) signalLocked() {
 	select {
 	case p.changes <- struct{}{}:
 	default:
 	}
+}
+
+func (p *Player) prefetchIDLocked() string {
+	if p.next == nil || !p.next.admitted {
+		return ""
+	}
+	return p.queue.song(p.next.pos).CatalogID
+}
+
+// Lyrics returns the selected catalog ID, read-only lines and lookup error.
+// Nil lines mean pending or disabled. Lookup failures never stop playback.
+func (p *Player) Lyrics() (string, []lyrics.ResolvedLine, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.lyrics == nil || p.checkLocked() != nil {
+		return "", nil, nil
+	}
+	p.syncLocked()
+	return p.lyrics.Current()
 }
 
 func (p *Player) checkLocked() error {
@@ -196,13 +251,17 @@ func (p *Player) State() PlayerState {
 	q := &p.queue
 	pos := q.pos
 	// Engine adoption precedes delivery of Transitioned.
-	if p.promoted(s) {
+	promoted := p.promoted(s)
+	if promoted {
 		pos = p.next.pos
 	}
 	st := PlayerState{Snapshot: s, Index: pos, Length: len(q.order), Shuffle: q.shuffle, Repeat: q.repeat,
 		Loading: p.loading != nil, Closed: p.closed, Err: p.err, AheadErr: p.aheadErr}
 	if pos >= 0 {
 		st.Song = q.song(pos)
+	}
+	if !promoted {
+		st.PrefetchID = p.prefetchIDLocked()
 	}
 	if p.token == 0 {
 		st.Token = 0 // Engine.Stop retires an activation by incrementing its token
@@ -297,7 +356,9 @@ func (p *Player) startLocked(parent context.Context, pos, reason int) error {
 	stopped := p.engine.Stop() // unschedule the transition but keep a claimable decoder
 	p.endActivityLocked(stopped.Position, reason)
 	plan := p.next
-	if plan == nil || plan.pos != pos {
+	// A plan still waiting for the download watermark has no work to
+	// reuse. Start foreground resolution instead of waking a background job.
+	if plan == nil || plan.pos != pos || !plan.admitted {
 		p.engine.ClearAhead()
 		plan = nil
 	}
@@ -387,6 +448,16 @@ func (p *Player) prefetchLocked() {
 	p.next = plan
 	song := p.queue.song(pos)
 	done := p.engine.Prefetch(p.life, plan.key, func(ctx context.Context) (*TrackHandle, error) {
+		// This callback runs only after the audio watermark opens. An early
+		// manual claim may already have made this plan the current song.
+		p.mu.Lock()
+		if p.next != plan || p.closed {
+			p.mu.Unlock()
+			return nil, context.Canceled
+		}
+		plan.admitted = true
+		p.notifyLocked()
+		p.mu.Unlock()
 		return p.prepare(ctx, plan.key, song, true)
 	})
 	go func() {
@@ -624,6 +695,9 @@ func (p *Player) Close() {
 	p.closeLocked(nil)
 	done := p.draining
 	p.mu.Unlock()
+	if p.lyrics != nil {
+		p.lyrics.Wait()
+	}
 	if done != nil {
 		<-done
 	}

@@ -59,13 +59,7 @@ func (p *Player) startActivityLocked(pos, duration time.Duration, resumed bool) 
 	if duration == 0 {
 		duration = s.Duration
 	}
-	mode := activity.Mode{Shuffle: p.queue.shuffle}
-	switch p.queue.repeat {
-	case RepeatOne:
-		mode.Repeat = 2
-	case RepeatAll:
-		mode.Repeat = 1
-	}
+	mode := activity.QueueMode(p.queue.shuffle, int(p.queue.repeat))
 	song := activity.Song{ID: s.CatalogID, Duration: duration, Mode: mode}
 	p.reporting = song
 	p.reportLocked(func(a Activity) { a.Start(song, pos, resumed) })

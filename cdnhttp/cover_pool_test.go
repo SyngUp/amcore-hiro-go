@@ -94,7 +94,17 @@ func TestCoverPoolWinnerReuse(t *testing.T) {
 				}
 				<-r.Context().Done()
 			})
-			fast := newServer(func(w http.ResponseWriter, r *http.Request) { bHits.Add(1); io.WriteString(w, "fast") })
+			// A loopback response can beat the client's WroteRequest hook.
+			// Make the first TTFB sample measurable without a timing sleep.
+			bothWritten := make(chan struct{})
+			fast := newServer(func(w http.ResponseWriter, r *http.Request) {
+				bHits.Add(1)
+				select {
+				case <-bothWritten:
+					io.WriteString(w, "fast")
+				case <-r.Context().Done():
+				}
+			})
 			roots := x509.NewCertPool()
 			roots.AddCert(fast.Certificate())
 			disable := !h2
@@ -135,11 +145,19 @@ func TestCoverPoolWinnerReuse(t *testing.T) {
 			var stats []CoverFetchStats
 			p := CoverPolicy{StagedHedging: true, HeaderHedgeDelay: 60 * time.Millisecond, OnFetchStats: func(s CoverFetchStats) { stats = append(stats, s) }}
 			var reused atomic.Bool
+			var writes atomic.Int32
 			for i := 0; i < 2; i++ {
-				if i == 1 {
-					ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { reused.Store(info.Reused) }})
+				trace := &httptrace.ClientTrace{}
+				if i == 0 {
+					trace.WroteRequest = func(info httptrace.WroteRequestInfo) {
+						if info.Err == nil && writes.Add(1) == 2 { // primary and hedge
+							close(bothWritten)
+						}
+					}
+				} else {
+					trace.GotConn = func(info httptrace.GotConnInfo) { reused.Store(info.Reused) }
 				}
-				data, _, err := FetchCoverWithPolicy(ctx, edge, []string{"https://user:secret@example.com/5000.png?key=hidden"}, CoverFetchOptions{Size: "5000"}, p)
+				data, _, err := FetchCoverWithPolicy(httptrace.WithClientTrace(ctx, trace), edge, []string{"https://user:secret@example.com/5000.png?key=hidden"}, CoverFetchOptions{Size: "5000"}, p)
 				if err != nil || string(data) != "fast" {
 					t.Fatalf("fetch %d: %q %v", i, data, err)
 				}

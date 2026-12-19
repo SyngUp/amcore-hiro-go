@@ -271,6 +271,33 @@ func TestPlayerCustomStopDecisionSurvivesResumeAndEOF(t *testing.T) {
 	}
 }
 
+func TestClaimBeforeAdmissionResolvesInForeground(t *testing.T) {
+	t.Parallel()
+	s := newSongSession(t)
+	var background atomic.Int32
+	s.resolve = func(_ context.Context, req playback.Request) error {
+		if req.Ahead {
+			background.Add(1)
+			return errors.New("not admitted")
+		}
+		return nil
+	}
+	p := newTestPlayer(t, s)
+	// Hold the player lock through selection so that the prefetch worker
+	// cannot pass admission before the manual skip.
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.queue.reset([]amsdk.Song{{CatalogID: "1"}, {CatalogID: "2"}})
+	p.token = 1
+	p.prefetchLocked()
+	if err := p.startLocked(t.Context(), 1, activity.EndSkippedForward); err != nil {
+		t.Fatal(err)
+	}
+	if background.Load() != 0 || p.queue.pos != 1 {
+		t.Fatalf("foreground skip made %d speculative requests, position=%d", background.Load(), p.queue.pos)
+	}
+}
+
 func TestPlayerQueueTakeoverAndClaim(t *testing.T) {
 	s := newSongSession(t)
 	var calls atomic.Int32

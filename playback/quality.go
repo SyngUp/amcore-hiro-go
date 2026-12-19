@@ -1,9 +1,13 @@
 package playback
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/SyngUp/amcore-hiro-go/playback/stereo"
+)
 
 // Qualities are Apple Music's audio levels, worst first.
-var Qualities = []string{"efficient", "high", "lossless", "hires"}
+var Qualities = []string{stereo.Efficient, stereo.High, stereo.Lossless, stereo.HiRes}
 
 // How a song that has a Dolby Atmos version plays, apart from the level.
 const (
@@ -16,8 +20,8 @@ const (
 // AtmosQualities are the stream qualities of Dolby Atmos renderings, by the
 // setting they were asked with.
 var AtmosQualities = map[string]string{
-	AtmosHeadphones: "atmos-binaural",
-	AtmosSpeakers:   "atmos-downmix",
+	AtmosHeadphones: stereo.AtmosBinaural,
+	AtmosSpeakers:   stereo.AtmosDownmix,
 	AtmosEC3:        "atmos-ec3",
 }
 
@@ -48,9 +52,9 @@ func Ask(level, atmos string) string {
 func SplitAsk(ask string) (level, atmos string) {
 	ask = strings.ToLower(strings.TrimSpace(ask))
 	switch ask {
-	case "atmos-headphones", "atmos-binaural":
+	case "atmos-headphones", stereo.AtmosBinaural:
 		return "high", AtmosHeadphones
-	case "atmos-speakers", "atmos-downmix":
+	case "atmos-speakers", stereo.AtmosDownmix:
 		return "high", AtmosSpeakers
 	case "atmos-ec3", "ec3", "ec-3", "atmos-native", "atmos-surround":
 		return "high", AtmosEC3

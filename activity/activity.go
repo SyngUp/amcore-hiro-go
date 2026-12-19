@@ -182,6 +182,7 @@ type playEvent struct {
 // Reporter is safe for concurrent use. Event methods answer at once; posts
 // are made in the background, one event to a request and in order.
 type Reporter struct {
+	ctx      context.Context
 	endpoint string
 	client   *http.Client
 	agent    string
@@ -209,6 +210,12 @@ type Reporter struct {
 // New returns a Reporter. MediaUserToken and DeveloperToken are required;
 // without them reporting is disabled rather than invented.
 func New(cfg Config) *Reporter {
+	return NewWithContext(context.Background(), cfg)
+}
+
+// NewWithContext binds reporting, including queued and in-flight posts, to
+// one consent lifetime. On opt-out cancel ctx, even if playback continues.
+func NewWithContext(ctx context.Context, cfg Config) *Reporter {
 	client := cfg.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
@@ -238,6 +245,7 @@ func New(cfg Config) *Reporter {
 		now = time.Now
 	}
 	return &Reporter{
+		ctx:      ctx,
 		endpoint: endpoint, client: client, agent: agent, webURL: webURL, build: build,
 		dev: cfg.DeveloperToken, media: cfg.MediaUserToken, sf: cfg.Storefront,
 		enabled: enabled, length: cfg.Duration, onError: cfg.OnError, now: now,
@@ -291,7 +299,7 @@ func (r *Reporter) mediaToken() string {
 	if r.media == nil {
 		return ""
 	}
-	tok, err := r.media(context.Background())
+	tok, err := r.media(r.ctx)
 	if err != nil {
 		r.fail(err)
 		return ""
@@ -300,7 +308,7 @@ func (r *Reporter) mediaToken() string {
 }
 
 func (r *Reporter) canReport(id string) (string, bool) {
-	if !r.enabled() || !IsCatalogID(id) {
+	if r.ctx.Err() != nil || !r.enabled() || !IsCatalogID(id) {
 		return "", false
 	}
 	tok := r.mediaToken()
@@ -510,7 +518,10 @@ func (r *Reporter) send(e playEvent) error {
 	if r.dev == nil {
 		return errors.New("activity: no developer token provider")
 	}
-	ctx := context.Background()
+	ctx := r.ctx
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	dev, err := r.dev(ctx)
 	if err != nil {
 		return err
@@ -540,6 +551,9 @@ func (r *Reporter) send(e playEvent) error {
 	req.Header.Set("User-Agent", r.agent)
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	res, err := r.client.Do(req)
 	if err != nil {
 		return err

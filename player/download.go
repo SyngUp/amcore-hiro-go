@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/playback"
+	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
 
 // DefaultUserAgent is the agent downloads use where the caller doesn't give
@@ -19,6 +20,7 @@ const DefaultUserAgent = "amcore-player/1.0"
 // DownloadOptions are how a download reaches its server. Header is copied;
 // Client nil is http.DefaultClient, and UserAgent empty is DefaultUserAgent.
 type DownloadOptions struct {
+	Open      playback.OpenStream
 	Client    *http.Client
 	Header    http.Header
 	UserAgent string
@@ -33,7 +35,7 @@ type Download struct {
 	mu     sync.Mutex
 	cond   sync.Cond
 	file   *os.File // where the song is, or nil: then data
-	data   []byte
+	data   [][]byte
 	live   *liveStream
 	n      int64 // the bytes in so far
 	size   int64 // expected, or 0 if unknown
@@ -61,23 +63,27 @@ func StartDownload(parent context.Context, url string, size int64, part *os.File
 	ctx, cancel := context.WithCancel(parent)
 	d := &Download{size: size, cancel: cancel, users: 2}
 	d.cond.L = &d.mu
-	switch {
-	case part != nil:
+	if part != nil {
 		d.file, d.part, d.keep = part, part.Name(), keep
-	case size > 0:
-		d.data = make([]byte, 0, prealloc(size))
 	}
 	opts.Header = opts.Header.Clone()
 	go d.run(ctx, url, opts)
 	return d
 }
 
-// maxPrealloc is the most memory set aside for a song before its bytes come
-// in: the size it is said to be is the server's word, which a song that turns
-// out longer only outgrows.
-const maxPrealloc = 32 << 20
+// Fixed pages keep random access for seeks and recovery without growing
+// and copying an entire recording. In particular Wasm cannot shrink the
+// linear memory needed by two overlapping copies during a slice growth.
+const memoryPage = 256 << 10
 
-func prealloc(size int64) int64 { return min(size, maxPrealloc) }
+// memoryTail returns space in the last page at the current write cursor.
+// Called by the sole writer with d.mu held. Never reserve by reported size.
+func (d *Download) memoryTail() []byte {
+	if d.n%memoryPage == 0 {
+		d.data = append(d.data, make([]byte, memoryPage))
+	}
+	return d.data[len(d.data)-1][d.n%memoryPage:]
+}
 
 // CachedFile transfers ownership of an open, complete file to a Download.
 // Callers retain ownership on error.
@@ -131,10 +137,15 @@ func (d *Download) write(b []byte) {
 		}
 	}
 	d.mu.Lock()
-	if d.file == nil {
-		d.data = append(d.data, b...)
+	if d.file != nil {
+		d.n += int64(len(b))
+	} else {
+		for len(b) > 0 {
+			n := copy(d.memoryTail(), b)
+			d.n += int64(n)
+			b = b[n:]
+		}
 	}
-	d.n += int64(len(b))
 	d.cond.Broadcast()
 	d.mu.Unlock()
 }
@@ -144,10 +155,19 @@ func (d *Download) write(b []byte) {
 func (d *Download) toMemory() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.data = make([]byte, d.n, max(prealloc(d.size), d.n))
-	got, _ := d.file.ReadAt(d.data, 0)
-	d.data = d.data[:got]
-	d.n = int64(got)
+	size := d.n
+	d.n = 0
+	for d.n < size {
+		page := d.memoryTail()
+		got, err := d.file.ReadAt(page[:min(int64(len(page)), size-d.n)], d.n)
+		d.n += int64(got)
+		if err != nil || got == 0 {
+			if got == 0 {
+				d.data = d.data[:len(d.data)-1]
+			}
+			break
+		}
+	}
 	d.file.Close()
 	os.Remove(d.part)
 	d.file, d.part = nil, ""
@@ -232,11 +252,11 @@ func (d *Download) Progress() float64 {
 	return float64(d.n) / float64(d.size)
 }
 
-// waitForWatermark blocks until at least share (0..1) of a known-size download
+// waitForWatermark blocks until the prefetch threshold of a known-size download
 // (or 2 MiB of an unknown-size download) has arrived, the download ends/closes,
 // ctx ends, or urgent is closed.
-func (d *Download) waitForWatermark(ctx context.Context, urgent <-chan struct{}, share float64) {
-	if d == nil || share <= 0 {
+func (d *Download) waitForWatermark(ctx context.Context, urgent <-chan struct{}) {
+	if d == nil {
 		return
 	}
 	const minUnknownBytes int64 = 2 << 20
@@ -245,7 +265,7 @@ func (d *Download) waitForWatermark(ctx context.Context, urgent <-chan struct{},
 			return true
 		}
 		if d.size > 0 {
-			return float64(d.n) >= float64(d.size)*share
+			return schedule.PrefetchReady(float64(d.n), float64(d.size))
 		}
 		return d.n >= minUnknownBytes
 	}
@@ -336,7 +356,13 @@ func (d *Download) readAt(b []byte, off int64) (int, error) {
 		return 0, nil
 	}
 	if d.file == nil {
-		return copy(b, d.data[off:d.n]), nil
+		copied := 0
+		for copied < int(n) {
+			k := copy(b[copied:n], d.data[off/memoryPage][off%memoryPage:])
+			off += int64(k)
+			copied += k
+		}
+		return copied, nil
 	}
 	return d.file.ReadAt(b[:n], off)
 }

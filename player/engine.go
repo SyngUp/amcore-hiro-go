@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/SyngUp/amcore-hiro-go/playback"
 	"github.com/SyngUp/amcore-hiro-go/player/audio"
 	"github.com/SyngUp/amcore-hiro-go/player/spatial"
 )
@@ -153,6 +154,7 @@ type TrackRequest struct {
 	CacheID          string
 	Quality          string
 	URL              string
+	Open             playback.OpenStream
 	Headers          http.Header
 	Recovery         Recovery
 	ExpectedDuration time.Duration
@@ -714,11 +716,6 @@ func (e *Engine) AheadKey() string {
 	return e.ahead.key
 }
 
-// activePrefetchWatermark defers next-track audio downloads until the currently
-// playing download reaches 50% (or finishes/is claimed early), protecting
-// initial playback buffering on narrow 4-8 Mbps links.
-const activePrefetchWatermark = 0.5
-
 // Prefetch prepares one track ahead under key and stores it when ready. The
 // returned channel receives its error, or nil; it is buffered, so the caller
 // may ignore it. A later prefetch, or ClearAhead, cancels the one before.
@@ -737,7 +734,7 @@ func (e *Engine) Prefetch(parent context.Context, key string, prepare func(conte
 	e.mu.Unlock()
 	dropAheadSlot(e.replaceAhead(slot))
 	go func() {
-		curDL.waitForWatermark(ctx, slot.urgent, activePrefetchWatermark)
+		curDL.waitForWatermark(ctx, slot.urgent)
 		if err := ctx.Err(); err != nil {
 			e.mu.Lock()
 			if e.ahead == slot && !slot.complete {
@@ -893,7 +890,8 @@ func (e *Engine) OpenTrack(ctx context.Context, req TrackRequest) (*TrackHandle,
 	if cacheID == "" {
 		cacheID = req.TrackID
 	}
-	opts := DownloadOptions{Client: client, Header: req.Headers, UserAgent: agent, Recovery: req.Recovery}
+	opts := DownloadOptions{Open: req.Open, Client: client, Header: req.Headers, UserAgent: agent, Recovery: req.Recovery}
+	hasStream := st.URL != "" || req.Open != nil
 
 	var dl *Download
 	cached := false
@@ -901,10 +899,11 @@ func (e *Engine) OpenTrack(ctx context.Context, req TrackRequest) (*TrackHandle,
 		if st.URL == "" {
 			return nil, ErrCacheMiss
 		}
+		opts.Open = nil
 		dl = startLiveDownload(ctx, st.URL, opts)
 	} else if cache != nil && req.Quality != "" {
 		kept, keptInfo, ok := cache.Lookup(cacheID, req.Quality)
-		if !ok && (req.URL != "" || st.URL != "") && st.Quality != "" && st.Quality != req.Quality && !IsAtmos(st.Quality) {
+		if !ok && hasStream && st.Quality != "" && st.Quality != req.Quality && !IsAtmos(st.Quality) {
 			if alt, altInfo, altOK := cache.Lookup(cacheID, st.Quality); altOK {
 				wantRank := slices.Index(Qualities, st.Quality)
 				gotRank := -1
@@ -940,12 +939,12 @@ func (e *Engine) OpenTrack(ctx context.Context, req TrackRequest) (*TrackHandle,
 				}
 			}
 			dl, st, cached = kept, keptInfo, true
-		} else if req.URL == "" && st.URL == "" {
+		} else if !hasStream {
 			return nil, ErrCacheMiss
 		}
 	}
 	if dl == nil {
-		if st.URL == "" {
+		if !hasStream {
 			return nil, ErrCacheMiss
 		}
 		if cache != nil && req.Quality != "" {
