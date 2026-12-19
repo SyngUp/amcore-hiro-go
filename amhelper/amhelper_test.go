@@ -31,6 +31,7 @@ import (
 	mp4ff "github.com/Eyevinn/mp4ff/mp4"
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/cdnhttp/stream"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/hls"
 	ammp4 "github.com/SyngUp/amcore-hiro-go/mp4"
@@ -379,11 +380,6 @@ song.mp4
 		}
 	}))
 	defer mockCDN.Close()
-
-	// Speed up resume retry backoff for tests.
-	origWaits := resumeWaits
-	resumeWaits = []time.Duration{0, time.Millisecond, time.Millisecond}
-	defer func() { resumeWaits = origWaits }()
 
 	srv, err := Start(Config{
 		Engine: eng,
@@ -1317,6 +1313,11 @@ song.mp4
 		case "/alac44.m3u8":
 			_, _ = w.Write([]byte(mediaM3U8))
 		case "/song.mp4":
+			// Make the probe return just the init. A full-file probe would
+			// correctly bypass the network scheduler for this tiny fixture.
+			if r.Header.Get("Range") == "bytes=0-262143" {
+				r.Header.Set("Range", fmt.Sprintf("bytes=0-%d", headLen-1))
+			}
 			http.ServeContent(w, r, "song.mp4", time.Time{}, bytes.NewReader(mp4Data))
 		default:
 			http.NotFound(w, r)
@@ -1368,6 +1369,15 @@ song.mp4
 		t.Fatalf("GET /song/1001.m4a = (%v, %v)", songRes, err)
 	}
 	defer songRes.Body.Close()
+
+	indexed, ok := songRes.Body.(interface{ PlaybackIndex() *stream.Index })
+	if !ok || indexed.PlaybackIndex() == nil {
+		t.Fatal("in-process playback lost its segment index")
+	}
+	offset, base := indexed.PlaybackIndex().Locate(60000, 0, 44100)
+	if offset != int64(headLen+(len(mp4Data)-headLen)/2) || base != 48510 {
+		t.Fatalf("wrong native seek target: %d @ %d", offset, base)
+	}
 
 	var buf bytes.Buffer
 	firstChunkDone := make(chan error, 1)

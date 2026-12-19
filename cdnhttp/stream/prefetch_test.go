@@ -1,4 +1,4 @@
-package amhelper
+package stream
 
 import (
 	"bytes"
@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/SyngUp/amcore-hiro-go/cdnhttp"
 )
 
 func TestParseContentRange(t *testing.T) {
@@ -87,10 +89,7 @@ func TestParallelRangeBodyOutOfOrderAndConcurrency(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := cdnClient("")
-	if err != nil {
-		t.Fatal(err)
-	}
+	client := cdnhttp.NewEdgeTransport(cdnhttp.EdgeTransportOptions{}).Client()
 	body, status, err := openSongMedia(context.Background(), client, srv.URL+"/track.mp4", "t1")
 	if err != nil {
 		t.Fatalf("openSongMedia: %v (status %d)", err, status)
@@ -391,13 +390,12 @@ func TestOpenSongMediaWithPrefix(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	prefix := &mediaPrefix{
-		data:  append([]byte(nil), payload[:prefixLen]...),
-		total: int64(len(payload)),
-		etag:  `"v1"`,
-		at:    time.Now(),
+	prefix := &Prefix{
+		Data:  append([]byte(nil), payload[:prefixLen]...),
+		Total: int64(len(payload)),
+		ETag:  `"v1"`,
 	}
-	body, status, err := openSongMediaWithPrefix(context.Background(), srv.Client(), srv.URL+"/track.mp4", "t-prefix", prefix)
+	body, status, err := Open(context.Background(), srv.Client(), srv.URL+"/track.mp4", "t-prefix", prefix)
 	if err != nil {
 		t.Fatalf("openSongMediaWithPrefix: %v (status %d)", err, status)
 	}
@@ -422,12 +420,11 @@ func TestOpenSongMediaWithPrefix(t *testing.T) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer srv2.Close()
-	whole := &mediaPrefix{
-		data:  append([]byte(nil), payload[:1024]...),
-		total: 1024,
-		at:    time.Now(),
+	whole := &Prefix{
+		Data:  append([]byte(nil), payload[:1024]...),
+		Total: 1024,
 	}
-	body2, status2, err := openSongMediaWithPrefix(context.Background(), srv2.Client(), srv2.URL+"/tiny.mp4", "t-tiny", whole)
+	body2, status2, err := Open(context.Background(), srv2.Client(), srv2.URL+"/tiny.mp4", "t-tiny", whole)
 	if err != nil || status2 != http.StatusOK {
 		t.Fatalf("whole-file openSongMediaWithPrefix = (%d, %v)", status2, err)
 	}
@@ -485,10 +482,7 @@ func TestParallelRangeBodyRecoversFromStalledChunk(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := cdnClient("")
-	if err != nil {
-		t.Fatal(err)
-	}
+	client := cdnhttp.NewEdgeTransport(cdnhttp.EdgeTransportOptions{}).Client()
 	body, status, err := openSongMedia(context.Background(), client, srv.URL+"/track.mp4", "t-stall")
 	if err != nil {
 		t.Fatalf("openSongMedia: %v (status %d)", err, status)

@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/SyngUp/amcore-hiro-go/cdnhttp/stream"
 )
 
 // InProcessHost is the virtual hostname used by [StartInProcess] servers.
@@ -159,6 +161,7 @@ func (rt *inProcessRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 	body := &cancelOnCloseReader{
 		ReadCloser: pr,
 		cancel:     cancel,
+		index:      rw.index,
 	}
 	return &http.Response{
 		Status:        fmt.Sprintf("%d %s", statusCode, http.StatusText(statusCode)),
@@ -174,6 +177,7 @@ func (rt *inProcessRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 }
 
 type pipeResponseWriter struct {
+	index           *stream.Index // set before WriteHeader, never serialized on the wire
 	mu              sync.Mutex
 	header          http.Header
 	committedHeader http.Header
@@ -237,9 +241,12 @@ func (w *pipeResponseWriter) finish(err error) {
 
 type cancelOnCloseReader struct {
 	io.ReadCloser
+	index  *stream.Index
 	cancel context.CancelFunc
 	once   sync.Once
 }
+
+func (r *cancelOnCloseReader) PlaybackIndex() *stream.Index { return r.index }
 
 func (r *cancelOnCloseReader) Close() error {
 	r.once.Do(r.cancel)
