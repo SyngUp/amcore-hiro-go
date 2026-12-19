@@ -1,6 +1,7 @@
 package player
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
@@ -53,6 +54,30 @@ func TestPrepareSongWithoutURL(t *testing.T) {
 		e.Close()
 		if n := s.opens.Load(); n != 2 {
 			t.Fatalf("got %d opens, want one renewal", n)
+		}
+	}
+}
+
+func TestSeekAcrossGrowingMemoryPages(t *testing.T) {
+	t.Parallel()
+	var d Download
+	d.cond.L = &d.mu
+	// Many unaligned writes with no known Content-Length, as in a browser.
+	src := make([]byte, (2<<20)+139)
+	for i := range src {
+		src[i] = byte((i*i + 37*i) >> 7)
+	}
+	for left := src; len(left) > 0; {
+		n := min(len(left), 31703)
+		d.write(left[:n])
+		left = left[n:]
+	}
+	buf := make([]byte, (1<<20)+73)
+	for _, off := range []int{1 << 20, 123, 0, len(src) - 61} {
+		n, err := d.readAt(buf, int64(off))
+		want := src[off:min(len(src), off+len(buf))]
+		if err != nil || !bytes.Equal(buf[:n], want) {
+			t.Fatalf("read at %d: %d bytes: %v", off, n, err)
 		}
 	}
 }

@@ -52,8 +52,8 @@ func TestBrowserOutput(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := d.flush(); err != nil {
-		t.Fatal(err)
+	if fade, err := d.flush(); err != nil || fade <= 0 || fade > 10*time.Millisecond {
+		t.Fatalf("pause ramp: %v, %v", fade, err)
 	}
 	if frames, _ := d.holds(); frames != 0 {
 		t.Fatal("stale audio retained after flush")

@@ -186,9 +186,6 @@ func (d *Download) transfer(ctx context.Context, url string, opts DownloadOption
 		}
 		d.mu.Lock()
 		d.size = total
-		if d.file == nil && cap(d.data) == 0 {
-			d.data = make([]byte, 0, prealloc(total))
-		}
 		d.mu.Unlock()
 	}
 	for {

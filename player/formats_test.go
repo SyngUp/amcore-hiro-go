@@ -15,8 +15,9 @@ import (
 
 // downloaded returns a download that has all of b in already.
 func downloaded(b []byte) *Download {
-	d := &Download{data: b, n: int64(len(b)), size: int64(len(b)), done: true, cancel: func() {}, users: 1}
+	d := &Download{size: int64(len(b)), done: true, cancel: func() {}, users: 1}
 	d.cond.L = &d.mu
+	d.write(b)
 	return d
 }
 

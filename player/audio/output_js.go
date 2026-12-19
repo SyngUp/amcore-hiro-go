@@ -280,7 +280,12 @@ func openNamedDevice(r route, ahead time.Duration, rate int) (_ device, _ int, e
 	node := js.Global().Get("AudioWorkletNode").New(b.ac, "amcore-stereo", map[string]any{
 		"numberOfInputs": 0, "numberOfOutputs": 1, "outputChannelCount": []any{2},
 	})
-	depth := max(2, int(ahead*time.Duration(rate)/time.Second)/browserFrames)
+	// The UI, decoder and mixer share one JS thread. Leave room for
+	// frame-heavy turns, but don't delay gain or seek by whole seconds.
+	if ahead == LatencyPlayback.ahead() {
+		ahead = 400 * time.Millisecond
+	}
+	depth := max(2, (int(ahead*time.Duration(rate)/time.Second)+browserFrames-1)/browserFrames)
 	d := &browserDevice{b: b, node: node, port: node.Get("port"), credit: make(chan int, depth), failed: make(chan struct{}, 1)}
 	d.ack = js.FuncOf(func(_ js.Value, args []js.Value) any {
 		g := args[0].Get("data").Int()
@@ -348,13 +353,16 @@ func (d *browserDevice) write(samples []float32) (err error) {
 
 func (d *browserDevice) flush() (_ time.Duration, err error) {
 	defer browserError(&err)
+	rate := int64(d.b.ac.Get("sampleRate").Int())
+	held, _ := d.holds()
+	fade := min(held, rate/100)
 	d.generation++
 	d.pending = 0
 	for len(d.credit) > 0 {
 		<-d.credit
 	}
-	d.port.Call("postMessage", "flush")
-	return 0, nil
+	d.port.Call("postMessage", map[string]any{"fadeFrames": int(fade)})
+	return frames(fade, int(rate)), nil
 }
 
 func (d *browserDevice) close() {
