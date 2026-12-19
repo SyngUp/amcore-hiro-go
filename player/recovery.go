@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/SyngUp/amcore-hiro-go/cdnhttp/stream"
 	"github.com/SyngUp/amcore-hiro-go/playback"
 )
 
@@ -176,6 +177,13 @@ func (d *Download) transfer(ctx context.Context, url string, opts DownloadOption
 	if d.live != nil {
 		return d.live.receive(ctx, res.Body)
 	}
+	var index *stream.Index
+	if b, ok := res.Body.(interface{ PlaybackIndex() *stream.Index }); ok {
+		index = b.PlaybackIndex()
+	}
+	d.mu.Lock()
+	d.indexed = index
+	d.mu.Unlock()
 	*etag = ""
 	if len(validator) >= 2 && validator[0] == '"' && validator[len(validator)-1] == '"' {
 		*etag = validator

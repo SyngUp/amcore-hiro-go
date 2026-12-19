@@ -1,6 +1,7 @@
 package audio
 
 import (
+	"context"
 	"io"
 	"sync"
 )
@@ -74,12 +75,13 @@ type stream struct {
 	loop      bool
 	start     int64 // the frames looped, end 0 for all
 	end       int64
-	pos       int64 // the frame d decodes next
-	wrap      bool  // d decoded to the loop's end: it goes on from its start
-	atEOF     bool  // d reached its end
-	err       error // terminal decoder error, cleared by a seek
-	seekTo    int64 // where to seek d next, or -1
-	gen       int   // counts seeks, to drop what was decoded before one
+	pos       int64              // the frame d decodes next
+	wrap      bool               // d decoded to the loop's end: it goes on from its start
+	atEOF     bool               // d reached its end
+	err       error              // terminal decoder error, cleared by a seek
+	seekTo    int64              // where to seek d next, or -1
+	gen       int                // counts seeks, to drop what was decoded before one
+	cancel    context.CancelFunc // wakes an in-flight read or seek in this generation
 	closed    bool
 }
 
@@ -150,6 +152,7 @@ func (s *stream) reserveTail(frames float64) bool {
 }
 
 func (s *stream) decode() {
+	interruptible, _ := s.d.(interface{ SetReadContext(context.Context) })
 	buf := make([]float32, decodeBlockFrames*s.channels)
 	var kept []float32
 	if s.keep != s.channels {
@@ -179,6 +182,13 @@ func (s *stream) decode() {
 				c.Close()
 			}
 			return
+		}
+		// Install the context on the decode goroutine, before unlocking.
+		// A seek racing the very first read can then never miss its wakeup.
+		if interruptible != nil && s.cancel == nil {
+			ctx, cancel := context.WithCancel(context.Background())
+			s.cancel = cancel
+			interruptible.SetReadContext(ctx)
 		}
 		if s.target > len(s.ring) {
 			// Allocate off the mixer thread. Reads and seeks may change the
@@ -300,6 +310,10 @@ func (s *stream) seek(frame int64) {
 	s.priming = s.prebuffer > 0
 	s.r, s.n = 0, 0
 	s.gen++
+	if s.cancel != nil {
+		s.cancel()
+		s.cancel = nil
+	}
 	s.cond.Signal()
 }
 
@@ -318,5 +332,8 @@ func (s *stream) close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = true
+	if s.cancel != nil {
+		s.cancel()
+	}
 	s.cond.Signal()
 }
