@@ -54,19 +54,19 @@ var errRangeUnavailable = errors.New("stream: byte ranges unavailable")
 
 // openAt streams from an exact source offset after the init range. An
 // auxiliary seek stream needs only a small window until the main catches up.
-func openAt(ctx context.Context, client *http.Client, url string, prefix Prefix, offset int64) (Reader, error) {
+func openAt(ctx context.Context, client *http.Client, url string, prefix Prefix, offset, first int64) (Reader, error) {
 	if offset < int64(len(prefix.Data)) || offset >= prefix.Total || offset <= 0 {
 		return nil, errRangeUnavailable
 	}
 	chunk := prefetchChunkSize
-	end := offset + min(chunk, prefix.Total-offset) - 1
+	end := offset + min(max(chunk, first), prefix.Total-offset) - 1
 	res, cancel, err := getRange(ctx, client, url, offset, end, prefix.Total, prefix.ETag)
 	if err != nil {
 		return nil, err
 	}
 	workers, window := prefetchWorkers, prefetchWindow
 	if offset > int64(len(prefix.Data)) {
-		workers, window = 1, 2
+		workers, window = 1, 1
 	}
 	return newParallelRangeBody(ctx, cancel, client, url, "", res, end, prefix.Total, chunk, workers, window), nil
 }

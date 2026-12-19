@@ -60,6 +60,78 @@ func TestPauseAheadRestartsAtMissingByte(t *testing.T) {
 	}
 }
 
+func TestPreviewStreamsLandingSegmentWithoutPreemptingPlayback(t *testing.T) {
+	t.Parallel()
+	const offset = 256 << 10
+	data := bytes.Repeat([]byte("abcd"), 800<<10)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	started, stopped := make(chan struct{}), make(chan struct{})
+	var primary atomic.Int32
+	var streamed atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("Range") {
+		case fmt.Sprintf("bytes=%d-%d", offset, len(data)-1):
+			streamed.Store(true)
+			// The decoder can use bytes across the 1 MiB boundary even
+			// though the remainder of this segment has not arrived yet.
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, len(data)-1, len(data)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(data[offset : offset+(1<<20)+64])
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		case fmt.Sprintf("bytes=4-%d", 3+prefetchChunkSize):
+			if primary.Add(1) == 1 {
+				close(started)
+				<-r.Context().Done()
+				close(stopped)
+				return
+			}
+			fallthrough
+		default:
+			http.ServeContent(w, r, "audio", time.Time{}, bytes.NewReader(data))
+		}
+	}))
+	defer srv.Close()
+	m := IndexedMedia{Client: srv.Client(), URL: srv.URL, Init: Prefix{Data: data[:4], Total: int64(len(data))},
+		Segments:  []MediaSegment{{4, offset - 4, 1}, {offset, int64(len(data)) - offset, 15}},
+		Transform: func(_ context.Context, w io.Writer, r io.Reader) error { _, err := io.Copy(w, r); return err }}
+	main, _, err := Open(ctx, srv.Client(), srv.URL, "", &m.Init)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer main.Close()
+	_, index := m.Bind(ctx, main)
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	preview, err := index.OpenPreview(ctx, offset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer preview.Close()
+	if _, err := io.CopyN(io.Discard, preview, (1<<20)+32); err != nil {
+		t.Fatal(err)
+	}
+	if !streamed.Load() {
+		t.Fatal("landing segment was split into whole-chunk waits")
+	}
+	select {
+	case <-stopped:
+		t.Fatal("a hint canceled playback")
+	default:
+	}
+	resume := index.PrioritizeWindow()
+	defer resume()
+	select {
+	case <-stopped:
+	case <-ctx.Done():
+		t.Fatal("confirmed seek did not take priority")
+	}
+}
+
 func TestIndexedFallbackAndValidator(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"ignored", "hidden", "changed", "truncated"} {
