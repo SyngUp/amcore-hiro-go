@@ -8,8 +8,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	_ "github.com/egoist/mygo/audio/aac" // AAC in MP4
-
 	coremp4 "github.com/SyngUp/amcore-hiro-go/mp4"
 	"github.com/SyngUp/amcore-hiro-go/player/audio"
 	"github.com/SyngUp/amcore-hiro-go/player/spatial"
