@@ -104,15 +104,32 @@ func (i *Index) Locate(frame, preroll int64, rate int) (offset, base int64) {
 // resumes it once positioned. Even if this request hangs, let the primary
 // catch up and unblock it. Closing the window never closes the primary.
 func (i *Index) OpenWindow(ctx context.Context, offset int64) (io.ReadCloser, func(), error) {
-	resume := i.ranges.PauseAhead()
-	timer := time.AfterFunc(time.Second, resume)
-	release := func() { timer.Stop(); resume() }
-	body, err := i.index.open(i.ctx, ctx, offset, false)
+	release := i.PrioritizeWindow()
+	body, err := i.OpenPreview(ctx, offset)
 	if err != nil {
 		release()
 		return nil, nil, err
 	}
 	return body, release, nil
+}
+
+// OpenPreview streams a potential landing point without tearing down active
+// range requests as the pointer moves. A confirmed seek can prioritize the
+// same pending read instead of reopening it.
+func (i *Index) OpenPreview(ctx context.Context, offset int64) (io.ReadCloser, error) {
+	body, err := i.index.open(i.ctx, ctx, offset, false)
+	if err != nil {
+		return nil, err
+	}
+	return body, nil
+}
+
+// PrioritizeWindow temporarily yields ahead traffic to a confirmed jump.
+// Call the returned release when the decoder has positioned.
+func (i *Index) PrioritizeWindow() func() {
+	resume := i.ranges.PauseAhead()
+	timer := time.AfterFunc(time.Second, resume)
+	return func() { timer.Stop(); resume() }
 }
 
 type indexedBody struct {
@@ -131,7 +148,18 @@ func (b *indexedBody) Close() error {
 func (m *IndexedMedia) open(parent, generation context.Context, offset int64, primary bool) (*indexedBody, error) {
 	ctx, cancel := context.WithCancel(parent)
 	stop := context.AfterFunc(generation, cancel)
-	ranges, err := openAt(ctx, m.Client, m.URL, m.Init, offset)
+	var first int64
+	if !primary {
+		// Only the first range streams without waiting for a whole chunk.
+		// Cover the landing segment with it, but bound large Hi-Res jumps.
+		for _, seg := range m.Segments {
+			if seg.Offset == offset {
+				first = min(seg.Length, 4<<20)
+				break
+			}
+		}
+	}
+	ranges, err := openAt(ctx, m.Client, m.URL, m.Init, offset, first)
 	var src io.ReadCloser = ranges
 	init := m.Init.Data
 	if errors.Is(err, errRangeUnavailable) && primary {
