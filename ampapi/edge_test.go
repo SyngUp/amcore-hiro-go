@@ -6,10 +6,25 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+type trackingBody struct {
+	io.Reader
+	closed atomic.Bool
+}
+
+func (b *trackingBody) Close() error {
+	b.closed.Store(true)
+	return nil
+}
+
+type edgeRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f edgeRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func newEdgeTestClient(t *testing.T, primary, edge string, devFn DeveloperTokenProvider) *Client {
 	t.Helper()
@@ -204,5 +219,38 @@ func TestEdgeFallbackOnTransportErrorAndCooldown(t *testing.T) {
 	}
 	if eHits.Load() != 1 || pHits.Load() != 2 {
 		t.Fatalf("hits edge=%d primary=%d, want edge=1 primary=2 during cooldown", eHits.Load(), pHits.Load())
+	}
+}
+
+func TestEdgeClosesOriginalBodyOnNonFallback404(t *testing.T) {
+	t.Parallel()
+
+	body := &trackingBody{Reader: strings.NewReader(`{"errors":[{"status":"404"}]}`)}
+	client := NewClient(Config{
+		APIBase:     DefaultAPIBase,
+		EdgeAPIBase: DefaultEdgeAPIBase,
+		HTTPClient: &http.Client{
+			Transport: edgeRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host != "amp-api-edge.music.apple.com" {
+					t.Errorf("unexpected fallback host %s for normal 404", r.URL.Host)
+				}
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Status:     "404 Not Found",
+					Header:     make(http.Header),
+					Body:       body,
+					Request:    r,
+				}, nil
+			}),
+		},
+		DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) {
+			return "dev-jwt", time.Now().Add(time.Hour), nil
+		},
+	})
+	if _, _, err := client.DoRaw(t.Context(), RequestOptions{PathOrURL: "/v1/catalog/us/songs/1"}); !IsNotFound(err) {
+		t.Fatalf("expected 404, got %v", err)
+	}
+	if !body.closed.Load() {
+		t.Fatal("original edge response body was not closed before replacing resp.Body")
 	}
 }
