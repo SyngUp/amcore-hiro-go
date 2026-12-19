@@ -25,6 +25,7 @@ const (
 // Authorization, Media-User-Token, Music-User-Token, and X-Apple-Music-User-Token.
 var DefaultAllowedAPIHosts = []string{
 	"amp-api.music.apple.com",
+	"amp-api-edge.music.apple.com",
 	"play.music.apple.com",
 	"play.itunes.apple.com",
 	"api.music.apple.com",

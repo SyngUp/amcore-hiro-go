@@ -10,12 +10,16 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
 	// DefaultAPIBase is Apple Music's internal web-player API host.
 	DefaultAPIBase = "https://amp-api.music.apple.com"
+	// DefaultEdgeAPIBase is Apple Music's edge-routed AMP API host for public,
+	// non-personalized catalog, editorial, recommendation, and storefront reads.
+	DefaultEdgeAPIBase = "https://amp-api-edge.music.apple.com"
 	// DefaultWebPlayerBase is the Apple Music web player origin used for JWT scraping.
 	DefaultWebPlayerBase = "https://music.apple.com"
 	// DefaultWebPlaybackURL is the endpoint used by UploadAsset and
@@ -52,7 +56,13 @@ type Config struct {
 	RetryDelay             func(http.Header) time.Duration
 
 	// Optional endpoint overrides (useful for testing or custom gateways).
-	APIBase               string
+	APIBase string
+	// EdgeAPIBase optionally routes public, unpersonalized GET/HEAD requests
+	// (catalog details, charts, editorial, public recommendations, storefronts,
+	// and search hints/suggestions) to an edge host such as DefaultEdgeAPIBase,
+	// falling back to APIBase on failure. Empty disables edge routing to keep
+	// existing callers and contract tests pinned to APIBase.
+	EdgeAPIBase           string
 	WebPlayerBase         string
 	WebPlaybackURL        string
 	WebPlaybackLicenseURL string
@@ -73,6 +83,8 @@ type Client struct {
 	devTokenProvider    DeveloperTokenProvider
 
 	apiBase               string
+	edgeBase              string
+	edgeCooldownUntil     atomic.Int64
 	webPlayerBase         string
 	webPlaybackURL        string
 	webPlaybackLicenseURL string
@@ -109,12 +121,16 @@ func NewClient(cfg Config) *Client {
 		ttl = defaultTokenTTL
 	}
 	apiBase := strings.TrimRight(firstNonEmpty(cfg.APIBase, DefaultAPIBase), "/")
+	edgeBase := strings.TrimRight(strings.TrimSpace(cfg.EdgeAPIBase), "/")
 	webBase := strings.TrimRight(firstNonEmpty(cfg.WebPlayerBase, DefaultWebPlayerBase), "/")
 	playbackURL := firstNonEmpty(cfg.WebPlaybackURL, DefaultWebPlaybackURL)
 	licenseURL := firstNonEmpty(cfg.WebPlaybackLicenseURL, DefaultWebPlaybackLicenseURL)
 
 	allowedHosts := apiHosts(cfg.AllowedAPIHosts)
-	for _, raw := range []string{apiBase, playbackURL, licenseURL} {
+	for _, raw := range []string{apiBase, edgeBase, playbackURL, licenseURL} {
+		if raw == "" {
+			continue
+		}
 		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
 			allowedHosts[strings.ToLower(u.Hostname())] = struct{}{}
 		}
@@ -161,6 +177,7 @@ func NewClient(cfg Config) *Client {
 		retryDelay:            retryDelay,
 		devTokenProvider:      cfg.DeveloperTokenProvider,
 		apiBase:               apiBase,
+		edgeBase:              edgeBase,
 		webPlayerBase:         webBase,
 		webPlaybackURL:        playbackURL,
 		webPlaybackLicenseURL: licenseURL,
@@ -179,6 +196,12 @@ func NewClient(cfg Config) *Client {
 // APIBase returns the configured Apple Music API base URL (without trailing slash).
 func (c *Client) APIBase() string {
 	return c.apiBase
+}
+
+// EdgeAPIBase returns the configured edge API base URL (without trailing slash),
+// or "" when edge routing is disabled.
+func (c *Client) EdgeAPIBase() string {
+	return c.edgeBase
 }
 
 // Language returns the client's catalog language tag ("en-US" by default),

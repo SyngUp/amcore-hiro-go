@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/internal/tokenctx"
 )
@@ -241,13 +242,21 @@ func (c *Client) DoRaw(ctx context.Context, opts RequestOptions) ([]byte, http.H
 	refreshedDev := false
 	refreshedUser := false
 	fellBackAnon := false
+	activeURL := targetURL
+	fallbackURL := ""
+	onEdge := false
+	if edgeURL, ok := c.edgeURLFor(method, targetURL, userToken); ok {
+		activeURL = edgeURL
+		fallbackURL = targetURL
+		onEdge = true
+	}
 
-	send := func(devTok, uTok string) (*http.Response, error) {
+	send := func(reqURL, devTok, uTok string, allowRetry bool) (*http.Response, error) {
 		var body io.Reader
 		if payload != nil {
 			body = bytes.NewReader(payload)
 		}
-		req, err := http.NewRequestWithContext(ctx, method, targetURL, body)
+		req, err := http.NewRequestWithContext(ctx, method, reqURL, body)
 		if err != nil {
 			return nil, err
 		}
@@ -275,14 +284,39 @@ func (c *Client) DoRaw(ctx context.Context, opts RequestOptions) ([]byte, http.H
 				req.Header.Add(k, v)
 			}
 		}
-		retry := method == http.MethodGet || method == http.MethodHead || method == http.MethodPost && opts.ReadOnlyPost
+		retry := allowRetry && (method == http.MethodGet || method == http.MethodHead || method == http.MethodPost && opts.ReadOnlyPost)
 		return c.gate.DoWithCooldown(ctx, c.http, req, true, c.retryDelay, retry)
 	}
 
+	switchToPrimary := func(reason string, status int) {
+		c.logger.Debug("ampapi: edge request failed; falling back to primary",
+			"reason", reason, "status", status)
+		activeURL = fallbackURL
+		fallbackURL = ""
+		onEdge = false
+	}
+
 	for {
-		resp, err := send(devToken, userToken)
+		resp, err := send(activeURL, devToken, userToken, !onEdge)
 		if err != nil {
+			if onEdge && ctx.Err() == nil {
+				switchToPrimary("transport", 0)
+				continue
+			}
 			return nil, nil, err
+		}
+		if onEdge && resp.StatusCode >= 300 {
+			excerpt, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyExcerptBytes))
+			if shouldFallbackFromEdge(resp.StatusCode, excerpt) {
+				if resp.StatusCode == http.StatusTooManyRequests {
+					delay := min(max(c.retryDelay(resp.Header), time.Second), MaxCooldown)
+					c.edgeCooldownUntil.Store(time.Now().Add(delay).UnixNano())
+				}
+				_ = resp.Body.Close()
+				switchToPrimary("status", resp.StatusCode)
+				continue
+			}
+			resp.Body = io.NopCloser(bytes.NewReader(excerpt))
 		}
 		if resp.StatusCode == http.StatusUnauthorized && !refreshedDev {
 			excerpt, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyExcerptBytes))
@@ -351,6 +385,74 @@ func (c *Client) DoRaw(ctx context.Context, opts RequestOptions) ([]byte, http.H
 			return nil, resp.Header, nil
 		}
 		return raw, resp.Header, nil
+	}
+}
+
+func (c *Client) edgeURLFor(method, targetURL, userToken string) (string, bool) {
+	if c.edgeBase == "" || c.edgeBase == c.apiBase || userToken != "" {
+		return "", false
+	}
+	if method != http.MethodGet && method != http.MethodHead {
+		return "", false
+	}
+	if until := c.edgeCooldownUntil.Load(); until > 0 && time.Now().UnixNano() < until {
+		return "", false
+	}
+	prefix := c.apiBase + "/"
+	if !strings.HasPrefix(targetURL, prefix) {
+		return "", false
+	}
+	rest := targetURL[len(c.apiBase):]
+	path, _, _ := strings.Cut(rest, "?")
+	if !isEdgeEligiblePath(path) {
+		return "", false
+	}
+	return c.edgeBase + rest, true
+}
+
+func isEdgeEligiblePath(path string) bool {
+	segs := strings.Split(strings.Trim(path, "/"), "/")
+	if len(segs) < 2 || segs[0] != "v1" {
+		return false
+	}
+	switch segs[1] {
+	case "editorial", "recommendations", "storefronts":
+		return true
+	case "catalog":
+		if len(segs) < 4 {
+			return false
+		}
+		// Keep lyrics on the primary host (user-scoped and faster on core origin).
+		last := segs[len(segs)-1]
+		if last == "lyrics" || last == "syllable-lyrics" {
+			return false
+		}
+		// Keep exact /v1/catalog/{sf}/search on the primary host because
+		// amp-api-edge omits results.*.next pagination links. Autocomplete
+		// routes (/search/hints, /search/suggestions) remain edge-eligible.
+		if len(segs) == 4 && segs[3] == "search" {
+			return false
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func shouldFallbackFromEdge(status int, body []byte) bool {
+	switch {
+	case status >= http.StatusInternalServerError:
+		return true
+	case status == http.StatusTooManyRequests,
+		status == http.StatusRequestTimeout,
+		status == http.StatusBadRequest,
+		status == http.StatusUnauthorized,
+		status == http.StatusForbidden:
+		return true
+	case status == http.StatusNotFound:
+		return bytes.Contains(bytes.ToLower(body), []byte("no route matched"))
+	default:
+		return false
 	}
 }
 
