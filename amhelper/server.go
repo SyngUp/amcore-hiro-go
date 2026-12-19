@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/cdnhttp"
+	"github.com/SyngUp/amcore-hiro-go/cdnhttp/stream"
 	"github.com/SyngUp/amcore-hiro-go/classic"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/hls"
@@ -972,6 +974,7 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 	var keys []*fairplay.Key
 	var ready time.Duration
 	var body io.ReadCloser
+	var prefix *stream.Prefix
 
 	var origCodec string
 	var origRate, origBits int
@@ -1018,12 +1021,11 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 			}
 		}
 		ready = time.Since(start)
-		var prefix *mediaPrefix
+		prefix = nil
 		if attempt == 0 {
 			s.mu.Lock()
 			if p, ok := s.prefixes.get(t.MediaURL); ok && time.Since(p.at) < mediaPrefixTTL {
-				cp := p
-				prefix = &cp
+				prefix = &p.Prefix
 			}
 			s.mu.Unlock()
 		}
@@ -1032,7 +1034,7 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 			mediaClient = s.classicCDN
 		}
 		var status int
-		body, status, err = openSongMediaWithPrefix(ctx, mediaClient, t.MediaURL, id, prefix)
+		body, status, err = stream.Open(ctx, mediaClient, t.MediaURL, id, prefix)
 		if err == nil {
 			break
 		}
@@ -1049,42 +1051,15 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 	}
 	defer body.Close()
 
-	w.Header().Set("Content-Type", "audio/mp4")
-	w.Header().Set("X-Sample-Rate", strconv.Itoa(t.SampleRate))
-	w.Header().Set("X-Bit-Depth", strconv.Itoa(t.BitDepth))
-	w.WriteHeader(http.StatusOK)
-	flusher, _ := w.(http.Flusher)
-	headers := time.Since(start)
-	var firstAudio time.Duration
-
-	var alacReport ammp4.ALACRepairReport
-	if t.Classic {
-		_, err = classic.DecryptMP4Stream(
-			ctx,
-			body,
-			w,
-			map[string]classic.TrackKey{"audio": t.ClassicKey},
-			classic.DecryptStreamOptions{
-				OnFlush: func() {
-					if flusher != nil {
-						flusher.Flush()
-					}
-					if firstAudio == 0 && time.Since(start) > headers {
-						firstAudio = time.Since(start)
-					}
-				},
-			},
-		)
-	} else {
+	// Each independent decoder owns its own lazy resolution state. Only
+	// in-process callers receive a seek capability, never HTTP clients.
+	transform := func(ctx context.Context, out io.Writer, src io.Reader, flush func(), report func(ammp4.ALACRepairReport)) error {
+		keys := slices.Clone(keys)
 		alacRepairMode := ammp4.ALACRepairConceal
 		if s.disableALACRepair {
 			alacRepairMode = ammp4.ALACRepairNone
 		}
-
-		err = ammp4.DecryptStream(
-			ctx,
-			body,
-			w,
+		return ammp4.DecryptStream(ctx, src, out,
 			func(desc int, fresh bool) (ammp4.SampleDecrypter, error) {
 				i := desc - 1
 				if i < 0 || i >= len(keys) {
@@ -1114,19 +1089,48 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 				DurationSeconds: t.Seconds,
 				Check:           ammp4.PlausibilityChecker(t.Codec),
 				ALACRepair:      alacRepairMode,
-				OnALACRepair: func(r ammp4.ALACRepairReport) {
-					alacReport = r
-				},
-				OnFlush: func() {
-					if flusher != nil {
-						flusher.Flush()
-					}
-					if firstAudio == 0 && time.Since(start) > headers {
-						firstAudio = time.Since(start)
-					}
-				},
-			},
+				OnALACRepair:    report,
+				OnFlush:         flush,
+			})
+	}
+	var input io.Reader = body
+	if pipe, ok := w.(*pipeResponseWriter); ok && !t.Classic && prefix != nil && len(t.segments) > 1 {
+		initLen := t.segments[0].Offset
+		if initLen > 0 && initLen <= int64(len(prefix.Data)) {
+			init := *prefix
+			init.Data = init.Data[:initLen]
+			media := stream.IndexedMedia{Client: s.cdn, URL: t.MediaURL, Init: init, Segments: t.segments,
+				Transform: func(ctx context.Context, w io.Writer, r io.Reader) error { return transform(ctx, w, r, func() {}, nil) }}
+			input, pipe.index = media.Bind(ctx, body)
+		}
+	}
+	w.Header().Set("Content-Type", "audio/mp4")
+	w.Header().Set("X-Sample-Rate", strconv.Itoa(t.SampleRate))
+	w.Header().Set("X-Bit-Depth", strconv.Itoa(t.BitDepth))
+	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
+	headers := time.Since(start)
+	var firstAudio time.Duration
+	flush := func() {
+		if flusher != nil {
+			flusher.Flush()
+		}
+		if firstAudio == 0 && time.Since(start) > headers {
+			firstAudio = time.Since(start)
+		}
+	}
+
+	var alacReport ammp4.ALACRepairReport
+	if t.Classic {
+		_, err = classic.DecryptMP4Stream(
+			ctx,
+			body,
+			w,
+			map[string]classic.TrackKey{"audio": t.ClassicKey},
+			classic.DecryptStreamOptions{OnFlush: flush},
 		)
+	} else {
+		err = transform(ctx, w, input, flush, func(r ammp4.ALACRepairReport) { alacReport = r })
 	}
 	if err != nil {
 		if ctx.Err() == nil {

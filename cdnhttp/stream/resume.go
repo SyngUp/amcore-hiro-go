@@ -1,4 +1,4 @@
-package amhelper
+package stream
 
 import (
 	"context"
@@ -7,7 +7,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,6 +31,7 @@ type resumingBody struct {
 	id        string
 	etag      string
 	size      int64 // expected exclusive end offset, or -1 when unknown
+	total     int64 // whole representation, even when size bounds one chunk
 	end       int64 // inclusive Range end when bounded, or -1 for open-ended
 	body      io.ReadCloser
 	cancelReq context.CancelCauseFunc
@@ -76,6 +76,7 @@ func newResumingBodyWithCancel(ctx context.Context, cancelReq context.CancelCaus
 		id:        id,
 		etag:      res.Header.Get("ETag"),
 		size:      res.ContentLength,
+		total:     res.ContentLength,
 		end:       -1,
 		body:      wrapOnceClose(res.Body),
 		cancelReq: cancelReq,
@@ -87,7 +88,10 @@ func newResumingRangeBody(ctx context.Context, client *http.Client, mediaURL, id
 }
 
 func newResumingRangeBodyWithCancel(ctx context.Context, cancelReq context.CancelCauseFunc, client *http.Client, mediaURL, id string, res *http.Response, endInclusive int64) *resumingBody {
+	start, _, total, _ := parseContentRange(res.Header.Get("Content-Range"))
 	return &resumingBody{
+		offset:    start,
+		total:     total,
 		ctx:       ctx,
 		client:    client,
 		url:       mediaURL,
@@ -188,7 +192,7 @@ func (b *resumingBody) resume(cause error) error {
 			return b.ctx.Err()
 		}
 		var changed errFileChanged
-		if _, blocked := mediahttp.Cooldown(err); blocked || errors.As(err, &changed) {
+		if _, blocked := mediahttp.Cooldown(err); blocked || errors.As(err, &changed) || errors.Is(err, errRangeUnavailable) {
 			return err
 		}
 		cause = err
@@ -198,42 +202,18 @@ func (b *resumingBody) resume(cause error) error {
 
 type errFileChanged struct{ status int }
 
+func (e errFileChanged) Is(target error) bool {
+	return target == errRangeUnavailable && (e.status == http.StatusOK || e.status == http.StatusRequestedRangeNotSatisfiable)
+}
+
 func (e errFileChanged) Error() string {
 	return fmt.Sprintf("range recovery returned HTTP %d (resource changed)", e.status)
 }
 
 func (b *resumingBody) rest() (io.ReadCloser, context.CancelCauseFunc, error) {
-	reqCtx, cancelReq := context.WithCancelCause(b.ctx)
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, b.url, nil)
+	res, cancelReq, err := getRange(b.ctx, b.client, b.url, b.offset, b.end, b.total, b.etag)
 	if err != nil {
-		cancelReq(nil)
 		return nil, nil, err
-	}
-	rangeHdr := "bytes=" + strconv.FormatInt(b.offset, 10) + "-"
-	if b.end >= 0 {
-		rangeHdr += strconv.FormatInt(b.end, 10)
-	}
-	req.Header.Set("Range", rangeHdr)
-	if b.etag != "" {
-		req.Header.Set("If-Range", b.etag)
-	}
-	res, err := b.client.Do(req)
-	if err != nil {
-		cancelReq(nil)
-		return nil, nil, err
-	}
-	if res.StatusCode != http.StatusPartialContent {
-		_ = res.Body.Close()
-		cancelReq(nil)
-		if res.StatusCode == http.StatusOK {
-			return nil, nil, errFileChanged{res.StatusCode}
-		}
-		return nil, nil, mediahttp.Failure(res)
-	}
-	if !strings.HasPrefix(res.Header.Get("Content-Range"), "bytes "+strconv.FormatInt(b.offset, 10)+"-") {
-		_ = res.Body.Close()
-		cancelReq(nil)
-		return nil, nil, errFileChanged{res.StatusCode}
 	}
 	return wrapOnceClose(res.Body), cancelReq, nil
 }

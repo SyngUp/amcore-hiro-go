@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SyngUp/amcore-hiro-go/cdnhttp/stream"
 	"github.com/SyngUp/amcore-hiro-go/classic"
 	"github.com/SyngUp/amcore-hiro-go/hls"
 	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
@@ -35,6 +36,7 @@ type Loudness = ammp4.Loudness
 
 // Track describes a resolved HLS or Classic audio rendition ready for decryption.
 type Track struct {
+	segments      []stream.MediaSegment
 	MediaURL      string           `json:"-"`
 	Keys          []string         `json:"-"`
 	PrefetchFirst bool             `json:"-"`
@@ -102,10 +104,17 @@ const (
 )
 
 type mediaPrefix struct {
-	data  []byte
-	total int64
-	etag  string
-	at    time.Time
+	stream.Prefix
+	at time.Time
+}
+
+func reusablePrefix(res *http.Response, raw []byte, want bool) *mediaPrefix {
+	if want {
+		if p := stream.ResponsePrefix(res, raw); p != nil {
+			return &mediaPrefix{Prefix: *p, at: time.Now()}
+		}
+	}
+	return nil
 }
 
 // resolveTrack probes the selected rendition for loudness and a reusable
@@ -126,6 +135,7 @@ func resolveTrack(
 
 	codecLabel := trackCodecLabel(hlsCodec)
 	tr := Track{
+		segments:      playbackSegments(media),
 		MediaURL:      media.MediaURI,
 		Keys:          media.Keys,
 		PrefetchFirst: prefetchFirst,
@@ -155,6 +165,23 @@ func resolveTrack(
 		onPrefix(media.MediaURI, *prefix)
 	}
 	return tr, ctx.Err()
+}
+
+// A byte range is only meaningful within its own representation. Do not
+// project multi-file playlists or timeline discontinuities onto one file.
+func playbackSegments(m hls.MediaPlaylist) []stream.MediaSegment {
+	if m.MapRange == nil || m.MapRange.Offset != 0 {
+		return nil
+	}
+	out := make([]stream.MediaSegment, 0, len(m.Segments))
+	for _, s := range m.Segments {
+		if s.URI != m.MediaURI || s.ByteRange == nil || s.Discontinuity || s.MapURI != m.MediaURI || s.MapRange == nil ||
+			s.MapRange.Offset != 0 || s.MapRange.Length != m.MapRange.Length {
+			return nil
+		}
+		out = append(out, stream.MediaSegment{Offset: s.ByteRange.Offset, Length: s.ByteRange.Length, Duration: s.Duration})
+	}
+	return out
 }
 
 const maxHelperPlaylistBytes = 1 << 20
@@ -222,30 +249,7 @@ func fetchLoudness(ctx context.Context, client *http.Client, mediaURL string, he
 	}
 	l, _ := ammp4.ReadLoudness(head)
 
-	var prefix *mediaPrefix
-	if wantPrefix && len(raw) > 0 {
-		switch res.StatusCode {
-		case http.StatusPartialContent:
-			if start, end, total, ok := parseContentRange(res.Header.Get("Content-Range")); ok && start == 0 && int64(len(raw)) == end+1 {
-				prefix = &mediaPrefix{
-					data:  raw,
-					total: total,
-					etag:  res.Header.Get("ETag"),
-					at:    time.Now(),
-				}
-			}
-		case http.StatusOK:
-			if res.ContentLength > 0 && int64(len(raw)) == res.ContentLength {
-				prefix = &mediaPrefix{
-					data:  raw,
-					total: res.ContentLength,
-					etag:  res.Header.Get("ETag"),
-					at:    time.Now(),
-				}
-			}
-		}
-	}
-	return &l, prefix, nil
+	return &l, reusablePrefix(res, raw, wantPrefix), nil
 }
 
 func fetchClassicLoudness(ctx context.Context, client *http.Client, mediaURL string, wantPrefix bool) (*Loudness, *mediaPrefix, error) {
@@ -271,30 +275,7 @@ func fetchClassicLoudness(ctx context.Context, client *http.Client, mediaURL str
 	if l, ok := ammp4.ReadLoudness(raw); ok {
 		loudness = &l
 	}
-	var prefix *mediaPrefix
-	if wantPrefix && len(raw) > 0 {
-		switch res.StatusCode {
-		case http.StatusPartialContent:
-			if start, end, total, ok := parseContentRange(res.Header.Get("Content-Range")); ok && start == 0 && int64(len(raw)) == end+1 {
-				prefix = &mediaPrefix{
-					data:  raw,
-					total: total,
-					etag:  res.Header.Get("ETag"),
-					at:    time.Now(),
-				}
-			}
-		case http.StatusOK:
-			if res.ContentLength > 0 && int64(len(raw)) == res.ContentLength {
-				prefix = &mediaPrefix{
-					data:  raw,
-					total: res.ContentLength,
-					etag:  res.Header.Get("ETag"),
-					at:    time.Now(),
-				}
-			}
-		}
-	}
-	return loudness, prefix, nil
+	return loudness, reusablePrefix(res, raw, wantPrefix), nil
 }
 
 // trackStore persists resolved tracks in <dir>/tracks.json with debounced

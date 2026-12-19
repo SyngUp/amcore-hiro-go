@@ -1,4 +1,6 @@
-package amhelper
+// Package stream provides ordered, resumable HTTP ranges for interactive
+// playback. Bulk transfers use cdnhttp.SegmentedDownloader instead.
+package stream
 
 import (
 	"bytes"
@@ -31,24 +33,31 @@ var (
 	prefetchReadStallTimeout       = 15 * time.Second
 )
 
-// openSongMediaWithPrefix reuses an already-fetched byte-0 prefix (e.g. from
+// Prefix holds a validated byte-0 range from a prior metadata request.
+type Prefix struct {
+	Data  []byte
+	Total int64
+	ETag  string
+}
+
+// Open reuses an already-fetched byte-0 prefix (e.g. from
 // prepare's loudness probe) so streaming starts immediately from RAM while
 // background Range workers fetch the remainder in parallel.
-func openSongMediaWithPrefix(ctx context.Context, client *http.Client, mediaURL, id string, prefix *mediaPrefix) (io.ReadCloser, int, error) {
-	if prefix == nil || len(prefix.data) == 0 || prefix.total <= 0 {
+func Open(ctx context.Context, client *http.Client, mediaURL, id string, prefix *Prefix) (io.ReadCloser, int, error) {
+	if prefix == nil || len(prefix.Data) == 0 || prefix.Total <= 0 {
 		return openSongMedia(ctx, client, mediaURL, id)
 	}
-	if int64(len(prefix.data)) >= prefix.total {
-		return io.NopCloser(bytes.NewReader(prefix.data)), http.StatusOK, nil
+	if int64(len(prefix.Data)) >= prefix.Total {
+		return io.NopCloser(bytes.NewReader(prefix.Data)), http.StatusOK, nil
 	}
 	chunkSize := prefetchChunkSize
 	if chunkSize <= 0 {
 		chunkSize = 1 << 20
 	}
 	p := newParallelRangeBodyWithFirst(
-		ctx, client, mediaURL, id, prefix.etag,
-		io.NopCloser(bytes.NewReader(prefix.data)),
-		int64(len(prefix.data)), prefix.total, chunkSize, prefetchWorkers, prefetchWindow,
+		ctx, client, mediaURL, id, prefix.ETag,
+		io.NopCloser(bytes.NewReader(prefix.Data)),
+		int64(len(prefix.Data)), prefix.Total, chunkSize, prefetchWorkers, prefetchWindow,
 	)
 	return p, http.StatusPartialContent, nil
 }
@@ -71,7 +80,7 @@ func openSongMedia(ctx context.Context, client *http.Client, mediaURL, id string
 		return nil, 0, err
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", chunkSize-1))
-	res, err := client.Do(req)
+	res, err := doRequest(client, req, cancelReq)
 	if err != nil {
 		cancelReq(nil)
 		return nil, 0, err
@@ -113,7 +122,7 @@ func openPlainMedia(ctx context.Context, client *http.Client, mediaURL, id strin
 		cancelReq(nil)
 		return nil, 0, err
 	}
-	res, err := client.Do(req)
+	res, err := doRequest(client, req, cancelReq)
 	if err != nil {
 		cancelReq(nil)
 		return nil, 0, err
@@ -175,6 +184,9 @@ type parallelRangeBody struct {
 	cur []byte
 
 	mu           sync.Mutex
+	ahead        context.Context
+	cancelAhead  context.CancelFunc
+	pauses       int
 	cond         *sync.Cond
 	nextChunk    int
 	consumeChunk int
@@ -250,6 +262,7 @@ func newParallelRangeBodyLocked(
 		done:         make(map[int][]byte, window),
 	}
 	p.cond = sync.NewCond(&p.mu)
+	p.ahead, p.cancelAhead = context.WithCancel(ctx)
 	p.stopWatch = context.AfterFunc(ctx, func() {
 		p.mu.Lock()
 		p.cond.Broadcast()
@@ -339,7 +352,16 @@ func (p *parallelRangeBody) fetchChunk(start, end int64) ([]byte, error) {
 			return nil, err
 		}
 		reqStart := start + int64(got)
-		n, err := p.fetchRangeOnce(reqStart, end, buf[got:])
+		p.mu.Lock()
+		for p.pauses > 0 && p.ctx.Err() == nil && !p.closed {
+			p.cond.Wait()
+		}
+		ahead := p.ahead
+		if ahead == nil {
+			ahead = p.ctx
+		}
+		p.mu.Unlock()
+		n, err := p.fetchRangeOnce(ahead, reqStart, end, buf[got:])
 		got += n
 		if got == want {
 			return buf, nil
@@ -350,8 +372,12 @@ func (p *parallelRangeBody) fetchChunk(start, end int64) ([]byte, error) {
 		if p.ctx.Err() != nil {
 			return nil, p.ctx.Err()
 		}
+		if ahead.Err() != nil {
+			// Foreground seeks do not spend a recovery attempt.
+			continue
+		}
 		var changed errFileChanged
-		if _, blocked := mediahttp.Cooldown(err); blocked || errors.As(err, &changed) {
+		if _, blocked := mediahttp.Cooldown(err); blocked || errors.As(err, &changed) || errors.Is(err, errRangeUnavailable) {
 			return nil, err
 		}
 		if err == nil || err == io.EOF {
@@ -373,37 +399,17 @@ func (p *parallelRangeBody) fetchChunk(start, end int64) ([]byte, error) {
 	return buf, nil
 }
 
-func (p *parallelRangeBody) fetchRangeOnce(start, end int64, dst []byte) (int, error) {
-	reqCtx, cancelReq := context.WithCancelCause(p.ctx)
+func (p *parallelRangeBody) fetchRangeOnce(ctx context.Context, start, end int64, dst []byte) (int, error) {
+	res, cancelReq, err := getRange(ctx, p.client, p.url, start, end, p.total, p.etag)
+	if err != nil {
+		return 0, err
+	}
 	defer cancelReq(nil)
-
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, p.url, nil)
-	if err != nil {
-		return 0, err
-	}
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-	if p.etag != "" {
-		req.Header.Set("If-Range", p.etag)
-	}
-	res, err := p.client.Do(req)
-	if err != nil {
-		return 0, err
-	}
 	var closeOnce sync.Once
 	closeBody := func() {
 		closeOnce.Do(func() { _ = res.Body.Close() })
 	}
 	defer closeBody()
-
-	if res.StatusCode != http.StatusPartialContent {
-		if res.StatusCode == http.StatusOK {
-			return 0, errFileChanged{res.StatusCode}
-		}
-		return 0, mediahttp.Failure(res)
-	}
-	if !strings.HasPrefix(res.Header.Get("Content-Range"), "bytes "+strconv.FormatInt(start, 10)+"-") {
-		return 0, errFileChanged{res.StatusCode}
-	}
 
 	return readFullWithStallTimeout(res.Body, dst, prefetchReadStallTimeout, func() {
 		cancelReq(cdnhttp.ErrTransferStalled)
