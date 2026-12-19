@@ -1,6 +1,7 @@
 package player
 
 import (
+	"context"
 	"errors"
 	"io"
 	"math"
@@ -38,6 +39,9 @@ type Stream interface {
 // just to know.
 type downloadFile struct {
 	dl          *Download
+	ctx         context.Context
+	seeking     bool
+	tryCached   bool
 	pos         int64
 	rebufferBPS int64 // fallback bytes/sec once opened; 0 disables rebuffer during init
 	now         func() time.Time
@@ -59,34 +63,44 @@ func (f *downloadFile) rebufferAhead(readOff int64) int64 {
 	return min(max(ahead, rebufferMinBytes), rebufferMaxBytes)
 }
 
-func (f *downloadFile) waitNeed(need int64) {
+func (f *downloadFile) waitNeed(need int64) error {
 	f.dl.mu.Lock()
 	ready := f.dl.n >= need || f.dl.done
 	f.dl.mu.Unlock()
 	if ready {
-		return
+		return nil
 	}
-
+	if f.tryCached {
+		return errNotBuffered
+	}
+	ctx := f.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	now := f.now
 	if now == nil {
 		now = time.Now
 	}
 	start := now()
-	f.dl.waitFor(need)
+	if err := f.dl.waitBytes(ctx, need, 0); err != nil || f.seeking {
+		return err
+	}
 
 	ahead := f.rebufferAhead(need)
 	if ahead <= 0 {
-		return
+		return nil
 	}
 	starvedNow := now().Sub(start) >= StarvedAfter || (f.isStarved != nil && f.isStarved())
 	if !starvedNow {
-		return
+		return nil
 	}
-	f.dl.waitForUntil(need+ahead, rebufferMaxWait)
+	return f.dl.waitBytes(ctx, need+ahead, rebufferMaxWait)
 }
 
 func (f *downloadFile) ReadAt(b []byte, off int64) (int, error) {
-	f.waitNeed(off + int64(len(b)))
+	if err := f.waitNeed(off + int64(len(b))); err != nil {
+		return 0, err
+	}
 	f.dl.mu.Lock()
 	defer f.dl.mu.Unlock()
 	n, err := f.dl.readAt(b, off)
@@ -101,7 +115,9 @@ func (f *downloadFile) ReadAt(b []byte, off int64) (int, error) {
 
 func (f *downloadFile) Read(b []byte) (int, error) {
 	if len(b) > 0 {
-		f.waitNeed(f.pos + 1)
+		if err := f.waitNeed(f.pos + 1); err != nil {
+			return 0, err
+		}
 	}
 	r := downloadReader{d: f.dl, pos: f.pos}
 	n, err := r.Read(b)
@@ -140,6 +156,7 @@ type DecodedStream struct {
 	headerErr error
 	dl        *Download
 	file      *downloadFile
+	jump      *seekWindow
 	pos       int64 // the frame Read returns next
 	ch        int
 	spec      *Spectrum
@@ -280,7 +297,7 @@ func OpenSpatialMP4StreamWithOptions(dl *Download, layout spatial.Layout, opts s
 func (s *DecodedStream) ChannelMask() uint32 { return audio.ChannelMask(s.Decoder) }
 
 func (s *DecodedStream) Read(dst []float32) (int, error) {
-	n, err := s.Decoder.Read(dst)
+	n, err := s.readAudio(dst)
 	// A decoder may turn a truncated final fragment into a clean EOF.
 	// Preserve the transfer failure before the mixer considers a handoff.
 	if (err != nil || n == 0) && s.dl != nil {
@@ -295,10 +312,25 @@ func (s *DecodedStream) Read(dst []float32) (int, error) {
 	return n, err
 }
 
+// SetReadContext scopes blocking reads to a single mixer generation.
+func (s *DecodedStream) SetReadContext(ctx context.Context) {
+	if s.file != nil {
+		s.file.ctx = ctx
+	}
+}
+
 func (s *DecodedStream) SetPosition(frame int64) error {
 	s.pos = max(frame, 0)
 	if n := s.Len(); n >= 0 {
 		s.pos = min(s.pos, n)
+	}
+	if s.file != nil {
+		s.file.seeking = true
+		defer func() { s.file.seeking = false }()
+		s.dropWindow()
+		if s.header.Codec == "alac" || s.header.Codec == "mp4a" {
+			return s.seekIndexed(s.pos)
+		}
 	}
 	return s.Decoder.SetPosition(frame)
 }

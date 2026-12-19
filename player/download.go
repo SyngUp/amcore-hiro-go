@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SyngUp/amcore-hiro-go/cdnhttp/stream"
 	"github.com/SyngUp/amcore-hiro-go/playback"
 	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
@@ -32,16 +33,17 @@ type DownloadOptions struct {
 // cache file, which keeps it once it has all come in, or into memory. The
 // last reader or writer to close it releases its file or memory.
 type Download struct {
-	mu     sync.Mutex
-	cond   sync.Cond
-	file   *os.File // where the song is, or nil: then data
-	data   [][]byte
-	live   *liveStream
-	n      int64 // the bytes in so far
-	size   int64 // expected, or 0 if unknown
-	done   bool
-	err    error
-	cancel context.CancelFunc
+	mu      sync.Mutex
+	cond    sync.Cond
+	file    *os.File // where the song is, or nil: then data
+	data    [][]byte
+	live    *liveStream
+	indexed *stream.Index // source-byte progress, never a cache-file length
+	n       int64         // the bytes in so far
+	size    int64         // expected, or 0 if unknown
+	done    bool
+	err     error
+	cancel  context.CancelFunc
 	// part is the file's path until the cache keeps it, which keep does
 	// once the song has all come in: the path it is at then.
 	part string
@@ -246,6 +248,9 @@ func (d *Download) Progress() float64 {
 	if d.done && d.err == nil {
 		return 1
 	}
+	if d.indexed != nil {
+		return d.indexed.Progress()
+	}
 	if d.size <= 0 {
 		return 0
 	}
@@ -263,6 +268,9 @@ func (d *Download) waitForWatermark(ctx context.Context, urgent <-chan struct{})
 	ready := func() bool {
 		if d.done || d.closed || d.live != nil {
 			return true
+		}
+		if d.indexed != nil {
+			return schedule.PrefetchReady(d.indexed.Progress(), 1)
 		}
 		if d.size > 0 {
 			return schedule.PrefetchReady(float64(d.n), float64(d.size))
@@ -308,44 +316,36 @@ func (d *Download) waitForWatermark(ctx context.Context, urgent <-chan struct{})
 	d.mu.Unlock()
 }
 
-// waitFor waits until n bytes are in, or the download ended, and returns how
-// many there are.
-func (d *Download) waitFor(n int64) int64 {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	for d.n < n && !d.done {
-		d.cond.Wait()
-	}
-	return d.n
+func (d *Download) waitFor(n int64) {
+	_ = d.waitBytes(context.Background(), n, 0)
 }
 
-// waitForUntil waits until n bytes are in, the download ends, or maxWait
-// elapses, and returns how many bytes are in. A non-positive maxWait waits
-// without a deadline.
-func (d *Download) waitForUntil(n int64, maxWait time.Duration) int64 {
+// waitBytes waits for the decoder's bytes without cancelling the transfer
+// shared with the next seek. Only a speculative rebuffer has a deadline.
+func (d *Download) waitBytes(ctx context.Context, n int64, maxWait time.Duration) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.n >= n || d.done {
-		return d.n
+		return nil
 	}
-	if maxWait <= 0 {
-		for d.n < n && !d.done {
-			d.cond.Wait()
-		}
-		return d.n
+	if maxWait > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, maxWait)
+		defer cancel()
 	}
-	timedOut := false
-	timer := time.AfterFunc(maxWait, func() {
+	stop := context.AfterFunc(ctx, func() {
 		d.mu.Lock()
-		timedOut = true
 		d.cond.Broadcast()
 		d.mu.Unlock()
 	})
-	defer timer.Stop()
-	for d.n < n && !d.done && !timedOut {
+	defer stop()
+	for d.n < n && !d.done && ctx.Err() == nil {
 		d.cond.Wait()
 	}
-	return d.n
+	if maxWait > 0 && ctx.Err() == context.DeadlineExceeded {
+		return nil
+	}
+	return ctx.Err()
 }
 
 // readAt reads into b what is in from off, as much as fits. Its caller holds

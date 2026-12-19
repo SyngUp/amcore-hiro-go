@@ -1,6 +1,7 @@
 package player
 
 import (
+	"context"
 	"sync/atomic"
 	"time"
 
@@ -34,6 +35,13 @@ func Watch(stream Stream, now func() time.Time, ended func()) *Watched {
 
 // ChannelMask forwards the speaker layout to the mixer.
 func (w *Watched) ChannelMask() uint32 { return audio.ChannelMask(w.Stream) }
+
+// SetReadContext forwards the mixer's current seek generation to the reader.
+func (w *Watched) SetReadContext(ctx context.Context) {
+	if d, ok := w.Stream.(interface{ SetReadContext(context.Context) }); ok {
+		d.SetReadContext(ctx)
+	}
+}
 
 func (w *Watched) Read(dst []float32) (int, error) {
 	defer w.begin()()
