@@ -28,6 +28,13 @@ type ArtworkColors struct {
 	TextColor4 string
 }
 
+// ArtistCredit keeps a catalog artists relationship's identity and localized
+// name together, in relationship order. Unlike Artists, it is not a tag value.
+type ArtistCredit struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
 // Song holds normalized catalog song or music-video metadata.
 type Song struct {
 	ID string
@@ -37,6 +44,7 @@ type Song struct {
 	Name                      string
 	ArtistName                string
 	Artists                   []string
+	ArtistCredits             []ArtistCredit
 	AlbumName                 string
 	ComposerName              string
 	GenreNames                []string
@@ -108,6 +116,7 @@ type Collection struct {
 	Name               string
 	Artist             string
 	Artists            []string
+	ArtistCredits      []ArtistCredit
 	ArtworkURL         string
 	ArtworkColors      ArtworkColors
 	ArtistID           string
@@ -419,6 +428,16 @@ func (ev rawEditorialVideo) toMotionArtwork() MotionArtwork {
 	}
 }
 
+func rawArtistCredits(data []rawArtist) []ArtistCredit {
+	var credits []ArtistCredit
+	for _, a := range data {
+		if name := strings.TrimSpace(a.Attributes.Name); name != "" {
+			credits = append(credits, ArtistCredit{ID: a.ID, Name: name})
+		}
+	}
+	return credits
+}
+
 func rawArtistNames(data []rawArtist) []string {
 	if len(data) == 0 {
 		return nil
@@ -463,6 +482,7 @@ func mapAlbumSummary(raw rawAlbum) Collection {
 		Name:               raw.Attributes.Name,
 		Artist:             raw.Attributes.ArtistName,
 		Artists:            artists,
+		ArtistCredits:      rawArtistCredits(raw.Relationships.Artists.Data),
 		ArtworkURL:         raw.Attributes.Artwork.URL,
 		ArtworkColors:      raw.Attributes.Artwork.colors(),
 		ArtistID:           artistID,
@@ -515,6 +535,7 @@ func mapSong(raw rawSong) Song {
 		Name:               a.Name,
 		ArtistName:         a.ArtistName,
 		Artists:            rawArtistNames(raw.Relationships.Artists.Data),
+		ArtistCredits:      rawArtistCredits(raw.Relationships.Artists.Data),
 		AlbumName:          a.AlbumName,
 		ComposerName:       a.ComposerName,
 		GenreNames:         a.GenreNames,
