@@ -432,11 +432,7 @@ func (p *Player) PauseAtOnce() bool {
 	if t := v.link; t != nil {
 		t.next.v.playing = false
 	}
-	flushAsked = true
-	select {
-	case wake <- struct{}{}:
-	default:
-	}
+	requestFlush()
 	return true
 }
 
@@ -523,6 +519,27 @@ func (p *Player) Seek(t time.Duration) {
 	if v.closed || !v.seekable() {
 		return
 	}
+	v.seek(t)
+}
+
+// SeekAtOnce starts decoding the new position while the output retires the
+// old queue. It leaves playback untouched if that would cut another voice
+// or the device cannot flush. The caller can then use a normal faded seek.
+func (p *Player) SeekAtOnce(t time.Duration) bool {
+	mu.Lock()
+	defer mu.Unlock()
+	v := p.v
+	if v.closed || !v.playing || !v.active || !v.seekable() || v.direct() ||
+		!flushes || testMode || len(voices) != 1 || voices[0] != v {
+		return false
+	}
+	v.seek(t)
+	v.cut = true
+	requestFlush()
+	return true
+}
+
+func (v *voice) seek(t time.Duration) {
 	f := max(int64(math.Round(t.Seconds()*v.rate)), 0)
 	if v.length >= 0 {
 		f = min(f, v.length)

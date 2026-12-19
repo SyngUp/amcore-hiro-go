@@ -327,7 +327,6 @@ func (s *DecodedStream) SetPosition(frame int64) error {
 	if s.file != nil {
 		s.file.seeking = true
 		defer func() { s.file.seeking = false }()
-		s.dropWindow()
 		if s.header.Codec == "alac" || s.header.Codec == "mp4a" {
 			return s.seekIndexed(s.pos)
 		}

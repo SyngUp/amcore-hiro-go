@@ -40,6 +40,9 @@ func (s *DecodedStream) readPlaybackHeader() error {
 		}
 		s.Decoder = w
 	}
+	if hdr.Codec == "alac" || hdr.Codec == "mp4a" {
+		s.dl.seeks.configure(s)
+	}
 	return nil
 }
 

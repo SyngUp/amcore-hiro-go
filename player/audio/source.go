@@ -71,6 +71,7 @@ type stream struct {
 	maxAhead  int       // optional decoded read-ahead cap in samples (0 = full ring)
 	prebuffer int       // samples required before the first read
 	priming   bool      // after an open or seek, never on a loop wrap
+	notify    bool      // output is waiting for decoded samples
 	r, n      int       // where the next sample is read, and how many there are
 	loop      bool
 	start     int64 // the frames looped, end 0 for all
@@ -166,6 +167,10 @@ func (s *stream) decode() {
 		}
 	}()
 	for {
+		if s.notify {
+			s.notify = false
+			signalOutput()
+		}
 		var limit, block int
 		for {
 			limit, block = s.readLimit()
@@ -274,13 +279,31 @@ func (s *stream) decode() {
 	}
 }
 
+// Check and arm under the same lock as the decoder's publication. EOF
+// (including a failed seek) must reach the mixer even with an empty ring.
+func (s *stream) readyForWrite(frames int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	need := frames * s.keep
+	if s.priming {
+		need = max(need, s.prebuffer)
+	}
+	// Leave room for the next full decoder block even at a capped rate.
+	s.notify = !s.atEOF && s.n < s.threshold(need)
+	return !s.notify
+}
+
+func (s *stream) threshold(samples int) int {
+	limit, block := s.readLimit()
+	return min(samples, max(0, limit-block*s.keep))
+}
+
 func (s *stream) read(dst []float32) (int, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	limit, block := s.readLimit()
 	if s.priming {
-		need := min(s.prebuffer, max(0, limit-block*s.keep))
-		if s.n < need && !s.atEOF {
+		if s.n < s.threshold(s.prebuffer) && !s.atEOF {
 			return 0, false
 		}
 		s.priming = false

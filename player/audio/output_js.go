@@ -334,6 +334,9 @@ func (d *browserDevice) write(samples []float32) (err error) {
 			return ErrDevice
 		case <-d.failed:
 			return ErrDevice
+		case <-flushWake:
+			// This write still belongs to the generation being retired.
+			return nil
 		case <-time.After(2 * time.Second):
 			return ErrDevice
 		case <-d.credit:

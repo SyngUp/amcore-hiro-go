@@ -184,6 +184,14 @@ func (d *Download) transfer(ctx context.Context, url string, opts DownloadOption
 	d.mu.Lock()
 	d.indexed = index
 	d.mu.Unlock()
+	if index != nil {
+		// A seek lease ends with this response, even during recovery. Keep
+		// d.indexed for progress while the completed file goes to the cache.
+		d.seeks.mu.Lock()
+		d.seeks.main = index
+		d.seeks.mu.Unlock()
+		defer d.seeks.clear()
+	}
 	*etag = ""
 	if len(validator) >= 2 && validator[0] == '"' && validator[len(validator)-1] == '"' {
 		*etag = validator

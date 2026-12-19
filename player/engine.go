@@ -1373,13 +1373,21 @@ func (e *Engine) Resume() (TrackState, error) {
 // player does over 5 ms: within the next buffer or two it sends the system.
 const seekGap = 30 * time.Millisecond
 
-// Seek moves the current track to position, clamped to its duration. Playing
-// with fades, it pauses and plays again around the jump rather than cutting
-// from one sound to the other with a click.
+// Seek moves the current track to position, clamped to its duration.
 func (e *Engine) Seek(position time.Duration) (TrackState, error) {
+	return e.SeekFor(0, position)
+}
+
+// SeekFor is Seek guarded by the activation that received the gesture.
+// A nonzero token that has since been superseded returns context.Canceled.
+func (e *Engine) SeekFor(token uint64, position time.Duration) (TrackState, error) {
 	e.mu.Lock()
 	cur := e.cur
 	var out TrackState
+	if token != 0 && token != e.curToken {
+		e.mu.Unlock()
+		return out, context.Canceled
+	}
 	if cur == nil || cur.Player == nil {
 		e.mu.Unlock()
 		return out, errors.New("nothing loaded to seek")
@@ -1407,9 +1415,14 @@ func (e *Engine) Seek(position time.Duration) (TrackState, error) {
 	}
 	e.ended = false
 	out.Position = target
+	cur.commitSeek(target)
 	if cur.Player.Playing() || e.seeking {
 		if !e.fades || e.directID != "" {
 			cur.Player.Seek(target)
+			e.mu.Unlock()
+			return out, nil
+		}
+		if !e.seeking && cur.Player.SeekAtOnce(target) {
 			e.mu.Unlock()
 			return out, nil
 		}

@@ -39,8 +39,9 @@ type Download struct {
 	data    [][]byte
 	live    *liveStream
 	indexed *stream.Index // source-byte progress, never a cache-file length
-	n       int64         // the bytes in so far
-	size    int64         // expected, or 0 if unknown
+	seeks   seekCache
+	n       int64 // the bytes in so far
+	size    int64 // expected, or 0 if unknown
 	done    bool
 	err     error
 	cancel  context.CancelFunc
@@ -200,6 +201,7 @@ func (d *Download) hand() {
 // Close stops the download and wakes its readers: the stream lets the song go.
 func (d *Download) Close() {
 	d.cancel()
+	d.seeks.clear()
 	d.mu.Lock()
 	if !d.done {
 		d.done, d.err = true, context.Canceled

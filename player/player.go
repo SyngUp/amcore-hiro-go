@@ -644,12 +644,17 @@ func (p *Player) Resume() error {
 
 // Seek moves within the current song.
 func (p *Player) Seek(position time.Duration) error {
+	return p.SeekFor(0, position)
+}
+
+// SeekFor guards a gesture with its activation token, as in Engine.SeekFor.
+func (p *Player) SeekFor(token uint64, position time.Duration) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.checkLocked(); err != nil {
 		return err
 	}
-	st, err := p.engine.Seek(position)
+	st, err := p.engine.SeekFor(token, position)
 	if err != nil {
 		return err
 	}
