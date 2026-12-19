@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	mp4ff "github.com/Eyevinn/mp4ff/mp4"
+	"github.com/egoist/mygo/audio/aac"
 	"github.com/egoist/mygo/audio/mp4"
 
 	coremp4 "github.com/SyngUp/amcore-hiro-go/mp4"
@@ -66,7 +67,7 @@ func (l *liveStream) receive(ctx context.Context, r io.Reader) error {
 			if track.Codec != "mp4a" || !track.Fragmented {
 				return coremp4.InitDecision{}, errors.New("player: live radio needs fragmented AAC")
 			}
-			codec, err := newRadioCodec(track.Config)
+			codec, err := aac.NewCodec(track.Config)
 			if err != nil {
 				return coremp4.InitDecision{}, err
 			}

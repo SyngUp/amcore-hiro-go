@@ -25,6 +25,14 @@ Public `ampapi` gate, flight and cache types remain compatible. New code can imp
 
 ### In-process and browser output
 
+- File playback and live radio now use MyGo for AAC. Remove imports of `player/heaac` and the `noheaac` build tag. For HE-AAC (SBR or parametric stereo), select the same MyGo fork as [player/go.mod](../player/go.mod) in the **application** module. Go does not inherit dependency replacements:
+
+  ```sh
+  go mod edit -replace=github.com/egoist/mygo=github.com/LYJW131/mygo@v0.0.0-20261219035934-c62117e5bcf0
+  go mod tidy
+  ```
+
+  macOS uses AudioToolbox, Windows uses Media Foundation and Linux needs GStreamer with the base and AAC decoder plugins (`gstreamer1.0-plugins-base gstreamer1.0-libav` on Debian/Ubuntu). Browser HE-AAC requires WebCodecs with AAC support. The portable decoder supports AAC-LC only.
 - For finite media a custom `player.Session` can return a `playback.Stream` with an `Open` callback instead of a URL. Bind it to the exact resolved representation; a retry can reopen it, and a refresh replaces it. Pass cancellation through to the reader. Return a full 200 response for sequential sources, or honor the supplied Range and validator for a partial response. Live playlists still require a URL.
 - For js/wasm, serve the JavaScript returned by `audio.BrowserWorklet()` alongside the application. Call `audio.UnlockBrowser(moduleURL)` in the user gesture, then `audio.WaitBrowser(ctx)` in a goroutine before playback. A blank URL uses a blob when allowed. Keep one context across queues and call `audio.CloseBrowser()` on page shutdown. The shared mixer resamples to the AudioContext rate; this is not a claim about the hardware rate.
 - Use `audio.BrowserSinkSupported()` before presenting output selection. The list contains only endpoints the browser exposes. A pending browser permission or device promise must never block the UI callback.
@@ -50,7 +58,7 @@ CGO_ENABLED=0 go vet ./...
 go test -race ./...
 bash scripts/with-local-sdk.sh player env CGO_ENABLED=0 go -C player vet ./...
 bash scripts/with-local-sdk.sh player go -C player test -race ./...
-bash scripts/with-local-sdk.sh player go -C player test -tags noheaac ./...
+bash scripts/with-local-sdk.sh player env CGO_ENABLED=0 go -C player test ./...
 ```
 
 For local integration, run `bash "$SDK/scripts/with-local-sdk.sh" . go test ./...` from a downstream module. For an app with a nested helper run `bash "$SDK/scripts/with-local-sdk.sh" helper npm run check` from the app root. This verifies source compatibility, not version selection.
@@ -60,6 +68,7 @@ For local integration, run `bash "$SDK/scripts/with-local-sdk.sh" . go test ./..
 After committing each checkout and warming the Go download cache, run the following with `git`, `tar`, `zip` and Go installed. Pass actual module directories, including the helper subdirectory for a nested consumer.
 
 ```sh
+go mod download "$(go -C player list -m -f '{{.Path}}@{{.Version}}' github.com/egoist/mygo)"
 COMPAT_PLAYERS="v1.2.0 v1.3.0-rc.3" \
   bash scripts/check-candidate.sh v1.4.0 v1.3.0 \
     "$RINGO" "$MYGO/helper" "$AMDL"

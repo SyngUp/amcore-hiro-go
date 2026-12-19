@@ -134,6 +134,8 @@ jobs:
           for dir in . player "$tmp/ringo" "$tmp/amdl"; do
             go -C "$dir" mod download
           done
+          # A fresh consumer does not inherit the player's MyGo replacement.
+          go mod download "$(go -C player list -m -f '{{.Path}}@{{.Version}}' github.com/egoist/mygo)"
           bash scripts/check-candidate.sh --test v1.99.0-ci v1.99.0-ci "$tmp/ringo" "$tmp/amdl"
 
   race:

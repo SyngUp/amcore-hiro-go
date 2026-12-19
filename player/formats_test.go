@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"testing"
@@ -110,6 +111,36 @@ func TestAACInMP4(t *testing.T) {
 	}
 	// Noise the encoder substituted is random each time it's decoded.
 	seekLands(t, b, got, 0.05, 0, 1, 4096, 50000, 123457)
+}
+
+// tone-he.m4a is three seconds of stereo audio encoded with afconvert
+// -f m4af -d aach -b 48000. Its AAC-LC core alone would play at 24 kHz.
+func TestHEAACInMP4(t *testing.T) {
+	t.Parallel()
+	b := readFixture(t, "tone-he.m4a")
+	s, err := OpenMP4Stream(downloaded(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if s.SampleRate() != 48000 || s.Channels() != 2 {
+		t.Fatalf("decoded format: %d Hz, %d channels", s.SampleRate(), s.Channels())
+	}
+	buf := make([]float32, 4096)
+	frames := 0
+	for {
+		n, err := s.Read(buf)
+		frames += n / 2
+		if err == io.EOF {
+			break
+		}
+		if err != nil || n == 0 {
+			t.Fatalf("read after %d frames: %d, %v", frames, n, err)
+		}
+	}
+	if frames < 3*48000 || int64(frames) != s.Len() {
+		t.Fatalf("decoded %d frames, stream length %d", frames, s.Len())
+	}
 }
 
 // An AAC .m4a cut into fragments, as a stream for DASH is, plays what the

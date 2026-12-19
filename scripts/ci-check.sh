@@ -98,8 +98,8 @@ run_lint_build() {
   echo "=== Test root with -tags purego ==="
   (cd "$ROOT" && go test -tags purego ./fairplay/... ./mp4/...)
 
-  echo "=== Test player with -tags noheaac ==="
-  (cd "$ROOT/player" && GOWORK="$GOWORK_FILE" go test -tags noheaac ./...)
+  echo "=== Test player without cgo ==="
+  (cd "$ROOT/player" && GOWORK="$GOWORK_FILE" CGO_ENABLED=0 go test ./...)
 
   echo "=== Cross-platform build check ==="
   (

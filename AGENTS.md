@@ -11,7 +11,7 @@
   - `fairplay`: device identity/GUID, SPC v2, CKC unwrap, `sbsync`/`subPlaybackDispatch`, and hardware-accelerated AES-128-CBC kernels
   - `hls`, `lyrics`, `ampapi`, `mp4`, `amhelper`, `playback`, `activity`, `internal/plist`, `cmd/amcore`, `cmd/amhelper`
 - **Nested module (`github.com/SyngUp/amcore-hiro-go/player`)**:
-  - `player`, `player/audio`, `player/heaac`, `player/cmd/amplay` (isolates `purego`/`mygo`/`wazero`/`go-aac`/`simd` from root consumers)
+  - `player`, `player/audio`, `player/cmd/amplay` (isolates `purego`/`mygo`/`go-aac`/`simd` from root consumers). MyGo owns AAC decoding for both files and radio.
 
 ## Ownership Boundary
 
@@ -38,7 +38,7 @@ Run the single-source CI check script (which sets up a temporary `GOWORK` so `pl
 bash scripts/ci-check.sh
 ```
 
-This runs `gofmt` verification, `scripts/check-module-boundaries.sh`, workspace `go vet`, `-tags purego`, `-tags noheaac`, cross-platform `CGO_ENABLED=0` builds, and parallel `-race` tests for both `.` and `player` (matching `.github/workflows/ci.yml`). Pass `--job lint-build` or `--job race` to run a single stage.
+This runs `gofmt` verification, `scripts/check-module-boundaries.sh`, workspace `go vet`, `-tags purego`, native player tests, cross-platform `CGO_ENABLED=0` builds, and parallel `-race` tests for both `.` and `player` (matching `.github/workflows/ci.yml`). Linux player tests require GStreamer base and libav plugins. Pass `--job lint-build` or `--job race` to run a single stage.
 
 If `hiro-parity` is installed in `PATH`, also run `hiro-parity` after auth, login, provisioning, storefront, or session/subscription changes.
 
