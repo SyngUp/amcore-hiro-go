@@ -106,14 +106,32 @@ func TestEdgeRoutingMatrix(t *testing.T) {
 		})
 	}
 
-	t.Run("disabled when EdgeAPIBase empty", func(t *testing.T) {
+	t.Run("disabled for custom APIBase when EdgeAPIBase empty", func(t *testing.T) {
 		plain := newEdgeTestClient(t, primary.URL, "", nil)
 		pBefore, eBefore := primaryHits.Load(), edgeHits.Load()
 		if _, _, err := plain.DoRaw(t.Context(), RequestOptions{PathOrURL: "/v1/catalog/jp/songs/1"}); err != nil {
 			t.Fatalf("DoRaw failed: %v", err)
 		}
 		if primaryHits.Load()-pBefore != 1 || edgeHits.Load()-eBefore != 0 {
-			t.Fatalf("expected primary-only when EdgeAPIBase is empty")
+			t.Fatalf("expected primary-only when custom APIBase has empty EdgeAPIBase")
+		}
+	})
+
+	t.Run("default enabled for DefaultAPIBase and disabled by DisableEdge", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			cfg  Config
+			want string
+		}{
+			{"empty APIBase", Config{}, DefaultEdgeAPIBase},
+			{"explicit DefaultAPIBase", Config{APIBase: DefaultAPIBase}, DefaultEdgeAPIBase},
+			{"DisableEdge true", Config{DisableEdge: true}, ""},
+			{"explicit DefaultAPIBase with DisableEdge", Config{APIBase: DefaultAPIBase, DisableEdge: true}, ""},
+			{"custom APIBase", Config{APIBase: primary.URL}, ""},
+		} {
+			if got := NewClient(tc.cfg).EdgeAPIBase(); got != tc.want {
+				t.Errorf("%s: EdgeAPIBase() = %q, want %q", tc.name, got, tc.want)
+			}
 		}
 	})
 }

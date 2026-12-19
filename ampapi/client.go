@@ -57,12 +57,16 @@ type Config struct {
 
 	// Optional endpoint overrides (useful for testing or custom gateways).
 	APIBase string
-	// EdgeAPIBase optionally routes public, unpersonalized GET/HEAD requests
-	// (catalog details, charts, editorial, public recommendations, storefronts,
-	// and search hints/suggestions) to an edge host such as DefaultEdgeAPIBase,
-	// falling back to APIBase on failure. Empty disables edge routing to keep
-	// existing callers and contract tests pinned to APIBase.
-	EdgeAPIBase           string
+	// EdgeAPIBase optionally overrides the edge host used for public,
+	// unpersonalized GET/HEAD requests (catalog details, charts, editorial,
+	// public recommendations, storefronts, and search hints/suggestions),
+	// falling back to APIBase on failure. When APIBase is DefaultAPIBase (empty
+	// or explicit) and DisableEdge is false, EdgeAPIBase defaults to
+	// DefaultEdgeAPIBase. When APIBase is overridden to a custom gateway/server,
+	// edge routing stays disabled unless EdgeAPIBase is also set.
+	EdgeAPIBase string
+	// DisableEdge disables edge routing even when APIBase is DefaultAPIBase.
+	DisableEdge           bool
 	WebPlayerBase         string
 	WebPlaybackURL        string
 	WebPlaybackLicenseURL string
@@ -121,7 +125,14 @@ func NewClient(cfg Config) *Client {
 		ttl = defaultTokenTTL
 	}
 	apiBase := strings.TrimRight(firstNonEmpty(cfg.APIBase, DefaultAPIBase), "/")
-	edgeBase := strings.TrimRight(strings.TrimSpace(cfg.EdgeAPIBase), "/")
+	edgeBase := ""
+	if !cfg.DisableEdge {
+		if v := strings.TrimRight(strings.TrimSpace(cfg.EdgeAPIBase), "/"); v != "" {
+			edgeBase = v
+		} else if apiBase == DefaultAPIBase {
+			edgeBase = DefaultEdgeAPIBase
+		}
+	}
 	webBase := strings.TrimRight(firstNonEmpty(cfg.WebPlayerBase, DefaultWebPlayerBase), "/")
 	playbackURL := firstNonEmpty(cfg.WebPlaybackURL, DefaultWebPlaybackURL)
 	licenseURL := firstNonEmpty(cfg.WebPlaybackLicenseURL, DefaultWebPlaybackLicenseURL)
