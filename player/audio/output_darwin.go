@@ -162,6 +162,7 @@ type aqDevice struct {
 }
 
 func (d *aqDevice) smoothClock() bool { return true }
+func (d *aqDevice) prefilling() bool  { return !d.started }
 
 // audioTimeStamp is Core Audio's AudioTimeStamp, of which only the sample
 // time is read.

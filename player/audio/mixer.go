@@ -20,6 +20,7 @@ var (
 	smoothClock bool
 	mixAt       time.Time
 	mixFrames   int64
+	draining    bool // no write in progress: the device can play out its whole queue
 )
 
 // The most recently requested output, under mu. Remember its layout
@@ -83,7 +84,7 @@ func rewindHeard(faded int64) {
 			// Dropped hardware frames cannot be recovered from live radio.
 			// Continue with the PCM still buffered in this voice and decoder.
 			v.marks = v.marks[:0]
-		} else if !v.closed {
+		} else if !v.closed && !v.cut {
 			if t := v.link; t != nil && t.played > 0 {
 				b := t.next.v
 				pos := int64(b.position(b.posAt(last)))
@@ -113,6 +114,7 @@ func rewindHeard(faded int64) {
 	voices = voices[:n]
 	unheard = 0
 	mixFrames = 0
+	draining = false
 }
 
 // setHeld tells the mixer that a device opened which holds n frames ahead
@@ -122,7 +124,7 @@ func setHeld(n int64, smooth bool) {
 	defer mu.Unlock()
 	if !testMode {
 		held, unheard = n, 0
-		smoothClock, mixFrames = smooth, 0
+		smoothClock, mixFrames, draining = smooth, 0, false
 	}
 }
 
@@ -145,10 +147,13 @@ func changeHeld(n int64) {
 // are.
 func heard() int64 {
 	h := mixed - unheard
-	if smoothClock && unheard >= held && held > 0 && mixFrames > 0 {
+	if smoothClock && (draining || unheard >= held) && held > 0 && mixFrames > 0 {
 		elapsed := int64(time.Since(mixAt).Seconds() * float64(sampleRate))
-		elapsed = min(max(elapsed, 0), mixFrames)
-		h += elapsed
+		limit := mixFrames
+		if draining {
+			limit = unheard
+		}
+		h += min(max(elapsed, 0), limit)
 	}
 	return h
 }
@@ -183,6 +188,7 @@ type voice struct {
 	playing bool // as the API sees it
 	active  bool // in voices, which it stays in while fading out
 	snap    bool // starts at its start: no fade in
+	cut     bool // already repositioned; never rewind the new cursor on flush
 	fadeIn  bool // resumes in the middle: fades in from silence
 	closed  bool
 	orphan  bool // its Player is gone: close at the end
@@ -244,6 +250,7 @@ type mark struct {
 // reset starts the voice over at frame f of its source, which the caller
 // has moved there.
 func (v *voice) reset(f int64) {
+	v.cut = false
 	if v.fx != nil {
 		v.fx.processor.Reset()
 	}
@@ -843,6 +850,11 @@ func mixFadingOut(out []float32) {
 func mixVoices(out []float32, fading bool) bool {
 	clear(out)
 	at, h := mixed, heard()
+	if draining {
+		// Retire frames heard while the decoder stalled before accounting
+		// for the first new write. Don't put them back on a later pause.
+		unheard, draining = mixed-h, false
+	}
 	n := 0
 	for _, v := range voices {
 		if fading && v.playing && !v.closed {
@@ -854,6 +866,7 @@ func mixVoices(out []float32, fading bool) bool {
 			v.retire()
 			continue
 		}
+		v.cut = false
 		if v.link != nil && v.playing && !v.loop {
 			next := v.link.mix(out, volume, at, h)
 			if next != v {

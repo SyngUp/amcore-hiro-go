@@ -2,6 +2,7 @@ package audio
 
 import (
 	"errors"
+	"math"
 	"runtime"
 	"sync"
 	"time"
@@ -81,6 +82,10 @@ func wakeOutput() {
 		return
 	}
 	runOnce.Do(func() { go run() })
+	signalOutput()
+}
+
+func signalOutput() {
 	select {
 	case wake <- struct{}{}:
 	default:
@@ -97,9 +102,11 @@ func active() bool {
 type reopen int
 
 const (
-	mixing      reopen = iota
-	stop               // tests mix by hand, or the latency or the device's setting changed
-	rateChanged        // the newest player playing is of another rate
+	mixing       reopen = iota
+	stop                // tests mix by hand, or the latency or the device's setting changed
+	rateChanged         // the newest player playing is of another rate
+	flushPending        // a cut raced the check at the top of the output loop
+	waitForPCM          // wait for the decoder, not a queue of artificial silence
 )
 
 // reopens counts the times the output was told to open again for a
@@ -109,15 +116,37 @@ var reopens int
 // mixFor mixes into buf for an output open at latency lat, rate and layout the
 // gen-th time it was told to open, and reports whether anything plays; it
 // mixes nothing, and says why, once the output is to open again.
-func mixFor(buf []float32, lat Latency, rate int, layout speakerLayout, gen int) (busy bool, why reopen) {
+func mixFor(buf []float32, lat Latency, rate int, layout speakerLayout, gen int, started bool) (busy bool, why reopen) {
 	mu.Lock()
 	defer mu.Unlock()
 	if testMode || latency != lat || reopens != gen {
 		return false, stop
 	}
+	if flushAsked {
+		return false, flushPending
+	}
 	wr, wl := wantedFormat()
 	if wr != rate || wl != layout {
 		return false, rateChanged
+	}
+	return mixIfReadyLocked(buf, started)
+}
+
+func mixIfReadyLocked(buf []float32, started bool) (bool, reopen) {
+	if flushes && len(voices) == 1 {
+		v := voices[0]
+		// Don't queue silence behind a successful first write while waiting
+		// for the next packet. This applies to the whole stream, not just a cut.
+		if v.playing && !v.closed {
+			if s, ok := v.src.(*stream); ok && !s.linear {
+				n := len(buf) / outChannels
+				need := int(math.Ceil(float64(n)*v.rate*v.speed/float64(sampleRate))) + 3
+				if !s.readyForWrite(need - (v.inLen-v.inPos)/v.ch) {
+					draining = started
+					return false, waitForPCM
+				}
+			}
+		}
 	}
 	return mixLocked(buf), mixing
 }
@@ -127,13 +156,28 @@ func mixFor(buf []float32, lat Latency, rate int, layout speakerLayout, gen int)
 var (
 	flushes    bool
 	flushAsked bool
+	flushWake  = make(chan struct{}, 1)
 )
+
+// Under mu. Wake a parked output and interrupt browser credit backpressure.
+func requestFlush() {
+	flushAsked = true
+	select {
+	case flushWake <- struct{}{}:
+	default:
+	}
+	signalOutput()
+}
 
 // setFlushes tells the mixer whether the device open can stop at once.
 func setFlushes(can bool) {
 	mu.Lock()
 	defer mu.Unlock()
 	flushes, flushAsked = can, false
+	select {
+	case <-flushWake:
+	default:
+	}
 }
 
 // takeFlush reports whether a player asked the device to stop at once,
@@ -143,6 +187,12 @@ func takeFlush() bool {
 	defer mu.Unlock()
 	asked := flushAsked
 	flushAsked = false
+	if asked {
+		select {
+		case <-flushWake:
+		default:
+		}
+	}
 	return asked
 }
 
@@ -290,6 +340,9 @@ func run() {
 		idle, idled, checked := time.Duration(0), false, time.Duration(0)
 		per := frames(int64(n), opened)
 		f, _ := dev.(flusher)
+		// AudioQueue holds the initial writes without playing any of them
+		// until it has filled all buffers, including after a flush.
+		pre, _ := dev.(interface{ prefilling() bool })
 		setFlushes(f != nil && err == nil)
 		// parked is the device holding nothing, after it stopped at once:
 		// it is written no silence, so that what plays next is heard as
@@ -330,7 +383,17 @@ func run() {
 				}
 				parked = false
 			}
-			busy, why := mixFor(buf, lat, rate, requested, gen)
+			busy, why := mixFor(buf, lat, rate, requested, gen, pre == nil || !pre.prefilling())
+			if why == flushPending {
+				continue
+			}
+			if why == waitForPCM {
+				select {
+				case <-wake:
+				case <-time.After(250 * time.Millisecond): // recheck route/close even without decoder progress
+				}
+				continue
+			}
 			if why == rateChanged {
 				// What the device holds of the song before, and its fading
 				// out if it was stopped for this one, is heard before the

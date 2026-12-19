@@ -51,11 +51,27 @@ func (packetSeek) SampleRate() int             { return 44100 }
 func (packetSeek) Channels() int               { return 2 }
 func (packetSeek) Read([]float32) (int, error) { return 0, io.EOF }
 
+func indexedAAC(t *testing.T, ctx context.Context, cdn *httptest.Server, b []byte) *Download {
+	t.Helper()
+	off := []int{883, 8746, 17081, 25620, 34330, 43128, len(b)}
+	var segments []stream.MediaSegment
+	for i, start := range off[:len(off)-1] {
+		segments = append(segments, stream.MediaSegment{Offset: int64(start), Length: int64(off[i+1] - start), Duration: float64(22*1024) / 44100})
+	}
+	open := stream.IndexedMedia{
+		URL: cdn.URL, Client: cdn.Client(), Init: stream.Prefix{Data: b[:883], Total: int64(len(b))}, Segments: segments,
+		Transform: func(_ context.Context, w io.Writer, r io.Reader) error { _, err := io.Copy(w, r); return err },
+	}.OpenStream()
+	if open == nil {
+		t.Fatal("valid index rejected")
+	}
+	return StartDownload(ctx, "", 0, nil, nil, DownloadOptions{Open: open})
+}
+
 func TestSeekPastStalledPrefix(t *testing.T) {
 	t.Parallel()
 	b := readFixture(t, "seek-aac-frag.m4a")
 	pcm := decodeAll(t, b)
-	off := []int{883, 8746, 17081, 25620, 34330, 43128, len(b)}
 	target := make(chan struct{}, 1)
 	release := make(chan struct{})
 	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -83,20 +99,9 @@ func TestSeekPastStalledPrefix(t *testing.T) {
 		http.ServeContent(w, r, "audio.m4a", time.Time{}, bytes.NewReader(b))
 	}))
 	defer cdn.Close()
-	var segments []stream.MediaSegment
-	for i, start := range off[:len(off)-1] {
-		segments = append(segments, stream.MediaSegment{Offset: int64(start), Length: int64(off[i+1] - start), Duration: float64(22*1024) / 44100})
-	}
-	open := stream.IndexedMedia{
-		URL: cdn.URL, Client: cdn.Client(), Init: stream.Prefix{Data: b[:883], Total: int64(len(b))}, Segments: segments,
-		Transform: func(_ context.Context, w io.Writer, r io.Reader) error { _, err := io.Copy(w, r); return err },
-	}.OpenStream()
-	if open == nil {
-		t.Fatal("valid index rejected")
-	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	d := StartDownload(ctx, "", 0, nil, nil, DownloadOptions{Open: open})
+	d := indexedAAC(t, ctx, cdn, b)
 	defer d.Close()
 	s, err := OpenMP4Stream(d)
 	if err != nil {
