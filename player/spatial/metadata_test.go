@@ -308,7 +308,7 @@ func TestObjectUpdates(t *testing.T) {
 	e.put(0, 1)
 	e.put(2, 2)
 	e.put(3, 2)
-	e.put(8, 4)
+	e.put(1, 4) // obj_render_info[3] (position) is bit 0
 	e.put(1, 1)
 	e.put(-2, 3)
 	e.put(1, 3)
@@ -341,22 +341,22 @@ func TestObjectUpdates(t *testing.T) {
 func TestMixedBedAssignments(t *testing.T) {
 	var e writer
 	e.put(0, 1)
-	e.put(10, 4)
+	e.put(5, 4) // content_description[3] (bed)=bit 0 | content_description[1] (dynamic)=bit 2
 	e.put(1, 1)
 	e.put(1, 1)
 	e.put(0, 3)
 	e.put(0, 1)
 	e.put(1, 1)
-	e.put(0b1111000000, 10)
+	e.put(0b0000001111, 10) // bits 0..3: L/R, C, LFE, Ls/Rs
 	e.put(0, 2)
-	e.put(1<<8, 17)
+	e.put(1<<8, 17) // bit 8: Tfl
 	e.put(1, 5)
 	b := bits{data: e.buf, end: e.n}
 	m := Metadata{Objects: 9, LFE: -1}
 	if err := m.program(&b); err != nil {
 		t.Fatal(err)
 	}
-	if m.Beds != 7 || !m.Distribute || m.LFE != 2 || m.Dynamic != 2 || m.Bed != [16]string{"Ls", "Rs", "LFE", "C", "L", "R", "Tfl"} {
+	if m.Beds != 7 || !m.Distribute || m.LFE != 3 || m.Dynamic != 2 || m.Bed != [16]string{"L", "R", "C", "LFE", "Ls", "Rs", "Tfl"} {
 		t.Fatal(m.Bed, m.LFE, m.Beds, m.Dynamic)
 	}
 }

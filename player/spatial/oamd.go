@@ -82,13 +82,15 @@ func oamdPadding(b *bits) error {
 	return b.padding()
 }
 
-// Tables 12 and 13 list bits in descending order. Object order starts
-// with bit zero, preserving the left/right order within each standard pair.
+// Flag arrays in ETSI TS 103 420 V1.2.1 are transmitted from element 0 (MSB)
+// to element N-1 (LSB), so array index k sits at bit N-1-k of an N-bit read.
+// Tables 12 and 13 list channel labels in descending array-index order, so
+// bit 0 is L/R (or L) and object order starts with bit 0.
 var standardBed = [...][]string{
-	{"LFE2"}, {"Lw", "Rw"}, {"Tbl", "Tbr"}, {"Tsl", "Tsr"}, {"Tfl", "Tfr"},
-	{"Lb", "Rb"}, {"Ls", "Rs"}, {"LFE"}, {"C"}, {"L", "R"},
+	{"L", "R"}, {"C"}, {"LFE"}, {"Ls", "Rs"}, {"Lb", "Rb"},
+	{"Tfl", "Tfr"}, {"Tsl", "Tsr"}, {"Tbl", "Tbr"}, {"Lw", "Rw"}, {"LFE2"},
 }
-var nonstandardBed = [...]string{"LFE2", "Rw", "Lw", "Tbr", "Tbl", "Tsr", "Tsl", "Tfr", "Tfl", "Rb", "Lb", "Rs", "Ls", "LFE", "C", "R", "L"}
+var nonstandardBed = [...]string{"L", "R", "C", "LFE", "Ls", "Rs", "Lb", "Rb", "Tfl", "Tfr", "Tsl", "Tsr", "Tbl", "Tbr", "Lw", "Rw", "LFE2"}
 
 func (m *Metadata) addBed(label string) error {
 	if m.Beds >= m.Objects {
@@ -119,7 +121,7 @@ func (m *Metadata) program(b *bits) error {
 		return nil
 	}
 	flags := b.read(4)
-	if flags&8 != 0 {
+	if flags&1 != 0 {
 		m.Distribute = b.flag()
 		beds := 1
 		if b.flag() {
@@ -155,20 +157,20 @@ func (m *Metadata) program(b *bits) error {
 			}
 		}
 	}
-	if flags&4 != 0 {
+	if flags&2 != 0 {
 		idx := b.read(3)
 		if idx > 5 {
 			return invalid("reserved ISF index %d", idx)
 		}
 		m.ISF = [...]int{4, 8, 10, 14, 15, 30}[idx]
 	}
-	if flags&2 != 0 {
+	if flags&4 != 0 {
 		m.Dynamic = b.read(5) + 1
 		if m.Dynamic == 32 {
 			m.Dynamic += b.read(7)
 		}
 	}
-	if flags&1 != 0 {
+	if flags&8 != 0 {
 		b.region((b.read(4) + 1) * 8)
 	}
 	if m.Beds+m.ISF+m.Dynamic != m.Objects {
@@ -250,7 +252,7 @@ func (o *Object) basic(b *bits, status int, u *Update, index int) {
 	case 3:
 		mask = b.read(2)
 	}
-	if mask&2 != 0 {
+	if mask&1 != 0 {
 		o.Gain = 1
 		switch b.read(2) {
 		case 1:
@@ -268,7 +270,7 @@ func (o *Object) basic(b *bits, status int, u *Update, index int) {
 			}
 		}
 	}
-	if mask&1 != 0 {
+	if mask&2 != 0 {
 		o.Priority = 1
 		if !b.flag() {
 			o.Priority = float32(b.read(5)) / 32
@@ -287,8 +289,9 @@ func (o *Object) renderInfo(b *bits, status, block int) error {
 	case 3:
 		mask = b.read(4)
 	}
-	// Table 31 assigns bit 3 to position and bit 0 to the screen reference.
-	if mask&8 != 0 {
+	// Table 31 places position at array index 3 (bit 0) and screen reference at
+	// array index 0 (bit 3).
+	if mask&1 != 0 {
 		if block > 0 && b.flag() {
 			o.X = clamp(o.X+float32(b.signed3())/62, 0, 1)
 			o.Y = clamp(o.Y+float32(b.signed3())/62, 0, 1)
@@ -308,14 +311,14 @@ func (o *Object) renderInfo(b *bits, status, block int) error {
 			}
 		}
 	}
-	if mask&4 != 0 {
+	if mask&2 != 0 {
 		o.Zone = b.read(3)
 		if o.Zone > 5 {
 			return invalid("reserved zone %d", o.Zone)
 		}
 		o.Elevation = b.flag()
 	}
-	if mask&2 != 0 {
+	if mask&4 != 0 {
 		switch b.read(2) {
 		case 0:
 			o.Width, o.Depth, o.Height = 0, 0, 0
@@ -330,7 +333,7 @@ func (o *Object) renderInfo(b *bits, status, block int) error {
 			return invalid("reserved object size")
 		}
 	}
-	if mask&1 != 0 {
+	if mask&8 != 0 {
 		o.ScreenFactor, o.DepthFactor = 0, 0
 		if b.flag() {
 			o.ScreenFactor = float32(b.read(3)+1) / 8
@@ -363,10 +366,10 @@ func (m *Metadata) trimElement(b *bits) error {
 				continue
 			}
 			mask := b.read(5)
-			if mask&16 != 0 {
+			if mask&1 != 0 {
 				c.CenterDB = db[b.read(4)]
 			}
-			if mask&8 != 0 {
+			if mask&2 != 0 {
 				code := b.read(4)
 				if code < 4 {
 					return invalid("reserved surround trim %d", code)
@@ -380,10 +383,10 @@ func (m *Metadata) trimElement(b *bits) error {
 				}
 				c.HeightDB = db[code]
 			}
-			if mask&2 != 0 {
+			if mask&8 != 0 {
 				c.HeightBalance = balance()
 			}
-			if mask&1 != 0 {
+			if mask&16 != 0 {
 				c.SurroundBalance = balance()
 			}
 		}
@@ -437,13 +440,13 @@ func (m *Metadata) extended(b *bits) error {
 				} else {
 					mask := b.read(3)
 					delta := func() float32 { return [...]float32{1, 2, -1, -2}[b.read(2)] }
-					if mask&4 != 0 {
+					if mask&1 != 0 {
 						o.X = clamp(o.X+delta()/310, 0, 1)
 					}
 					if mask&2 != 0 {
 						o.Y = clamp(o.Y+delta()/310, 0, 1)
 					}
-					if mask&1 != 0 {
+					if mask&4 != 0 {
 						o.Z = clamp(o.Z+delta()/75, -1, 1)
 					}
 				}

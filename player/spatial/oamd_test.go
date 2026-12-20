@@ -60,7 +60,7 @@ func TestTrimAndPrecision(t *testing.T) {
 }
 
 func TestReservedTrimAndDivergence(t *testing.T) {
-	for _, mask := range []int{4, 8} {
+	for _, mask := range []int{2, 4} {
 		var w writer
 		w.put(0, 4)
 		w.put(2, 2)
@@ -142,6 +142,60 @@ func TestOAMDGainAndScreenReference(t *testing.T) {
 	}
 	if o.Gain != u.Object[0].Gain || o.Zone != 5 || !o.Elevation || !o.Snap || o.Z != -1 || !math.IsInf(float64(o.Distance), 1) || o.ScreenFactor != 1 || o.DepthFactor != 2 || o.Width != 1.0/31 || o.Depth != 15.0/31 || o.Height != 1 {
 		t.Fatal(o)
+	}
+}
+
+func TestOAMDFlagArrayBitOrder(t *testing.T) {
+	// Real 4-byte Dolby Atmos custom trim element (discard=0, warp=0, mode=2):
+	// cfg[0]=default, cfg[1]=custom with trim_balance_presence=0b00110
+	// (surround=-4.5 dB, height=-6.0 dB), cfg[2..8]=default, per_obj=false,
+	// 1 zero padding bit. Reversing the presence mask misreads 0b00110 as 9
+	// bits (height + balance) instead of 8 bits and truncates cfg[8].
+	trimPayload := []byte{0x05, 0x0c, 0xf1, 0xfc}
+	tb := bits{data: trimPayload, pos: 1, end: len(trimPayload) * 8} // skip discard bit
+	var tm Metadata
+	if err := tm.trimElement(&tb); err != nil {
+		t.Fatalf("trimElement real custom payload: %v", err)
+	}
+	if err := oamdPadding(&tb); err != nil {
+		t.Fatalf("trimElement padding: %v", err)
+	}
+	if tm.Trim.Mode != 2 || !tm.Trim.Config[0].Default || !tm.Trim.Config[8].Default {
+		t.Fatalf("unexpected trim header/defaults: %+v", tm.Trim)
+	}
+	wantCfg1 := TrimConfig{SurroundDB: -4.5, HeightDB: -6}
+	if tm.Trim.Config[1] != wantCfg1 {
+		t.Fatalf("trim cfg[1] = %+v, want %+v", tm.Trim.Config[1], wantCfg1)
+	}
+
+	// obj_basic_info[1] (gain) is bit 0; obj_basic_info[0] (priority) is bit 1.
+	var bw writer
+	bw.put(0b01, 2) // gain only
+	bw.put(1, 2)    // gain = -inf (0)
+	bb := bits{data: bw.buf, end: bw.n}
+	var u Update
+	o := Object{Active: true, Gain: 1, Priority: 0.75}
+	o.basic(&bb, 3, &u, 0)
+	if bb.bad || bb.pos != bb.end || o.Gain != 0 || o.Priority != 0.75 {
+		t.Fatalf("obj_basic_info gain-only: pos=%d/%d bad=%v o=%+v", bb.pos, bb.end, bb.bad, o)
+	}
+
+	// ext_prec_pos_presence[2] (X) is bit 0; ext_prec_pos_presence[0] (Z) is bit 2.
+	var ew writer
+	ew.put(0, 1)     // no divergence
+	ew.put(1, 1)     // ext_prec_pos_block
+	ew.put(1, 1)     // b_ext_prec_pos
+	ew.put(0b001, 3) // X only (+1/310)
+	ew.put(0, 2)     // delta +1
+	eb := bits{data: ew.buf, end: ew.n}
+	em := Metadata{Objects: 1, Dynamic: 1, Updates: 1}
+	em.Update[0].Object[0] = Object{Active: true, X: 0.5, Y: 0.5, Z: 0}
+	if err := em.extended(&eb); err != nil {
+		t.Fatalf("extended X-only: %v", err)
+	}
+	gotObj := em.Update[0].Object[0]
+	if abs(gotObj.X-(0.5+1.0/310)) > 1e-7 || gotObj.Y != 0.5 || gotObj.Z != 0 {
+		t.Fatalf("extended X-only got (%g,%g,%g), want (%g,0.5,0)", gotObj.X, gotObj.Y, gotObj.Z, 0.5+1.0/310)
 	}
 }
 
