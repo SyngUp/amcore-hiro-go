@@ -646,7 +646,7 @@ func (s *server) resolve(ctx context.Context, eng FairPlayEngine, req trackReque
 			if s.resolving[flightKey] == call {
 				delete(s.resolving, flightKey)
 				if err == nil {
-					verified := needsVerified || call.tm.Source == "native" || call.tm.Source == "webplayback" || call.tm.Source == "classic"
+					verified := needsVerified || call.tm.Source == "native" || call.tm.Source == "classic"
 					prev, hadPrev := s.tracks.get(cacheKey)
 					if !hadPrev || time.Since(prev.at) >= trackTTL || verified || !prev.verified {
 						s.tracks.put(cacheKey, cachedTrack{t: t, at: time.Now(), verified: verified})
@@ -841,13 +841,6 @@ func (s *server) find(ctx context.Context, eng FairPlayEngine, req trackRequest,
 	}
 	if inv, ok := eng.(interface{ InvalidateM3U8(context.Context, string) }); ok {
 		opts.Invalidate = func(ctx context.Context) { inv.InvalidateM3U8(ctx, req.id) }
-	}
-	if fallback, ok := eng.(interface {
-		WebPlaybackVariants(context.Context, string) ([]hls.AudioVariant, error)
-	}); ok {
-		opts.WebPlayback = func(ctx context.Context) ([]hls.AudioVariant, error) {
-			return fallback.WebPlaybackVariants(ctx, req.id)
-		}
 	}
 	set, err := hlssource.Resolve(ctx, opts)
 	if err != nil {

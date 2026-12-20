@@ -23,10 +23,10 @@ const (
 	// DefaultWebPlayerBase is the Apple Music web player origin used for JWT scraping.
 	DefaultWebPlayerBase = "https://music.apple.com"
 	// DefaultWebPlaybackURL is the endpoint used by UploadAsset and
-	// WebPlaybackFairPlayAssets.
+	// WebPlaybackMusicVideo.
 	DefaultWebPlaybackURL = "https://play.music.apple.com/WebObjects/MZPlay.woa/wa/webPlayback"
-	// DefaultWebPlaybackLicenseURL is the FairPlay license endpoint used by
-	// AcquireWebPlaybackFairPlayLicense for WebPlayback HLS assets.
+	// DefaultWebPlaybackLicenseURL is the DRM license endpoint used by
+	// AcquireWebPlaybackLicense.
 	DefaultWebPlaybackLicenseURL = "https://play.music.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense"
 )
 

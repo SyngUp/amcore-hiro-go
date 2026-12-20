@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/cache"
+	"github.com/SyngUp/amcore-hiro-go/classic"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 )
 
@@ -58,19 +59,20 @@ func TestBoundManifestInvalidationIncludesFallbackAndFlights(t *testing.T) {
 	scope := a.account.playbackScope()
 	key := m3u8CacheKey(scope, "42")
 	m.m3u8.PutNoHLS(scope, "42")
-	m.webPlayback.Put(scope, "42", nil)
-	m.webPlayback.Put("other", "42", nil)
-	m.wpFlights[key] = &webPlaybackFlight{}
+	asset := []classic.ClassicAsset{{Flavor: "HQ", URL: "https://cdn.example/42.m4p"}}
+	m.classicCache.Put(scope, "42", &ClassicDispatch{AccountID: a.account.id, Assets: asset})
+	m.classicCache.Put("other", "42", &ClassicDispatch{AccountID: "other", Assets: asset})
+	m.classicFlights[key] = &classicFlight{}
 	m.m3u8Flights[key] = &m3u8Flight{}
 	if _, err := a.M3U8(t.Context(), "42"); !errors.Is(err, ErrNoHLSPlaylist) {
 		t.Fatalf("negative manifest: %v", err)
 	}
 	a.InvalidateM3U8(t.Context(), "42")
 	stats, err := a.CacheStats(t.Context())
-	if err != nil || stats[cache.Manifests].Entries != 0 || m.wpFlights[key] != nil || m.m3u8Flights[key] != nil {
+	if err != nil || stats[cache.Manifests].Entries != 0 || m.classicFlights[key] != nil || m.m3u8Flights[key] != nil {
 		t.Fatalf("stale bound state: %v %v", stats, err)
 	}
-	if _, ok := m.webPlayback.Get("other", "42"); !ok {
+	if _, ok := m.classicCache.Get("other", "42"); !ok {
 		t.Fatal("unrelated fallback was evicted")
 	}
 }

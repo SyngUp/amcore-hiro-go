@@ -240,18 +240,6 @@ func (c *Client) UploadAsset(ctx context.Context, mediaUserToken, libraryID stri
 	return "", NonRetryableError("Apple Music webPlayback returned no unencrypted upload asset")
 }
 
-// WebPlaybackAudioAsset describes one FairPlay HLS audio asset returned by
-// Apple's webPlayback endpoint for tracks that lack Enhanced HLS master
-// playlists (such as legacy AAC-only releases offering 30:cbcp256 / 34:cbcp64).
-type WebPlaybackAudioAsset struct {
-	Flavor       string // e.g. "30:cbcp256", "34:cbcp64"
-	URL          string // HLS media playlist URL (.m3u8)
-	BitRate      int    // Nominal bitrate in kbps (e.g. 256, 192, 64, 56)
-	SampleRate   int    // Sample rate in Hz (e.g. 44100)
-	KeyCertURL   string // hls-key-cert-url
-	KeyServerURL string // hls-key-server-url
-}
-
 func isWebPlaybackHLSURL(raw string) bool {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
@@ -259,63 +247,6 @@ func isWebPlaybackHLSURL(raw string) bool {
 	}
 	p := strings.ToLower(u.Path)
 	return strings.HasSuffix(p, ".m3u8") || strings.HasSuffix(p, ".m3u")
-}
-
-// WebPlaybackFairPlayAssets requests Apple's webPlayback endpoint for catalog
-// song adamID and returns its FairPlay CBCS/CBC2 HLS audio assets (flavors
-// carrying ":cbcp", such as 30:cbcp256 and 34:cbcp64).
-func (c *Client) WebPlaybackFairPlayAssets(ctx context.Context, mediaUserToken, adamID string) ([]WebPlaybackAudioAsset, error) {
-	adamID = strings.TrimSpace(adamID)
-	if adamID == "" {
-		return nil, NonRetryableError("empty adamID")
-	}
-	var out struct {
-		FailureType     json.RawMessage `json:"failureType"`
-		CustomerMessage string          `json:"customerMessage"`
-		SongList        *[]struct {
-			KeyCertURL   string `json:"hls-key-cert-url"`
-			KeyServerURL string `json:"hls-key-server-url"`
-			Assets       []struct {
-				Flavor   string `json:"flavor"`
-				URL      string `json:"URL"`
-				Metadata struct {
-					BitRate    int `json:"bitRate"`
-					SampleRate int `json:"sampleRate"`
-				} `json:"metadata"`
-			} `json:"assets"`
-		} `json:"songList"`
-	}
-	payload := map[string]any{
-		"salableAdamId": adamID,
-	}
-	if err := c.PostWebPlayback(ctx, c.webPlaybackURL, mediaUserToken, payload, &out); err != nil {
-		return nil, fmt.Errorf("webPlayback assets: %w", err)
-	}
-	if err := CheckPlaybackError(out.FailureType, out.CustomerMessage); err != nil {
-		return nil, err
-	}
-	if out.SongList == nil || len(*out.SongList) == 0 {
-		return nil, errors.New("webPlayback assets: empty songList response")
-	}
-	var assets []WebPlaybackAudioAsset
-	for _, song := range *out.SongList {
-		for _, a := range song.Assets {
-			flavor := strings.TrimSpace(a.Flavor)
-			rawURL := strings.TrimSpace(a.URL)
-			if rawURL == "" || !strings.Contains(strings.ToLower(flavor), ":cbcp") || !isWebPlaybackHLSURL(rawURL) {
-				continue
-			}
-			assets = append(assets, WebPlaybackAudioAsset{
-				Flavor:       flavor,
-				URL:          rawURL,
-				BitRate:      a.Metadata.BitRate,
-				SampleRate:   a.Metadata.SampleRate,
-				KeyCertURL:   strings.TrimSpace(song.KeyCertURL),
-				KeyServerURL: strings.TrimSpace(song.KeyServerURL),
-			})
-		}
-	}
-	return assets, nil
 }
 
 // WebPlaybackMusicVideo requests Apple's webPlayback endpoint for catalog music
@@ -481,13 +412,6 @@ func (c *Client) AcquireWebPlaybackLicense(ctx context.Context, mediaUserToken, 
 		return nil, fmt.Errorf("decode acquireWebPlaybackLicense payload: %w", err)
 	}
 	return raw, nil
-}
-
-// AcquireWebPlaybackFairPlayLicense exchanges a FairPlay SPC for a CKC license
-// against Apple's acquireWebPlaybackLicense endpoint using key-system
-// "com.apple.fps" and mediaUserToken.
-func (c *Client) AcquireWebPlaybackFairPlayLicense(ctx context.Context, mediaUserToken, adamID, keyURI string, spc []byte) ([]byte, error) {
-	return c.AcquireWebPlaybackLicense(ctx, mediaUserToken, adamID, KeySystemFairPlay, keyURI, spc)
 }
 
 func parseFailureType(raw json.RawMessage) string {

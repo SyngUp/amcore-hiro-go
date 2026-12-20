@@ -25,6 +25,7 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/hls"
 	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 	"github.com/SyngUp/amcore-hiro-go/mp4"
+	"github.com/SyngUp/amcore-hiro-go/playback"
 )
 
 func nativeTestAudio(t *testing.T) (*bytes.Buffer, int) {
@@ -108,10 +109,10 @@ func TestNativeShortFileAtFragmentBoundary(t *testing.T) {
 
 type nativeTestClient struct {
 	*http.Client
-	master, media string
-	dispatch, web int
-	keys          []string
-	keyErr        error
+	master   string
+	dispatch int
+	keys     []string
+	keyErr   error
 }
 
 func (c *nativeTestClient) HTTPClient() *http.Client { return c.Client }
@@ -127,14 +128,6 @@ func (c *nativeTestClient) Dispatch(context.Context, string) (*amcore.DispatchRe
 	return &amcore.DispatchResult{Title: "Track", MasterURL: c.master}, nil
 }
 
-func (c *nativeTestClient) WebPlaybackVariants(context.Context, string) ([]hls.AudioVariant, error) {
-	c.web++
-	return []hls.AudioVariant{
-		{URI: c.media, Audio: "audio-stereo-256"},
-		{URI: c.media, Audio: "audio-HE-stereo-64"},
-	}, nil
-}
-
 func (c *nativeTestClient) FetchKey(_ context.Context, id, uri string) (*amcore.KeyMaterial, error) {
 	c.keys = append(c.keys, id+":"+uri)
 	if c.keyErr != nil {
@@ -147,7 +140,7 @@ func (c *nativeTestClient) FetchKey(_ context.Context, id, uri string) (*amcore.
 func TestNativeSelectionTransferAndCancellation(t *testing.T) {
 	t.Parallel()
 	audio, initLen := nativeTestAudio(t)
-	const contentKey = "skd://itunes.apple.com/afs_test"
+	const contentKey = "skd://itunes.apple.com/P123/s1/e1/c22"
 	var master, media, files atomic.Int32
 	checkHeaders := func(r *http.Request) {
 		if r.UserAgent() != "test" || r.Header.Get("Cookie") != "" || r.Header.Get("Authorization") != "" {
@@ -165,7 +158,7 @@ func TestNativeSelectionTransferAndCancellation(t *testing.T) {
 		switch r.URL.Path {
 		case "/master.m3u8":
 			master.Add(1)
-			io.WriteString(w, "#EXTM3U\n#EXT-X-STREAM-INF:AUDIO=\"audio-stereo-256\"\nmedia.m3u8\n")
+			io.WriteString(w, "#EXTM3U\n#EXT-X-STREAM-INF:AUDIO=\"audio-stereo-256\"\nmedia.m3u8\n#EXT-X-STREAM-INF:AUDIO=\"audio-HE-stereo-64\"\nmedia.m3u8\n")
 		case "/media.m3u8":
 			media.Add(1)
 			fmt.Fprintf(w, `#EXTM3U
@@ -193,17 +186,13 @@ func TestNativeSelectionTransferAndCancellation(t *testing.T) {
 	srv.Client().Jar = jar
 	for _, tc := range []struct {
 		quality, title string
-		legacy, cancel bool
+		cancel         bool
 	}{
-		{"aac", "Track", false, false},
-		{"aac", "", true, false},
-		{"he", "", true, false},
-		{"aac", "", true, true},
+		{"aac", "Track", false},
+		{"he", "Track", false},
+		{"aac", "Track", true},
 	} {
-		c := &nativeTestClient{Client: srv.Client(), media: srv.URL + "/media.m3u8"}
-		if !tc.legacy {
-			c.master = srv.URL + "/master.m3u8"
-		}
+		c := &nativeTestClient{Client: srv.Client(), master: srv.URL + "/master.m3u8"}
 		ctx, cancel := context.WithCancel(t.Context())
 		var written int64
 		dst := File{Path: filepath.Join(t.TempDir(), "track.m4a"), Progress: func(n, total int64) {
@@ -221,11 +210,11 @@ func TestNativeSelectionTransferAndCancellation(t *testing.T) {
 		} else if err != nil || res.Title != tc.title || res.Selection.Codec != tc.quality || res.Bytes != written || written == 0 {
 			t.Fatalf("res=%+v err=%v progress=%d", res, err, written)
 		}
-		if c.dispatch != 1 || (c.web == 1) != tc.legacy || !slices.Equal(c.keys, []string{"123:" + contentKey}) {
+		if c.dispatch != 1 || !slices.Equal(c.keys, []string{"123:" + contentKey}) {
 			t.Fatalf("unexpected requests: %+v", c)
 		}
 	}
-	if master.Load() != 1 || media.Load() != 4 || files.Load() != 4 {
+	if master.Load() != 3 || media.Load() != 3 || files.Load() != 3 {
 		t.Fatalf("requests master=%d media=%d files=%d", master.Load(), media.Load(), files.Load())
 	}
 	if srv.Client().Jar != jar {
@@ -236,8 +225,8 @@ func TestNativeSelectionTransferAndCancellation(t *testing.T) {
 func TestNativeStrictCodecAndPrefetchCooldown(t *testing.T) {
 	t.Parallel()
 	c := &nativeTestClient{master: "https://cdn.example/track.m4p?signature=test"}
-	if _, err := native(t.Context(), c, "123", "lossless", File{}); !errors.Is(err, hls.ErrCodecNotFound) || c.web != 0 {
-		t.Fatalf("legacy ALAC: err=%v web=%d", err, c.web)
+	if _, err := native(t.Context(), c, "123", "lossless", File{}); !errors.Is(err, playback.ErrNoEnhancedHLS) {
+		t.Fatalf("legacy ALAC: err=%v, want ErrNoEnhancedHLS", err)
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/master") {
@@ -320,7 +309,7 @@ func TestNativeClassicFallbackAndBootstrapHLS(t *testing.T) {
 			masterHits.Add(1)
 			fmt.Fprint(w, "#EXTM3U\n#EXT-X-STREAM-INF:AUDIO=\"audio-stereo-256\"\nmedia.m3u8\n")
 		case "/media.m3u8":
-			fmt.Fprintf(w, "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://itunes.apple.com/afs_test\"\n#EXT-X-MAP:URI=\"file.mp4\",BYTERANGE=\"%d@0\"\n#EXTINF:1,\n#EXT-X-BYTERANGE:%d@%d\nfile.mp4\n", initLen, audio.Len()-initLen, initLen)
+			fmt.Fprintf(w, "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://itunes.apple.com/P123/s1/e1/c22\"\n#EXT-X-MAP:URI=\"file.mp4\",BYTERANGE=\"%d@0\"\n#EXTINF:1,\n#EXT-X-BYTERANGE:%d@%d\nfile.mp4\n", initLen, audio.Len()-initLen, initLen)
 		default:
 			w.Write(audio.Bytes())
 		}
@@ -333,11 +322,10 @@ func TestNativeClassicFallbackAndBootstrapHLS(t *testing.T) {
 		name          string
 		first, second *amcore.DispatchResult
 		wantMaster    int32
-		wantWeb       int
 	}{
-		{"classic-only-then-hls", &amcore.DispatchResult{ClassicAssets: bad}, &amcore.DispatchResult{MasterURL: master}, 1, 0},
-		{"classic+hls-then-classic-only", &amcore.DispatchResult{ClassicAssets: bad, MasterURL: master}, &amcore.DispatchResult{ClassicAssets: bad}, 1, 0},
-		{"classic-only-then-classic+hls", &amcore.DispatchResult{ClassicAssets: bad}, &amcore.DispatchResult{ClassicAssets: bad, MasterURL: master}, 1, 0},
+		{"classic-only-then-hls", &amcore.DispatchResult{ClassicAssets: bad}, &amcore.DispatchResult{MasterURL: master}, 1},
+		{"classic+hls-then-classic-only", &amcore.DispatchResult{ClassicAssets: bad, MasterURL: master}, &amcore.DispatchResult{ClassicAssets: bad}, 1},
+		{"classic-only-then-classic+hls", &amcore.DispatchResult{ClassicAssets: bad}, &amcore.DispatchResult{ClassicAssets: bad, MasterURL: master}, 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -346,19 +334,12 @@ func TestNativeClassicFallbackAndBootstrapHLS(t *testing.T) {
 				t.Fatal(err)
 			}
 			hits := masterHits.Swap(0)
-			if hits != tc.wantMaster || c.web != tc.wantWeb {
-				t.Fatalf("master hits=%d web=%d", hits, c.web)
+			if hits != tc.wantMaster {
+				t.Fatalf("master hits=%d, want %d", hits, tc.wantMaster)
 			}
 		})
 	}
-	// Classic-only failure must still reach the legacy AAC WebPlayback fallback.
-	c := &classicReviewClient{nativeTestClient: &nativeTestClient{Client: srv.Client(), media: srv.URL + "/media.m3u8"}, seed: seed,
-		first: &amcore.DispatchResult{ClassicAssets: bad}, second: &amcore.DispatchResult{ClassicAssets: bad}}
-	var nc nativeClient = c
-	if _, err := native(t.Context(), nc, "123", "aac", File{Path: t.TempDir() + "/out.m4a"}); err != nil || c.web != 1 {
-		t.Fatalf("web fallback: web=%d err=%v", c.web, err)
-	}
-	// When Classic fails and no HLS/WebPlayback fallback succeeds, preserve the Classic root cause.
+	// When Classic fails and no HLS fallback succeeds, preserve the Classic root cause.
 	cFail := &classicReviewClient{nativeTestClient: &nativeTestClient{Client: srv.Client()}, seed: seed,
 		first: &amcore.DispatchResult{ClassicAssets: bad}, second: &amcore.DispatchResult{ClassicAssets: bad}}
 	_, err := native(t.Context(), cFail, "123", "alac", File{Path: filepath.Join(t.TempDir(), "out.m4v")})
@@ -408,20 +389,20 @@ func TestNativeStrictCodecDoesNotDowngradeClassicAudioOnly(t *testing.T) {
 				first:            &amcore.DispatchResult{ClassicAssets: audioOnly},
 			}
 			_, err := native(t.Context(), c, "1436643507", quality, File{Path: filepath.Join(t.TempDir(), "out.m4a")})
-			if !errors.Is(err, hls.ErrCodecNotFound) {
-				t.Fatalf("quality %q: err = %v, want ErrCodecNotFound", quality, err)
+			if !errors.Is(err, playback.ErrNoEnhancedHLS) {
+				t.Fatalf("quality %q: err = %v, want ErrNoEnhancedHLS", quality, err)
 			}
 		})
 	}
-	// Explicit aac-classic must surface DispatchTrack errors without WebPlayback fallback.
+	// Explicit aac-classic must surface DispatchTrack errors cleanly.
 	cErr := &classicReviewClient{
-		nativeTestClient: &nativeTestClient{Client: http.DefaultClient, media: "https://cdn.example/media.m3u8"},
+		nativeTestClient: &nativeTestClient{Client: http.DefaultClient},
 		seed:             seed,
 		bootstrapErr:     amcore.ErrSessionExpired,
 	}
 	cErr.seed, _ = classic.NewClassicSeedContext(classic.SeedContextOptions{})
-	if _, err := native(t.Context(), cErr, "1436643507", "aac-classic", File{Path: filepath.Join(t.TempDir(), "out.m4a")}); !errors.Is(err, amcore.ErrSessionExpired) || cErr.web != 0 {
-		t.Fatalf("explicit aac-classic dispatch err = %v, web = %d, want ErrSessionExpired and web=0", err, cErr.web)
+	if _, err := native(t.Context(), cErr, "1436643507", "aac-classic", File{Path: filepath.Join(t.TempDir(), "out.m4a")}); !errors.Is(err, amcore.ErrSessionExpired) {
+		t.Fatalf("explicit aac-classic dispatch err = %v, want ErrSessionExpired", err)
 	}
 }
 

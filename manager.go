@@ -56,7 +56,7 @@ type PlaybackRouteEvent struct {
 // match [PlaybackRouteEvent]. No URLs, key material, cookies, or tokens are
 // ever included in this event.
 type PlaybackCacheEvent struct {
-	Op     string // "m3u8", "webplayback", or "key"
+	Op     string // "m3u8", "classic", or "key"
 	AdamID string
 	Tier   string // "memory" or "disk"
 	Bound  bool   // true when served on a bound PlaybackAccount rather than pooled Manager
@@ -67,7 +67,7 @@ type PlaybackCacheEvent struct {
 // callers (such as EAFP batch downloaders) to trigger on-demand eligibility
 // verification for remaining tracks after a failure.
 type CrossRegionRefusalEvent struct {
-	Op            string // "dispatch", "m3u8", "webplayback", or "key"
+	Op            string // "dispatch", "m3u8", "classic", or "key"
 	AdamID        string
 	TargetRegion  string
 	AccountID     string
@@ -200,7 +200,7 @@ type ManagerOptions struct {
 	// account returns [ErrRegionalUnavailable] during pooled playback dispatch.
 	OnCrossRegionRefusal func(ctx context.Context, ev CrossRegionRefusalEvent)
 	// OnPlaybackCacheHit is an optional callback invoked when a playback
-	// manifest (M3U8, WebPlaybackVariants) or FairPlay key (Key, PrepareKeys,
+	// manifest (M3U8, ClassicDispatch) or FairPlay key (Key, PrepareKeys,
 	// PrefetchKeys) is served directly from Manager or PlaybackAccount cache
 	// before account-pool dispatch. When nil, cache lookups incur zero extra
 	// allocations or lock contention.
@@ -333,7 +333,6 @@ type Manager struct {
 	amp                  *ampapi.Client
 	keys                 *KeyStore
 	m3u8                 *m3u8Cache
-	webPlayback          *webPlaybackCache
 	classicCache         *classicCache
 	disableStoreGate     bool
 	storeMaxParallel     int
@@ -365,7 +364,6 @@ type Manager struct {
 	flights        map[string]*keyFlight
 	manifestMu     sync.Mutex
 	m3u8Flights    map[string]*m3u8Flight
-	wpFlights      map[string]*webPlaybackFlight
 	classicFlights map[string]*classicFlight
 	leaseMu        sync.Mutex
 	leases         map[string]*LeaseState
@@ -404,11 +402,9 @@ func Open(stateDir string, opts ManagerOptions) (*Manager, error) {
 		ks.SetMaxDisk(opts.MaxDiskKeys)
 	}
 	var m3u8Store *m3u8Cache
-	var wpStore *webPlaybackCache
 	var classicStore *classicCache
 	if !opts.DisableM3U8Cache {
 		m3u8Store = newM3U8Cache(opts.M3U8CacheSize, opts.M3U8CacheTTL)
-		wpStore = newWebPlaybackCache(opts.M3U8CacheSize, opts.M3U8CacheTTL)
 		classicStore = newClassicCache(opts.M3U8CacheSize, opts.M3U8CacheTTL)
 	}
 
@@ -427,7 +423,6 @@ func Open(stateDir string, opts ManagerOptions) (*Manager, error) {
 		amp:                  ampClient,
 		keys:                 ks,
 		m3u8:                 m3u8Store,
-		webPlayback:          wpStore,
 		classicCache:         classicStore,
 		disableStoreGate:     opts.DisableStoreGate,
 		storeMaxParallel:     opts.StoreMaxParallel,
@@ -444,7 +439,6 @@ func Open(stateDir string, opts ManagerOptions) (*Manager, error) {
 		logins:               map[string]*pendingLogin{},
 		flights:              map[string]*keyFlight{},
 		m3u8Flights:          map[string]*m3u8Flight{},
-		wpFlights:            map[string]*webPlaybackFlight{},
 		classicFlights:       map[string]*classicFlight{},
 		leases:               map[string]*LeaseState{},
 		leaseFlights:         map[string]*leaseFlight{},
@@ -1175,7 +1169,7 @@ func (m *Manager) suspendPeerBlindTrial(scope *CrossRegionScope, now time.Time, 
 }
 
 // pickPlaybackPool resolves selector into the candidate accounts for stateless
-// playback content requests (Dispatch, M3U8, WebPlaybackVariants, Key, RadioKey).
+// playback content requests (Dispatch, M3U8, ClassicDispatch, Key, RadioKey).
 //
 //   - An explicit account selector (ID, Apple ID, DSID, legacy UUID) routes
 //     strictly to that single account (no load balancing, no cross-region).
@@ -2429,8 +2423,6 @@ func (m *Manager) evictTargetManifestCache(targetRegion, adamID string, asset pl
 		switch asset {
 		case assetHLS:
 			m.m3u8.Delete(scope, id)
-		case assetWebPlayback:
-			m.webPlayback.Delete(scope, id)
 		case assetClassic:
 			m.classicCache.Delete(scope, id)
 		}
@@ -2444,13 +2436,11 @@ func (m *Manager) invalidateManifests(scopes []string, adamID string) {
 	m.invalidateFlightsForScopes(scopes, adamID)
 	if len(scopes) == 0 {
 		m.m3u8.DeleteAdamID(adamID)
-		m.webPlayback.DeleteAdamID(adamID)
 		m.classicCache.DeleteAdamID(adamID)
 		return
 	}
 	for _, scope := range scopes {
 		m.m3u8.Delete(scope, adamID)
-		m.webPlayback.Delete(scope, adamID)
 		m.classicCache.Delete(scope, adamID)
 	}
 }
@@ -2477,17 +2467,13 @@ func (m *Manager) key(ctx context.Context, adamID, keyURI string, keys *KeyStore
 		m.notifyPlaybackCacheHit(ctx, "key", reqAdam, tier, bound != nil)
 		return k, nil
 	}
-	asset := assetHLS
-	if IsWebPlaybackKeyURI(keyURI) {
-		asset = assetWebPlayback
-	}
 	var pool playbackPool
 	if bound != nil {
 		pool = bound.playbackPool()
-		pool.asset = asset
+		pool.asset = assetHLS
 	} else {
 		var err error
-		pool, err = m.pickPlaybackPoolFromContext(ctx, reqAdam, true, asset)
+		pool, err = m.pickPlaybackPoolFromContext(ctx, reqAdam, true, assetHLS)
 		if err != nil {
 			return nil, err
 		}

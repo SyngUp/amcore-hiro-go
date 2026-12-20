@@ -5,7 +5,7 @@
 // FairPlay playlist dispatch, key acquisition, live radio linear key delivery,
 // and media-user-token minting run directly in-process via an [amcore.Manager]
 // (or any [FairPlayEngine] / [RadioEngine]) without any external wrapper binary
-// or Widevine/WebPlayback fallback.
+// or Widevine fallback.
 //
 // [Start] listens on 127.0.0.1 under an unguessable 128-bit secret prefix and
 // exposes:

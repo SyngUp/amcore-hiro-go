@@ -71,11 +71,6 @@ func (m *Manager) forgetManifestFlightsLocked(matches func(string) bool) {
 			delete(m.m3u8Flights, k)
 		}
 	}
-	for k := range m.wpFlights {
-		if matches(k) {
-			delete(m.wpFlights, k)
-		}
-	}
 	for k := range m.classicFlights {
 		if matches(k) {
 			delete(m.classicFlights, k)
@@ -89,6 +84,5 @@ func (m *Manager) clearManifestScope(scope string) {
 	prefix := m3u8CacheKey(scope, "")
 	m.forgetManifestFlightsLocked(func(k string) bool { return strings.HasPrefix(k, prefix) })
 	m.m3u8.DeleteAccount(scope)
-	m.webPlayback.DeleteAccount(scope)
 	m.classicCache.DeleteAccount(scope)
 }

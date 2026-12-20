@@ -33,15 +33,6 @@ func (b *PlaybackAccount) CacheStats(ctx context.Context) (cache.Report, error) 
 		}
 		m.mu.Unlock()
 	}
-	if w := b.manager.webPlayback; w != nil {
-		w.mu.Lock()
-		for _, el := range w.items {
-			if el.Value.(*webPlaybackCacheItem).accountID == b.account.playbackScope() {
-				manifests.Entries++
-			}
-		}
-		w.mu.Unlock()
-	}
 	if cl := b.manager.classicCache; cl != nil {
 		cl.mu.Lock()
 		for _, el := range cl.items {

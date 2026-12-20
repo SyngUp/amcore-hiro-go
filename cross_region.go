@@ -32,7 +32,7 @@ const (
 	// in the target region and non-denied peer regions without upfront peer
 	// catalog verification (Easier to Ask for Forgiveness than Permission),
 	// while preserving the target storefront's availability boundary per asset
-	// class (HLS vs WebPlayback): peer dispatch is enabled once the track is
+	// class (HLS vs Classic): peer dispatch is enabled once the track is
 	// attested playable in the target storefront for that asset class (via
 	// [Manager.NoteTargetCatalog], [Manager.MarkTargetPlayable], or a prior
 	// primary-storefront success). When a peer returns
@@ -51,7 +51,6 @@ type playbackAsset uint8
 
 const (
 	assetHLS playbackAsset = iota
-	assetWebPlayback
 	assetClassic
 )
 
@@ -625,13 +624,11 @@ func (m *Manager) MarkTargetPlayable(targetRegion string, adamIDs []string) {
 //   - Playable HLS songs (DurationInMillis > 0 with non-empty EnhancedHLS)
 //     attest assetHLS unless live primary Store refusal evidence is active.
 //   - Confirmed placeholders (DurationInMillis <= 0 with empty EnhancedHLS)
-//     revoke both assetHLS and assetWebPlayback and evict cached target
-//     manifests.
+//     revoke both assetHLS and assetClassic and evict cached target manifests.
 //   - Resolved songs without EnhancedHLS (ExtendedAssetURLsResolved == true,
 //     DurationInMillis > 0) revoke assetHLS and evict cached M3U8 manifests
-//     only, leaving assetWebPlayback unknown (neither denying legacy
-//     WebPlayback-playable tracks nor blindly attesting WebPlayback before
-//     primary WebPlayback succeeds).
+//     only, leaving assetClassic unknown (neither denying Classic-playable
+//     tracks nor blindly attesting Classic before primary Classic succeeds).
 //   - Unresolved stubs (ExtendedAssetURLsResolved == false, DurationInMillis > 0,
 //     empty EnhancedHLS) leave both asset classes untouched.
 func (m *Manager) NoteTargetCatalog(targetRegion string, targetSongs []ampapi.Song) {
@@ -656,15 +653,13 @@ func (m *Manager) NoteTargetCatalog(targetRegion string, targetSongs []ampapi.So
 			m.crossRegion.markTargetPlayableCatalog(now, target, id, assetHLS)
 		case isConfirmedPlaceholderCatalog(s):
 			m.crossRegion.markTargetUnavailableCatalog(now, target, id, assetHLS)
-			m.crossRegion.markTargetUnavailableCatalog(now, target, id, assetWebPlayback)
 			m.crossRegion.markTargetUnavailableCatalog(now, target, id, assetClassic)
 			m.evictTargetManifestCache(target, id, assetHLS)
-			m.evictTargetManifestCache(target, id, assetWebPlayback)
 			m.evictTargetManifestCache(target, id, assetClassic)
 		case s.ExtendedAssetURLsResolved:
 			// Extended asset URLs were resolved and no EnhancedHLS was present:
 			// revoke HLS attestation and evict M3U8 cache only, while leaving
-			// WebPlayback unknown until primary confirms.
+			// Classic unknown until primary confirms.
 			m.crossRegion.markTargetUnavailableCatalog(now, target, id, assetHLS)
 			m.evictTargetManifestCache(target, id, assetHLS)
 		}
@@ -1056,9 +1051,8 @@ func (m *Manager) warmCrossRegionEAFP(ctx context.Context, target string, peerRe
 			switch {
 			case !found || isConfirmedPlaceholderCatalog(s):
 				// Missing (404 / substitute-only ID) or confirmed placeholder:
-				// deny HLS, WebPlayback, and Classic for this peer.
+				// deny HLS and Classic for this peer.
 				m.crossRegion.set(recordNow, target, peer, id, assetHLS, false, targetEvidenceCatalog)
-				m.crossRegion.set(recordNow, target, peer, id, assetWebPlayback, false, targetEvidenceCatalog)
 				m.crossRegion.set(recordNow, target, peer, id, assetClassic, false, targetEvidenceCatalog)
 			case hasPlayableHLSCatalog(s):
 				// Exact song adamID carries a playable HLS asset in peer (respects
@@ -1066,7 +1060,7 @@ func (m *Manager) warmCrossRegionEAFP(ctx context.Context, target string, peerRe
 				m.crossRegion.set(recordNow, target, peer, id, assetHLS, true, targetEvidenceCatalog)
 			default:
 				// Exact song adamID exists with DurationInMillis > 0 but no
-				// EnhancedHLS: HLS is unavailable in peer, while WebPlayback
+				// EnhancedHLS: HLS is unavailable in peer, while Classic
 				// remains unknown (neither falsely denied nor blindly attested).
 				m.crossRegion.set(recordNow, target, peer, id, assetHLS, false, targetEvidenceCatalog)
 			}

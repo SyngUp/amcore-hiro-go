@@ -1,6 +1,7 @@
 package amcore
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/classic"
 	"github.com/SyngUp/amcore-hiro-go/internal/teststate"
 )
 
@@ -1387,7 +1389,7 @@ func TestCrossRegionEAFPOnDemandMatchesExactAdamIDIgnoringFiveFieldsAndKeepsLega
 			"503": {ID: "503", ISRC: "JPISRC503", ContentRating: "", DurationMs: 0, AudioTraits: nil, EnhancedHLS: ""},
 			// 504: non-song resource (music-videos) must be ignored.
 			"504": {ID: "504", Type: "music-videos", ISRC: "JPISRC504", DurationMs: 180000, EnhancedHLS: jpHLS},
-			// 505: non-HLS .m4p URL with dur>0 -> HLS denied, WebPlayback remains unknown.
+			// 505: non-HLS .m4p URL with dur>0 -> HLS denied, Classic remains unknown.
 			"505": {ID: "505", ISRC: "JPISRC505", DurationMs: 180000, EnhancedHLS: "https://streamingaudio.itunes.apple.com/505.plus.aac.a.m4p"},
 		},
 	}
@@ -1436,22 +1438,22 @@ func TestCrossRegionEAFPOnDemandMatchesExactAdamIDIgnoringFiveFieldsAndKeepsLega
 		if !mgr.crossRegion.isEligible(now, "jp", "cn", "500", assetHLS) {
 			t.Fatal("expected EAFP to accept exact song adamID 500 despite differing 5 fields")
 		}
-		if _, knownWP := mgr.crossRegion.lookup(now, "jp", "cn", "500", assetWebPlayback); knownWP {
-			t.Fatal("HLS catalog check for 500 must not blindly attest or deny assetWebPlayback")
+		if _, knownClassic := mgr.crossRegion.lookup(now, "jp", "cn", "500", assetClassic); knownClassic {
+			t.Fatal("HLS catalog check for 500 must not blindly attest or deny assetClassic")
 		}
 		for _, id := range []string{"501", "502", "503", "504"} {
 			if !mgr.crossRegion.isDenied(now, "jp", "cn", id, assetHLS) {
 				t.Fatalf("expected EAFP to deny assetHLS for %s", id)
 			}
-			if !mgr.crossRegion.isDenied(now, "jp", "cn", id, assetWebPlayback) {
-				t.Fatalf("expected EAFP to deny assetWebPlayback for missing/substitute/placeholder/non-song %s", id)
+			if !mgr.crossRegion.isDenied(now, "jp", "cn", id, assetClassic) {
+				t.Fatalf("expected EAFP to deny assetClassic for missing/substitute/placeholder/non-song %s", id)
 			}
 		}
 		if !mgr.crossRegion.isDenied(now, "jp", "cn", "505", assetHLS) {
 			t.Fatal("expected EAFP to deny assetHLS for .m4p track 505")
 		}
-		if _, knownWP := mgr.crossRegion.lookup(now, "jp", "cn", "505", assetWebPlayback); knownWP {
-			t.Fatal("expected .m4p dur>0 track 505 to leave assetWebPlayback unknown")
+		if _, knownClassic := mgr.crossRegion.lookup(now, "jp", "cn", "505", assetClassic); knownClassic {
+			t.Fatal("expected .m4p dur>0 track 505 to leave assetClassic unknown")
 		}
 
 		// Verified 500 resumes CN balancing even inside a suspended scope.
@@ -1505,83 +1507,52 @@ func TestCrossRegionEAFPOnDemandMatchesExactAdamIDIgnoringFiveFieldsAndKeepsLega
 	}
 }
 
-func TestCrossRegionEAFPNoHLSWebPlaybackAndAssetIsolation(t *testing.T) {
+func TestCrossRegionEAFPNoHLSClassicAndAssetIsolation(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	seedTestAccount(t, dir, "jp@example.com", "143462-1,31", "20001")
 	seedTestAccount(t, dir, "cn@example.com", "143465-2,31", "30001")
 
-	var jpWPHits, cnWPHits, jpLicHits, cnLicHits atomic.Int32
-	var denyCNKey atomic.Bool
-	var denyJPID atomic.Value
-	denyJPID.Store("7002")
+	var jpClassicHits, cnClassicHits atomic.Int32
+	var denyCNClassic atomic.Bool
+	classicOK := classicAudioPlist(t, "https://cdn.example/7001.m4p", "Track 7001", "")
+	refusalPlist := `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>failureType</key><string>3076</string><key>m-allowed</key><false/></dict></plist>`
 
 	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		mut := r.Header.Get("X-Apple-Music-User-Token")
-		switch r.URL.Path {
-		case "/webPlayback":
-			var req struct {
-				SalableAdamID string `json:"salableAdamId"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			if mut == "mut-jp" {
-				jpWPHits.Add(1)
-				if req.SalableAdamID == denyJPID.Load().(string) {
-					return &http.Response{
-						StatusCode: http.StatusOK,
-						Header:     http.Header{"Content-Type": {"application/json"}},
-						Body:       io.NopCloser(strings.NewReader(`{"failureType":"3076","customerMessage":"not available"}`)),
-					}, nil
-				}
-			} else {
-				cnWPHits.Add(1)
-			}
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"Content-Type": {"application/json"}},
-				Body: io.NopCloser(strings.NewReader(`{"songList":[{"assets":[{"flavor":"30:cbcp256","URL":"https://aod-ssl.itunes.apple.com/` +
-					req.SalableAdamID + `.cphq.aac.wa.m3u8","metadata":{"bitRate":256,"sampleRate":44100}}]}]}`)),
-			}, nil
-		case "/acquireWebPlaybackLicense":
-			if mut == "mut-jp" {
-				jpLicHits.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		bodyStr := string(body)
+		if r.Header.Get("X-Dsid") == "20001" {
+			jpClassicHits.Add(1)
+			if strings.Contains(bodyStr, "7002") {
 				return &http.Response{
 					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": {"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`{"status":3077,"customerMessage":"jp-test-stop"}`)),
-				}, nil
-			}
-			cnLicHits.Add(1)
-			if denyCNKey.Load() {
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": {"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`{"status":3076,"customerMessage":"cn-unavailable"}`)),
+					Header:     http.Header{"Content-Type": {"application/x-apple-plist"}},
+					Body:       io.NopCloser(strings.NewReader(refusalPlist)),
 				}, nil
 			}
 			return &http.Response{
 				StatusCode: http.StatusOK,
-				Header:     http.Header{"Content-Type": {"application/json"}},
-				Body:       io.NopCloser(strings.NewReader(`{"status":500,"customerMessage":"cn-reached"}`)),
+				Header:     http.Header{"Content-Type": {"application/x-apple-plist"}},
+				Body:       io.NopCloser(bytes.NewReader(classicOK)),
 			}, nil
-		default:
-			return plistMasterResponse("https://cdn.example/" + r.Header.Get("X-Dsid") + "/ok.m3u8"), nil
 		}
-	})
-
-	amp := ampapi.NewClient(ampapi.Config{
-		APIBase:               "https://amp-api.test",
-		WebPlaybackURL:        "https://amp-api.test/webPlayback",
-		WebPlaybackLicenseURL: "https://amp-api.test/acquireWebPlaybackLicense",
-		HTTPClient:            &http.Client{Transport: rt},
-		DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) {
-			return "dev-tok", time.Now().Add(time.Hour), nil
-		},
+		cnClassicHits.Add(1)
+		if denyCNClassic.Load() {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/x-apple-plist"}},
+				Body:       io.NopCloser(strings.NewReader(refusalPlist)),
+			}, nil
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/x-apple-plist"}},
+			Body:       io.NopCloser(bytes.NewReader(classicOK)),
+		}, nil
 	})
 
 	mgr, err := Open(dir, ManagerOptions{
 		HTTPClient:          &http.Client{Transport: rt},
-		AMPClient:           amp,
 		DisableStoreGate:    true,
 		DisableDiskKeyCache: true,
 		CrossRegionMode:     CrossRegionEAFP,
@@ -1589,11 +1560,14 @@ func TestCrossRegionEAFPNoHLSWebPlaybackAndAssetIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cert := makeTestFPSCertDER(t)
-	for _, a := range mgr.accounts {
-		a.client.session.MediaUserToken = "mut-" + a.region
-		a.client.cacheMediaToken(a.client.session.MediaUserToken, time.Now())
-		a.client.certDER = cert
+	for i, a := range mgr.accounts {
+		seed, serr := classic.NewClassicSeedContext(classic.SeedContextOptions{
+			FallbackSeed: bytes.Repeat([]byte{byte(0x10 + i)}, 384),
+		})
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		a.client.classicSeed = seed
 	}
 	mgr.SetAccountOrder([]string{"jp@example.com", "cn@example.com"})
 
@@ -1604,7 +1578,7 @@ func TestCrossRegionEAFPNoHLSWebPlaybackAndAssetIsolation(t *testing.T) {
 	}
 
 	// Resolved no-HLS track (dur>0, hls=""): revokes assetHLS & evicts m3u8 only,
-	// does NOT blindly attest assetWebPlayback, and does NOT evict webPlayback cache.
+	// does NOT blindly attest assetClassic, and does NOT evict classicCache.
 	mgr.m3u8.Put(jpPool.scope, "7001", "https://cdn.example/stale/7001.m3u8")
 	noHLS7001 := ampapi.Song{ID: "7001", DurationInMillis: 195000, EnhancedHLS: "", ExtendedAssetURLsResolved: true}
 	noHLS7002 := ampapi.Song{ID: "7002", DurationInMillis: 195000, EnhancedHLS: "", ExtendedAssetURLsResolved: true}
@@ -1612,81 +1586,84 @@ func TestCrossRegionEAFPNoHLSWebPlaybackAndAssetIsolation(t *testing.T) {
 	if _, hit := mgr.m3u8.Get(jpPool.scope, "7001"); hit {
 		t.Fatal("resolved no-HLS NoteTargetCatalog should evict stale m3u8 cache")
 	}
-	if mgr.crossRegion.isTargetPlayable(mgr.now(), "jp", "7001", assetWebPlayback) {
-		t.Fatal("resolved no-HLS NoteTargetCatalog must NOT blindly attest assetWebPlayback")
+	if mgr.crossRegion.isTargetPlayable(mgr.now(), "jp", "7001", assetClassic) {
+		t.Fatal("resolved no-HLS NoteTargetCatalog must NOT blindly attest assetClassic")
 	}
 
-	// 1. Target-unavailable WebPlayback track 7002: peer-first cursor must stay on JP and fail deterministically.
+	// 1. Target-unavailable Classic track 7002: peer-first cursor must stay on JP and fail deterministically.
 	mgr.lbCursor.Store(1)
-	if _, err := mgr.WebPlaybackVariants(ctx, "7002"); !errors.Is(err, ErrRegionalUnavailable) {
-		t.Fatalf("WebPlaybackVariants(7002) = %v, want ErrRegionalUnavailable", err)
+	if _, err := mgr.ClassicDispatch(ctx, "7002"); !errors.Is(err, ErrRegionalUnavailable) {
+		t.Fatalf("ClassicDispatch(7002) = %v, want ErrRegionalUnavailable", err)
 	}
-	if cnWPHits.Load() != 0 {
-		t.Fatalf("CN WebPlayback hits for target-unavailable 7002 = %d, want 0", cnWPHits.Load())
+	if cnClassicHits.Load() != 0 {
+		t.Fatalf("CN Classic hits for target-unavailable 7002 = %d, want 0", cnClassicHits.Load())
 	}
 
-	// 2. Target-playable no-HLS track 7001: first WebPlaybackVariants stays on JP primary (unknown state),
-	// succeeds, and attests assetWebPlayback with Store evidence.
+	// 2. Target-playable no-HLS track 7001: first ClassicDispatch stays on JP primary (unknown state),
+	// succeeds, and attests assetClassic with Store evidence.
 	mgr.lbCursor.Store(1)
-	if variants, err := mgr.WebPlaybackVariants(ctx, "7001"); err != nil || len(variants) != 1 {
-		t.Fatalf("WebPlaybackVariants(7001) = %v, %v, want 1 variant", variants, err)
+	if disp, err := mgr.ClassicDispatch(ctx, "7001"); err != nil || len(disp.Assets) != 1 {
+		t.Fatalf("ClassicDispatch(7001) = %v, %v, want 1 asset", disp, err)
 	}
-	if cnWPHits.Load() != 0 || jpWPHits.Load() != 2 {
-		t.Fatalf("initial WebPlayback hits jp=%d cn=%d, want 2/0", jpWPHits.Load(), cnWPHits.Load())
+	if cnClassicHits.Load() != 0 || jpClassicHits.Load() != 2 {
+		t.Fatalf("initial Classic hits jp=%d cn=%d, want 2/0", jpClassicHits.Load(), cnClassicHits.Load())
 	}
-	if !mgr.crossRegion.isTargetPlayable(mgr.now(), "jp", "7001", assetWebPlayback) {
-		t.Fatal("expected primary WebPlaybackVariants success to attest assetWebPlayback")
+	if !mgr.crossRegion.isTargetPlayable(mgr.now(), "jp", "7001", assetClassic) {
+		t.Fatal("expected primary ClassicDispatch success to attest assetClassic")
 	}
 
-	// Re-feeding resolved no-HLS or unresolved stub must NOT revoke assetWebPlayback or evict webPlayback cache.
+	// Re-feeding resolved no-HLS or unresolved stub must NOT revoke assetClassic or evict classicCache.
 	mgr.NoteTargetCatalog("jp", []ampapi.Song{
 		noHLS7001,
 		{ID: "7001", DurationInMillis: 195000, EnhancedHLS: "", ExtendedAssetURLsResolved: false},
 	})
-	if _, hit := mgr.webPlayback.Get(jpPool.scope, "7001"); !hit {
-		t.Fatal("resolved no-HLS / unresolved stub must NOT evict cached webPlayback variants")
+	if _, hit := mgr.classicCache.Get(jpPool.scope, "7001"); !hit {
+		t.Fatal("resolved no-HLS / unresolved stub must NOT evict cached Classic dispatch")
 	}
-	if !mgr.crossRegion.isTargetPlayable(mgr.now(), "jp", "7001", assetWebPlayback) {
-		t.Fatal("resolved no-HLS / unresolved stub must NOT revoke assetWebPlayback")
+	if !mgr.crossRegion.isTargetPlayable(mgr.now(), "jp", "7001", assetClassic) {
+		t.Fatal("resolved no-HLS / unresolved stub must NOT revoke assetClassic")
 	}
 
-	// 3. Now WebPlayback Key (afs_) can balance to CN peer on cursor=1, and peer refusal
-	// suspends assetWebPlayback blind trials WITHOUT polluting assetHLS!
+	// 3. Now ClassicDispatch can balance to CN peer on cursor=1, and peer refusal
+	// suspends assetClassic blind trials WITHOUT polluting assetHLS!
 	mgr.MarkTargetPlayable("jp", []string{"7001"}) // attest HLS independently to check isolation
-	denyCNKey.Store(true)
+	mgr.classicCache.Delete(jpPool.scope, "7001")
+	denyCNClassic.Store(true)
 	mgr.lbCursor.Store(1)
-	_, _ = mgr.Key(ctx, "7001", WebPlaybackKeyURIPrefix+"7001_31_a_Music128/v4/aa/bb/cc/id")
-	if cnLicHits.Load() != 1 {
-		t.Fatalf("CN WebPlayback license hits = %d, want 1", cnLicHits.Load())
+	if disp, err := mgr.ClassicDispatch(ctx, "7001"); err != nil || len(disp.Assets) != 1 {
+		t.Fatalf("ClassicDispatch(7001) failover to JP = %v, %v", disp, err)
+	}
+	if cnClassicHits.Load() != 1 {
+		t.Fatalf("CN Classic hits = %d, want 1", cnClassicHits.Load())
 	}
 	now := mgr.now()
-	if !mgr.crossRegion.isDenied(now, "jp", "cn", "7001", assetWebPlayback) {
-		t.Fatal("expected CN WebPlayback refusal to negative-cache assetWebPlayback")
+	if !mgr.crossRegion.isDenied(now, "jp", "cn", "7001", assetClassic) {
+		t.Fatal("expected CN Classic refusal to negative-cache assetClassic")
 	}
 	if mgr.crossRegion.isDenied(now, "jp", "cn", "7001", assetHLS) {
-		t.Fatal("CN WebPlayback refusal must NOT pollute assetHLS")
+		t.Fatal("CN Classic refusal must NOT pollute assetHLS")
 	}
 	scope := crossRegionScopeFromContext(ctx)
-	if !mgr.isPeerBlindSuspended(scope, now, "jp", "cn", assetWebPlayback) {
-		t.Fatal("expected CN WebPlayback refusal to suspend assetWebPlayback blind trials")
+	if !mgr.isPeerBlindSuspended(scope, now, "jp", "cn", assetClassic) {
+		t.Fatal("expected CN Classic refusal to suspend assetClassic blind trials")
 	}
 	if mgr.isPeerBlindSuspended(scope, now, "jp", "cn", assetHLS) {
-		t.Fatal("CN WebPlayback refusal must NOT suspend assetHLS blind trials")
+		t.Fatal("CN Classic refusal must NOT suspend assetHLS blind trials")
 	}
 
-	// 4. Confirmed placeholder (dur=0, hls="") revokes BOTH assetHLS and assetWebPlayback
-	// and evicts BOTH m3u8 and webPlayback caches.
+	// 4. Confirmed placeholder (dur=0, hls="") revokes BOTH assetHLS and assetClassic
+	// and evicts BOTH m3u8 and classicCache.
 	mgr.m3u8.Put(jpPool.scope, "7001", "https://cdn.example/7001.m3u8")
 	mgr.NoteTargetCatalog("jp", []ampapi.Song{{ID: "7001", DurationInMillis: 0, EnhancedHLS: ""}})
 	if _, hit := mgr.m3u8.Get(jpPool.scope, "7001"); hit {
 		t.Fatal("confirmed placeholder must evict m3u8 cache")
 	}
-	if _, hit := mgr.webPlayback.Get(jpPool.scope, "7001"); hit {
-		t.Fatal("confirmed placeholder must evict webPlayback cache")
+	if _, hit := mgr.classicCache.Get(jpPool.scope, "7001"); hit {
+		t.Fatal("confirmed placeholder must evict classicCache")
 	}
 	if mgr.crossRegion.isTargetPlayable(mgr.now(), "jp", "7001", assetHLS) ||
-		mgr.crossRegion.isTargetPlayable(mgr.now(), "jp", "7001", assetWebPlayback) {
-		t.Fatal("confirmed placeholder must revoke both assetHLS and assetWebPlayback")
+		mgr.crossRegion.isTargetPlayable(mgr.now(), "jp", "7001", assetClassic) {
+		t.Fatal("confirmed placeholder must revoke both assetHLS and assetClassic")
 	}
 }
 
@@ -1827,23 +1804,12 @@ func TestCrossRegionEAFPMixedAssetsConcurrentRace(t *testing.T) {
 				Header:     http.Header{"Content-Type": {"application/json"}},
 				Body:       io.NopCloser(strings.NewReader(string(body))),
 			}, nil
-		case r.URL.Path == "/webPlayback":
-			if r.Header.Get("X-Apple-Music-User-Token") == "mut-cn" {
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": {"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`{"failureType":"3076","customerMessage":"unavailable"}`)),
-				}, nil
-			}
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"Content-Type": {"application/json"}},
-				Body:       io.NopCloser(strings.NewReader(`{"songList":[{"assets":[{"flavor":"30:cbcp256","URL":"https://aod-ssl.itunes.apple.com/wp.m3u8","metadata":{"bitRate":256,"sampleRate":44100}}]}]}`)),
-			}, nil
 		default:
+			body, _ := io.ReadAll(r.Body)
+			bodyStr := string(body)
 			if r.Header.Get("X-Dsid") == "30001" {
-				body, _ := io.ReadAll(r.Body)
-				if strings.Contains(string(body), "8002") || strings.Contains(string(body), "8006") {
+				if strings.Contains(bodyStr, "8002") || strings.Contains(bodyStr, "8006") ||
+					strings.Contains(bodyStr, "8001") || strings.Contains(bodyStr, "8003") {
 					refusal := `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>failureType</key><string>3076</string><key>m-allowed</key><false/></dict></plist>`
 					return &http.Response{
 						StatusCode: http.StatusOK,
@@ -1852,14 +1818,18 @@ func TestCrossRegionEAFPMixedAssetsConcurrentRace(t *testing.T) {
 					}, nil
 				}
 			}
-			return plistMasterResponse("https://cdn.example/" + r.Header.Get("X-Dsid") + "/ok.m3u8"), nil
+			classicBody := classicAudioPlist(t, "https://cdn.example/classic.m4p", "Track", "https://cdn.example/"+r.Header.Get("X-Dsid")+"/ok.m3u8")
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/x-apple-plist"}},
+				Body:       io.NopCloser(bytes.NewReader(classicBody)),
+			}, nil
 		}
 	})
 
 	amp := ampapi.NewClient(ampapi.Config{
-		APIBase:        "https://amp-api.test",
-		WebPlaybackURL: "https://amp-api.test/webPlayback",
-		HTTPClient:     &http.Client{Transport: rt},
+		APIBase:    "https://amp-api.test",
+		HTTPClient: &http.Client{Transport: rt},
 		DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) {
 			return "test-dev-token", time.Now().Add(time.Hour), nil
 		},
@@ -1873,9 +1843,14 @@ func TestCrossRegionEAFPMixedAssetsConcurrentRace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, a := range mgr.accounts {
-		a.client.session.MediaUserToken = "mut-" + a.region
-		a.client.cacheMediaToken(a.client.session.MediaUserToken, time.Now())
+	for i, a := range mgr.accounts {
+		seed, serr := classic.NewClassicSeedContext(classic.SeedContextOptions{
+			FallbackSeed: bytes.Repeat([]byte{byte(0x20 + i)}, 384),
+		})
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		a.client.classicSeed = seed
 	}
 	mgr.NoteTargetCatalog("jp", targetSongs)
 
@@ -1898,8 +1873,8 @@ func TestCrossRegionEAFPMixedAssetsConcurrentRace(t *testing.T) {
 					t.Errorf("M3U8(%s): %v", id, err)
 				}
 			} else {
-				if _, err := mgr.WebPlaybackVariants(ctx, id); err != nil {
-					t.Errorf("WebPlaybackVariants(%s): %v", id, err)
+				if _, err := mgr.ClassicDispatch(ctx, id); err != nil {
+					t.Errorf("ClassicDispatch(%s): %v", id, err)
 				}
 				_ = mgr.WarmCrossRegionPeerWithTarget(ctx, "jp", "cn", targetSongs)
 			}
@@ -1908,7 +1883,7 @@ func TestCrossRegionEAFPMixedAssetsConcurrentRace(t *testing.T) {
 	wg.Wait()
 }
 
-func TestCrossRegionLegacyActiveSpilloverSharedWebEligibilityAndRefusal(t *testing.T) {
+func TestCrossRegionLegacyActiveSpilloverSharedClassicEligibilityAndRefusal(t *testing.T) {
 	t.Parallel()
 	matchHLS := "https://aod.itunes.apple.com/itunes-assets/HLSMusic221/v4/aa/bb/cc/uuid/P9100_default.m3u8"
 	catalog := map[string]map[string]fakeCatalogSong{
@@ -1936,10 +1911,11 @@ func TestCrossRegionLegacyActiveSpilloverSharedWebEligibilityAndRefusal(t *testi
 			seedTestAccount(t, dir, "jp@example.com", "143462-1,31", "20001")
 			seedTestAccount(t, dir, "cn@example.com", "143465-2,31", "30001")
 
-			var cnWPHits, jpWPHits, cnLicHits, jpLicHits atomic.Int32
-			var denyCNLic atomic.Bool
+			var cnClassicHits, jpClassicHits atomic.Int32
+			var denyCNClassic atomic.Bool
+			classicOK := classicAudioPlist(t, "https://cdn.example/9100.m4p", "Track 9100", matchHLS)
+			refusalPlist := `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>failureType</key><string>3076</string><key>m-allowed</key><false/></dict></plist>`
 			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				mut := r.Header.Get("X-Apple-Music-User-Token")
 				switch {
 				case strings.HasPrefix(r.URL.Path, "/v1/catalog/"):
 					parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
@@ -1969,45 +1945,30 @@ func TestCrossRegionLegacyActiveSpilloverSharedWebEligibilityAndRefusal(t *testi
 						Header:     http.Header{"Content-Type": {"application/json"}},
 						Body:       io.NopCloser(strings.NewReader(string(body))),
 					}, nil
-				case r.URL.Path == "/webPlayback":
-					if mut == "mut-cn" {
-						cnWPHits.Add(1)
-					} else {
-						jpWPHits.Add(1)
-					}
-					return &http.Response{
-						StatusCode: http.StatusOK,
-						Header:     http.Header{"Content-Type": {"application/json"}},
-						Body:       io.NopCloser(strings.NewReader(`{"songList":[{"assets":[{"flavor":"30:cbcp256","URL":"https://aod-ssl.itunes.apple.com/9100.cphq.aac.wa.m3u8","metadata":{"bitRate":256,"sampleRate":44100}}]}]}`)),
-					}, nil
-				case r.URL.Path == "/acquireWebPlaybackLicense":
-					if mut == "mut-cn" {
-						cnLicHits.Add(1)
-						if denyCNLic.Load() {
+				default:
+					if r.Header.Get("X-Dsid") == "30001" {
+						cnClassicHits.Add(1)
+						if denyCNClassic.Load() {
 							return &http.Response{
 								StatusCode: http.StatusOK,
-								Header:     http.Header{"Content-Type": {"application/json"}},
-								Body:       io.NopCloser(strings.NewReader(`{"status":3076,"customerMessage":"cn-denied"}`)),
+								Header:     http.Header{"Content-Type": {"application/x-apple-plist"}},
+								Body:       io.NopCloser(strings.NewReader(refusalPlist)),
 							}, nil
 						}
 					} else {
-						jpLicHits.Add(1)
+						jpClassicHits.Add(1)
 					}
 					return &http.Response{
 						StatusCode: http.StatusOK,
-						Header:     http.Header{"Content-Type": {"application/json"}},
-						Body:       io.NopCloser(strings.NewReader(`{"status":3077,"customerMessage":"stop-test"}`)),
+						Header:     http.Header{"Content-Type": {"application/x-apple-plist"}},
+						Body:       io.NopCloser(bytes.NewReader(classicOK)),
 					}, nil
-				default:
-					return plistMasterResponse("https://cdn.example/" + r.Header.Get("X-Dsid") + "/ok.m3u8"), nil
 				}
 			})
 
 			amp := ampapi.NewClient(ampapi.Config{
-				APIBase:               "https://amp-api.test",
-				WebPlaybackURL:        "https://amp-api.test/webPlayback",
-				WebPlaybackLicenseURL: "https://amp-api.test/acquireWebPlaybackLicense",
-				HTTPClient:            &http.Client{Transport: rt},
+				APIBase:    "https://amp-api.test",
+				HTTPClient: &http.Client{Transport: rt},
 				DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) {
 					return "dev-tok", time.Now().Add(time.Hour), nil
 				},
@@ -2022,11 +1983,14 @@ func TestCrossRegionLegacyActiveSpilloverSharedWebEligibilityAndRefusal(t *testi
 			if err != nil {
 				t.Fatal(err)
 			}
-			cert := makeTestFPSCertDER(t)
-			for _, a := range mgr.accounts {
-				a.client.session.MediaUserToken = "mut-" + a.region
-				a.client.cacheMediaToken(a.client.session.MediaUserToken, time.Now())
-				a.client.certDER = cert
+			for i, a := range mgr.accounts {
+				seed, serr := classic.NewClassicSeedContext(classic.SeedContextOptions{
+					FallbackSeed: bytes.Repeat([]byte{byte(0x30 + i)}, 384),
+				})
+				if serr != nil {
+					t.Fatal(serr)
+				}
+				a.client.classicSeed = seed
 			}
 			mgr.SetAccountOrder([]string{"jp@example.com", "cn@example.com"})
 
@@ -2034,16 +1998,16 @@ func TestCrossRegionLegacyActiveSpilloverSharedWebEligibilityAndRefusal(t *testi
 				t.Fatalf("WarmCrossRegionEligibility: %v", err)
 			}
 
-			// 1. Verified 5-field match 9100 shares peer eligibility across HLS, WebPlayback,
-			// WebPlayback Key, and reverse direction (cn -> jp).
+			// 1. Verified 5-field match 9100 shares peer eligibility across HLS, Classic,
+			// and reverse direction (cn -> jp).
 			for _, check := range []struct {
 				region string
 				asset  playbackAsset
 			}{
 				{"jp", assetHLS},
-				{"jp", assetWebPlayback},
+				{"jp", assetClassic},
 				{"cn", assetHLS},
-				{"cn", assetWebPlayback},
+				{"cn", assetClassic},
 			} {
 				p, err := mgr.pickPlaybackPool(context.Background(), check.region, "9100", true, check.asset)
 				if err != nil {
@@ -2061,42 +2025,43 @@ func TestCrossRegionLegacyActiveSpilloverSharedWebEligibilityAndRefusal(t *testi
 				}
 			}
 
-			// Active mode routes WebPlaybackVariants to CN peer when cursor=1; Spillover spills to CN when JP is degraded.
+			// Active mode routes ClassicDispatch to CN peer when cursor=1; Spillover spills to CN when JP is degraded.
 			if tc.mode == CrossRegionSpillover {
 				mgr.accounts[0].markDegraded(mgr.now(), time.Minute)
 			} else {
 				mgr.lbCursor.Store(1)
 			}
-			if variants, err := mgr.WebPlaybackVariants(WithAccount(context.Background(), "jp"), "9100"); err != nil || len(variants) != 1 {
-				t.Fatalf("%s WebPlaybackVariants(9100) = %v, %v", tc.name, variants, err)
+			if disp, err := mgr.ClassicDispatch(WithAccount(context.Background(), "jp"), "9100"); err != nil || len(disp.Assets) != 1 {
+				t.Fatalf("%s ClassicDispatch(9100) = %v, %v", tc.name, disp, err)
 			}
-			if cnWPHits.Load() != 1 {
-				t.Fatalf("%s CN WebPlayback hits = %d, want 1", tc.name, cnWPHits.Load())
+			if cnClassicHits.Load() != 1 {
+				t.Fatalf("%s CN Classic hits = %d, want 1", tc.name, cnClassicHits.Load())
 			}
 
-			// 2. Peer refusal on WebPlayback Key (afs_) negative-caches shared (jp, cn, 9100)
-			// eligibility with Store precedence for both WebPlayback and HLS, and resists re-warm.
-			denyCNLic.Store(true)
+			// 2. Peer refusal on ClassicDispatch negative-caches shared (jp, cn, 9100)
+			// eligibility with Store precedence for both Classic and HLS, and resists re-warm.
+			mgr.classicCache.DeleteAdamID("9100")
+			denyCNClassic.Store(true)
 			if tc.mode == CrossRegionActive {
 				mgr.lbCursor.Store(1)
 			}
-			_, _ = mgr.Key(WithAccount(context.Background(), "jp"), "9100", WebPlaybackKeyURIPrefix+"9100_31_a_Music128/v4/aa/bb/cc/id")
-			if cnLicHits.Load() != 1 {
-				t.Fatalf("%s CN WebPlayback license hits = %d, want 1", tc.name, cnLicHits.Load())
+			_, _ = mgr.ClassicDispatch(WithAccount(context.Background(), "jp"), "9100")
+			if cnClassicHits.Load() != 2 {
+				t.Fatalf("%s CN Classic hits after refusal = %d, want 2", tc.name, cnClassicHits.Load())
 			}
 			// Re-warming catalog must NOT overwrite the Store-level refusal.
 			_ = mgr.WarmCrossRegionEligibility(context.Background(), "jp", []string{"9100"})
-			for _, asset := range []playbackAsset{assetHLS, assetWebPlayback} {
+			for _, asset := range []playbackAsset{assetHLS, assetClassic} {
 				p, err := mgr.pickPlaybackPool(context.Background(), "jp", "9100", true, asset)
 				if err != nil {
 					t.Fatal(err)
 				}
 				if len(p.peers) != 0 {
-					t.Fatalf("%s after CN WebPlayback Key refusal, asset=%d still has %d peer(s), want 0", tc.name, asset, len(p.peers))
+					t.Fatalf("%s after CN Classic refusal, asset=%d still has %d peer(s), want 0", tc.name, asset, len(p.peers))
 				}
 			}
 			// Reverse direction (cn -> jp) remains unaffected because JP did not refuse CN.
-			pRev, err := mgr.pickPlaybackPool(context.Background(), "cn", "9100", true, assetWebPlayback)
+			pRev, err := mgr.pickPlaybackPool(context.Background(), "cn", "9100", true, assetClassic)
 			if err != nil {
 				t.Fatal(err)
 			}

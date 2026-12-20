@@ -18,7 +18,6 @@ import (
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/classic"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
-	"github.com/SyngUp/amcore-hiro-go/hls"
 )
 
 func classicTestBox(typ string, payload []byte) []byte {
@@ -122,8 +121,6 @@ func buildClassicTestM4P(samples [][]byte, key, iv []byte) []byte {
 
 type classicTestEngine struct {
 	m3u8Err      error
-	webVariants  []hls.AudioVariant
-	webErr       error
 	classicDisp  *amcore.ClassicDispatch
 	classicErr   error
 	classicCalls int
@@ -142,9 +139,6 @@ func (e *classicTestEngine) Key(context.Context, string, string) (*fairplay.Key,
 	return nil, context.Canceled
 }
 func (e *classicTestEngine) InvalidateKey(string) {}
-func (e *classicTestEngine) WebPlaybackVariants(context.Context, string) ([]hls.AudioVariant, error) {
-	return e.webVariants, e.webErr
-}
 func (e *classicTestEngine) ClassicDispatch(context.Context, string) (*amcore.ClassicDispatch, error) {
 	e.classicCalls++
 	if e.classicErr != nil {
@@ -285,7 +279,7 @@ func TestClassicExplicitAndAACFallbackStreaming(t *testing.T) {
 		t.Fatalf("maxBitRate=64000: status=%d body=%+v, want 404 audioLimit", resp64.StatusCode, err64)
 	}
 
-	// 3. kind=aac falls back to Classic when Enhanced HLS & WebPlayback both miss.
+	// 3. kind=aac falls back to Classic when Enhanced HLS misses.
 	respAAC, err := client.Get(srv.BaseURL() + "/prepare/1436643507?kind=aac")
 	if err != nil {
 		t.Fatal(err)
@@ -310,7 +304,7 @@ func TestClassicExplicitAndAACFallbackStreaming(t *testing.T) {
 		t.Fatalf("kind=alac status=%d, want 404", respALAC.StatusCode)
 	}
 
-	// 5. Regional unavailability must NOT trigger Classic fallback on kind=aac.
+	// 5. Regional unavailability and cancellation must NOT trigger Classic fallback on kind=aac.
 	beforeCalls := eng.classicCalls
 	eng.m3u8Err = amcore.ErrRegionalUnavailable
 	respReg, err := client.Get(srv.BaseURL() + "/find/999999?kind=aac")
@@ -320,6 +314,15 @@ func TestClassicExplicitAndAACFallbackStreaming(t *testing.T) {
 	respReg.Body.Close()
 	if respReg.StatusCode != http.StatusNotFound || eng.classicCalls != beforeCalls {
 		t.Fatalf("regional error triggered classic fallback: status=%d calls %d->%d", respReg.StatusCode, beforeCalls, eng.classicCalls)
+	}
+	eng.m3u8Err = context.Canceled
+	respCancel, err := client.Get(srv.BaseURL() + "/find/999998?kind=aac")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respCancel.Body.Close()
+	if respCancel.StatusCode != http.StatusBadGateway || eng.classicCalls != beforeCalls {
+		t.Fatalf("cancellation triggered classic fallback: status=%d calls %d->%d", respCancel.StatusCode, beforeCalls, eng.classicCalls)
 	}
 
 	// 6. tracks.json persistence must never serialize Classic entries or keys.
