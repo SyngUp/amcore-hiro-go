@@ -5,6 +5,7 @@ package stereo
 const (
 	HiRes         = "hires"
 	Lossless      = "lossless"
+	AtmosEC3      = "atmos-ec3"
 	AtmosBinaural = "atmos-binaural"
 	AtmosDownmix  = "atmos-downmix"
 	High          = "high"
@@ -15,6 +16,12 @@ const (
 // stereo AAC, not the standalone multichannel streams supported by native players.
 func Slots() []string {
 	return []string{HiRes, Lossless, AtmosBinaural, AtmosDownmix, High, Efficient}
+}
+
+// SpatialSlots returns the online renditions in inventory order for players
+// that also support standalone Dolby Atmos (EC-3 JOC) playback.
+func SpatialSlots() []string {
+	return []string{HiRes, Lossless, AtmosEC3, AtmosBinaural, AtmosDownmix, High, Efficient}
 }
 
 // Stream is a single advertised rendition, without signed playlist URLs.
@@ -34,6 +41,8 @@ func SlotForSignal(quality, codec string, sampleRate, bitRate int) string {
 	switch {
 	case quality == AtmosBinaural || quality == AtmosDownmix:
 		return quality
+	case quality == AtmosEC3 || codec == "ec3" || codec == "ec-3":
+		return AtmosEC3
 	case codec == "alac" || codec == "flac":
 		if sampleRate > 48000 {
 			return HiRes
