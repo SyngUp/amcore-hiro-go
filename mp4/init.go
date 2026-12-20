@@ -29,6 +29,37 @@ type InitEncryption struct {
 	DefaultSkipByteBlock   byte
 	DefaultSampleDescIndex int
 	DefaultSampleSize      uint32
+	// descTencs maps 1-based stsd entry index -> tenc IV parameters when an
+	// init segment declares multiple sample entries.
+	descTencs map[int]descTenc
+}
+
+type descTenc struct {
+	perSampleIVSize byte
+	constantIV      []byte
+}
+
+func (e InitEncryption) constantIVFor(desc int) []byte {
+	if e.descTencs != nil {
+		if desc <= 0 {
+			desc = e.DefaultSampleDescIndex
+		}
+		return e.descTencs[desc].constantIV
+	}
+	return e.DefaultConstantIV
+}
+
+func (e InitEncryption) perSampleIVSizeFor(desc int) byte {
+	if e.descTencs != nil {
+		if desc <= 0 {
+			desc = e.DefaultSampleDescIndex
+		}
+		if t, ok := e.descTencs[desc]; ok {
+			return t.perSampleIVSize
+		}
+		return 0
+	}
+	return e.DefaultPerSampleIVSize
 }
 
 // InitOptions configures optional header patching performed by [PrepareInit].
@@ -137,6 +168,28 @@ func InspectInitEncryption(init *mp4ff.InitSegment) InitEncryption {
 	if info.Codec == "" && trak.Mdia != nil && trak.Mdia.Minf != nil && trak.Mdia.Minf.Stbl != nil && trak.Mdia.Minf.Stbl.Stsd != nil {
 		if children := trak.Mdia.Minf.Stbl.Stsd.Children; len(children) > 0 {
 			info.Codec = children[0].Type()
+		}
+	}
+	if trak.Mdia != nil && trak.Mdia.Minf != nil && trak.Mdia.Minf.Stbl != nil && trak.Mdia.Minf.Stbl.Stsd != nil {
+		if children := trak.Mdia.Minf.Stbl.Stsd.Children; len(children) > 1 {
+			m := make(map[int]descTenc, len(children))
+			for i, ch := range children {
+				var sinf *mp4ff.SinfBox
+				switch entry := ch.(type) {
+				case *mp4ff.AudioSampleEntryBox:
+					sinf = entry.Sinf
+				case *mp4ff.VisualSampleEntryBox:
+					sinf = entry.Sinf
+				}
+				if sinf != nil && sinf.Schi != nil && sinf.Schi.Tenc != nil {
+					t := sinf.Schi.Tenc
+					m[i+1] = descTenc{
+						perSampleIVSize: t.DefaultPerSampleIVSize,
+						constantIV:      bytes.Clone(t.DefaultConstantIV),
+					}
+				}
+			}
+			info.descTencs = m
 		}
 	}
 	return info

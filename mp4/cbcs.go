@@ -384,7 +384,11 @@ func parseCBCSMoofSenc(moof *mp4ff.MoofBox, encInfo InitEncryption) error {
 	}
 	for _, traf := range moof.Trafs {
 		if ok, parsed := traf.ContainsSencBox(); ok && !parsed {
-			if err := traf.ParseReadSenc(encInfo.DefaultPerSampleIVSize, moof.StartPos); err != nil {
+			desc := encInfo.DefaultSampleDescIndex
+			if traf.Tfhd != nil && traf.Tfhd.HasSampleDescriptionIndex() {
+				desc = int(traf.Tfhd.SampleDescriptionIndex)
+			}
+			if err := parseTrafSenc(traf, encInfo.perSampleIVSizeFor(desc), moof.StartPos); err != nil {
 				return fmt.Errorf("mp4: parse senc: %w", err)
 			}
 		}
@@ -399,27 +403,33 @@ func extractCBCSFragmentEncryption(moof *mp4ff.MoofBox, sampleCount int, encInfo
 	encs := dst[:0]
 	sawSenc := false
 	for _, traf := range moof.Trafs {
-		if traf.Senc == nil {
+		senc := trafSenc(traf)
+		if senc == nil {
 			continue
 		}
-		n := len(traf.Senc.IVs)
-		if len(traf.Senc.SubSamples) > n {
-			n = len(traf.Senc.SubSamples)
+		n := len(senc.IVs)
+		if len(senc.SubSamples) > n {
+			n = len(senc.SubSamples)
 		}
 		if n == 0 && encInfo.Scheme != "cenc" {
 			continue
 		}
+		desc := encInfo.DefaultSampleDescIndex
+		if traf.Tfhd != nil && traf.Tfhd.HasSampleDescriptionIndex() {
+			desc = int(traf.Tfhd.SampleDescriptionIndex)
+		}
+		constIV := encInfo.constantIVFor(desc)
 		sawSenc = true
 		for i := 0; i < n; i++ {
 			var e SampleEncryption
-			if i < len(traf.Senc.IVs) {
-				e.IV = traf.Senc.IVs[i]
+			if i < len(senc.IVs) {
+				e.IV = senc.IVs[i]
 			}
-			if len(e.IV) == 0 && len(encInfo.DefaultConstantIV) > 0 {
-				e.IV = encInfo.DefaultConstantIV
+			if len(e.IV) == 0 && len(constIV) > 0 {
+				e.IV = constIV
 			}
-			if i < len(traf.Senc.SubSamples) {
-				e.SubSamples = traf.Senc.SubSamples[i]
+			if i < len(senc.SubSamples) {
+				e.SubSamples = senc.SubSamples[i]
 			}
 			encs = append(encs, e)
 		}
@@ -431,9 +441,13 @@ func extractCBCSFragmentEncryption(moof *mp4ff.MoofBox, sampleCount int, encInfo
 		return encs, true, nil
 	}
 	if encInfo.Scheme == "cenc" {
-		if len(encInfo.DefaultConstantIV) > 0 {
+		desc := encInfo.DefaultSampleDescIndex
+		if len(moof.Trafs) > 0 && moof.Trafs[0].Tfhd != nil && moof.Trafs[0].Tfhd.HasSampleDescriptionIndex() {
+			desc = int(moof.Trafs[0].Tfhd.SampleDescriptionIndex)
+		}
+		if constIV := encInfo.constantIVFor(desc); len(constIV) > 0 {
 			for range sampleCount {
-				encs = append(encs, SampleEncryption{IV: encInfo.DefaultConstantIV})
+				encs = append(encs, SampleEncryption{IV: constIV})
 			}
 			return encs, true, nil
 		}
