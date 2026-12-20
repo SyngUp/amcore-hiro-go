@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/SyngUp/amcore-hiro-go/amsdk"
 	"github.com/SyngUp/amcore-hiro-go/playback"
+	"github.com/SyngUp/amcore-hiro-go/player/audio"
 	"github.com/SyngUp/amcore-hiro-go/player/headtrack"
 	"github.com/SyngUp/amcore-hiro-go/player/spatial"
 )
@@ -236,5 +238,99 @@ func TestEngineBinauralOptionsAndValidation(t *testing.T) {
 	defer d.Close()
 	if _, err := OpenSpatialMP4StreamWithOptions(d, spatial.Binaural, spatial.BinauralOptions{Head: "H12", Room: spatial.RoomNear, Dynamics: true}); !errors.Is(err, spatial.ErrNoJOC) {
 		t.Fatalf("OpenSpatialMP4StreamWithOptions(non-JOC) = %v, want ErrNoJOC", err)
+	}
+}
+
+func TestEngineSpatialInteractiveAndSignalPath(t *testing.T) {
+	filter := headtrack.NewFilter(0)
+	e := NewEngine(Events{},
+		WithSpatialOutput(spatial.Binaural),
+		WithSpatialInteractive(true),
+		WithBinauralOptions(spatial.BinauralOptions{Head: "H12", Room: spatial.RoomMid, Dynamics: true}),
+	)
+	defer e.Close()
+
+	if !e.SpatialInteractive() {
+		t.Fatal("expected SpatialInteractive() == true")
+	}
+	if e.HeadTracking() {
+		t.Fatal("expected HeadTracking() == false without head tracker")
+	}
+	// Interactive spatial UI alone must keep global output latency at
+	// LatencyPlayback so switching UI panes never reopens the audio device.
+	if got := audio.CurrentLatency(); got != audio.LatencyPlayback {
+		t.Fatalf("audio.CurrentLatency() with SpatialInteractive only = %v, want LatencyPlayback", got)
+	}
+	path := e.SignalPath()
+	if !path.SpatialInteractive || path.HeadTracking ||
+		path.BinauralHead != "H12" || path.BinauralRoom != spatial.RoomMid || !path.BinauralDynamics {
+		t.Fatalf("unexpected SignalPath: %+v", path)
+	}
+	if _, ok := e.SpatialScene(); ok {
+		t.Fatal("expected SpatialScene() == false with no active track")
+	}
+
+	// Verify SetSpatialObjectMix and SetSpatialTuning validation/round-trip.
+	mix := spatial.ObjectMix{SoloMask: 1 << 2, MuteMask: 1 << 5}
+	e.SetSpatialObjectMix(mix)
+	if got := e.SpatialObjectMix(); got != mix {
+		t.Fatalf("SpatialObjectMix = %+v, want %+v", got, mix)
+	}
+	if err := e.SetSpatialTuning(spatial.Tuning{Focus: 2, HeightScale: 0, Offset: [3]float32{9, -9, 3}}); err != nil {
+		t.Fatalf("SetSpatialTuning: %v", err)
+	}
+	wantTuning := spatial.Tuning{Offset: [3]float32{2.5, -2.5, 1}, HeightScale: 1, Focus: 1}
+	if got := e.SpatialTuning(); got != wantTuning {
+		t.Fatalf("SpatialTuning = %+v, want %+v", got, wantTuning)
+	}
+	if err := e.SetSpatialTuning(spatial.Tuning{Focus: float32(math.NaN())}); !errors.Is(err, spatial.ErrInvalid) {
+		t.Fatalf("NaN Focus = %v, want ErrInvalid", err)
+	}
+	if err := e.SetSpatialTuning(spatial.Tuning{Offset: [3]float32{float32(math.Inf(1))}}); !errors.Is(err, spatial.ErrInvalid) {
+		t.Fatalf("Inf Offset = %v, want ErrInvalid", err)
+	}
+
+	// HeadOrientation tracks both fixed poses and live tracker detachment while keeping SpatialInteractive.
+	if err := e.SetHeadTracker(filter); err != nil {
+		t.Fatal(err)
+	}
+	if !e.HeadTracking() || !e.SignalPath().HeadTracking {
+		t.Fatal("expected HeadTracking() == true with tracker")
+	}
+	if got := audio.CurrentLatency(); got != audio.LatencyInteractive {
+		t.Fatalf("audio.CurrentLatency() with hardware head tracker = %v, want LatencyInteractive", got)
+	}
+	if err := e.SetHeadOrientation(spatial.Orientation{Yaw: -30, Pitch: 10, Roll: -5}); err != nil {
+		t.Fatal(err)
+	}
+	if got := audio.CurrentLatency(); got != audio.LatencyPlayback {
+		t.Fatalf("audio.CurrentLatency() after detaching head tracker = %v, want LatencyPlayback", got)
+	}
+	if e.HeadTracking() || !e.SpatialInteractive() || !e.SignalPath().SpatialInteractive {
+		t.Fatalf("SetHeadOrientation should detach tracker while keeping SpatialInteractive: tracking=%v interactive=%v",
+			e.HeadTracking(), e.SpatialInteractive())
+	}
+	if got := e.HeadOrientation(); got != (spatial.Orientation{Yaw: -30, Pitch: 10, Roll: -5}) {
+		t.Fatalf("HeadOrientation = %+v, want {-30 10 -5}", got)
+	}
+
+	// Switching spatial options updates SignalPath cleanly; non-binaural omits binaural fields.
+	if err := e.SetBinauralOptions(spatial.BinauralOptions{Head: "D1", Room: spatial.RoomFar, Dynamics: false}); err != nil {
+		t.Fatal(err)
+	}
+	path = e.SignalPath()
+	if path.BinauralHead != "D1" || path.BinauralRoom != spatial.RoomFar || path.BinauralDynamics {
+		t.Fatalf("SignalPath after SetBinauralOptions = %+v", path)
+	}
+	e.SetSpatialInteractive(false)
+	if e.SpatialInteractive() || e.SignalPath().SpatialInteractive {
+		t.Fatal("expected SpatialInteractive() == false after disable")
+	}
+	if err := e.SetSpatialOutput(spatial.Surround714); err != nil {
+		t.Fatal(err)
+	}
+	path = e.SignalPath()
+	if path.BinauralHead != "" || path.BinauralRoom != "" || path.BinauralDynamics {
+		t.Fatalf("non-binaural SignalPath should omit binaural fields: %+v", path)
 	}
 }

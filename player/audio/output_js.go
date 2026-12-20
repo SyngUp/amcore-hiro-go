@@ -252,7 +252,21 @@ type browserDevice struct {
 	ack, failure        js.Func
 	credit              chan int
 	failed              chan struct{}
+	rate                int
+	targetDepth         int
 	generation, pending int
+}
+
+func browserAheadDepth(ahead time.Duration, rate int) int {
+	// The UI, decoder and mixer share one JS thread. Leave generous room during
+	// background playback (400 ms), while keeping interactive spatial turns
+	// crisp (~64 ms = 3x1024 chunks at 48 kHz, >42 ms floor before underrun).
+	if ahead == LatencyPlayback.ahead() {
+		ahead = 400 * time.Millisecond
+	} else if ahead < 64*time.Millisecond {
+		ahead = 64 * time.Millisecond
+	}
+	return max(2, (int(ahead*time.Duration(rate)/time.Second)+browserFrames-1)/browserFrames)
 }
 
 func openNamedDevice(r route, ahead time.Duration, rate int) (_ device, _ int, err error) {
@@ -280,13 +294,17 @@ func openNamedDevice(r route, ahead time.Duration, rate int) (_ device, _ int, e
 	node := js.Global().Get("AudioWorkletNode").New(b.ac, "amcore-stereo", map[string]any{
 		"numberOfInputs": 0, "numberOfOutputs": 1, "outputChannelCount": []any{2},
 	})
-	// The UI, decoder and mixer share one JS thread. Leave room for
-	// frame-heavy turns, but don't delay gain or seek by whole seconds.
-	if ahead == LatencyPlayback.ahead() {
-		ahead = 400 * time.Millisecond
+	maxDepth := browserAheadDepth(LatencyPlayback.ahead(), rate)
+	targetDepth := browserAheadDepth(ahead, rate)
+	d := &browserDevice{
+		b:           b,
+		node:        node,
+		port:        node.Get("port"),
+		credit:      make(chan int, max(maxDepth, targetDepth)),
+		failed:      make(chan struct{}, 1),
+		rate:        rate,
+		targetDepth: targetDepth,
 	}
-	depth := max(2, (int(ahead*time.Duration(rate)/time.Second)+browserFrames-1)/browserFrames)
-	d := &browserDevice{b: b, node: node, port: node.Get("port"), credit: make(chan int, depth), failed: make(chan struct{}, 1)}
 	d.ack = js.FuncOf(func(_ js.Value, args []js.Value) any {
 		g := args[0].Get("data").Int()
 		if g == d.generation {
@@ -321,6 +339,11 @@ func (d *browserDevice) outputStatus() OutputStatus {
 	return OutputStatus{Backend: "webaudio", Format: "float32"}
 }
 
+func (d *browserDevice) setLatency(l Latency) {
+	depth := browserAheadDepth(l.ahead(), d.rate)
+	d.targetDepth = min(depth, cap(d.credit))
+}
+
 func (d *browserDevice) smoothClock() bool { return true }
 func (d *browserDevice) holds() (int64, bool) {
 	return int64(max(d.pending-len(d.credit), 0) * browserFrames), false
@@ -328,7 +351,9 @@ func (d *browserDevice) holds() (int64, bool) {
 
 func (d *browserDevice) write(samples []float32) (err error) {
 	defer browserError(&err)
-	if d.pending >= cap(d.credit) {
+	// Drain naturally when targetDepth shrinks (e.g. entering interactive spatial
+	// mode) so latency drops smoothly from 400 ms to ~85 ms with zero dropout.
+	for d.pending >= d.targetDepth {
 		select {
 		case <-d.b.done:
 			return ErrDevice

@@ -19,10 +19,12 @@ const (
 )
 
 type binauralDynamics struct {
-	delayL [dynLookahead]float32
-	delayR [dynLookahead]float32
-	peaks  [dynLookahead]float32 // 4x true-peak envelope per lookahead slot
-	pos    int
+	delayL    [dynLookahead]float32
+	delayR    [dynLookahead]float32
+	rawDelayL [dynLookahead]float32
+	rawDelayR [dynLookahead]float32
+	peaks     [dynLookahead]float32 // 4x true-peak envelope per lookahead slot
+	pos       int
 
 	// 4-point Catmull-Rom history per channel for 4x inter-sample peak estimation
 	histL [4]float32
@@ -31,15 +33,44 @@ type binauralDynamics struct {
 	gain         float32 // smoothed stereo-linked gain multiplier (<= 1.0)
 	attackCoeff  float32
 	releaseCoeff float32
+
+	wet       float32
+	wetTarget float32
+	wetRem    int
 }
 
 func newBinauralDynamics() *binauralDynamics {
+	return newBinauralDynamicsWithWet(1)
+}
+
+func newBinauralDynamicsWithWet(wet float32) *binauralDynamics {
 	d := &binauralDynamics{
 		gain:         1,
 		attackCoeff:  float32(1 - math.Exp(-4.0/float64(dynLookahead))),
 		releaseCoeff: float32(1 - math.Exp(-1.0/(48000.0*(dynReleaseMs/1000.0)))),
+		wet:          wet,
+		wetTarget:    wet,
 	}
 	return d
+}
+
+func (d *binauralDynamics) setEnabled(on bool, crossfade int) {
+	if d == nil {
+		return
+	}
+	target := float32(0)
+	if on {
+		target = 1
+	}
+	if target == d.wetTarget {
+		return
+	}
+	d.wetTarget = target
+	if d.wet == target {
+		d.wetRem = 0
+		return
+	}
+	d.wetRem = max(crossfade, 1)
 }
 
 func (d *binauralDynamics) reset() {
@@ -48,6 +79,8 @@ func (d *binauralDynamics) reset() {
 	}
 	d.delayL = [dynLookahead]float32{}
 	d.delayR = [dynLookahead]float32{}
+	d.rawDelayL = [dynLookahead]float32{}
+	d.rawDelayR = [dynLookahead]float32{}
 	d.peaks = [dynLookahead]float32{}
 	d.pos = 0
 	d.histL = [4]float32{}
@@ -77,14 +110,31 @@ func (d *binauralDynamics) process(dst []float32) {
 	if d == nil {
 		return
 	}
+	wetStep := float32(0)
+	if d.wetRem > 0 {
+		wetStep = (d.wetTarget - d.wet) / float32(d.wetRem)
+	}
 	for i := 0; i+1 < len(dst); i += 2 {
-		inL := dst[i] * dynMakeupGain
-		inR := dst[i+1] * dynMakeupGain
+		if d.wetRem > 0 {
+			d.wet += wetStep
+			d.wetRem--
+			if d.wetRem == 0 {
+				d.wet = d.wetTarget
+			}
+		}
+		rawL, rawR := dst[i], dst[i+1]
+		inL := rawL * dynMakeupGain
+		inR := rawR * dynMakeupGain
 
 		d.histL[0], d.histL[1], d.histL[2], d.histL[3] = d.histL[1], d.histL[2], d.histL[3], inL
 		d.histR[0], d.histR[1], d.histR[2], d.histR[3] = d.histR[1], d.histR[2], d.histR[3], inR
 
 		tp := max(truePeak4x(d.histL), truePeak4x(d.histR))
+
+		dryL := d.rawDelayL[d.pos]
+		dryR := d.rawDelayR[d.pos]
+		d.rawDelayL[d.pos] = rawL
+		d.rawDelayR[d.pos] = rawR
 
 		outL := d.delayL[d.pos]
 		outR := d.delayR[d.pos]
@@ -118,7 +168,15 @@ func (d *binauralDynamics) process(dst []float32) {
 		if curPeak := max(abs(outL), abs(outR)); curPeak*g > dynCeiling {
 			g = dynCeiling / curPeak
 		}
-		dst[i] = outL * g
-		dst[i+1] = outR * g
+		limL, limR := outL*g, outR*g
+		switch d.wet {
+		case 1:
+			dst[i], dst[i+1] = limL, limR
+		case 0:
+			dst[i], dst[i+1] = dryL, dryR
+		default:
+			dst[i] = dryL + (limL-dryL)*d.wet
+			dst[i+1] = dryR + (limR-dryR)*d.wet
+		}
 	}
 }
