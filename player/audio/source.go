@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"sync"
 	"time"
+
+	"github.com/SyngUp/amcore-hiro-go/player/internal/jsyield"
 )
 
 // A memSource reads a sound's samples.
@@ -221,13 +223,18 @@ func (s *stream) decode() {
 			gen := s.gen
 			locked = false
 			s.mu.Unlock()
-			start := time.Now()
+			jsyield.BeforeWork()
+			var start time.Time
+			if runtime.GOOS == "js" {
+				start = time.Now()
+			}
 			err := s.d.SetPosition(to)
-			if runtime.GOOS == "js" && time.Since(start) >= 2*time.Millisecond {
-				// Yield back to the single-threaded browser event loop so
-				// heavy seeks/pause-rewinds (e.g. EC-3 JOC preroll) never
-				// stall Chrome's input or rAF loop.
-				time.Sleep(time.Millisecond)
+			if runtime.GOOS == "js" {
+				// Yield via a JS macrotask rather than time.Sleep(1ms) so
+				// heavy seeks/pause-rewinds (e.g. EC-3 JOC preroll) always
+				// return control to Chrome's event loop instead of waking
+				// synchronously on Go's timer heap while another goroutine runs.
+				jsyield.AfterWork(min(time.Since(start), jsyield.DefaultTurnBudget))
 			}
 			s.mu.Lock()
 			locked = true
@@ -244,6 +251,7 @@ func (s *stream) decode() {
 		readBuf := buf[:block*s.channels]
 		locked = false
 		s.mu.Unlock()
+		jsyield.BeforeWork()
 		var readStart time.Time
 		if runtime.GOOS == "js" {
 			readStart = time.Now()
@@ -258,13 +266,14 @@ func (s *stream) decode() {
 			}
 			samples = kept[:k]
 		}
-		if runtime.GOOS == "js" && time.Since(readStart) >= 2*time.Millisecond {
+		if runtime.GOOS == "js" {
 			// On single-threaded WebAssembly, back-to-back in-memory decodes
-			// (such as refilling the 1-second ring after Pause or Seek on an
-			// EC-3 Atmos stream) otherwise starve the browser's main thread
-			// for >100 ms. Yielding via a 1 ms timer keeps UI clicks & frames
-			// fluid while still decoding >5x faster than real time.
-			time.Sleep(time.Millisecond)
+			// (especially refilling cur + ahead rings together after leaving
+			// low-latency Spatial mode) otherwise ping-pong Go timers inside a
+			// single _resume() call and starve the browser main thread for
+			// >170 ms. Coordinate a shared per-turn budget and yield via a JS
+			// setTimeout macrotask.
+			jsyield.AfterWork(time.Since(readStart))
 		}
 		s.mu.Lock()
 		locked = true
