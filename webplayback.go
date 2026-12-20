@@ -68,23 +68,7 @@ func (c *Client) fetchWebPlaybackKey(ctx context.Context, adamID, keyURI string)
 		return nil, fmt.Errorf("amcore: %w", err)
 	}
 
-	msg, err := fairplay.ParseCKC(ckcBytes)
-	if err != nil {
-		return nil, err
-	}
-	ck, err := fairplay.UnwrapCKC(msg, art.Materials.R1, art.Materials.AntiReplaySeed, art.Materials.SK)
-	if err != nil {
-		return nil, err
-	}
-	fpKey, err := fairplay.NewKey(ck.Key, ck.IV)
-	if err != nil {
-		return nil, err
-	}
-	return &KeyMaterial{
-		Key:    fpKey,
-		KeyURI: keyURI,
-		CKC:    ckcBytes,
-	}, nil
+	return unwrapCKCKeyMaterial(ckcBytes, art.Materials.R1, art.Materials.AntiReplaySeed, art.Materials.SK, keyURI)
 }
 
 // WebPlaybackVariants resolves legacy FairPlay HLS AAC media playlist variants

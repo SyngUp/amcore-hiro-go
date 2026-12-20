@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 )
 
@@ -130,4 +132,55 @@ func (b *PlaybackAccount) RadioKeyWithOptions(ctx context.Context, _, uri, cert 
 		return nil, err
 	}
 	return b.manager.radioKeyWithOptions(ctx, b.account.id, uri, cert, opts, b.keys, b.account)
+}
+
+// WebPlaybackMusicVideo resolves the enhanced-HLS music-video manifest for the
+// bound account.
+func (b *PlaybackAccount) WebPlaybackMusicVideo(ctx context.Context, adamID string) (ampapi.WebPlaybackVideo, error) {
+	if _, err := b.Info(); err != nil {
+		return ampapi.WebPlaybackVideo{}, err
+	}
+	return b.account.client.WebPlaybackMusicVideo(ctx, adamID)
+}
+
+// FetchRadioKeyWithOptions acquires a FairPlay key for the bound account,
+// including ExtendedCK video keys and allowlisted HLS license endpoints.
+func (b *PlaybackAccount) FetchRadioKeyWithOptions(ctx context.Context, keyURI string, certDER []byte, opts RadioKeyOptions) (*KeyMaterial, error) {
+	if _, err := b.Info(); err != nil {
+		return nil, err
+	}
+	return b.account.client.FetchRadioKeyWithOptions(ctx, keyURI, certDER, opts)
+}
+
+// AcquireFairPlayMusicVideoKey acquires and unwraps a FairPlay content key for
+// an enhanced-HLS music video track on this bound login.
+func (b *PlaybackAccount) AcquireFairPlayMusicVideoKey(ctx context.Context, adamID, keyURI string, opts FairPlayMusicVideoKeyOptions) (*KeyMaterial, error) {
+	if _, err := b.Info(); err != nil {
+		return nil, err
+	}
+	return b.account.client.AcquireFairPlayMusicVideoKey(ctx, adamID, keyURI, opts)
+}
+
+// FPSCertificate returns the bound account's FPS certificate bundle.
+func (b *PlaybackAccount) FPSCertificate(ctx context.Context) ([]byte, error) {
+	if _, err := b.Info(); err != nil {
+		return nil, err
+	}
+	return b.account.client.FPSCertificate(ctx)
+}
+
+// CDNHeaders returns public CDN headers for the bound account.
+func (b *PlaybackAccount) CDNHeaders() map[string]string {
+	if _, err := b.Info(); err != nil {
+		return nil
+	}
+	return b.account.client.CDNHeaders()
+}
+
+// HTTPClient returns the bound account's HTTP client.
+func (b *PlaybackAccount) HTTPClient() *http.Client {
+	if _, err := b.Info(); err != nil {
+		return nil
+	}
+	return b.account.client.HTTPClient()
 }

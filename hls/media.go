@@ -129,7 +129,7 @@ func ParseMediaPlaylist(body, baseURL string) (MediaPlaylist, error) {
 				}
 			}
 			if u := attrs["URI"]; u != "" {
-				resolved := ResolveURL(baseURL, u)
+				resolved := ResolveMediaURL(baseURL, u)
 				currentMapURI = resolved
 				currentMapRange = brPtr
 				if out.MediaURI == "" {
@@ -155,7 +155,7 @@ func ParseMediaPlaylist(body, baseURL string) (MediaPlaylist, error) {
 		case strings.HasPrefix(line, "#"):
 			continue
 		default:
-			segURI := ResolveURL(baseURL, line)
+			segURI := ResolveMediaURL(baseURL, line)
 			resolveImplicitByteRange(pendingRange, segURI, out.Segments, currentMapURI, currentMapRange)
 			out.Segments = append(out.Segments, Segment{
 				URI:             segURI,

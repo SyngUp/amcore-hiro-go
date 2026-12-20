@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/account"
+	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/hls"
 )
@@ -1028,11 +1029,60 @@ func extractRadioLicenseCKC(rawDoc map[string]any, fmtKind string, httpStatus in
 		return nil, fmt.Errorf("%w: radio streaming-key-delivery %s", ErrSessionExpired, sf.Reason)
 	}
 	if st, ok := entry["status"]; ok && st != nil {
+		rejected := false
+		statusText := anyString(st)
 		if b, isBool := st.(bool); isBool {
-			return nil, fmt.Errorf("amcore: radio streaming-key-delivery rejected SPC (status=%v)", b)
+			rejected = b
+		} else if f, ok := st.(float64); ok && int(f) != 0 {
+			rejected = true
+		} else if s, ok := st.(string); ok && strings.TrimSpace(s) != "" && strings.TrimSpace(s) != "0" {
+			rejected = true
 		}
-		if f, ok := st.(float64); ok && int(f) != 0 {
-			return nil, fmt.Errorf("amcore: radio streaming-key-delivery rejected SPC (status=%d errorCode=%v)", int(f), entry["errorCode"])
+		if rejected {
+			failureType := strings.TrimSpace(anyString(entry["failureType"]))
+			message := strings.TrimSpace(anyString(entry["customerMessage"]))
+			if message == "" {
+				if dialog, ok := entry["dialog"].(map[string]any); ok {
+					message = strings.TrimSpace(anyString(dialog["message"]))
+				}
+			}
+			parts := []string{"status=" + statusText}
+			code := strings.TrimSpace(anyString(entry["errorCode"]))
+			if code != "" {
+				parts = append(parts, "code="+code)
+			}
+			if failureType != "" {
+				parts = append(parts, "failureType="+failureType)
+			}
+			detail := "amcore: radio streaming-key-delivery rejected the SPC (" + strings.Join(parts, ", ") + ")"
+			if message != "" {
+				detail += ": " + message
+			}
+			statusInt, _ := strconv.Atoi(strings.TrimSpace(statusText))
+			switch {
+			case failureType == "3076" || failureType == "3077" || failureType == "2002":
+				return nil, fmt.Errorf("%s: %w", detail, ampapi.PlaybackError{
+					Endpoint:        "streaming-key-delivery",
+					FailureType:     failureType,
+					CustomerMessage: message,
+				})
+			case statusInt == 3076 || statusInt == 3077 || statusInt == 2002:
+				return nil, fmt.Errorf("%s: %w", detail, ampapi.PlaybackError{
+					Endpoint:        "streaming-key-delivery",
+					FailureType:     strconv.Itoa(statusInt),
+					CustomerMessage: message,
+				})
+			default:
+				if code == "0" {
+					code = ""
+				}
+				return nil, fmt.Errorf("%s: %w", detail, ampapi.LicenseError{
+					KeySystem:       ampapi.KeySystemFairPlay,
+					Status:          statusInt,
+					ErrorCode:       code,
+					CustomerMessage: message,
+				})
+			}
 		}
 	}
 	encoded := strings.TrimSpace(anyString(entry["license"]))
@@ -1113,23 +1163,7 @@ func (c *Client) FetchRadioKeyWithOptions(ctx context.Context, keyURI string, ce
 	if err != nil {
 		return nil, err
 	}
-	msg, err := fairplay.ParseCKC(ckcBytes)
-	if err != nil {
-		return nil, err
-	}
-	ck, err := fairplay.UnwrapCKC(msg, art.Materials.R1, art.Materials.AntiReplaySeed, art.Materials.SK)
-	if err != nil {
-		return nil, err
-	}
-	fpKey, err := fairplay.NewKey(ck.Key, ck.IV)
-	if err != nil {
-		return nil, err
-	}
-	return &KeyMaterial{
-		Key:    fpKey,
-		KeyURI: keyURI,
-		CKC:    ckcBytes,
-	}, nil
+	return unwrapCKCKeyMaterial(ckcBytes, art.Materials.R1, art.Materials.AntiReplaySeed, art.Materials.SK, keyURI)
 }
 
 // FetchRadioKey builds an SPC v2 for a radio key URI, posts an unsigned

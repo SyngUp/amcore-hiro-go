@@ -163,9 +163,12 @@ When providing your own fetcher, return `playback.HTTPFailure(response)` on a re
 | `client.Download` or `session.Download` | The SDK should resolve a song or upload and save it with the same quality policy as playback. |
 | `download.Stream` | The application already has a resolved finite stream and its matching HTTP client. |
 | `download.Native` | A single-account client needs a specific HLS codec. |
+| `download.NativeMusicVideo` or `session.DownloadMusicVideo` | A catalog music video should be downloaded from the enhanced HLS video+audio master and muxed into one faststart MP4. |
 | `download.ProgressiveM4A` | A download manager owns transfers and checkpoints and needs a seekable, fast-start M4A. |
 
 Specify the destination with `download.File`. Overwrite is off by default. Saving stages a private file in the destination directory and installs it after successful processing. The default no-clobber install needs filesystem support for hard links. The synchronous progress callback receives written bytes and the known total, or zero for an unknown total. Radio has no finite file to save.
+
+`download.NativeMusicVideo` uses the account's webPlayback manifest first (with built-in FairPlay enabled for up to 1080p HEVC/HDR/H.264), iterates through ranked `OrderMVVideoVariants` video renditions paired with an independent audio rendition (`SelectMVAudioRendition`), acquires FairPlay keys (deriving video keys from ExtendedCK payloads when present), decrypts the segmented fMP4 tracks with CBCS and the CKC content IV, and muxes them with `mp4.MuxInterleavedMP4`. When enhanced HLS is unavailable or every eligible HLS variant fails with a non-fatal error, it falls back to Classic MV assets (respecting the requested resolution cap) unless `DisableClassicFallback` is set. `download.Native` also tries enhanced HLS first for music videos before falling back to Classic. `MusicVideoOptions` controls the video quality tier, codec/dynamic-range preference, audio rendition policy, Classic fallback opt-out, optional manifest overrides, and FPS certificate injection.
 
 ## Synchronizing a library
 

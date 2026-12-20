@@ -351,3 +351,75 @@ func TestSelectMVAudioRenditionGenericGroupIDsUseCodecsAndChannels(t *testing.T)
 		t.Fatalf("Atmos policy with generic groups = %+v ok=%v, want atmos.m3u8", r, ok)
 	}
 }
+
+func TestOrderMVVideoVariantsBuiltInFairPlay(t *testing.T) {
+	t.Parallel()
+	const (
+		cpcBaseline = FairPlayKeyFormat + ":Baseline/AppleBaseline," + PlayReadyKeyFormat + ":SL2000," + WidevineKeyFormat + ":WIDEVINE_HARDWARE"
+		cpcMain     = FairPlayKeyFormat + ":Main/AppleMain," + PlayReadyKeyFormat + ":SL3000," + WidevineKeyFormat + ":WIDEVINE_HARDWARE"
+	)
+	variants := []VideoVariant{
+		{URI: "sd480", Width: 864, Height: 486, Codecs: "avc1.64001f", Bandwidth: 1_500_000, VideoRange: "SDR", HDCP: "NONE", AllowedCPC: FairPlayKeyFormat + ":Baseline/AppleBaseline"},
+		{URI: "hd720", Width: 1280, Height: 720, Codecs: "avc1.64001f", Bandwidth: 3_000_000, VideoRange: "SDR", HDCP: "TYPE-0", AllowedCPC: cpcBaseline},
+		{URI: "hd1080-avc", Width: 1920, Height: 1080, Codecs: "avc1.640028", Bandwidth: 6_000_000, VideoRange: "SDR", HDCP: "TYPE-0", AllowedCPC: cpcBaseline},
+		{URI: "hd1080-hevc", Width: 1920, Height: 1080, Codecs: "hvc1.2.20000000.L123.B0", Bandwidth: 5_200_000, VideoRange: "PQ", HDCP: "TYPE-0", AllowedCPC: cpcBaseline},
+		{URI: "qhd1440", Width: 2560, Height: 1440, Codecs: "hvc1.2.20000000.H150.B0", Bandwidth: 12_000_000, VideoRange: "SDR", HDCP: "TYPE-1", AllowedCPC: cpcMain},
+		{URI: "uhd4k", Width: 3840, Height: 2160, Codecs: "hvc1.2.20000000.H150.B0", Bandwidth: 18_000_000, VideoRange: "PQ", HDCP: "TYPE-1", AllowedCPC: cpcMain},
+	}
+
+	// Built-in FairPlay unlocks up to 1080p HEVC/HDR (HDCP=TYPE-0, Baseline)
+	// even when ALLOWED-CPC also lists WIDEVINE_HARDWARE, while excluding
+	// 1440p/4K Main/TYPE-1 variants.
+	got, err := OrderMVVideoVariants(variants, MVSelectOptions{
+		Quality:       "best",
+		Codec:         VideoCodecHEVC,
+		DynamicRange:  VideoRangeHDR,
+		AllowFairPlay: true,
+	})
+	if err != nil {
+		t.Fatalf("OrderMVVideoVariants AllowFairPlay: %v", err)
+	}
+	if len(got) != 4 || got[0].URI != "hd1080-hevc" || got[1].URI != "hd1080-avc" {
+		t.Fatalf("FairPlay variants = %+v", got)
+	}
+	for _, v := range got {
+		if v.URI == "qhd1440" || v.URI == "uhd4k" {
+			t.Fatalf("built-in FairPlay must not include hardware variant %q", v.URI)
+		}
+	}
+
+	// Combining PlayReady SL3000 + built-in FairPlay admits 4K via SL3000 while
+	// keeping 1080p/720p/480p available for either device.
+	gotBoth, err := OrderMVVideoVariants(variants, MVSelectOptions{
+		Quality:              "2160p",
+		Codec:                VideoCodecHEVC,
+		DynamicRange:         VideoRangeHDR,
+		Allow4K:              true,
+		AllowPlayReadySL3000: true,
+		AllowFairPlay:        true,
+	})
+	if err != nil || len(gotBoth) != 6 || gotBoth[0].URI != "uhd4k" {
+		t.Fatalf("SL3000+FairPlay = %+v, err=%v", gotBoth, err)
+	}
+
+	// Direct AllowsDRM checks for FairPlay CPC/HDCP matrix.
+	for _, tc := range []struct {
+		name     string
+		v        VideoVariant
+		hardware bool
+		want     bool
+	}{
+		{"baseline TYPE-0 software", variants[3], false, true},
+		{"main TYPE-1 software", variants[5], false, false},
+		{"main TYPE-1 hardware", variants[5], true, true},
+		{"main without HDCP software", VideoVariant{Width: 1920, Height: 1080, AllowedCPC: FairPlayKeyFormat + ":Main/AppleMain"}, false, false},
+		{"unknown FairPlay label", VideoVariant{Width: 1920, Height: 1080, AllowedCPC: FairPlayKeyFormat + ":Unknown"}, false, false},
+		{"unlisted CPC 1080p software", VideoVariant{Width: 1920, Height: 1080}, false, true},
+		{"unlisted CPC SL3000 1080p software", VideoVariant{Width: 1920, Height: 1080, AllowedCPC: PlayReadyKeyFormat + ":SL3000"}, false, false},
+		{"unlisted CPC 1440p software", VideoVariant{Width: 2560, Height: 1440}, false, false},
+	} {
+		if got := tc.v.AllowsDRM(FairPlayKeyFormat, tc.hardware); got != tc.want {
+			t.Errorf("%s: AllowsDRM(FairPlay, %v) = %v, want %v", tc.name, tc.hardware, got, tc.want)
+		}
+	}
+}

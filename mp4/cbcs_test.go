@@ -722,3 +722,54 @@ func TestCBCSInteropWithMP4FFMultiSubsample(t *testing.T) {
 		})
 	}
 }
+
+func TestNewSampleDecrypterWithIVOverridesConstantIV(t *testing.T) {
+	t.Parallel()
+	key := bytes.Repeat([]byte{0x11}, 16)
+	realIV := bytes.Repeat([]byte{0x22}, 16)
+	wrongIV := bytes.Repeat([]byte{0xee}, 16)
+	plain := bytes.Repeat([]byte{0x5a}, 64)
+	tenc := &mp4ff.TencBox{
+		DefaultIsProtected: 1,
+		DefaultConstantIV:  realIV,
+	}
+	encrypted := bytes.Clone(plain)
+	if err := mp4ff.EncryptSampleCbcs(encrypted, key, realIV, nil, tenc); err != nil {
+		t.Fatalf("EncryptSampleCbcs: %v", err)
+	}
+
+	// Constant-IV stream (DefaultPerSampleIVSize == 0): explicit contentIV
+	// overrides any fallback tenc constant IV passed in SampleEncryption.IV.
+	dec, err := NewSampleDecrypterWithIV(InitEncryption{
+		Scheme:                 "cbcs",
+		DefaultPerSampleIVSize: 0,
+		DefaultConstantIV:      wrongIV,
+	}, key, realIV)
+	if err != nil {
+		t.Fatalf("NewSampleDecrypterWithIV: %v", err)
+	}
+	got := bytes.Clone(encrypted)
+	if err := dec.DecryptSample(got, SampleEncryption{IV: wrongIV}); err != nil {
+		t.Fatalf("DecryptSample constant override: %v", err)
+	}
+	if !bytes.Equal(got, plain) {
+		t.Fatal("constant IV override did not use contentIV")
+	}
+
+	// Per-sample IV stream (DefaultPerSampleIVSize == 16): sample's own IV
+	// must NOT be cleared.
+	perSampleDec, err := NewSampleDecrypterWithIV(InitEncryption{
+		Scheme:                 "cbcs",
+		DefaultPerSampleIVSize: 16,
+	}, key, wrongIV)
+	if err != nil {
+		t.Fatalf("NewSampleDecrypterWithIV per-sample: %v", err)
+	}
+	gotPerSample := bytes.Clone(encrypted)
+	if err := perSampleDec.DecryptSample(gotPerSample, SampleEncryption{IV: realIV}); err != nil {
+		t.Fatalf("DecryptSample per-sample: %v", err)
+	}
+	if !bytes.Equal(gotPerSample, plain) {
+		t.Fatal("per-sample IV was unexpectedly overridden")
+	}
+}

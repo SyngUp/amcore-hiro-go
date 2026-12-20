@@ -166,6 +166,32 @@ func ResolveURL(base, ref string) string {
 	return b.ResolveReference(r).String()
 }
 
+// ResolveMediaURL resolves a media-playlist relative reference against base,
+// preserving base's query string when ref is a same-host relative reference
+// without its own query (or explicit empty "?"). Apple Music MV media playlists
+// sign the playlist URL with an accessKey query and reference segments and init
+// maps by relative filename.
+func ResolveMediaURL(base, ref string) string {
+	r, err := url.Parse(ref)
+	if err != nil {
+		return ref
+	}
+	if r.IsAbs() {
+		return ref
+	}
+	b, err := url.Parse(base)
+	if err != nil {
+		return ResolveURL(base, ref)
+	}
+	joined := b.ResolveReference(r)
+	if r.Host == "" && r.RawQuery == "" && !r.ForceQuery &&
+		joined.RawQuery == "" && b.RawQuery != "" &&
+		strings.EqualFold(joined.Host, b.Host) {
+		joined.RawQuery = b.RawQuery
+	}
+	return joined.String()
+}
+
 // ParseByteRange parses an HLS BYTERANGE attribute value of the form
 // "<length>@<offset>" or "<length>".
 func ParseByteRange(raw string) (ByteRange, error) {

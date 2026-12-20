@@ -368,3 +368,59 @@ func UnwrapCKC(msg *CKCMessage, r1, antiReplaySeed, sk []byte) (*CKCKey, error) 
 		Slabs: slabs,
 	}, nil
 }
+
+func decryptExtendedBlobPayload(ext *extendedCKPayload, sessionKey []byte) ([]byte, error) {
+	if ext == nil {
+		return nil, fmt.Errorf("%w: missing ExtendedCK block", ErrExtendedCKPayload)
+	}
+	if len(sessionKey) != 16 {
+		return nil, fmt.Errorf("%w: session key must be 16 bytes, got %d", ErrExtendedCKPayload, len(sessionKey))
+	}
+	if len(ext.WrappedKey) != 16 {
+		return nil, fmt.Errorf("%w: ExtendedCK wrapped key (CBC IV) must be 16 bytes, got %d", ErrExtendedCKPayload, len(ext.WrappedKey))
+	}
+	if len(ext.ExtendedBlob) == 0 || len(ext.ExtendedBlob)%16 != 0 {
+		return nil, fmt.Errorf("%w: ExtendedCK extended blob must be 16-byte aligned, got %d", ErrExtendedCKPayload, len(ext.ExtendedBlob))
+	}
+	plain, err := aesCBCDecrypt(sessionKey, ext.WrappedKey, ext.ExtendedBlob)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrExtendedCKPayload, err)
+	}
+	return plain, nil
+}
+
+// UnwrapCKCVideo decrypts a CKC message carrying an ExtendedCK block, decrypts
+// its 448-byte payload with the SPC session key, and derives the 16-byte HLS
+// video AES content key. It returns the derived key/IV pair together with the
+// decrypted extended payload. Messages without ExtendedCK return an error
+// wrapping [ErrNoExtendedCK].
+func UnwrapCKCVideo(msg *CKCMessage, r1, antiReplaySeed, sk []byte) (*CKCKey, []byte, error) {
+	if len(sk) != 16 {
+		return nil, nil, fmt.Errorf("%w: session key must be 16 bytes, got %d", ErrExtendedCKPayload, len(sk))
+	}
+	slabs, err := decryptCKCSlabs(msg, r1, antiReplaySeed)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: %v", ErrNoExtendedCK, err)
+	}
+	meta, err := inspectCKCSlabs(slabs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: %v", ErrNoExtendedCK, err)
+	}
+	if meta.ExtendedCK == nil {
+		return nil, nil, ErrNoExtendedCK
+	}
+	payload, err := decryptExtendedBlobPayload(meta.ExtendedCK, sk)
+	if err != nil {
+		return nil, nil, err
+	}
+	key, err := deriveVideoKey(payload)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &CKCKey{
+		Key:   key,
+		IV:    append([]byte(nil), meta.ExtendedCK.ContentIV...),
+		R1:    append([]byte(nil), r1...),
+		Slabs: slabs,
+	}, payload, nil
+}

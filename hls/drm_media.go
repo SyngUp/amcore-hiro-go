@@ -62,6 +62,9 @@ type MVSelectOptions struct {
 	DynamicRange VideoDynamicRange
 	// Allow4K controls whether variants above 1080p are eligible.
 	Allow4K bool
+	// AllowFairPlay controls whether variants decryptable by built-in FairPlay
+	// (Baseline/AppleBaseline up to 1080p HDCP=TYPE-0) are eligible.
+	AllowFairPlay bool
 	// AllowPlayReadySL3000 controls whether variants admitting PlayReady SL3000 are eligible.
 	AllowPlayReadySL3000 bool
 	// AllowWidevineL1 controls whether variants admitting Widevine hardware DRM (L1) are eligible.
@@ -215,7 +218,7 @@ func ParseEncryptedMediaPlaylist(body, baseURL string) (EncryptedMediaPlaylist, 
 				}
 			}
 			if u := attrs["URI"]; u != "" {
-				resolved := ResolveURL(baseURL, u)
+				resolved := ResolveMediaURL(baseURL, u)
 				currentMapURI = resolved
 				currentMapRange = brPtr
 				if out.InitURI == "" {
@@ -238,7 +241,7 @@ func ParseEncryptedMediaPlaylist(body, baseURL string) (EncryptedMediaPlaylist, 
 		case strings.HasPrefix(line, "#"):
 			continue
 		default:
-			segURI := ResolveURL(baseURL, line)
+			segURI := ResolveMediaURL(baseURL, line)
 			resolveImplicitByteRange(pendingRange, segURI, out.Segments, currentMapURI, currentMapRange)
 			segKeys, primaryKey, hasKey := snapshotActiveKeys()
 			seg := Segment{
@@ -367,6 +370,12 @@ func (v VideoVariant) AllowsWidevineHardware() bool {
 	return match
 }
 
+// AllowsFairPlayMain reports whether v's ALLOWED-CPC declares FairPlay Main/AppleMain.
+func (v VideoVariant) AllowsFairPlayMain() bool {
+	_, match := v.cpc(FairPlayKeyFormat, "Main", "AppleMain")
+	return match
+}
+
 // ALLOWED-CPC scopes slash-separated labels to one KEYFORMAT. A UUID
 // KEYFORMAT itself contains colons; split only at the final colon.
 func (v VideoVariant) cpc(format string, labels ...string) (listed, match bool) {
@@ -395,6 +404,18 @@ func (v VideoVariant) AllowsDRM(format string, hardware bool) bool {
 		return false
 	}
 	switch format {
+	case FairPlayKeyFormat:
+		listed, baseline := v.cpc(format, "Baseline", "AppleBaseline")
+		if listed {
+			return baseline || (hardware && v.AllowsFairPlayMain())
+		}
+		if hardware {
+			return true
+		}
+		// Without an explicit FairPlay CPC entry, built-in software FairPlay
+		// handles up to 1080p HDCP=NONE/TYPE-0 (c0/c1 ExtendedCK tiers); 1440p+
+		// or SL3000-gated tiers require hardware DRM (c2).
+		return v.EffectiveHeight() <= 1080 && v.Height <= 1200 && !v.AllowsPlayReadySL3000()
 	case PlayReadyKeyFormat:
 		listed, standard := v.cpc(format, "SL2000")
 		return !listed || standard || hardware && v.AllowsPlayReadySL3000()
@@ -471,13 +492,15 @@ func OrderMVVideoVariants(variants []VideoVariant, opts MVSelectOptions) ([]Vide
 		}
 		pr := opts.AllowPlayReadySL2000 || opts.AllowPlayReadySL3000
 		wv := opts.AllowWidevineL3 || opts.AllowWidevineL1
-		if !pr && !wv {
+		fp := opts.AllowFairPlay
+		if !pr && !wv && !fp {
 			// Legacy callers provide no device information for software DRM.
 			if v.RequiresHardwareDRM() {
 				continue
 			}
 		} else if !(pr && v.AllowsDRM(PlayReadyKeyFormat, opts.AllowPlayReadySL3000) ||
-			wv && v.AllowsDRM(WidevineKeyFormat, opts.AllowWidevineL1)) {
+			wv && v.AllowsDRM(WidevineKeyFormat, opts.AllowWidevineL1) ||
+			fp && v.AllowsDRM(FairPlayKeyFormat, false)) {
 			continue
 		}
 		videos = append(videos, v)
