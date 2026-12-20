@@ -937,18 +937,24 @@ func (f *refragmenter) mdat(r io.Reader, moof *mp4ff.MoofBox, moofSize uint64, h
 		desc = int(traf.Tfhd.SampleDescriptionIndex)
 	}
 	var senc *mp4ff.SencBox
-	hasSenc := traf.Senc != nil && (f.encInfo.Scheme == "cenc" || len(traf.Senc.IVs) > 0)
+	rawSenc := trafSenc(traf)
+	sencCount := 0
+	if rawSenc != nil {
+		sencCount = max(len(rawSenc.IVs), len(rawSenc.SubSamples))
+	}
+	hasSenc := rawSenc != nil && (f.encInfo.Scheme == "cenc" || sencCount > 0)
 	if hasSenc {
-		senc = traf.Senc
+		senc = rawSenc
 		totalSamples := 0
 		for _, trun := range traf.Truns {
 			totalSamples += int(trun.SampleCount())
 		}
-		if len(senc.IVs) != totalSamples {
-			return fmt.Errorf("mp4: senc has %d entries for %d samples", len(senc.IVs), totalSamples)
+		if sencCount != totalSamples {
+			return fmt.Errorf("mp4: senc has %d entries for %d samples", sencCount, totalSamples)
 		}
 	}
-	useDefaultIV := !hasSenc && f.encInfo.Scheme == "cenc" && len(f.encInfo.DefaultConstantIV) > 0
+	constIV := f.encInfo.constantIVFor(desc)
+	useDefaultIV := !hasSenc && f.encInfo.Scheme == "cenc" && len(constIV) > 0
 	encrypted := f.encInfo.Scheme != "cenc" || hasSenc || useDefaultIV
 	if encrypted {
 		if _, err := f.state.decrypterFor(desc); err != nil {
@@ -1006,19 +1012,22 @@ func (f *refragmenter) mdat(r io.Reader, moof *mp4ff.MoofBox, moofSize uint64, h
 			at += uint64(s.Size)
 			f.spans = append(f.spans, sampleSpan{sample: s, decodeTime: t, off: spanOff, size: sz})
 			if senc != nil {
-				if sampleIdx >= len(senc.IVs) {
-					return errors.New("mp4: more samples than senc IV entries")
+				if sampleIdx >= sencCount {
+					return errors.New("mp4: more samples than senc entries")
 				}
-				e := SampleEncryption{IV: senc.IVs[sampleIdx]}
-				if len(e.IV) == 0 && len(f.encInfo.DefaultConstantIV) > 0 {
-					e.IV = f.encInfo.DefaultConstantIV
+				var e SampleEncryption
+				if sampleIdx < len(senc.IVs) {
+					e.IV = senc.IVs[sampleIdx]
+				}
+				if len(e.IV) == 0 && len(constIV) > 0 {
+					e.IV = constIV
 				}
 				if len(senc.SubSamples) > sampleIdx {
 					e.SubSamples = senc.SubSamples[sampleIdx]
 				}
 				f.encs = append(f.encs, e)
 			} else if useDefaultIV {
-				f.encs = append(f.encs, SampleEncryption{IV: f.encInfo.DefaultConstantIV})
+				f.encs = append(f.encs, SampleEncryption{IV: constIV})
 			}
 			sampleIdx++
 			t += uint64(s.Dur)
@@ -1324,8 +1333,47 @@ func DecryptSamples(dec SampleDecrypter, samples [][]byte, encs []SampleEncrypti
 	return errors.Join(errs...)
 }
 
-// parseMoofSenc parses unread senc boxes in moof using encInfo's default
-// per-sample IV size.
+// trafSenc returns traf's standard senc box or PIFF UUID senc box.
+func trafSenc(traf *mp4ff.TrafBox) *mp4ff.SencBox {
+	if traf == nil {
+		return nil
+	}
+	if traf.Senc != nil {
+		return traf.Senc
+	}
+	if traf.UUIDSenc != nil {
+		return traf.UUIDSenc.Senc
+	}
+	return nil
+}
+
+// parseTrafSenc parses traf's unread senc box without failing on stale or
+// non-moof-relative saio offsets.
+//
+// mp4ff's TrafBox.ParseReadSenc enforces saio.Offset[0]+moofStartPos ==
+// senc.StartPos+16 even though senc is already self-framed inside traf and
+// SencBox.ParseReadBox never reads saio. Real Apple Music CBCS ALAC streams
+// emit a constant moof[0] saio offset across subsequent fragments whose tfhd
+// grows by 4 bytes for sample_description_index, making saio lag senc data
+// start by 4 bytes. ISO/IEC 14496-12 §8.7.9 also bases saio on
+// tfhd.base_data_offset when present, and traf may carry non-CENC saio boxes
+// or PIFF UUID senc boxes. Detaching traf.Saio temporarily matches FFmpeg
+// (mov_read_senc), Hiro, and amcore-hiro-ts while preserving seig IV-size
+// overrides, saiz validation, and exact senc payload parsing.
+func parseTrafSenc(traf *mp4ff.TrafBox, defaultIVSize byte, moofStartPos uint64) error {
+	if traf == nil {
+		return nil
+	}
+	origSaio := traf.Saio
+	traf.Saio = nil
+	defer func() {
+		traf.Saio = origSaio
+	}()
+	return traf.ParseReadSenc(defaultIVSize, moofStartPos)
+}
+
+// parseMoofSenc parses unread senc boxes in moof using each traf's matching
+// sample description per-sample IV size.
 func parseMoofSenc(moof *mp4ff.MoofBox, encInfo InitEncryption) error {
 	if moof == nil {
 		return nil
@@ -1333,15 +1381,21 @@ func parseMoofSenc(moof *mp4ff.MoofBox, encInfo InitEncryption) error {
 	allowZeroIV := encInfo.Scheme == "cenc" || encInfo.Scheme == "cbcs" || encInfo.Scheme == "cbc2"
 	for _, traf := range moof.Trafs {
 		if ok, parsed := traf.ContainsSencBox(); ok && !parsed {
-			if encInfo.DefaultPerSampleIVSize == 0 && encInfo.Scheme != "cenc" {
+			desc := encInfo.DefaultSampleDescIndex
+			if traf.Tfhd != nil && traf.Tfhd.HasSampleDescriptionIndex() {
+				desc = int(traf.Tfhd.SampleDescriptionIndex)
+			}
+			ivSize := encInfo.perSampleIVSizeFor(desc)
+			if ivSize == 0 && encInfo.Scheme != "cenc" {
 				// CBCS/CBC2 constant-IV tracks use senc for per-sample
 				// subsample maps when the subsample flag is set; a senc
 				// without subsamples carries no usable info with ivSize 0.
-				if !allowZeroIV || traf.Senc == nil || traf.Senc.Flags&0x2 == 0 {
+				senc := trafSenc(traf)
+				if !allowZeroIV || senc == nil || senc.Flags&0x2 == 0 {
 					continue
 				}
 			}
-			if err := traf.ParseReadSenc(encInfo.DefaultPerSampleIVSize, moof.StartPos); err != nil {
+			if err := parseTrafSenc(traf, ivSize, moof.StartPos); err != nil {
 				return fmt.Errorf("mp4: parse senc: %w", err)
 			}
 		}
