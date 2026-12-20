@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -581,5 +582,137 @@ func TestPrepareSongScopedOffline(t *testing.T) {
 	req.Policy = playback.QualityPolicy{}
 	if _, err = e.PrepareSong(t.Context(), t.Context(), s, "c", req); !errors.Is(err, offline) {
 		t.Fatal(err)
+	}
+}
+
+func newALACSongSession(t *testing.T) *songSession {
+	t.Helper()
+	b, err := os.ReadFile("testdata/seek.m4a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(b)
+	}))
+	t.Cleanup(srv.Close)
+	return &songSession{url: srv.URL, done: make(chan struct{})}
+}
+
+func TestPlayerPlayAt(t *testing.T) {
+	s := newALACSongSession(t)
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var gate atomic.Bool
+	gate.Store(true)
+	s.resolve = func(ctx context.Context, r playback.Request) error {
+		if r.Ahead || !gate.Load() {
+			return nil
+		}
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	var log activityLog
+	p := newTestPlayer(t, s, WithActivity(&log), WithoutPrefetch())
+	wantPos := 800 * time.Millisecond
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- p.PlayAt(t.Context(), wantPos, amsdk.Song{CatalogID: "1"}, amsdk.Song{CatalogID: "2"})
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("PlayAt did not start resolving")
+	}
+	if st := p.State(); !st.Loading || st.Position != wantPos {
+		t.Fatalf("loading state = %+v, want Loading with Position %v", st, wantPos)
+	}
+	close(release)
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
+	st := p.State()
+	if !st.Playing || st.Position < wantPos-50*time.Millisecond {
+		t.Fatalf("PlayAt activated at %v (playing=%v), want >= %v", st.Position, st.Playing, wantPos)
+	}
+	gate.Store(false)
+	// Next must start from the beginning, without inheriting startPos.
+	if err := p.Next(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if next := p.State(); next.Index != 1 || next.Position >= wantPos/2 {
+		t.Fatalf("Next inherited startPos: %+v", next)
+	}
+	// A position at or beyond duration resets to the start instead of instant EOF.
+	if err := p.PlayAt(t.Context(), st.Duration+time.Second, amsdk.Song{CatalogID: "3"}); err != nil {
+		t.Fatal(err)
+	}
+	if clamped := p.State(); !clamped.Playing || clamped.Ended || clamped.Position >= wantPos/2 {
+		t.Fatalf("PlayAt past duration = %+v, want start from 0", clamped)
+	}
+	p.Close()
+	if !slices.Equal(log, []string{"resume 1", "end 1", "start 2", "end 2", "start 3", "end 3"}) {
+		t.Fatalf("activity events: %v", log)
+	}
+}
+
+func TestPlayerPlayAtPausedDuringLoad(t *testing.T) {
+	s := newALACSongSession(t)
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	s.resolve = func(ctx context.Context, r playback.Request) error {
+		if r.Ahead {
+			return nil
+		}
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	var log activityLog
+	p := newTestPlayer(t, s, WithActivity(&log), WithoutPrefetch())
+	wantPos := 600 * time.Millisecond
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- p.PlayAt(t.Context(), wantPos, amsdk.Song{CatalogID: "1"})
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("PlayAt did not enter resolve")
+	}
+	if err := p.Pause(); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
+	st := p.State()
+	if st.Playing || st.Position < wantPos-50*time.Millisecond {
+		t.Fatalf("paused PlayAt = %+v, want paused at ~%v", st, wantPos)
+	}
+	if len(log) != 0 {
+		t.Fatalf("paused PlayAt emitted activity before Resume: %v", log)
+	}
+	if err := p.Resume(); err != nil {
+		t.Fatal(err)
+	}
+	p.Close()
+	if !slices.Equal(log, []string{"resume 1", "end 1"}) {
+		t.Fatalf("activity after Resume: %v", log)
 	}
 }

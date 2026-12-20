@@ -122,6 +122,7 @@ type Player struct {
 	queue         songQueue
 	serial        uint64
 	loading       context.CancelFunc
+	startPos      time.Duration
 	switchCancel  context.CancelFunc
 	paused        bool
 	finished      bool
@@ -266,6 +267,9 @@ func (p *Player) State() PlayerState {
 	if p.token == 0 {
 		st.Token = 0 // Engine.Stop retires an activation by incrementing its token
 	}
+	if p.loading != nil && st.Position == 0 && p.startPos > 0 {
+		st.Position = p.startPos
+	}
 	// Only report an end when the queue, not just one decoder, finished.
 	st.Ended = p.finished
 	st.Failed = s.Failed || p.err != nil
@@ -291,6 +295,13 @@ func (p *Player) queueLocked() []amsdk.Song {
 // Play replaces the queue and starts its first song. The context bounds
 // startup only. A newer play, skip, Stop or Close cancels a pending start.
 func (p *Player) Play(ctx context.Context, songs ...amsdk.Song) error {
+	return p.PlayAt(ctx, 0, songs...)
+}
+
+// PlayAt replaces the queue and starts its first song at position.
+// A non-positive position behaves like Play; a position at or beyond the
+// opened track's duration starts from the beginning.
+func (p *Player) PlayAt(ctx context.Context, position time.Duration, songs ...amsdk.Song) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.checkLocked(); err != nil {
@@ -302,9 +313,12 @@ func (p *Player) Play(ctx context.Context, songs ...amsdk.Song) error {
 	if len(songs) == 0 {
 		return ErrQueueBoundary
 	}
+	if position < 0 {
+		position = 0
+	}
 	p.freezeLocked()
 	p.queue.reset(songs)
-	return p.startLocked(ctx, 0, activity.EndChangedItem)
+	return p.startAtLocked(ctx, 0, position, activity.EndChangedItem)
 }
 
 // Next starts the following song. At a boundary playback is unchanged.
@@ -349,6 +363,10 @@ func (p *Player) prepare(ctx context.Context, key string, song amsdk.Song, ahead
 
 // startLocked temporarily releases mu while opening the selected occurrence.
 func (p *Player) startLocked(parent context.Context, pos, reason int) error {
+	return p.startAtLocked(parent, pos, 0, reason)
+}
+
+func (p *Player) startAtLocked(parent context.Context, pos int, position time.Duration, reason int) error {
 	p.cancelSwitchLocked()
 	if p.loading != nil {
 		p.loading()
@@ -368,7 +386,7 @@ func (p *Player) startLocked(parent context.Context, pos, reason int) error {
 	defer cancel()
 	// Pause may have reached the output after EOF but before our callback.
 	p.paused = p.paused && reason == activity.EndNaturalEnd
-	p.loading, p.token, p.next = cancel, 0, nil
+	p.loading, p.startPos, p.token, p.next = cancel, position, 0, nil
 	p.finished = false
 	p.err, p.aheadErr, p.queue.pos = nil, nil, pos
 	song := p.queue.song(pos)
@@ -394,16 +412,21 @@ func (p *Player) startLocked(parent context.Context, pos, reason int) error {
 		return stale
 	}
 	p.loading = nil
+	p.startPos = 0
 	if ctx.Err() != nil {
 		err = ctx.Err()
 	}
 	if err == nil {
+		startPos := position
+		if dur := durationOf(h); startPos > 0 && dur > 0 && startPos >= dur {
+			startPos = 0
+		}
 		var act Activation
-		act, err = p.engine.Activate(h, ActivationRequest{Paused: p.paused})
+		act, err = p.engine.Activate(h, ActivationRequest{Position: startPos, Paused: p.paused})
 		if err == nil {
 			p.token = act.Token
 			if !p.paused {
-				p.startActivityLocked(act.Position, act.Duration, false)
+				p.startActivityLocked(act.Position, act.Duration, startPos > 0)
 			}
 			p.prefetchLocked()
 		} else {
@@ -673,7 +696,7 @@ func (p *Player) resetLocked() {
 		p.loading()
 	}
 	p.serial++
-	p.loading, p.next, p.token = nil, nil, 0
+	p.loading, p.startPos, p.next, p.token = nil, 0, nil, 0
 	p.finished = false
 	p.err, p.aheadErr = nil, nil
 	p.queue.reset(nil)
