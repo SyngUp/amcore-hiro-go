@@ -35,7 +35,8 @@ var (
 	selMainBundle       objc.SEL
 	selInfoDict         objc.SEL
 	selObjectForKey     objc.SEL
-	selStringWithUTF8   objc.SEL
+	selInitWithUTF8     objc.SEL
+	selIsKindOfClass    objc.SEL
 	selLength           objc.SEL
 	clsNSOperationQueue objc.Class
 	clsNSBundle         objc.Class
@@ -79,17 +80,25 @@ func loadCoreMotion() error {
 		selMainBundle = objc.RegisterName("mainBundle")
 		selInfoDict = objc.RegisterName("infoDictionary")
 		selObjectForKey = objc.RegisterName("objectForKey:")
-		selStringWithUTF8 = objc.RegisterName("stringWithUTF8String:")
+		selInitWithUTF8 = objc.RegisterName("initWithUTF8String:")
+		selIsKindOfClass = objc.RegisterName("isKindOfClass:")
 		selLength = objc.RegisterName("length")
 
+		// Allocate an owned (+1) NSString instead of autoreleased
+		// +[NSString stringWithUTF8String:]. loadCoreMotion commonly runs
+		// inside AppKit's per-frame autorelease pool (e.g. via Supported());
+		// an autoreleased key would be freed when that pool drains and later
+		// SIGSEGV inside hasMotionUsageDescription().
 		key := append([]byte("NSMotionUsageDescription"), 0)
-		motionUsageKeyNS = objc.Send[objc.ID](objc.ID(clsNSString), selStringWithUTF8, &key[0])
+		if alloc := objc.Send[objc.ID](objc.ID(clsNSString), selAlloc); alloc != 0 {
+			motionUsageKeyNS = objc.Send[objc.ID](alloc, selInitWithUTF8, &key[0])
+		}
 	})
 	return cmErr
 }
 
 func hasMotionUsageDescription() bool {
-	if loadCoreMotion() != nil || clsNSBundle == 0 || motionUsageKeyNS == 0 {
+	if loadCoreMotion() != nil || clsNSBundle == 0 || clsNSString == 0 || motionUsageKeyNS == 0 {
 		return false
 	}
 	bundle := objc.Send[objc.ID](objc.ID(clsNSBundle), selMainBundle)
@@ -101,7 +110,7 @@ func hasMotionUsageDescription() bool {
 		return false
 	}
 	val := objc.Send[objc.ID](dict, selObjectForKey, motionUsageKeyNS)
-	if val == 0 {
+	if val == 0 || !objc.Send[bool](val, selIsKindOfClass, clsNSString) {
 		return false
 	}
 	return objc.Send[uint64](val, selLength) > 0
