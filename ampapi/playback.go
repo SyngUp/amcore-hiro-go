@@ -328,11 +328,21 @@ func (c *Client) WebPlaybackMusicVideo(ctx context.Context, mediaUserToken, adam
 	var out struct {
 		FailureType     json.RawMessage `json:"failureType"`
 		CustomerMessage string          `json:"customerMessage"`
-		SongList        *[]struct {
-			HLSPlaylistURL string `json:"hls-playlist-url"`
-			KeyCertURL     string `json:"hls-key-cert-url"`
-			KeyServerURL   string `json:"hls-key-server-url"`
-			Assets         []struct {
+		Data            []struct {
+			Attributes struct {
+				HLS    string `json:"hls"`
+				Assets []struct {
+					Flavor string `json:"flavor"`
+					URL    string `json:"URL"`
+				} `json:"assets"`
+			} `json:"attributes"`
+		} `json:"data"`
+		SongList *[]struct {
+			HLSPlaylistURL   string `json:"hls-playlist-url"`
+			MPHLSPlaylistURL string `json:"mp-hls-playlist-url"`
+			KeyCertURL       string `json:"hls-key-cert-url"`
+			KeyServerURL     string `json:"hls-key-server-url"`
+			Assets           []struct {
 				URL string `json:"URL"`
 			} `json:"assets"`
 		} `json:"songList"`
@@ -346,26 +356,43 @@ func (c *Client) WebPlaybackMusicVideo(ctx context.Context, mediaUserToken, adam
 	if err := CheckPlaybackError(out.FailureType, out.CustomerMessage); err != nil {
 		return WebPlaybackVideo{}, err
 	}
-	if out.SongList == nil || len(*out.SongList) == 0 {
-		return WebPlaybackVideo{}, errors.New("webPlayback music video: empty songList response")
-	}
-	for _, song := range *out.SongList {
-		master := strings.TrimSpace(song.HLSPlaylistURL)
-		if master == "" {
-			for _, a := range song.Assets {
-				if u := strings.TrimSpace(a.URL); u != "" && isWebPlaybackHLSURL(u) {
-					master = u
-					break
+	for _, item := range out.Data {
+		if hlsURL := strings.TrimSpace(item.Attributes.HLS); hlsURL != "" {
+			return WebPlaybackVideo{HLSPlaylistURL: hlsURL}, nil
+		}
+		for _, asset := range item.Attributes.Assets {
+			if strings.TrimSpace(asset.Flavor) == "28:ctrp256" {
+				if u := strings.TrimSpace(asset.URL); u != "" {
+					return WebPlaybackVideo{HLSPlaylistURL: u}, nil
 				}
 			}
 		}
-		if master != "" {
-			return WebPlaybackVideo{
-				HLSPlaylistURL: master,
-				KeyCertURL:     strings.TrimSpace(song.KeyCertURL),
-				KeyServerURL:   strings.TrimSpace(song.KeyServerURL),
-			}, nil
+	}
+	if out.SongList != nil {
+		for _, song := range *out.SongList {
+			master := strings.TrimSpace(song.HLSPlaylistURL)
+			if master == "" {
+				master = strings.TrimSpace(song.MPHLSPlaylistURL)
+			}
+			if master == "" {
+				for _, a := range song.Assets {
+					if u := strings.TrimSpace(a.URL); u != "" && isWebPlaybackHLSURL(u) {
+						master = u
+						break
+					}
+				}
+			}
+			if master != "" {
+				return WebPlaybackVideo{
+					HLSPlaylistURL: master,
+					KeyCertURL:     strings.TrimSpace(song.KeyCertURL),
+					KeyServerURL:   strings.TrimSpace(song.KeyServerURL),
+				}, nil
+			}
 		}
+	}
+	if len(out.Data) == 0 && (out.SongList == nil || len(*out.SongList) == 0) {
+		return WebPlaybackVideo{}, errors.New("webPlayback music video: empty songList response")
 	}
 	return WebPlaybackVideo{}, NonRetryableError("Apple Music webPlayback returned no HLS playlist for music video")
 }

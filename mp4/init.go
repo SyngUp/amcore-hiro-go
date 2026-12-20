@@ -333,3 +333,25 @@ func trackTrex(moov *mp4ff.MoovBox, trackID uint32) *mp4ff.TrexBox {
 	}
 	return moov.Mvex.Trexs[0]
 }
+
+// PrepareInitBytes parses a standalone fMP4 initialization segment from raw,
+// applies [PrepareInit], and returns the re-encoded plaintext init bytes
+// together with the pre-strip [InitEncryption] metadata.
+func PrepareInitBytes(raw []byte, opts ...InitOptions) ([]byte, InitEncryption, error) {
+	initSeg, _, err := ReadInitSegment(bytes.NewReader(raw), 0)
+	if err != nil {
+		return nil, InitEncryption{}, fmt.Errorf("mp4: read init segment: %w", err)
+	}
+	if initSeg == nil || initSeg.Moov == nil {
+		return nil, InitEncryption{}, errors.New("mp4: no moov box in init segment")
+	}
+	info, err := PrepareInit(initSeg, opts...)
+	if err != nil {
+		return nil, InitEncryption{}, err
+	}
+	var buf bytes.Buffer
+	if err := initSeg.Encode(&buf); err != nil {
+		return nil, InitEncryption{}, fmt.Errorf("mp4: encode init segment: %w", err)
+	}
+	return buf.Bytes(), info, nil
+}

@@ -78,6 +78,54 @@ func (c *Client) AcquireDRMLicense(ctx context.Context, adamID, keySystem, keyUR
 	return nil, errors.New("amcore: DRM license retries exhausted")
 }
 
+const defaultMusicVideoLicenseURL = "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense"
+
+// FairPlayMusicVideoKeyOptions optionally overrides the license server or
+// FairPlay certificate used by [Client.AcquireFairPlayMusicVideoKey].
+type FairPlayMusicVideoKeyOptions struct {
+	KeyServerURL string
+	KeyCertURL   string
+	CertDER      []byte
+}
+
+// AcquireFairPlayMusicVideoKey acquires and unwraps a FairPlay content key for
+// an enhanced-HLS music video track (handling both ExtendedCK video payloads
+// and standard EncryptedCK audio licenses).
+func (c *Client) AcquireFairPlayMusicVideoKey(ctx context.Context, adamID, keyURI string, opts FairPlayMusicVideoKeyOptions) (*KeyMaterial, error) {
+	adamID = strings.TrimSpace(adamID)
+	keyURI = strings.TrimSpace(keyURI)
+	if adamID == "" || keyURI == "" {
+		return nil, errors.New("amcore: adamID and keyURI are required")
+	}
+	keyServerURL := strings.TrimSpace(opts.KeyServerURL)
+	if keyServerURL == "" {
+		keyServerURL = defaultMusicVideoLicenseURL
+	}
+	certDER := append([]byte(nil), opts.CertDER...)
+	if len(certDER) == 0 {
+		if certURL := strings.TrimSpace(opts.KeyCertURL); certURL != "" && IsAllowedRadioCertURL(certURL) {
+			der, err := c.RadioCertificate(ctx, certURL)
+			if err != nil && ctx.Err() != nil {
+				return nil, err
+			}
+			if err == nil && len(der) > 0 {
+				certDER = der
+			}
+		}
+	}
+	if len(certDER) == 0 {
+		var err error
+		certDER, err = c.FPSCertificate(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("amcore: music video FPS certificate: %w", err)
+		}
+	}
+	return c.FetchRadioKeyWithOptions(ctx, keyURI, certDER, RadioKeyOptions{
+		KeyServerURL: keyServerURL,
+		StationID:    adamID,
+	})
+}
+
 // WebPlaybackMusicVideo resolves the HLS master playlist metadata for catalog
 // music video adamID using the selected or default account.
 func (m *Manager) WebPlaybackMusicVideo(ctx context.Context, adamID string) (ampapi.WebPlaybackVideo, error) {
@@ -95,6 +143,25 @@ func (m *Manager) WebPlaybackMusicVideo(ctx context.Context, adamID string) (amp
 		return ampapi.WebPlaybackVideo{}, err
 	}
 	return a.client.WebPlaybackMusicVideo(ctx, adamID)
+}
+
+// AcquireFairPlayMusicVideoKey acquires and unwraps a FairPlay content key for
+// an enhanced-HLS music video track using the selected or default account.
+func (m *Manager) AcquireFairPlayMusicVideoKey(ctx context.Context, adamID, keyURI string, opts FairPlayMusicVideoKeyOptions) (*KeyMaterial, error) {
+	selector, regionOnly := selectorFromContext(ctx)
+	var (
+		a   *managedAccount
+		err error
+	)
+	if regionOnly {
+		a, err = m.pickRegion(selector)
+	} else {
+		a, err = m.pick(selector)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return a.client.AcquireFairPlayMusicVideoKey(ctx, adamID, keyURI, opts)
 }
 
 // AcquireDRMLicense exchanges a PlayReady or Widevine challenge against Apple's

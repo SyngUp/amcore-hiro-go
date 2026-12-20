@@ -247,7 +247,7 @@ func ParseAudioMaster(body, baseURL string) []AudioVariant {
 				}
 			}
 			out = append(out, AudioVariant{
-				URI:        ResolveURL(baseURL, line),
+				URI:        ResolveMediaURL(baseURL, line),
 				Audio:      audio,
 				Codecs:     pending["CODECS"],
 				Bandwidth:  atoi(firstNonEmpty(pending["AVERAGE-BANDWIDTH"], pending["BANDWIDTH"])),

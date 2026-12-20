@@ -38,19 +38,63 @@ func NewCBCSDecrypter(key, defaultIV []byte, cryptByteBlock, skipByteBlock byte)
 // CENC [SampleDecrypter] from the encryption parameters parsed out of an fMP4
 // init segment.
 func NewSampleDecrypter(enc InitEncryption, key []byte) (SampleDecrypter, error) {
+	return NewSampleDecrypterWithIV(enc, key, nil)
+}
+
+// NewSampleDecrypterWithIV behaves like [NewSampleDecrypter], overriding the
+// init segment's constant IV with contentIV when contentIV is non-empty (for
+// example FairPlay CKC / ExtendedCK keys whose real content IV arrives out of
+// band from the license response rather than the init tenc box).
+func NewSampleDecrypterWithIV(enc InitEncryption, key, contentIV []byte) (SampleDecrypter, error) {
+	defaultIV := enc.DefaultConstantIV
+	overrideConstant := false
+	if len(contentIV) > 0 {
+		defaultIV = contentIV
+		overrideConstant = enc.DefaultPerSampleIVSize == 0
+	}
+	var (
+		dec SampleDecrypter
+		err error
+	)
 	switch enc.Scheme {
 	case "", "cbcs":
-		return newCBCSDecrypter(key, enc.DefaultConstantIV, enc.DefaultCryptByteBlock, enc.DefaultSkipByteBlock)
+		dec, err = newCBCSDecrypter(key, defaultIV, enc.DefaultCryptByteBlock, enc.DefaultSkipByteBlock)
 	case "cbc1":
-		return newCBC1Decrypter(key, enc.DefaultConstantIV)
+		dec, err = newCBC1Decrypter(key, defaultIV)
 	case "cenc":
-		if len(enc.DefaultConstantIV) > 0 {
-			return NewCENCDecrypterWithDefaultIV(key, enc.DefaultConstantIV)
+		if len(defaultIV) > 0 {
+			dec, err = NewCENCDecrypterWithDefaultIV(key, defaultIV)
+		} else {
+			dec, err = NewCENCDecrypter(key)
 		}
-		return NewCENCDecrypter(key)
 	default:
 		return nil, fmt.Errorf("mp4: unsupported encryption scheme %q", enc.Scheme)
 	}
+	if err != nil {
+		return nil, err
+	}
+	if overrideConstant {
+		return fixedContentIVDecrypter{dec: dec}, nil
+	}
+	return dec, nil
+}
+
+type fixedContentIVDecrypter struct {
+	dec SampleDecrypter
+}
+
+func (d fixedContentIVDecrypter) DecryptSample(sample []byte, enc SampleEncryption) error {
+	if len(enc.IV) > 0 {
+		enc.IV = nil
+	}
+	return d.dec.DecryptSample(sample, enc)
+}
+
+func (d fixedContentIVDecrypter) FastPath() bool {
+	if f, ok := d.dec.(interface{ FastPath() bool }); ok {
+		return f.FastPath()
+	}
+	return false
 }
 
 func newCBCSDecrypter(key, defaultIV []byte, cryptByteBlock, skipByteBlock byte) (*cbcsDecrypter, error) {

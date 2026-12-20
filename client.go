@@ -61,6 +61,12 @@ type KeyMaterial struct {
 	Key    *fairplay.Key
 	KeyURI string
 	CKC    []byte
+	// ContentIV is the CKC content IV used to construct Key.
+	ContentIV []byte
+	// Extended reports that the CKC carried an ExtendedCK video key block.
+	Extended bool
+	// ExtendedPayload is the decrypted 448-byte ExtendedCK payload when Extended is true.
+	ExtendedPayload []byte
 }
 
 // DispatchResult holds the parsed subPlaybackDispatch response.
@@ -950,23 +956,7 @@ func (c *Client) FetchKey(ctx context.Context, adamID, keyURI string) (*KeyMater
 	if err != nil {
 		return nil, fmt.Errorf("amcore: decode CKC base64: %w", err)
 	}
-	msg, err := fairplay.ParseCKC(ckcBytes)
-	if err != nil {
-		return nil, err
-	}
-	ck, err := fairplay.UnwrapCKC(msg, art.Materials.R1, art.Materials.AntiReplaySeed, art.Materials.SK)
-	if err != nil {
-		return nil, err
-	}
-	fpKey, err := fairplay.NewKey(ck.Key, ck.IV)
-	if err != nil {
-		return nil, err
-	}
-	return &KeyMaterial{
-		Key:    fpKey,
-		KeyURI: keyURI,
-		CKC:    ckcBytes,
-	}, nil
+	return unwrapCKCKeyMaterial(ckcBytes, art.Materials.R1, art.Materials.AntiReplaySeed, art.Materials.SK, keyURI)
 }
 
 // DeveloperToken fetches a signed Android API developer JWT via

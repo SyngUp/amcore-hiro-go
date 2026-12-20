@@ -142,7 +142,7 @@ func ParseMasterPlaylist(body, baseURL string) (*MasterPlaylist, error) {
 			attrs := ParseAttrs(strings.TrimPrefix(line, "#EXT-X-MEDIA:"))
 			uri := attrs["URI"]
 			if uri != "" {
-				uri = ResolveURL(baseURL, uri)
+				uri = ResolveMediaURL(baseURL, uri)
 			}
 			out.Media = append(out.Media, MediaRendition{
 				Type:            attrs["TYPE"],
@@ -181,7 +181,7 @@ func ParseMasterPlaylist(body, baseURL string) (*MasterPlaylist, error) {
 		case line == "" || strings.HasPrefix(line, "#"):
 			continue
 		case pending != nil:
-			pending.URI = ResolveURL(baseURL, line)
+			pending.URI = ResolveMediaURL(baseURL, line)
 			out.Variants = append(out.Variants, *pending)
 			pending = nil
 		}
@@ -285,8 +285,12 @@ func SelectVideoByQuality(variants []VideoVariant, quality string, preferHEVC bo
 			if v.Height <= 720 {
 				candidates = append(candidates, v)
 			}
-		case "480p", "sd":
+		case "480p":
 			if v.Height <= 576 {
+				candidates = append(candidates, v)
+			}
+		case "sd":
+			if v.Height <= 480 {
 				candidates = append(candidates, v)
 			}
 		default:
@@ -295,6 +299,24 @@ func SelectVideoByQuality(variants []VideoVariant, quality string, preferHEVC bo
 	}
 	if len(candidates) == 0 {
 		return VideoVariant{}, fmt.Errorf("hls: no video variant matching quality %q", quality)
+	}
+	if tier == "sd" {
+		best := candidates[0]
+		rank := func(v VideoVariant) (int, int, int, int) {
+			avc := 1
+			if strings.Contains(strings.ToLower(v.Codecs), "avc1") {
+				avc = 0
+			}
+			return v.Height, v.Width, avc, v.Bandwidth
+		}
+		for _, v := range candidates[1:] {
+			bh, bw, ba, bb := rank(best)
+			vh, vw, va, vb := rank(v)
+			if vh < bh || vh == bh && (vw < bw || vw == bw && (va < ba || va == ba && vb < bb)) {
+				best = v
+			}
+		}
+		return best, nil
 	}
 	codecPref := func(v VideoVariant) int {
 		if (preferHEVC && v.IsHEVC()) || (!preferHEVC && v.IsAVC()) {
@@ -487,7 +509,7 @@ func ParseVideoMedia(body, baseURL string) (VideoMediaPlaylist, error) {
 
 	var out VideoMediaPlaylist
 	add := func(ref, rawRange string) error {
-		uri := ResolveURL(baseURL, ref)
+		uri := ResolveMediaURL(baseURL, ref)
 		if !slices.Contains(out.Files, uri) {
 			out.Files = append(out.Files, uri)
 		}
