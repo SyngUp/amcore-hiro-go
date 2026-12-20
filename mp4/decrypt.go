@@ -609,16 +609,28 @@ func decryptStreamPassthrough(
 				return err
 			}
 
+			var encTraf *mp4ff.TrafBox
+			if encInfo.TrackID != 0 {
+				for _, tf := range moof.Trafs {
+					if tf.Tfhd != nil && tf.Tfhd.TrackID == encInfo.TrackID {
+						encTraf = tf
+						break
+					}
+				}
+			}
+			if encTraf == nil && len(moof.Trafs) > 0 {
+				encTraf = moof.Trafs[0]
+			}
+
 			desc := encInfo.DefaultSampleDescIndex
-			if len(moof.Trafs) > 0 && moof.Trafs[0].Tfhd != nil && moof.Trafs[0].Tfhd.HasSampleDescriptionIndex() {
-				desc = int(moof.Trafs[0].Tfhd.SampleDescriptionIndex)
+			if encTraf != nil && encTraf.Tfhd != nil && encTraf.Tfhd.HasSampleDescriptionIndex() {
+				desc = int(encTraf.Tfhd.SampleDescriptionIndex)
 			}
 
 			fastOK := false
-			if len(moof.Trafs) == 1 && mdatOffset == moofOffset+moofSize {
-				traf := moof.Trafs[0]
-				if traf.Tfhd != nil && !traf.Tfhd.HasBaseDataOffset() && traf.Tfhd.DefaultBaseIfMoof() {
-					sampleData, fastOK = sliceFragmentSamples(traf, trex, moofSize+uint64(hdr.Hdrlen), mdatBuf, sampleData[:0])
+			if encTraf != nil && mdatOffset == moofOffset+moofSize {
+				if encTraf.Tfhd != nil && !encTraf.Tfhd.HasBaseDataOffset() && encTraf.Tfhd.DefaultBaseIfMoof() {
+					sampleData, fastOK = sliceFragmentSamples(encTraf, trex, moofSize+uint64(hdr.Hdrlen), mdatBuf, sampleData[:0])
 				}
 			}
 
@@ -636,7 +648,7 @@ func decryptStreamPassthrough(
 				if repairer != nil {
 					repairer.processBatch(sampleData, nil, false)
 				}
-				if err := stripMoofEncryption(fragCount, moof); err != nil {
+				if err := stripMoofEncryption(fragCount, moof, encInfo.TrackID); err != nil {
 					return err
 				}
 				for _, b := range extraBoxes {
@@ -756,11 +768,13 @@ func sliceFragmentSamples(traf *mp4ff.TrafBox, trex *mp4ff.TrexBox, start uint64
 // stripMoofEncryption removes per-fragment encryption boxes (senc/saiz/saio)
 // and pssh boxes from moof, normalizes tfhd.SampleDescriptionIndex to 1, and
 // adjusts every trun.DataOffset by the removed bytes.
-func stripMoofEncryption(fi int, moof *mp4ff.MoofBox) error {
+func stripMoofEncryption(fi int, moof *mp4ff.MoofBox, encTrackID uint32) error {
 	var bytesRemoved uint64
 	for _, traf := range moof.Trafs {
-		bytesRemoved += traf.RemoveEncryptionBoxes()
-		if traf.Tfhd != nil && traf.Tfhd.HasSampleDescriptionIndex() {
+		removedHere := traf.RemoveEncryptionBoxes()
+		bytesRemoved += removedHere
+		isTarget := encTrackID == 0 || traf.Tfhd == nil || traf.Tfhd.TrackID == 0 || traf.Tfhd.TrackID == encTrackID
+		if (isTarget || removedHere > 0) && traf.Tfhd != nil && traf.Tfhd.HasSampleDescriptionIndex() {
 			traf.Tfhd.SampleDescriptionIndex = 1
 		}
 	}
@@ -1259,7 +1273,7 @@ func EncodeDecryptedFragment(w io.Writer, fi int, frag *mp4ff.Fragment, decrypte
 	frag.Mdat.Data = nil
 	frag.Mdat.DataParts = decrypted
 
-	if err := stripMoofEncryption(fi, frag.Moof); err != nil {
+	if err := stripMoofEncryption(fi, frag.Moof, 0); err != nil {
 		return err
 	}
 	if err := frag.Encode(w); err != nil {

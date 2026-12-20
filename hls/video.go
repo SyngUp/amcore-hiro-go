@@ -17,6 +17,7 @@ type VideoVariant struct {
 	Codecs           string
 	Audio            string
 	Subtitles        string
+	ClosedCaptions   string
 	Bandwidth        int     // AVERAGE-BANDWIDTH if present, otherwise BANDWIDTH
 	AverageBandwidth int     // Explicit AVERAGE-BANDWIDTH when declared
 	FrameRate        float64 // FRAME-RATE, 0 when not specified
@@ -57,6 +58,7 @@ type MediaRendition struct {
 	URI             string
 	Language        string
 	Channels        string
+	InstreamID      string
 	Default         bool
 	Autoselect      bool
 	Forced          bool
@@ -72,6 +74,11 @@ func (r MediaRendition) IsAudio() bool {
 // IsSubtitles reports whether r declares TYPE=SUBTITLES.
 func (r MediaRendition) IsSubtitles() bool {
 	return strings.EqualFold(r.Type, "SUBTITLES")
+}
+
+// IsClosedCaptions reports whether r declares TYPE=CLOSED-CAPTIONS.
+func (r MediaRendition) IsClosedCaptions() bool {
+	return strings.EqualFold(r.Type, "CLOSED-CAPTIONS")
 }
 
 // IsSpatialDownmix reports whether r is an Atmos binaural or downmix render.
@@ -151,6 +158,7 @@ func ParseMasterPlaylist(body, baseURL string) (*MasterPlaylist, error) {
 				URI:             uri,
 				Language:        attrs["LANGUAGE"],
 				Channels:        attrs["CHANNELS"],
+				InstreamID:      attrs["INSTREAM-ID"],
 				Default:         strings.EqualFold(attrs["DEFAULT"], "YES"),
 				Autoselect:      strings.EqualFold(attrs["AUTOSELECT"], "YES"),
 				Forced:          strings.EqualFold(attrs["FORCED"], "YES"),
@@ -171,6 +179,7 @@ func ParseMasterPlaylist(body, baseURL string) (*MasterPlaylist, error) {
 				Codecs:           attrs["CODECS"],
 				Audio:            attrs["AUDIO"],
 				Subtitles:        attrs["SUBTITLES"],
+				ClosedCaptions:   attrs["CLOSED-CAPTIONS"],
 				Bandwidth:        bw,
 				AverageBandwidth: avgBW,
 				FrameRate:        fps,
@@ -231,6 +240,25 @@ func (m *MasterPlaylist) SubtitleRenditions(groupID string) []MediaRendition {
 	var out []MediaRendition
 	for _, r := range m.Media {
 		if !r.IsSubtitles() || r.URI == "" {
+			continue
+		}
+		if groupID != "" && r.GroupID != groupID {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// ClosedCaptionRenditions returns #EXT-X-MEDIA closed-caption renditions
+// (in-stream CEA-608/708 tracks such as INSTREAM-ID="CC1").
+func (m *MasterPlaylist) ClosedCaptionRenditions(groupID string) []MediaRendition {
+	if m == nil || strings.EqualFold(groupID, "NONE") {
+		return nil
+	}
+	var out []MediaRendition
+	for _, r := range m.Media {
+		if !r.IsClosedCaptions() {
 			continue
 		}
 		if groupID != "" && r.GroupID != groupID {

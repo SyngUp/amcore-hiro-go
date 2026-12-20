@@ -278,6 +278,7 @@ func decryptSegment(segment []byte, encInfo InitEncryption, dec SampleDecrypter)
 			sampleBuf = sampleBuf[:0]
 			var prevTrafEnd int64
 			for trafIdx, traf := range moof.Trafs {
+				isTargetTraf := encInfo.TrackID == 0 || traf.Tfhd == nil || traf.Tfhd.TrackID == 0 || traf.Tfhd.TrackID == encInfo.TrackID
 				var defaultSampleSize uint32
 				hasDefaultSampleSize := false
 				hasBaseDataOffset := false
@@ -294,7 +295,7 @@ func decryptSegment(segment []byte, encInfo InitEncryption, dec SampleDecrypter)
 					}
 					defaultBaseIsMoof = traf.Tfhd.Flags&0x020000 != 0
 				}
-				if !hasDefaultSampleSize && encInfo.DefaultSampleSize > 0 {
+				if isTargetTraf && !hasDefaultSampleSize && encInfo.DefaultSampleSize > 0 {
 					defaultSampleSize = encInfo.DefaultSampleSize
 					hasDefaultSampleSize = true
 				}
@@ -327,6 +328,9 @@ func decryptSegment(segment []byte, encInfo InitEncryption, dec SampleDecrypter)
 					}
 					hasSampleSize := trun.HasSampleSize()
 					if !hasSampleSize && !hasDefaultSampleSize && len(trun.Samples) > 0 {
+						if !isTargetTraf {
+							break
+						}
 						return nil, errors.New("mp4: trun missing sample size with no tfhd or trex default sample size")
 					}
 					for _, s := range trun.Samples {
@@ -340,7 +344,9 @@ func decryptSegment(segment []byte, encInfo InitEncryption, dec SampleDecrypter)
 						if end < cursor || end > int64(len(mdatPayload)) {
 							return nil, fmt.Errorf("mp4: sample overrun in mdat (%d > %d)", end, len(mdatPayload))
 						}
-						sampleBuf = append(sampleBuf, mdatPayload[cursor:end])
+						if isTargetTraf {
+							sampleBuf = append(sampleBuf, mdatPayload[cursor:end])
+						}
 						cursor = end
 					}
 				}

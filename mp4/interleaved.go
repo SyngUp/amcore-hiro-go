@@ -69,6 +69,10 @@ type InterleavedMuxOptions struct {
 	// OnProgress, when non-nil, is called periodically while streaming media
 	// payloads into mdat with (writtenBytes, totalMdatPayloadBytes).
 	OnProgress func(written, total uint64)
+
+	// Subtitles optionally appends one or more 3GPP/QuickTime soft-subtitle
+	// (sbtl / tx3g) tracks alongside video and audio inside the muxed MP4.
+	Subtitles []SubtitleTrackInput
 }
 
 // InterleavedTrackSummary summarizes one muxed track in [InterleavedMuxResult].
@@ -91,6 +95,7 @@ type InterleavedTrackSummary struct {
 type InterleavedMuxResult struct {
 	Video     InterleavedTrackSummary
 	Audio     InterleavedTrackSummary
+	Subtitles []InterleavedTrackSummary
 	MoovBytes uint64
 	// MdatBytes is the total media payload byte count inside mdat, excluding
 	// the 8-byte or 16-byte mdat box header.
@@ -164,6 +169,9 @@ func MuxInterleavedMP4(ctx context.Context, videoSrc, audioSrc io.ReadSeeker, ds
 	if opts.HeadPadding > 0 && (opts.HeadPadding < minMP4FreeBoxBytes || opts.HeadPadding > maxHeadReserveBytes) {
 		return nil, fmt.Errorf("mp4: HeadPadding %d must be 0 or in [%d, %d]", opts.HeadPadding, minMP4FreeBoxBytes, maxHeadReserveBytes)
 	}
+	if err := validateSubtitleTrackInputs(opts.Subtitles); err != nil {
+		return nil, err
+	}
 
 	window := opts.InterleaveWindow
 	if window <= 0 {
@@ -192,12 +200,16 @@ func MuxInterleavedMP4(ctx context.Context, videoSrc, audioSrc io.ReadSeeker, ds
 		return nil, err
 	}
 
+	// Append optional tx3g soft-subtitle tracks to mdat payload.
+	builtSubs, finalMdatBytes := buildSubtitleTracks(opts.Subtitles, videoTrack, plan.totalMdatBytes)
+	plan.totalMdatBytes = finalMdatBytes
+
 	// Build ftyp box.
 	ftypBytes := buildInterleavedFtyp(videoTrack, audioTrack, opts)
 
 	// Solve faststart moov layout to a fixed point (handles stco -> co64 promotion
 	// and extended 64-bit mdat header automatically).
-	layout, err := solveFaststartLayout(videoTrack, audioTrack, plan, uint64(len(ftypBytes)), opts.HeadPadding, opts.ForceCo64)
+	layout, err := solveFaststartLayout(videoTrack, audioTrack, builtSubs, plan, uint64(len(ftypBytes)), opts.HeadPadding, opts.ForceCo64)
 	if err != nil {
 		return nil, err
 	}
@@ -269,6 +281,15 @@ func MuxInterleavedMP4(ctx context.Context, videoSrc, audioSrc io.ReadSeeker, ds
 			opts.OnProgress(written, plan.totalMdatBytes)
 		}
 	}
+	for _, sub := range builtSubs {
+		if len(sub.payload) == 0 {
+			continue
+		}
+		if _, err := bw.Write(sub.payload); err != nil {
+			return nil, fmt.Errorf("mp4: write subtitle payload: %w", err)
+		}
+		written += uint64(len(sub.payload))
+	}
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -282,6 +303,11 @@ func MuxInterleavedMP4(ctx context.Context, videoSrc, audioSrc io.ReadSeeker, ds
 		mdatHdrSize = 16
 	}
 	totalBytes := uint64(len(ftypBytes)) + uint64(len(layout.moovBytes)) + opts.HeadPadding + mdatHdrSize + plan.totalMdatBytes
+
+	var subSummaries []InterleavedTrackSummary
+	for _, sub := range builtSubs {
+		subSummaries = append(subSummaries, SubtitleInputSummary(sub))
+	}
 
 	return &InterleavedMuxResult{
 		Video: InterleavedTrackSummary{
@@ -308,6 +334,7 @@ func MuxInterleavedMP4(ctx context.Context, videoSrc, audioSrc io.ReadSeeker, ds
 			HasStss:     !audioTrack.AllSync,
 			HasElst:     layout.audioHasElst,
 		},
+		Subtitles:    subSummaries,
 		MoovBytes:    uint64(len(layout.moovBytes)),
 		MdatBytes:    plan.totalMdatBytes,
 		TotalBytes:   totalBytes,
@@ -592,6 +619,7 @@ type solvedFaststartLayout struct {
 
 func solveFaststartLayout(
 	video, audio *parsedTrack,
+	subs []builtSubtitleTrack,
 	plan interleavePlan,
 	ftypSize uint64,
 	headPadding uint64,
@@ -639,30 +667,42 @@ func solveFaststartLayout(
 	// Start with optimistic 32-bit stco unless forced; iterate to fixed point.
 	videoCo64 := forceCo64
 	audioCo64 := forceCo64
+	subCo64 := forceCo64
 
 	var assumedMoovLen uint64
 	for iter := 0; iter < 6; iter++ {
 		mdatDataPos := ftypSize + assumedMoovLen + headPadding + mdatHdrSize
 		needVideoCo64 := forceCo64 || (len(plan.videoTable.relOffsets) > 0 && mdatDataPos+plan.videoTable.maxRelOff > math.MaxUint32)
 		needAudioCo64 := forceCo64 || (len(plan.audioTable.relOffsets) > 0 && mdatDataPos+plan.audioTable.maxRelOff > math.MaxUint32)
+		needSubCo64 := forceCo64
+		for _, sub := range subs {
+			if mdatDataPos+sub.relOffset > math.MaxUint32 {
+				needSubCo64 = true
+				break
+			}
+		}
 		if needVideoCo64 {
 			videoCo64 = true
 		}
 		if needAudioCo64 {
 			audioCo64 = true
 		}
+		if needSubCo64 {
+			subCo64 = true
+		}
 
 		moovBytes, err := assembleInterleavedMoov(
-			video, audio,
+			video, audio, subs,
 			movieTimescale, movieDuration,
 			videoElst, videoTkhdDur, videoStatic, plan.videoTable.relOffsets, videoCo64,
 			audioElst, audioTkhdDur, audioStatic, plan.audioTable.relOffsets, audioCo64,
+			subCo64,
 			mdatDataPos,
 		)
 		if err != nil {
 			return solvedFaststartLayout{}, err
 		}
-		if uint64(len(moovBytes)) == assumedMoovLen && videoCo64 == needVideoCo64 && audioCo64 == needAudioCo64 {
+		if uint64(len(moovBytes)) == assumedMoovLen && videoCo64 == needVideoCo64 && audioCo64 == needAudioCo64 && subCo64 == needSubCo64 {
 			return solvedFaststartLayout{
 				moovBytes:    moovBytes,
 				mdatDataPos:  mdatDataPos,
@@ -924,13 +964,16 @@ func buildStaticTrackTables(track *parsedTrack, chunks trackChunkTable) (staticT
 
 func assembleInterleavedMoov(
 	video, audio *parsedTrack,
+	subs []builtSubtitleTrack,
 	movieTimescale uint32,
 	movieDuration uint64,
 	videoElst []parsedElstEntry, videoTkhdDur uint64, videoStatic staticTrackTables, videoRelOffs []uint64, videoCo64 bool,
 	audioElst []parsedElstEntry, audioTkhdDur uint64, audioStatic staticTrackTables, audioRelOffs []uint64, audioCo64 bool,
+	subCo64 bool,
 	mdatDataPos uint64,
 ) ([]byte, error) {
-	mvhd := encodeMvhdBox(movieTimescale, movieDuration, 3)
+	nextTrackID := uint32(3 + len(subs))
+	mvhd := encodeMvhdBox(movieTimescale, movieDuration, nextTrackID)
 
 	videoTrak, err := encodeTrakBox(video, 1, videoTkhdDur, videoElst, videoStatic, videoRelOffs, videoCo64, mdatDataPos, true)
 	if err != nil {
@@ -940,11 +983,21 @@ func assembleInterleavedMoov(
 	if err != nil {
 		return nil, err
 	}
+	subTraks := make([][]byte, 0, len(subs))
+	var subTotal int64
+	for _, sub := range subs {
+		st, err := encodeSubtitleTrakBox(sub, movieTimescale, mdatDataPos, subCo64)
+		if err != nil {
+			return nil, err
+		}
+		subTraks = append(subTraks, st)
+		subTotal += int64(len(st))
+	}
 
 	// Empty canonical iTunes metadata shell so WriteTags can edit metadata cleanly.
 	udta := encodeEmptyMetadataUdtaBox()
 
-	total := int64(8) + int64(len(mvhd)) + int64(len(videoTrak)) + int64(len(audioTrak)) + int64(len(udta))
+	total := int64(8) + int64(len(mvhd)) + int64(len(videoTrak)) + int64(len(audioTrak)) + subTotal + int64(len(udta))
 	if total > math.MaxUint32 {
 		return nil, errors.New("mp4: assembled moov box exceeds 4 GiB")
 	}
@@ -954,6 +1007,9 @@ func assembleInterleavedMoov(
 	out = append(out, mvhd...)
 	out = append(out, videoTrak...)
 	out = append(out, audioTrak...)
+	for _, st := range subTraks {
+		out = append(out, st...)
+	}
 	out = append(out, udta...)
 	return out, nil
 }

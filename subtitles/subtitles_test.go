@@ -1,0 +1,239 @@
+package subtitles_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Eyevinn/mp4ff/avc"
+	mp4ff "github.com/Eyevinn/mp4ff/mp4"
+
+	ammp4 "github.com/SyngUp/amcore-hiro-go/mp4"
+	"github.com/SyngUp/amcore-hiro-go/subtitles"
+)
+
+func TestCEA608PopOnRollUpAndPTSSorting(t *testing.T) {
+	t.Parallel()
+	// Pop-on caption with duplicate control codes, musical note (0x11 0x37),
+	// and out-of-order PTS packets (simulating B-frame decode order).
+	pkts := []subtitles.CEA608Packet{
+		{PTS: 1000 * time.Millisecond, Seq: 1, B1: 0x14, B2: 0x20},  // RCL
+		{PTS: 1000 * time.Millisecond, Seq: 2, B1: 0x14, B2: 0x20},  // duplicate RCL (ignored)
+		{PTS: 1050 * time.Millisecond, Seq: 3, B1: 0x14, B2: 0x2E},  // ENM
+		{PTS: 1100 * time.Millisecond, Seq: 4, B1: 0x14, B2: 0x70},  // PAC row 15
+		{PTS: 1150 * time.Millisecond, Seq: 5, B1: 0x11, B2: 0x37},  // ♪
+		{PTS: 1250 * time.Millisecond, Seq: 7, B1: 'l', B2: 'l'},    // out-of-order later PTS
+		{PTS: 1200 * time.Millisecond, Seq: 6, B1: ' ', B2: 'H'},    // earlier PTS
+		{PTS: 1220 * time.Millisecond, Seq: 8, B1: 'e', B2: 0x00},   // between H and ll
+		{PTS: 1300 * time.Millisecond, Seq: 9, B1: 'o', B2: '!'},    // o!
+		{PTS: 1500 * time.Millisecond, Seq: 10, B1: 0x14, B2: 0x2F}, // EOC -> displays at 1.5s
+		{PTS: 4000 * time.Millisecond, Seq: 11, B1: 0x14, B2: 0x2C}, // EDM -> clears at 4.0s
+	}
+	cues := subtitles.DecodeCEA608(pkts)
+	if len(cues) != 1 {
+		t.Fatalf("cues = %+v, want 1", cues)
+	}
+	if cues[0].Start != 1500*time.Millisecond || cues[0].End != 4000*time.Millisecond || cues[0].Text != "♪ Hello!" {
+		t.Fatalf("got cue = %+v, want 1.5s..4.0s %q", cues[0], "♪ Hello!")
+	}
+}
+
+func TestSEIGa94AndClcpExtraction(t *testing.T) {
+	t.Parallel()
+	// Build a minimal ATSC A/53 GA94 T.35 payload with 1 valid Field-1 pair ('H','i')
+	// and an emulation-prevention sequence inside an H.264 SEI NAL (type 6).
+	t35 := []byte{
+		0xB5, 0x00, 0x31, 'G', 'A', '9', '4', 0x03,
+		0x41, // process_cc_data=1, cc_count=1
+		0xFF,
+		0xFC, 'H', 'i', // cc_valid=1 (0x04), cc_type=0 (NTSC field 1)
+	}
+	var sei []byte
+	sei = append(sei, 0x06) // H.264 SEI NAL header
+	sei = append(sei, 0x04) // payloadType = user_data_registered_itu_t_t35
+	sei = append(sei, byte(len(t35)))
+	sei = append(sei, t35...)
+	sei = append(sei, 0x80)
+
+	// Wrap in 4-byte length-prefixed MP4 sample.
+	sample := make([]byte, 4+len(sei))
+	binary.BigEndian.PutUint32(sample[0:4], uint32(len(sei)))
+	copy(sample[4:], sei)
+
+	pairs := subtitles.ExtractCC1FromSample(sample, 4, false)
+	if len(pairs) != 1 || pairs[0] != [2]byte{'H', 'i'} {
+		t.Fatalf("H.264 SEI pairs = %v, want [['H' 'i']]", pairs)
+	}
+
+	// HEVC PREFIX_SEI_NUT (39 => header byte 0 = 39<<1 = 78 = 0x4E, byte 1 = 0x01).
+	hevcNAL := append([]byte{0x4E, 0x01}, sei[1:]...)
+	hevcPairs := subtitles.ExtractCC1FromNALUnit(hevcNAL, true)
+	if len(hevcPairs) != 1 || hevcPairs[0] != [2]byte{'H', 'i'} {
+		t.Fatalf("HEVC SEI pairs = %v, want [['H' 'i']]", hevcPairs)
+	}
+
+	// Classic/Apple clcp cdat atom.
+	cdat := []byte{0, 0, 0, 12, 'c', 'd', 'a', 't', 'O', 'K', 0, 0}
+	clcpPairs := subtitles.ExtractCC1FromClcpSample(cdat)
+	if len(clcpPairs) != 1 || clcpPairs[0] != [2]byte{'O', 'K'} {
+		t.Fatalf("clcp pairs = %v, want [['O' 'K']]", clcpPairs)
+	}
+}
+
+func TestWebVTTParseAndFormatRoundtrip(t *testing.T) {
+	t.Parallel()
+	seg1 := "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n00:00:01.250 --> 00:00:03.500 align:center\n<i>First</i> &amp; line\n\n"
+	seg2 := "WEBVTT\n\n00:00:01.250 --> 00:00:03.500\nFirst & line\n\n00:00:04.000 --> 00:00:06.100\nSecond line\n"
+	cues := subtitles.MergeWebVTTSegments([]string{seg1, seg2})
+	if len(cues) != 2 {
+		t.Fatalf("cues = %+v, want 2", cues)
+	}
+	if cues[0].Text != "First & line" || cues[1].Text != "Second line" {
+		t.Fatalf("unexpected cue texts: %+v", cues)
+	}
+	srt := subtitles.FormatSRT(cues)
+	if !strings.Contains(srt, "00:00:01,250 --> 00:00:03,500\nFirst & line") {
+		t.Fatalf("unexpected SRT:\n%s", srt)
+	}
+	vtt := subtitles.FormatWebVTT(cues)
+	reparsed := subtitles.ParseWebVTT(vtt)
+	if len(reparsed) != 2 || reparsed[1].Start != 4*time.Second {
+		t.Fatalf("WebVTT roundtrip failed: %+v", reparsed)
+	}
+}
+
+func TestMuxTx3gSubtitlesRoundtripAndFFprobe(t *testing.T) {
+	t.Parallel()
+	videoMP4 := buildMinimalFMP4ForSubtitleTest(t, "vide", "avc1", 24000, 1920, 1080, []byte{0, 0, 0, 4, 0x65, 1, 2, 3})
+	audioMP4 := buildMinimalFMP4ForSubtitleTest(t, "soun", "mp4a", 48000, 0, 0, []byte{0xDE, 0xAD, 0xBE, 0xEF})
+
+	tmpDir := t.TempDir()
+	outPath := filepath.Join(tmpDir, "muxed-sub.mp4")
+	vPath := filepath.Join(tmpDir, "v.mp4")
+	aPath := filepath.Join(tmpDir, "a.mp4")
+	if err := os.WriteFile(vPath, videoMP4, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(aPath, audioMP4, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := ammp4.MuxInterleavedMP4File(context.Background(), vPath, aPath, outPath, ammp4.InterleavedMuxOptions{
+		MajorBrand:  "mp42",
+		HeadPadding: 32 << 10,
+		Subtitles: []ammp4.SubtitleTrackInput{{
+			Language: "en",
+			Name:     "English",
+			Cues: []ammp4.SubtitleCue{
+				{Start: 500 * time.Millisecond, End: 2500 * time.Millisecond, Text: "♪ This ain't for the best"},
+				{Start: 3000 * time.Millisecond, End: 5200 * time.Millisecond, Text: "My reputation's never been worse"},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("MuxInterleavedMP4File: %v", err)
+	}
+	if len(res.Subtitles) != 1 || res.Subtitles[0].TrackID != 3 || res.Subtitles[0].Codec != "tx3g" {
+		t.Fatalf("unexpected subtitle summary: %+v", res.Subtitles)
+	}
+
+	// Verify pure-Go ExtractFromMP4 reads back the exact tx3g track & cues.
+	f, err := os.Open(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	tracks, err := subtitles.ExtractFromMP4(f)
+	if err != nil {
+		t.Fatalf("ExtractFromMP4: %v", err)
+	}
+	if len(tracks) != 1 || tracks[0].Kind != subtitles.KindTx3g || tracks[0].Language != "en" || len(tracks[0].Cues) != 2 {
+		t.Fatalf("ExtractFromMP4 = %+v", tracks)
+	}
+	if tracks[0].Cues[0].Text != "♪ This ain't for the best" || tracks[0].Cues[1].Start != 3*time.Second {
+		t.Fatalf("unexpected extracted cues: %+v", tracks[0].Cues)
+	}
+
+	// Verify WriteTags in-place preserves the tx3g subtitle track cleanly.
+	if err := ammp4.WriteTags(context.Background(), outPath, ammp4.TrackTags{
+		MediaType: ammp4.MediaTypeMusicVideo,
+		Title:     "Delicate",
+		Artist:    "Taylor Swift",
+	}, ammp4.TagWriteOptions{}); err != nil {
+		t.Fatalf("WriteTags after tx3g mux: %v", err)
+	}
+	if _, err := f.Seek(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	tracksAfter, err := subtitles.ExtractFromMP4(f)
+	if err != nil || len(tracksAfter) != 1 || len(tracksAfter[0].Cues) != 2 {
+		t.Fatalf("ExtractFromMP4 after WriteTags = (%+v, %v)", tracksAfter, err)
+	}
+
+	// Bidirectional third-party verification with ffprobe & ffmpeg when installed.
+	if ffprobe, err := exec.LookPath("ffprobe"); err == nil {
+		out, err := exec.Command(ffprobe, "-v", "error", "-show_streams", "-select_streams", "s", "-of", "compact", outPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("ffprobe failed: %v\n%s", err, string(out))
+		}
+		s := string(out)
+		if !strings.Contains(s, "codec_name=mov_text") || !strings.Contains(s, "codec_tag_string=tx3g") || !strings.Contains(s, "tag:language=eng") {
+			t.Fatalf("ffprobe did not recognize tx3g track cleanly:\n%s", s)
+		}
+	}
+	if ffmpeg, err := exec.LookPath("ffmpeg"); err == nil {
+		srtOut := filepath.Join(tmpDir, "out.srt")
+		out, err := exec.Command(ffmpeg, "-y", "-i", outPath, "-map", "0:s:0", srtOut).CombinedOutput()
+		if err != nil {
+			t.Fatalf("ffmpeg tx3g->srt failed: %v\n%s", err, string(out))
+		}
+		srt, err := os.ReadFile(srtOut)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(srt), "This ain't for the best") || !strings.Contains(string(srt), "never been worse") {
+			t.Fatalf("ffmpeg extracted unexpected srt:\n%s", string(srt))
+		}
+	}
+}
+
+func buildMinimalFMP4ForSubtitleTest(t *testing.T, handler, codec string, ts uint32, w, h uint16, sample []byte) []byte {
+	t.Helper()
+	init := mp4ff.CreateEmptyInit()
+	init.AddEmptyTrack(ts, handler, "eng")
+	trak := init.Moov.Traks[0]
+	switch codec {
+	case "avc1":
+		avcC := &mp4ff.AvcCBox{DecConfRec: avc.DecConfRec{AVCProfileIndication: 100, AVCLevelIndication: 40}}
+		vse := mp4ff.CreateVisualSampleEntryBox("avc1", w, h, avcC)
+		trak.Mdia.Minf.Stbl.Stsd.AddChild(vse)
+		trak.Tkhd.Width = mp4ff.Fixed32(uint32(w) << 16)
+		trak.Tkhd.Height = mp4ff.Fixed32(uint32(h) << 16)
+	case "mp4a":
+		esds := mp4ff.CreateEsdsBox([]byte{0x11, 0x90})
+		ase := mp4ff.CreateAudioSampleEntryBox("mp4a", 2, 16, uint16(ts), esds)
+		trak.Mdia.Minf.Stbl.Stsd.AddChild(ase)
+	}
+	var buf bytes.Buffer
+	if err := init.Encode(&buf); err != nil {
+		t.Fatal(err)
+	}
+	frag, err := mp4ff.CreateFragment(1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frag.AddFullSample(mp4ff.FullSample{
+		Sample: mp4ff.Sample{Flags: 0x02000000, Dur: ts, Size: uint32(len(sample))},
+		Data:   sample,
+	})
+	if err := frag.Encode(&buf); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}

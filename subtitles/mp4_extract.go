@@ -1,0 +1,585 @@
+package subtitles
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	mp4ff "github.com/Eyevinn/mp4ff/mp4"
+)
+
+// ExtractFromMP4 extracts decoded subtitle or closed-caption tracks from a
+// decrypted progressive or fragmented MP4/M4V file.
+//
+// It checks, in priority order:
+//  1. Standard 3GPP/QuickTime timed text tracks (sbtl / tx3g)
+//  2. Closed-caption tracks (clcp / c608 — both Apple HLS fMP4 track 2 and Classic .m4v)
+//  3. H.264/HEVC video SEI ATSC A/53 GA94 CC1 payloads (fallback when no dedicated track yields cues)
+func ExtractFromMP4(r io.ReadSeeker) ([]Track, error) {
+	if r == nil {
+		return nil, errors.New("subtitles: nil reader")
+	}
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	f, err := mp4ff.DecodeFile(r)
+	if err != nil {
+		return nil, fmt.Errorf("subtitles: decode mp4: %w", err)
+	}
+	if f.Moov == nil {
+		return nil, nil
+	}
+
+	var out []Track
+
+	// 1) Standard tx3g (sbtl) timed text tracks.
+	for _, trak := range f.Moov.Traks {
+		hdlr := trakHandler(trak)
+		if hdlr != "sbtl" && hdlr != "text" {
+			continue
+		}
+		if !trakHasSampleEntry(trak, "tx3g") {
+			continue
+		}
+		cues := extractTx3gTrack(f, trak, r)
+		if len(cues) == 0 {
+			continue
+		}
+		out = append(out, Track{
+			Language: normalizeMP4Lang(trakLanguage(trak)),
+			Name:     trakName(trak, normalizeMP4Lang(trakLanguage(trak))),
+			Kind:     KindTx3g,
+			Cues:     cues,
+		})
+	}
+	if len(out) > 0 {
+		return out, nil
+	}
+
+	// 2) Dedicated clcp (c608) tracks (Apple HLS fMP4 CC track & Classic .m4v).
+	for _, trak := range f.Moov.Traks {
+		if trakHandler(trak) != "clcp" {
+			continue
+		}
+		cues := extractClcpTrack(f, trak, r)
+		if len(cues) == 0 {
+			continue
+		}
+		lang := normalizeMP4Lang(trakLanguage(trak))
+		out = append(out, Track{
+			Language: lang,
+			Name:     trakName(trak, lang),
+			Kind:     KindCLCP,
+			Cues:     cues,
+		})
+	}
+	if len(out) > 0 {
+		return out, nil
+	}
+
+	// 3) Fallback: H.264 / HEVC video SEI CC1 payloads.
+	for _, trak := range f.Moov.Traks {
+		if trakHandler(trak) != "vide" {
+			continue
+		}
+		isHEVC, nalLen, ok := videoTrackNALInfo(trak)
+		if !ok {
+			continue
+		}
+		cues := extractVideoSEITrack(f, trak, r, nalLen, isHEVC)
+		if len(cues) == 0 {
+			continue
+		}
+		lang := normalizeMP4Lang(trakLanguage(trak))
+		out = append(out, Track{
+			Language: lang,
+			Name:     trakName(trak, lang),
+			Kind:     KindCC,
+			Cues:     cues,
+		})
+		break
+	}
+	return out, nil
+}
+
+// ExtractFragmentCC1Packets extracts timestamped CEA-608 CC1 byte pairs from a
+// single decrypted fMP4 media segment (supporting multi-moof CMAF segments)
+// given its parsed init segment. It prefers an unencrypted clcp/c608 track
+// when present (Apple Music HLS MV standard) and falls back to H.264/HEVC SEI.
+func ExtractFragmentCC1Packets(init *mp4ff.InitSegment, fragBytes []byte) ([]CEA608Packet, error) {
+	if init == nil || init.Moov == nil || len(fragBytes) == 0 {
+		return nil, nil
+	}
+	var (
+		clcpID, videoID uint32
+		clcpTS, videoTS uint32
+		clcpTrex        *mp4ff.TrexBox
+		videoTrex       *mp4ff.TrexBox
+		videoHEVC       bool
+		videoNALLen     int
+	)
+	for _, trak := range init.Moov.Traks {
+		if trak.Tkhd == nil || trak.Mdia == nil || trak.Mdia.Mdhd == nil {
+			continue
+		}
+		id := trak.Tkhd.TrackID
+		ts := trak.Mdia.Mdhd.Timescale
+		switch trakHandler(trak) {
+		case "clcp":
+			if clcpID == 0 {
+				clcpID, clcpTS = id, ts
+				clcpTrex = findTrex(init.Moov, id)
+			}
+		case "vide":
+			if videoID == 0 {
+				if isH, nl, ok := videoTrackNALInfo(trak); ok {
+					videoID, videoTS = id, ts
+					videoHEVC, videoNALLen = isH, nl
+					videoTrex = findTrex(init.Moov, id)
+				}
+			}
+		}
+	}
+
+	frags, err := decodeStandaloneFragments(fragBytes)
+	if err != nil {
+		return nil, err
+	}
+	var packets []CEA608Packet
+	seq := 0
+
+	if clcpID != 0 && clcpTS > 0 {
+		for _, frag := range frags {
+			smps := extractFragmentTrackSamples(frag, clcpID, clcpTrex, nil)
+			for _, s := range smps {
+				pts := ticksToDuration(s.pts, clcpTS)
+				for _, pair := range ExtractCC1FromClcpSample(s.data) {
+					packets = append(packets, CEA608Packet{PTS: pts, Seq: seq, B1: pair[0], B2: pair[1]})
+					seq++
+				}
+			}
+		}
+		if len(packets) > 0 {
+			return packets, nil
+		}
+	}
+
+	if videoID != 0 && videoTS > 0 {
+		for _, frag := range frags {
+			smps := extractFragmentTrackSamples(frag, videoID, videoTrex, nil)
+			for _, s := range smps {
+				pts := ticksToDuration(s.pts, videoTS)
+				for _, pair := range ExtractCC1FromSample(s.data, videoNALLen, videoHEVC) {
+					packets = append(packets, CEA608Packet{PTS: pts, Seq: seq, B1: pair[0], B2: pair[1]})
+					seq++
+				}
+			}
+		}
+	}
+	return packets, nil
+}
+
+type extractedSample struct {
+	pts  int64
+	dur  uint32
+	data []byte
+}
+
+func extractTx3gTrack(f *mp4ff.File, trak *mp4ff.TrakBox, r io.ReadSeeker) []Cue {
+	ts := trakTimescale(trak)
+	if ts == 0 {
+		return nil
+	}
+	smps := collectTrackSamples(f, trak, r)
+	if len(smps) == 0 {
+		return nil
+	}
+	var cues []Cue
+	for _, s := range smps {
+		if len(s.data) < 2 {
+			continue
+		}
+		txtLen := int(binary.BigEndian.Uint16(s.data[0:2]))
+		if txtLen <= 0 || 2+txtLen > len(s.data) {
+			continue
+		}
+		txt := strings.TrimSpace(string(s.data[2 : 2+txtLen]))
+		if txt == "" {
+			continue
+		}
+		start := ticksToDuration(s.pts, ts)
+		end := ticksToDuration(s.pts+int64(s.dur), ts)
+		cues = append(cues, Cue{Start: start, End: end, Text: txt})
+	}
+	return NormalizeCues(cues)
+}
+
+func extractClcpTrack(f *mp4ff.File, trak *mp4ff.TrakBox, r io.ReadSeeker) []Cue {
+	ts := trakTimescale(trak)
+	if ts == 0 {
+		return nil
+	}
+	smps := collectTrackSamples(f, trak, r)
+	if len(smps) == 0 {
+		return nil
+	}
+	var pkts []CEA608Packet
+	seq := 0
+	for _, s := range smps {
+		pts := ticksToDuration(s.pts, ts)
+		for _, pair := range ExtractCC1FromClcpSample(s.data) {
+			pkts = append(pkts, CEA608Packet{PTS: pts, Seq: seq, B1: pair[0], B2: pair[1]})
+			seq++
+		}
+	}
+	return DecodeCEA608(pkts)
+}
+
+func extractVideoSEITrack(f *mp4ff.File, trak *mp4ff.TrakBox, r io.ReadSeeker, nalLen int, isHEVC bool) []Cue {
+	ts := trakTimescale(trak)
+	if ts == 0 {
+		return nil
+	}
+	smps := collectTrackSamples(f, trak, r)
+	if len(smps) == 0 {
+		return nil
+	}
+	var pkts []CEA608Packet
+	seq := 0
+	for _, s := range smps {
+		pts := ticksToDuration(s.pts, ts)
+		for _, pair := range ExtractCC1FromSample(s.data, nalLen, isHEVC) {
+			pkts = append(pkts, CEA608Packet{PTS: pts, Seq: seq, B1: pair[0], B2: pair[1]})
+			seq++
+		}
+	}
+	return DecodeCEA608(pkts)
+}
+
+func collectTrackSamples(f *mp4ff.File, trak *mp4ff.TrakBox, r io.ReadSeeker) []extractedSample {
+	var out []extractedSample
+
+	// Progressive MP4 samples from stbl.
+	if trak.Mdia != nil && trak.Mdia.Minf != nil && trak.Mdia.Minf.Stbl != nil {
+		stbl := trak.Mdia.Minf.Stbl
+		if stbl.Stsz != nil && stbl.Stsz.SampleNumber > 0 && stbl.Stts != nil && stbl.Stsc != nil {
+			n := int(stbl.Stsz.SampleNumber)
+			out = make([]extractedSample, 0, n)
+			var dts int64
+			for nr := uint32(1); nr <= stbl.Stsz.SampleNumber; nr++ {
+				sz := stbl.Stsz.GetSampleSize(int(nr))
+				decTime, dur, err := stbl.Stts.GetDecodeTime(nr)
+				if err != nil {
+					continue
+				}
+				dts = int64(decTime)
+				var cto int64
+				if stbl.Ctts != nil {
+					cto = int64(stbl.Ctts.GetCompositionTimeOffset(nr))
+				}
+				chunkNr, firstSampleInChunk, err := stbl.Stsc.ChunkNrFromSampleNr(int(nr))
+				if err != nil {
+					continue
+				}
+				chunkOff, err := chunkOffset(stbl, chunkNr)
+				if err != nil {
+					continue
+				}
+				off := int64(chunkOff)
+				for prev := firstSampleInChunk; prev < int(nr); prev++ {
+					off += int64(stbl.Stsz.GetSampleSize(prev))
+				}
+				buf := make([]byte, sz)
+				if sz > 0 {
+					if _, err := r.Seek(off, io.SeekStart); err != nil {
+						continue
+					}
+					if _, err := io.ReadFull(r, buf); err != nil {
+						continue
+					}
+				}
+				out = append(out, extractedSample{pts: dts + cto, dur: dur, data: buf})
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+	}
+
+	// Fragmented MP4 samples from moof/mdat segments.
+	if trak.Tkhd == nil {
+		return nil
+	}
+	trackID := trak.Tkhd.TrackID
+	trex := findTrex(f.Moov, trackID)
+	for _, seg := range f.Segments {
+		for _, frag := range seg.Fragments {
+			out = append(out, extractFragmentTrackSamples(frag, trackID, trex, r)...)
+		}
+	}
+	return out
+}
+
+func extractFragmentTrackSamples(frag *mp4ff.Fragment, trackID uint32, trex *mp4ff.TrexBox, r io.ReadSeeker) []extractedSample {
+	if frag == nil || frag.Moof == nil || frag.Mdat == nil {
+		return nil
+	}
+	var target *mp4ff.TrafBox
+	for _, tf := range frag.Moof.Trafs {
+		if tf.Tfhd != nil && tf.Tfhd.TrackID == trackID {
+			target = tf
+			break
+		}
+	}
+	if target == nil || target.Tfhd == nil {
+		return nil
+	}
+
+	moofStart := int64(frag.Moof.StartPos)
+	mdatPayloadStart := int64(frag.Mdat.StartPos) + int64(frag.Mdat.HeaderSize())
+
+	var baseOff int64
+	switch {
+	case target.Tfhd.HasBaseDataOffset():
+		baseOff = int64(target.Tfhd.BaseDataOffset)
+	default:
+		baseOff = moofStart
+	}
+
+	var dts int64
+	if target.Tfdt != nil {
+		dts = int64(target.Tfdt.BaseMediaDecodeTime())
+	}
+
+	var out []extractedSample
+	curAbs := baseOff
+	for _, trun := range target.Truns {
+		if trun.HasDataOffset() {
+			curAbs = baseOff + int64(trun.DataOffset)
+		}
+		trun.AddSampleDefaultValues(target.Tfhd, trex)
+		for _, smp := range trun.GetSamples() {
+			var cto int64
+			if trun.HasSampleCompositionTimeOffset() {
+				if trun.Version == 0 {
+					cto = int64(uint32(smp.CompositionTimeOffset))
+				} else {
+					cto = int64(smp.CompositionTimeOffset)
+				}
+			}
+			var data []byte
+			if smp.Size > 0 {
+				rel := curAbs - mdatPayloadStart
+				if len(frag.Mdat.Data) > 0 {
+					if rel >= 0 && rel+int64(smp.Size) <= int64(len(frag.Mdat.Data)) {
+						data = frag.Mdat.Data[rel : rel+int64(smp.Size)]
+					}
+				} else if r != nil {
+					buf := make([]byte, smp.Size)
+					if _, err := r.Seek(curAbs, io.SeekStart); err == nil {
+						if _, err := io.ReadFull(r, buf); err == nil {
+							data = buf
+						}
+					}
+				}
+			}
+			out = append(out, extractedSample{
+				pts:  dts + cto,
+				dur:  smp.Dur,
+				data: data,
+			})
+			dts += int64(smp.Dur)
+			curAbs += int64(smp.Size)
+		}
+	}
+	return out
+}
+
+func decodeStandaloneFragments(data []byte) ([]*mp4ff.Fragment, error) {
+	var out []*mp4ff.Fragment
+	var cur *mp4ff.Fragment
+	pos := uint64(0)
+	for int(pos) < len(data) {
+		hdr, err := mp4ff.DecodeHeader(bytes.NewReader(data[pos:]))
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if hdr.Size < uint64(hdr.Hdrlen) || pos+hdr.Size > uint64(len(data)) {
+			break
+		}
+		boxEnd := pos + hdr.Size
+		switch hdr.Name {
+		case "moof":
+			box, err := mp4ff.DecodeBox(pos, bytes.NewReader(data[pos:boxEnd]))
+			if err != nil {
+				return nil, err
+			}
+			if moof, ok := box.(*mp4ff.MoofBox); ok {
+				cur = mp4ff.NewFragment()
+				cur.AddChild(moof)
+			}
+		case "mdat":
+			if cur != nil {
+				mdat := &mp4ff.MdatBox{
+					StartPos: pos,
+					Data:     data[pos+uint64(hdr.Hdrlen) : boxEnd],
+				}
+				cur.AddChild(mdat)
+				out = append(out, cur)
+				cur = nil
+			}
+		}
+		pos = boxEnd
+	}
+	return out, nil
+}
+
+func chunkOffset(stbl *mp4ff.StblBox, chunkNr int) (uint64, error) {
+	if stbl.Stco != nil {
+		off, err := stbl.Stco.GetOffset(chunkNr)
+		return uint64(off), err
+	}
+	if stbl.Co64 != nil {
+		return stbl.Co64.GetOffset(chunkNr)
+	}
+	return 0, errors.New("missing stco/co64")
+}
+
+func findTrex(moov *mp4ff.MoovBox, trackID uint32) *mp4ff.TrexBox {
+	if moov == nil || moov.Mvex == nil {
+		return nil
+	}
+	for _, trex := range moov.Mvex.Trexs {
+		if trex.TrackID == trackID {
+			return trex
+		}
+	}
+	return nil
+}
+
+func trakHandler(trak *mp4ff.TrakBox) string {
+	if trak == nil || trak.Mdia == nil || trak.Mdia.Hdlr == nil {
+		return ""
+	}
+	return trak.Mdia.Hdlr.HandlerType
+}
+
+func trakTimescale(trak *mp4ff.TrakBox) uint32 {
+	if trak == nil || trak.Mdia == nil || trak.Mdia.Mdhd == nil {
+		return 0
+	}
+	return trak.Mdia.Mdhd.Timescale
+}
+
+func trakLanguage(trak *mp4ff.TrakBox) string {
+	if trak == nil || trak.Mdia == nil || trak.Mdia.Mdhd == nil {
+		return ""
+	}
+	return trak.Mdia.Mdhd.GetLanguage()
+}
+
+func trakName(trak *mp4ff.TrakBox, lang string) string {
+	if trak != nil && trak.Mdia != nil && trak.Mdia.Hdlr != nil {
+		n := strings.TrimSpace(trak.Mdia.Hdlr.Name)
+		if n != "" && !strings.EqualFold(n, "Core Media Closed Caption") &&
+			!strings.EqualFold(n, "Core Media Video") && !strings.EqualFold(n, "SubtitleHandler") {
+			return n
+		}
+	}
+	switch strings.ToLower(lang) {
+	case "en", "eng":
+		return "English"
+	case "ja", "jpn":
+		return "Japanese"
+	case "zh", "zho", "chi":
+		return "Chinese"
+	case "ko", "kor":
+		return "Korean"
+	case "es", "spa":
+		return "Spanish"
+	case "fr", "fra", "fre":
+		return "French"
+	case "de", "deu", "ger":
+		return "German"
+	default:
+		if lang != "" && lang != "und" {
+			return strings.ToUpper(lang)
+		}
+		return "Closed Captions"
+	}
+}
+
+func trakHasSampleEntry(trak *mp4ff.TrakBox, fourcc string) bool {
+	if trak == nil || trak.Mdia == nil || trak.Mdia.Minf == nil ||
+		trak.Mdia.Minf.Stbl == nil || trak.Mdia.Minf.Stbl.Stsd == nil {
+		return false
+	}
+	for _, c := range trak.Mdia.Minf.Stbl.Stsd.Children {
+		if c.Type() == fourcc {
+			return true
+		}
+	}
+	return false
+}
+
+func videoTrackNALInfo(trak *mp4ff.TrakBox) (isHEVC bool, nalLenSize int, ok bool) {
+	if trak == nil || trak.Mdia == nil || trak.Mdia.Minf == nil ||
+		trak.Mdia.Minf.Stbl == nil || trak.Mdia.Minf.Stbl.Stsd == nil {
+		return false, 0, false
+	}
+	for _, c := range trak.Mdia.Minf.Stbl.Stsd.Children {
+		vse, isVSE := c.(*mp4ff.VisualSampleEntryBox)
+		if !isVSE {
+			continue
+		}
+		switch vse.Type() {
+		case "avc1", "avc3":
+			return false, 4, true
+		case "hvc1", "hev1", "dvh1", "dvhe":
+			nl := 4
+			if vse.HvcC != nil && vse.HvcC.DecConfRec.LengthSizeMinusOne <= 3 {
+				nl = int(vse.HvcC.DecConfRec.LengthSizeMinusOne) + 1
+			}
+			return true, nl, true
+		}
+	}
+	return false, 0, false
+}
+
+func normalizeMP4Lang(lang string) string {
+	l := strings.ToLower(strings.TrimSpace(lang))
+	switch l {
+	case "eng":
+		return "en"
+	case "jpn":
+		return "ja"
+	case "zho", "chi":
+		return "zh"
+	case "kor":
+		return "ko"
+	case "spa":
+		return "es"
+	case "fra", "fre":
+		return "fr"
+	case "deu", "ger":
+		return "de"
+	case "", "und":
+		return "en"
+	default:
+		return l
+	}
+}
+
+func ticksToDuration(ticks int64, timescale uint32) time.Duration {
+	if ticks <= 0 || timescale == 0 {
+		return 0
+	}
+	return time.Duration(float64(ticks) / float64(timescale) * float64(time.Second))
+}
