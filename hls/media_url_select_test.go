@@ -14,6 +14,12 @@ func TestResolveMediaURLPreservesBaseQuery(t *testing.T) {
 	if got := ResolveMediaURL(base, "https://cdn.example/abs.m4s"); got != "https://cdn.example/abs.m4s" {
 		t.Fatalf("absolute = %q", got)
 	}
+	if got := ResolveMediaURL(base, "//cdn.other/seg.m4s"); got != "https://cdn.other/seg.m4s" {
+		t.Fatalf("network-path ref leaked base query = %q", got)
+	}
+	if got := ResolveMediaURL(base, "seg.m4s?"); got != "https://mvod.example/a/seg.m4s?" {
+		t.Fatalf("explicit empty query inherited base query = %q", got)
+	}
 	body := `#EXTM3U
 #EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://k/1",KEYFORMAT="com.apple.streamingkeydelivery"
 #EXT-X-MAP:URI="init.mp4"

@@ -167,9 +167,10 @@ func ResolveURL(base, ref string) string {
 }
 
 // ResolveMediaURL resolves a media-playlist relative reference against base,
-// preserving base's query string when the resolved reference has none. Apple
-// Music MV media playlists sign the playlist URL with an accessKey query and
-// reference segments and init maps by relative filename.
+// preserving base's query string when ref is a same-host relative reference
+// without its own query (or explicit empty "?"). Apple Music MV media playlists
+// sign the playlist URL with an accessKey query and reference segments and init
+// maps by relative filename.
 func ResolveMediaURL(base, ref string) string {
 	r, err := url.Parse(ref)
 	if err != nil {
@@ -183,7 +184,9 @@ func ResolveMediaURL(base, ref string) string {
 		return ResolveURL(base, ref)
 	}
 	joined := b.ResolveReference(r)
-	if joined.RawQuery == "" && b.RawQuery != "" && b.RawQuery != joined.RawQuery {
+	if r.Host == "" && r.RawQuery == "" && !r.ForceQuery &&
+		joined.RawQuery == "" && b.RawQuery != "" &&
+		strings.EqualFold(joined.Host, b.Host) {
 		joined.RawQuery = b.RawQuery
 	}
 	return joined.String()

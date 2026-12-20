@@ -54,16 +54,10 @@ type MusicVideoOptions struct {
 	VideoQuality string
 	Quality      string
 	// Codec and DynamicRange select the preferred video codec and transfer
-	// function (defaults: HEVC, HDR). Allow4K unlocks variants above 1080p.
+	// function (defaults: HEVC, HDR). Built-in FairPlay selects up to 1080p
+	// HDCP=TYPE-0 variants decryptable without external hardware DRM.
 	Codec        hls.VideoCodecPolicy
 	DynamicRange hls.VideoDynamicRange
-	Allow4K      bool
-	// Hardware DRM capability gates mirror hls.MVSelectOptions. Built-in
-	// FairPlay (up to 1080p HDCP=TYPE-0) is always enabled for HLS music videos.
-	AllowPlayReadySL2000 bool
-	AllowPlayReadySL3000 bool
-	AllowWidevineL3      bool
-	AllowWidevineL1      bool
 	// AudioRenditionPolicy selects the independent audio rendition (default AAC stereo).
 	// AudioPolicy is an alias used when AudioRenditionPolicy is empty.
 	AudioRenditionPolicy hls.VideoAudioPolicy
@@ -152,7 +146,7 @@ func isMusicVideoFatalError(ctx context.Context, err error) bool {
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
-	if errors.Is(err, amcore.ErrSessionExpired) || errors.Is(err, amcore.ErrDeviceLimitReached) {
+	if errors.Is(err, amcore.ErrSessionExpired) || errors.Is(err, amcore.ErrDeviceLimitReached) || ampapi.IsUserTokenRejected(err) {
 		return true
 	}
 	if errors.Is(err, os.ErrExist) || errors.Is(err, os.ErrPermission) {
@@ -335,15 +329,10 @@ func orderFairPlayMusicVideoVariants(variants []hls.VideoVariant, videoQuality s
 		return cands, nil
 	}
 	return hls.OrderMVVideoVariants(variants, hls.MVSelectOptions{
-		Quality:              videoQuality,
-		Codec:                opts.Codec,
-		DynamicRange:         opts.DynamicRange,
-		Allow4K:              opts.Allow4K,
-		AllowFairPlay:        true,
-		AllowPlayReadySL2000: opts.AllowPlayReadySL2000,
-		AllowPlayReadySL3000: opts.AllowPlayReadySL3000,
-		AllowWidevineL3:      opts.AllowWidevineL3,
-		AllowWidevineL1:      opts.AllowWidevineL1,
+		Quality:       videoQuality,
+		Codec:         opts.Codec,
+		DynamicRange:  opts.DynamicRange,
+		AllowFairPlay: true,
 	})
 }
 

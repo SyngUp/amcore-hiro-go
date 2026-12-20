@@ -503,7 +503,7 @@ func TestNativeMusicVideoFallsBackToClassicAndGuardsFatalErrors(t *testing.T) {
 		t.Fatalf("DisableClassicFallback: err=%v classicCalls=%d", err, clNoFB.classicCalls)
 	}
 
-	// 3) Fatal ErrSessionExpired must abort immediately without Classic fallback.
+	// 3) Fatal ErrSessionExpired and PlaybackError(2002) must abort immediately without Classic fallback.
 	clExpired := &fakeMusicVideoClient{
 		hc:          srv.Client(),
 		manifestErr: amcore.ErrSessionExpired,
@@ -511,6 +511,15 @@ func TestNativeMusicVideoFallsBackToClassicAndGuardsFatalErrors(t *testing.T) {
 	}
 	if _, err := NativeMusicVideo(t.Context(), clExpired, "1547282192", MusicVideoOptions{}, File{Path: filepath.Join(t.TempDir(), "exp.mp4"), Overwrite: true}); !errors.Is(err, amcore.ErrSessionExpired) || clExpired.classicCalls != 0 {
 		t.Fatalf("session expired: err=%v classicCalls=%d", err, clExpired.classicCalls)
+	}
+
+	clToken2002 := &fakeMusicVideoClient{
+		hc:          srv.Client(),
+		manifestErr: ampapi.PlaybackError{Endpoint: "webPlayback", FailureType: "2002"},
+		classicDisp: disp,
+	}
+	if _, err := NativeMusicVideo(t.Context(), clToken2002, "1547282192", MusicVideoOptions{}, File{Path: filepath.Join(t.TempDir(), "tok2002.mp4"), Overwrite: true}); !ampapi.IsUserTokenRejected(err) || clToken2002.classicCalls != 0 {
+		t.Fatalf("PlaybackError(2002): err=%v classicCalls=%d", err, clToken2002.classicCalls)
 	}
 }
 
