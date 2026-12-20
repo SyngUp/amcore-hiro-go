@@ -73,6 +73,7 @@ func native(ctx context.Context, c nativeClient, adamID, quality string, dst Fil
 	var prefetched *amcore.DispatchResult
 	var prefetchedErr error
 	var classicFallbackErr error
+	var hlsVideoErr error
 	var classicClient classicTrackClient
 	if cc, ok := c.(classicTrackClient); ok {
 		classicClient = cc
@@ -87,6 +88,34 @@ func native(ctx context.Context, c nativeClient, adamID, quality string, dst Fil
 		} else {
 			prefetched = disp
 			title = disp.Title
+			if !wantClassic && hasClassicVideo(disp) {
+				if mvClient, ok := c.(MusicVideoClient); ok {
+					mvRes, fatal, mvErr := nativeMusicVideoHLS(ctx, mvClient, adamID, MusicVideoOptions{
+						VideoQuality: nativeMusicVideoQuality(quality),
+					}, dst)
+					if mvErr == nil {
+						resTitle := mvRes.Title
+						if resTitle == "" {
+							resTitle = title
+						}
+						return &Result{
+							Path:  mvRes.Path,
+							Bytes: mvRes.Bytes,
+							Title: resTitle,
+							Selection: playback.SelectionResult{
+								RequestedQuality: quality,
+								ActualQuality:    "enhanced-hls",
+								Codec:            videoVariantCodecName(mvRes.Video),
+								BitRate:          mvRes.Video.Bandwidth,
+							},
+						}, nil
+					}
+					if fatal {
+						return nil, mvErr
+					}
+					hlsVideoErr = mvErr
+				}
+			}
 			if shouldUseClassicDispatch(disp, quality, codec) {
 				res, latest, handled, classicErr := nativeClassic(ctx, c, cc, adamID, quality, dst, disp, hc, headers)
 				if latest != nil {
@@ -97,7 +126,11 @@ func native(ctx context.Context, c nativeClient, adamID, quality string, dst Fil
 				if handled {
 					return res, classicErr
 				}
-				classicFallbackErr = classicErr
+				if hlsVideoErr != nil && classicErr != nil {
+					classicFallbackErr = fmt.Errorf("enhanced HLS failed (%w); classic fallback failed: %w", hlsVideoErr, classicErr)
+				} else {
+					classicFallbackErr = classicErr
+				}
 				if wantClassic {
 					return nil, fmt.Errorf("download: select %s stream: %w", quality, classicErr)
 				}
@@ -243,6 +276,37 @@ func nativeKeySource(ctx context.Context, c nativeClient, adamID string, sel *pl
 	}, nil
 }
 
+func hasClassicVideo(disp *amcore.DispatchResult) bool {
+	if disp == nil {
+		return false
+	}
+	for _, a := range disp.ClassicAssets {
+		if a.IsVideo() {
+			return true
+		}
+	}
+	return false
+}
+
+func nativeMusicVideoQuality(quality string) string {
+	switch strings.ToLower(strings.TrimSpace(quality)) {
+	case "best", "4k", "2160p", "1080p", "720p", "480p", "sd":
+		return strings.ToLower(strings.TrimSpace(quality))
+	default:
+		return "best"
+	}
+}
+
+func videoVariantCodecName(v hls.VideoVariant) string {
+	if v.IsHEVC() {
+		return "hevc"
+	}
+	if v.IsAVC() {
+		return "h264"
+	}
+	return "video"
+}
+
 func shouldUseClassicDispatch(disp *amcore.DispatchResult, quality, codec string) bool {
 	if disp == nil || len(disp.ClassicAssets) == 0 {
 		return false
@@ -310,7 +374,18 @@ func nativeClassic(ctx context.Context, c nativeClient, cc classicTrackClient, a
 	var ordered []classic.ClassicAsset
 	var err error
 	if preferVideo {
-		ordered, err = classic.OrderClassicAssets(disp.ClassicAssets, "best", true)
+		videoTier := nativeMusicVideoQuality(quality)
+		maxHeight := classicMusicVideoQualityCap(videoTier)
+		var videos []classic.ClassicAsset
+		for _, a := range disp.ClassicAssets {
+			if a.IsVideo() && classicMusicVideoAssetHeight(a) <= maxHeight {
+				videos = append(videos, a)
+			}
+		}
+		if len(videos) == 0 {
+			return nil, disp, false, amcore.ErrNoClassicAssets
+		}
+		ordered, err = classic.OrderClassicAssets(videos, classicMusicVideoQualityArg(videoTier), true)
 	} else {
 		ordered, err = classic.OrderClassicAudioAssets(disp.ClassicAssets, 0)
 	}
