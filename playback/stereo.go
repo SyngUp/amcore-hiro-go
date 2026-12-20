@@ -20,13 +20,37 @@ type StereoRequest struct {
 	Slot  string
 }
 
+// StreamRequest selects an online rendition for players that support both
+// stereo renditions and standalone Dolby Atmos (EC-3 JOC). Slot overrides the
+// preferences and requires an exact match from [stereo.SpatialSlots].
+type StreamRequest struct {
+	Level string
+	Atmos string
+	Mode  QualityMode
+	Slot  string
+}
+
 func (r StereoRequest) preferences() qualityAsk {
-	level := strings.ToLower(strings.TrimSpace(r.Level))
+	return normalizeStreamAsk(r.Level, r.Atmos, false)
+}
+
+func (r StreamRequest) preferences() qualityAsk {
+	return normalizeStreamAsk(r.Level, r.Atmos, true)
+}
+
+func normalizeStreamAsk(level, atmos string, allowEC3 bool) qualityAsk {
+	level = strings.ToLower(strings.TrimSpace(level))
 	if !slices.Contains(Qualities, level) {
 		level = stereo.HiRes
 	}
-	atmos := strings.ToLower(strings.TrimSpace(r.Atmos))
-	if atmos != AtmosHeadphones && atmos != AtmosSpeakers {
+	atmos = strings.ToLower(strings.TrimSpace(atmos))
+	switch atmos {
+	case AtmosHeadphones, AtmosSpeakers:
+	case AtmosEC3:
+		if !allowEC3 {
+			atmos = AtmosOff
+		}
+	default:
 		atmos = AtmosOff
 	}
 	return qualityAsk{level: level, atmos: atmos}
@@ -43,17 +67,27 @@ func (opts EnhancedSelectOptions) stereoPolicy(mode QualityMode) QualityPolicy {
 // supplies source callbacks, transport and optional ceilings. Only missing
 // renditions permit fallback, never transport or account failures.
 func (r StereoRequest) Select(ctx context.Context, hints AudioHints, opts EnhancedSelectOptions) (*EnhancedSelection, SelectionResult, error) {
+	return selectStream(ctx, hints, opts, r.preferences(), r.Mode, r.Slot, stereo.Slots())
+}
+
+// Select resolves a stream request (including standalone Dolby Atmos EC-3)
+// through [SelectEnhancedStream]. Only missing renditions permit fallback,
+// never transport or account failures.
+func (r StreamRequest) Select(ctx context.Context, hints AudioHints, opts EnhancedSelectOptions) (*EnhancedSelection, SelectionResult, error) {
+	return selectStream(ctx, hints, opts, r.preferences(), r.Mode, r.Slot, stereo.SpatialSlots())
+}
+
+func selectStream(ctx context.Context, hints AudioHints, opts EnhancedSelectOptions, ask qualityAsk, mode QualityMode, rawSlot string, allowedSlots []string) (*EnhancedSelection, SelectionResult, error) {
 	var audio audioInfo
 	audio.apply(hints)
-	policy := opts.stereoPolicy(r.Mode)
-	ask := r.preferences()
+	policy := opts.stereoPolicy(mode)
 	opts.EnhancedHLS = audio.master
 	hiRes := audio.hiRes || !audio.traitsKnown
 	// Strict preferences bypass catalog hints. An explicit inventory pick
 	// can reuse the catalog master but must always verify Hi-Res on device
 	// when the catalog falls short, even with negative traits.
-	if slot := strings.ToLower(strings.TrimSpace(r.Slot)); slot != "" {
-		if !slices.Contains(stereo.Slots(), slot) {
+	if slot := strings.ToLower(strings.TrimSpace(rawSlot)); slot != "" {
+		if !slices.Contains(allowedSlots, slot) {
 			return nil, SelectionResult{}, ErrQualityUnavailable
 		}
 		ask, policy.Mode, hiRes = splitQuality(slot), Strict, true
@@ -101,6 +135,17 @@ func (r StereoRequest) Select(ctx context.Context, hints AudioHints, opts Enhanc
 // without fetching media playlists or keys. As in [StereoRequest.Select],
 // source hints and the profile determine Codec, EnhancedHLS and HiResLossless.
 func ResolveStereoStreams(ctx context.Context, hints AudioHints, opts EnhancedSelectOptions) ([]stereo.Stream, error) {
+	return resolveStreamsForSlots(ctx, hints, opts, stereo.Slots())
+}
+
+// ResolveStreams inventories the best variant in each spatial and stereo slot
+// (including atmos-ec3 when present in the HLS variants) without fetching
+// media playlists or keys.
+func ResolveStreams(ctx context.Context, hints AudioHints, opts EnhancedSelectOptions) ([]stereo.Stream, error) {
+	return resolveStreamsForSlots(ctx, hints, opts, stereo.SpatialSlots())
+}
+
+func resolveStreamsForSlots(ctx context.Context, hints AudioHints, opts EnhancedSelectOptions, slots []string) ([]stereo.Stream, error) {
 	var audio audioInfo
 	audio.apply(hints)
 	opts.Codec, opts.EnhancedHLS, opts.HiResLossless = "", audio.master, audio.hiRes || !audio.traitsKnown
@@ -108,12 +153,16 @@ func ResolveStereoStreams(ctx context.Context, hints AudioHints, opts EnhancedSe
 	if err != nil {
 		return nil, err
 	}
-	return stereoStreams(set.Variants, opts.stereoPolicy(Strict)), nil
+	return streamsForSlots(set.Variants, opts.stereoPolicy(Strict), slots), nil
 }
 
 func stereoStreams(variants []hls.AudioVariant, policy QualityPolicy) []stereo.Stream {
+	return streamsForSlots(variants, policy, stereo.Slots())
+}
+
+func streamsForSlots(variants []hls.AudioVariant, policy QualityPolicy, slots []string) []stereo.Stream {
 	var out []stereo.Stream
-	for _, slot := range stereo.Slots() {
+	for _, slot := range slots {
 		cs, _ := policy.candidates(splitQuality(slot), audioInfo{}, false)
 		c := cs[0]
 		v, err := hls.SelectAudioVariant(variants, c.codec, hls.SelectOptions{

@@ -2,6 +2,7 @@ package spatial
 
 import (
 	"io"
+	"sync"
 	"sync/atomic"
 )
 
@@ -16,8 +17,29 @@ var virtualSpeakers = [...]int{0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11}
 
 type filterBank [len(virtualSpeakers)][2][partitions][subbands + 1]complex64
 
+type binauralRoomReq struct {
+	mode BinauralRoom
+	room *binauralRoom // one-time lazily constructed instance; never mutated after publish
+}
+
+type binauralDynReq struct {
+	enabled bool
+	dyn     *binauralDynamics // one-time lazily constructed instance; never mutated after publish
+}
+
 type binaural struct {
-	h       atomic.Pointer[filterBank]
+	cfgMu    sync.Mutex // guards writer-side options and lazy allocations; never taken by Render
+	opts     BinauralOptions
+	initRoom *binauralRoom
+	initDyn  *binauralDynamics
+
+	h           atomic.Pointer[filterBank]
+	roomReq     atomic.Pointer[binauralRoomReq]
+	dynReq      atomic.Pointer[binauralDynReq]
+	lat         atomic.Int32
+	lastRoomReq *binauralRoomReq
+	lastDynReq  *binauralDynReq
+
 	room    *binauralRoom
 	dyn     *binauralDynamics
 	virtual [Samples * maxSpeakers]float32
@@ -43,13 +65,103 @@ func newBinaural(opts BinauralOptions) (*binaural, error) {
 		}
 	}
 	b := &binaural{
+		opts: BinauralOptions{Head: norm.Head, Room: norm.Room, Dynamics: norm.Dynamics},
 		room: newBinauralRoom(norm.Room),
 	}
+	b.initRoom = b.room
 	b.h.Store(h)
+	lat := earDelay
 	if norm.Dynamics {
 		b.dyn = newBinauralDynamics()
+		b.initDyn = b.dyn
+		lat += dynLookahead
 	}
+	b.lat.Store(int32(lat))
 	return b, nil
+}
+
+func (b *binaural) setOptions(opts BinauralOptions) error {
+	norm, err := opts.Validate()
+	if err != nil {
+		return err
+	}
+	var h *filterBank
+	if len(norm.CustomIR) > 0 {
+		h = compileFilterBankFloats(norm.CustomIR)
+	} else {
+		h, err = loadHeadFilterBank(norm.Head)
+		if err != nil {
+			return err
+		}
+	}
+	b.cfgMu.Lock()
+	defer b.cfgMu.Unlock()
+	prev := b.opts
+	b.h.Store(h)
+	if norm.Room != prev.Room {
+		if norm.Room != RoomDry && b.initRoom == nil {
+			r := newBinauralRoom(norm.Room)
+			r.wet = 0
+			r.wetTarget = 1
+			r.wetRem = poseRampSamples
+			b.initRoom = r
+		}
+		b.roomReq.Store(&binauralRoomReq{mode: norm.Room, room: b.initRoom})
+	}
+	if norm.Dynamics != prev.Dynamics {
+		if norm.Dynamics && b.initDyn == nil {
+			b.initDyn = newBinauralDynamicsWithWet(0)
+		}
+		b.dynReq.Store(&binauralDynReq{enabled: norm.Dynamics, dyn: b.initDyn})
+	}
+	b.opts = BinauralOptions{Head: norm.Head, Room: norm.Room, Dynamics: norm.Dynamics}
+	return nil
+}
+
+func (b *binaural) setHeadModel(head string) error {
+	canon, ok := canonicalHeadID(head)
+	if !ok {
+		return unsupported("unknown head model %q", head)
+	}
+	h, err := loadHeadFilterBank(canon)
+	if err != nil {
+		return err
+	}
+	b.cfgMu.Lock()
+	b.h.Store(h)
+	b.opts.Head = canon
+	b.cfgMu.Unlock()
+	return nil
+}
+
+func (b *binaural) options() BinauralOptions {
+	b.cfgMu.Lock()
+	defer b.cfgMu.Unlock()
+	return b.opts
+}
+
+func (b *binaural) syncOptions() {
+	if req := b.roomReq.Load(); req != nil && req != b.lastRoomReq {
+		b.lastRoomReq = req
+		if b.room == nil {
+			b.room = req.room
+			if b.room != nil && b.room.mode != req.mode {
+				b.room.setMode(req.mode, poseRampSamples)
+			}
+		} else {
+			b.room.setMode(req.mode, poseRampSamples)
+		}
+	}
+	if req := b.dynReq.Load(); req != nil && req != b.lastDynReq {
+		b.lastDynReq = req
+		if b.dyn == nil && req.dyn != nil {
+			b.dyn = req.dyn
+			b.lat.Store(int32(earDelay + dynLookahead))
+		}
+		if b.dyn != nil {
+			b.dyn.setEnabled(req.enabled, poseRampSamples)
+		}
+	}
 }
 
 func (b *binaural) reset() {
@@ -63,11 +175,7 @@ func (b *binaural) reset() {
 }
 
 func (b *binaural) latency() int {
-	n := earDelay
-	if b.dyn != nil {
-		n += dynLookahead
-	}
-	return n
+	return int(b.lat.Load())
 }
 
 // Uniform partitioned convolution. Share each input transform across both
@@ -78,7 +186,8 @@ func (b *binaural) process(src, dst []float32) {
 	if frames <= 0 {
 		return
 	}
-	if b.room != nil {
+	b.syncOptions()
+	if b.room.active() {
 		b.room.injectEarly(src[:frames*maxSpeakers], frames)
 	}
 	out := dst[:frames*2]
@@ -129,7 +238,7 @@ func (b *binaural) process(src, dst []float32) {
 		curSrc = curSrc[subbands*maxSpeakers:]
 		curDst = curDst[subbands*2:]
 	}
-	if b.room != nil {
+	if b.room.active() {
 		b.room.addLate(out)
 	}
 	if b.dyn != nil {

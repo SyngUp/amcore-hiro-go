@@ -3,15 +3,24 @@ package spatial
 import (
 	"errors"
 	"io"
+	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/eac3"
 )
 
+const (
+	sceneRingSize = 128 // ~4.1 s @ 48 kHz (128 * 1536 / 48000)
+	sceneRingMask = sceneRingSize - 1
+)
+
 // Stream decodes an EC-3 MP4 to a fixed output layout. It implements
 // player/audio.Decoder. The caller owns the input and must serialize Read
-// and SetPosition. Len and SetOrientation may be called concurrently.
+// and SetPosition. Len, SetOrientation, SetHeadModel, SetBinauralOptions,
+// BinauralOptions, SetObjectMix, ObjectMix, SetTuning, Tuning, SetTelemetry,
+// and SceneAt may be called concurrently.
 type Stream struct {
 	core     *eac3.MP4Decoder
 	dec      Decoder
@@ -24,6 +33,14 @@ type Stream struct {
 	err      error
 	buf      [Samples * maxSpeakers]float32
 	rest     []float32
+
+	telemetry   atomic.Bool
+	sceneMu     sync.Mutex
+	sceneRing   [sceneRingSize]SceneSnapshot
+	sceneHead   int
+	sceneCount  int
+	lastSnap    SceneSnapshot
+	hasLastSnap bool
 }
 
 // OpenMP4 opens progressive or fragmented MP4 without decoding the entire
@@ -87,6 +104,7 @@ func (s *Stream) Len() int64 { return s.len.Load() }
 type Listener struct {
 	mu     sync.Mutex
 	pose   rotation
+	raw    Orientation
 	source func() Orientation
 }
 
@@ -98,8 +116,22 @@ func (l *Listener) SetOrientation(o Orientation) error {
 	if err := l.pose.set(o); err != nil {
 		return err
 	}
+	l.raw = o
 	l.source = nil
 	return nil
+}
+
+// Orientation returns the current listener orientation in degrees (polling
+// the dynamic pose source if bound, otherwise returning the fixed orientation).
+func (l *Listener) Orientation() Orientation {
+	l.mu.Lock()
+	fn := l.source
+	raw := l.raw
+	l.mu.Unlock()
+	if fn == nil {
+		return raw
+	}
+	return fn()
 }
 
 // SetSource binds a dynamic orientation provider (such as headtrack.Tracker.Orientation)
@@ -112,18 +144,25 @@ func (l *Listener) SetSource(fn func() Orientation) {
 }
 
 func (l *Listener) current() rotation {
+	rot, _ := l.currentWithOrientation()
+	return rot
+}
+
+func (l *Listener) currentWithOrientation() (rotation, Orientation) {
 	l.mu.Lock()
 	fn := l.source
 	pose := l.pose
+	raw := l.raw
 	l.mu.Unlock()
 	if fn == nil {
-		return pose
+		return pose, raw
 	}
+	o := fn()
 	var live rotation
-	if err := live.set(fn()); err != nil {
-		return pose
+	if err := live.set(o); err != nil {
+		return pose, raw
 	}
-	return live
+	return live, o
 }
 
 // UseListener binds a shared pose to a headphone stream. Call this before
@@ -148,6 +187,147 @@ func (s *Stream) SetOrientation(o Orientation) error {
 // stream without restarting playback. Safe for concurrent calls during Read.
 func (s *Stream) SetHeadModel(head string) error {
 	return s.out.SetHeadModel(head)
+}
+
+// SetBinauralOptions live hot-swaps head model / CustomIR, room
+// externalization, and dynamics on a binaural stream without restarting audio.
+// Safe for concurrent calls during Read.
+func (s *Stream) SetBinauralOptions(opts BinauralOptions) error {
+	return s.out.SetBinauralOptions(opts)
+}
+
+// BinauralOptions returns the stream's normalized binaural options (excluding CustomIR).
+func (s *Stream) BinauralOptions() BinauralOptions {
+	return s.out.BinauralOptions()
+}
+
+// SetObjectMix updates per-object solo and mute masks on the stream's renderer.
+// Safe for concurrent calls during Read.
+func (s *Stream) SetObjectMix(mix ObjectMix) {
+	s.out.SetObjectMix(mix)
+}
+
+// ObjectMix returns the stream's latest per-object solo and mute masks.
+func (s *Stream) ObjectMix() ObjectMix {
+	return s.out.ObjectMix()
+}
+
+// SetTuning validates and updates the stream renderer's 6DoF offset, height
+// scale, and directional focus. Safe for concurrent calls during Read.
+func (s *Stream) SetTuning(t Tuning) error {
+	return s.out.SetTuning(t)
+}
+
+// Tuning returns the stream's latest normalized spatial tuning.
+func (s *Stream) Tuning() Tuning {
+	return s.out.Tuning()
+}
+
+// SetTelemetry enables or disables SceneAt snapshot queries. The underlying
+// fixed-size scene ring stays warm across toggles (zero allocations per unit)
+// so re-entering an interactive spatial view sees live object positions and
+// levels immediately on the first frame instead of waiting for the audio
+// read-ahead buffer to drain.
+func (s *Stream) SetTelemetry(enabled bool) {
+	s.telemetry.Store(enabled)
+}
+
+// Telemetry reports whether SceneSnapshot capture is currently enabled.
+func (s *Stream) Telemetry() bool {
+	return s.telemetry.Load()
+}
+
+func (s *Stream) clearScenes() {
+	s.sceneMu.Lock()
+	s.sceneHead = 0
+	s.sceneCount = 0
+	s.hasLastSnap = false
+	s.sceneMu.Unlock()
+}
+
+func (s *Stream) pushScene(snap SceneSnapshot) {
+	s.sceneMu.Lock()
+	s.sceneRing[s.sceneHead] = snap
+	s.sceneHead = (s.sceneHead + 1) & sceneRingMask
+	if s.sceneCount < sceneRingSize {
+		s.sceneCount++
+	}
+	s.lastSnap = snap
+	s.hasLastSnap = true
+	s.sceneMu.Unlock()
+}
+
+// SceneAt returns the SceneSnapshot covering presentation frame (or the
+// nearest unit within 2*Samples when slightly ahead or behind). During warm-up
+// right after enabling telemetry or while paused, it falls back gracefully to
+// the earliest buffered or initial static snapshot updated with live controls.
+func (s *Stream) SceneAt(frame int64) (SceneSnapshot, bool) {
+	if !s.telemetry.Load() {
+		return SceneSnapshot{}, false
+	}
+	s.sceneMu.Lock()
+	defer s.sceneMu.Unlock()
+	const maxTolerance = 2 * Samples
+	bestIdx := -1
+	bestDist := int64(maxTolerance + 1)
+	var oldestIdx = -1
+	for i := range s.sceneCount {
+		idx := (s.sceneHead - 1 - i) & sceneRingMask
+		snap := &s.sceneRing[idx]
+		if snap.Frame <= frame && frame < snap.Frame+Samples {
+			return *snap, true
+		}
+		var dist int64
+		if frame < snap.Frame {
+			dist = snap.Frame - frame
+		} else {
+			dist = frame - (snap.Frame + Samples - 1)
+		}
+		if dist < bestDist {
+			bestDist = dist
+			bestIdx = idx
+		}
+		oldestIdx = idx
+	}
+	if bestIdx >= 0 {
+		return s.sceneRing[bestIdx], true
+	}
+	// Right after enabling telemetry mid-stream, the audio buffer may hold up
+	// to ~1.5 s of older PCM before the newly captured frames are heard.
+	if oldestIdx >= 0 {
+		oldest := s.sceneRing[oldestIdx]
+		if frame < oldest.Frame && oldest.Frame-frame <= int64(2*max(s.SampleRate(), 48000)) {
+			return oldest, true
+		}
+	}
+	// Paused near the last captured frame (e.g. startup before ring advances):
+	// return the track layout with zeroed audio meters and live settings, while
+	// rejecting far out-of-range frame queries.
+	maxWindow := int64(2 * max(s.SampleRate(), 48000))
+	if s.hasLastSnap {
+		delta := frame - s.lastSnap.Frame
+		if delta >= -maxWindow && delta <= maxWindow {
+			snap := s.lastSnap
+			snap.Frame = frame
+			snap.LFERMS, snap.LFEPeak = 0, 0
+			if s.listener != nil {
+				snap.Orientation = s.listener.Orientation()
+			}
+			snap.Tuning = s.out.Tuning()
+			snap.Mix = s.out.ObjectMix()
+			opts := s.out.BinauralOptions()
+			snap.Head, snap.Room, snap.Dynamics = opts.Head, opts.Room, opts.Dynamics
+			for i := range snap.Objects {
+				snap.Object[i].RMS = 0
+				snap.Object[i].Peak = 0
+				snap.Object[i].Muted = snap.Mix.Muted(i)
+				snap.Object[i].Soloed = snap.Mix.Soloed(i)
+				snap.Object[i].Audible = snap.Mix.Audible(i)
+			}
+			return snap, true
+		}
+	}
+	return SceneSnapshot{}, false
 }
 
 // SetPosition seeks in presentation samples per channel. Decode whole access
@@ -182,6 +362,11 @@ func (s *Stream) SetPosition(frame int64) error {
 			if i >= 3 && s.out.reached {
 				return nil
 			}
+			if runtime.GOOS == "js" && i%2 == 1 {
+				// Let the browser's single main thread handle UI frames &
+				// clicks during multi-packet EC-3 preroll on pause/seek.
+				time.Sleep(time.Millisecond)
+			}
 		}
 	}
 }
@@ -195,6 +380,7 @@ func (s *Stream) restart(frame int64, preroll int) error {
 	s.len.Store(s.core.Len())
 	s.dec.Reset()
 	s.out.Reset()
+	s.clearScenes()
 	s.rest, s.end, s.err = nil, false, nil
 	s.pos = frame
 	s.skip = skip + int64(s.out.Latency())
@@ -253,12 +439,19 @@ func (s *Stream) fill() error {
 	} else if err != nil {
 		return err
 	}
+	var orient Orientation
 	if l := s.listener; l != nil {
-		s.out.rotation = l.current()
+		s.out.rotation, orient = l.currentWithOrientation()
 	}
+	s.out.measureSpeakers = true
 	if err = s.out.Render(f, s.buf[:]); err != nil {
 		return err
 	}
+	// Compute unitFrame after Render so lazy dynamics lookahead activation in
+	// syncOptions is reflected immediately in the captured scene timestamp.
+	unitFrame := s.pos - s.skip + int64(s.out.Latency())
+	snap := captureSceneSnapshot(f, unitFrame, s.SampleRate(), s.out.layout, orient, s.out.tuningState, s.out.mixState, s.out.BinauralOptions(), s.out.lastSpeakerRMS)
+	s.pushScene(snap)
 	s.rest = s.buf[:Samples*s.Channels()]
 	return nil
 }

@@ -3,7 +3,9 @@ package audio
 import (
 	"context"
 	"io"
+	"runtime"
 	"sync"
+	"time"
 )
 
 // A memSource reads a sound's samples.
@@ -219,7 +221,14 @@ func (s *stream) decode() {
 			gen := s.gen
 			locked = false
 			s.mu.Unlock()
+			start := time.Now()
 			err := s.d.SetPosition(to)
+			if runtime.GOOS == "js" && time.Since(start) >= 2*time.Millisecond {
+				// Yield back to the single-threaded browser event loop so
+				// heavy seeks/pause-rewinds (e.g. EC-3 JOC preroll) never
+				// stall Chrome's input or rAF loop.
+				time.Sleep(time.Millisecond)
+			}
 			s.mu.Lock()
 			locked = true
 			if gen == s.gen {
@@ -235,6 +244,10 @@ func (s *stream) decode() {
 		readBuf := buf[:block*s.channels]
 		locked = false
 		s.mu.Unlock()
+		var readStart time.Time
+		if runtime.GOOS == "js" {
+			readStart = time.Now()
+		}
 		n, err := s.d.Read(readBuf)
 		n -= n % s.channels
 		samples := readBuf[:n]
@@ -244,6 +257,14 @@ func (s *stream) decode() {
 				k += copy(kept[k:], buf[i:i+s.keep])
 			}
 			samples = kept[:k]
+		}
+		if runtime.GOOS == "js" && time.Since(readStart) >= 2*time.Millisecond {
+			// On single-threaded WebAssembly, back-to-back in-memory decodes
+			// (such as refilling the 1-second ring after Pause or Seek on an
+			// EC-3 Atmos stream) otherwise starve the browser's main thread
+			// for >100 ms. Yielding via a 1 ms timer keeps UI clicks & frames
+			// fluid while still decoding >5x faster than real time.
+			time.Sleep(time.Millisecond)
 		}
 		s.mu.Lock()
 		locked = true

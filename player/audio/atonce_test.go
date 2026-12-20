@@ -52,6 +52,11 @@ type trackedHolder struct{ tracked }
 
 func (d trackedHolder) holds() (int64, bool) { return d.device.(holder).holds() }
 
+// A trackedLatencySetter is a tracked device that adjusts latency live.
+type trackedLatencySetter struct{ tracked }
+
+func (d trackedLatencySetter) setLatency(l Latency) { d.device.(latencySetter).setLatency(l) }
+
 // outputTo opens the output on the devices open returns, until the test
 // ends: then the output is let go of whatever it waits for, and the test
 // waits for it to close them, so that the next test's opens its own.
@@ -67,6 +72,9 @@ func outputTo(t *testing.T, open func(rate int) device) {
 		}
 		if _, ok := d.device.(holder); ok {
 			return trackedHolder{d}, nullFrames(rate), nil
+		}
+		if _, ok := d.device.(latencySetter); ok {
+			return trackedLatencySetter{d}, nullFrames(rate), nil
 		}
 		return d, nullFrames(rate), nil
 	}
@@ -402,5 +410,50 @@ func TestDeviceFlushPreservesForwardOnlyPCM(t *testing.T) {
 	out := render(400)
 	if !near(out[2*399], .199) || !p.Playing() || p.Err() != nil {
 		t.Fatalf("lost live position or samples: %g playing=%t err=%v", out[2*399], p.Playing(), p.Err())
+	}
+}
+
+type liveLatencyDevice struct {
+	*loggedDevice
+	latencies chan Latency
+}
+
+func (d *liveLatencyDevice) setLatency(l Latency) {
+	d.latencies <- l
+}
+
+// A device implementing latencySetter switches between LatencyPlayback and
+// LatencyInteractive in place without closing or reopening the output.
+func TestLiveLatencyAdjustsWithoutReopen(t *testing.T) {
+	devs := make(chan *liveLatencyDevice, 4)
+	var opens atomic.Int32
+	outputTo(t, func(int) device {
+		opens.Add(1)
+		d := &liveLatencyDevice{newLoggedDevice(), make(chan Latency, 8)}
+		devs <- d
+		return d
+	})
+	SetLatency(LatencyPlayback)
+	t.Cleanup(func() { SetLatency(LatencyInteractive) })
+
+	samples := rising(defaultRate * 2)
+	p := NewSound(defaultRate, 1, samples).NewPlayer()
+	p.Play()
+	defer p.Close()
+
+	d := waitFor(t, "the output to open", devs)
+	d.waitWrites(t, 4)
+
+	SetLatency(LatencyInteractive)
+	if got := waitFor(t, "live interactive latency", d.latencies); got != LatencyInteractive {
+		t.Fatalf("setLatency = %v, want LatencyInteractive", got)
+	}
+	SetLatency(LatencyPlayback)
+	if got := waitFor(t, "live playback latency", d.latencies); got != LatencyPlayback {
+		t.Fatalf("setLatency = %v, want LatencyPlayback", got)
+	}
+	d.waitWrites(t, d.count()+3)
+	if got := opens.Load(); got != 1 {
+		t.Fatalf("output opened %d times, want 1 (zero reopen on live latency change)", got)
 	}
 }

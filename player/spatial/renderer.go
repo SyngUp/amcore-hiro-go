@@ -4,15 +4,24 @@ import (
 	"errors"
 	"io"
 	"math"
+	"sync/atomic"
 )
 
 // Renderer converts time-aligned objects to interleaved float PCM. Each
-// instance owns its ramps and convolution history. Calls must be serialized.
+// instance owns its ramps and convolution history. Calls to Render, Reset,
+// and Drain must be serialized. SetHeadModel, SetBinauralOptions,
+// BinauralOptions, SetObjectMix, and SetTuning may be called concurrently.
 type Renderer struct {
 	layout, speakers Layout
 	labels           []string
 	rotation         rotation
 	lastPose         rotation
+	mixAtomic        atomic.Uint32
+	mixState         ObjectMix
+	lastMix          ObjectMix
+	tuningAtomic     atomic.Pointer[Tuning]
+	tuningState      Tuning
+	lastTuning       Tuning
 	ears             *binaural
 	current, target  [MaxObjects]gains
 	remaining        int
@@ -26,8 +35,10 @@ type Renderer struct {
 	lastObj          [MaxObjects]Object
 	// A start time can include up to 2047 samples of EMDF offset and 2047
 	// of OAMD offset. At most three generations of updates can be pending.
-	events [3 * MaxUpdates]event
-	count  int
+	events          [3 * MaxUpdates]event
+	count           int
+	measureSpeakers bool
+	lastSpeakerRMS  [maxSpeakers]float32
 }
 
 type event struct {
@@ -54,7 +65,13 @@ func NewRendererWithOptions(layout Layout, sampleRate int, opts BinauralOptions)
 	if layout.Channels() == 0 || sampleRate <= 0 {
 		return nil, unsupported("layout %q at %d Hz", layout, sampleRate)
 	}
-	r := &Renderer{layout: layout, speakers: layout}
+	defTuning := Tuning{HeightScale: 1}
+	r := &Renderer{
+		layout:      layout,
+		speakers:    layout,
+		tuningState: defTuning,
+		lastTuning:  defTuning,
+	}
 	if layout == Binaural {
 		if sampleRate != 48000 {
 			return nil, unsupported("headphone IRs require 48000 Hz, got %d", sampleRate)
@@ -76,15 +93,62 @@ func (r *Renderer) SetHeadModel(head string) error {
 	if r.ears == nil {
 		return unsupported("head model requires binaural output")
 	}
-	h, err := loadHeadFilterBank(head)
+	return r.ears.setHeadModel(head)
+}
+
+// SetBinauralOptions live hot-swaps the head model / CustomIR, room
+// externalization (with a 256-sample wet crossfade and lazy initialization),
+// and dynamics stage (with a 256-sample dry/wet crossfade keeping delay
+// constant once enabled). Safe to call concurrently with Render.
+func (r *Renderer) SetBinauralOptions(opts BinauralOptions) error {
+	if r.ears == nil {
+		return unsupported("binaural options require binaural output")
+	}
+	return r.ears.setOptions(opts)
+}
+
+// BinauralOptions returns the current normalized Head, Room, and Dynamics
+// settings (excluding CustomIR). Safe to call concurrently with Render.
+func (r *Renderer) BinauralOptions() BinauralOptions {
+	if r.ears == nil {
+		return BinauralOptions{}
+	}
+	return r.ears.options()
+}
+
+// SetObjectMix updates per-object solo and mute masks for future renders with
+// smooth click-free ramping. Safe to call concurrently with Render.
+func (r *Renderer) SetObjectMix(mix ObjectMix) {
+	r.mixAtomic.Store(packObjectMix(mix))
+}
+
+// ObjectMix returns the latest configured per-object solo and mute masks.
+func (r *Renderer) ObjectMix() ObjectMix {
+	return unpackObjectMix(r.mixAtomic.Load())
+}
+
+// SetTuning validates and updates the listener 6DoF offset, height scale, and
+// directional focus for future renders with smooth click-free ramping.
+// Safe to call concurrently with Render.
+func (r *Renderer) SetTuning(t Tuning) error {
+	norm, err := t.Validate()
 	if err != nil {
 		return err
 	}
-	r.ears.h.Store(h)
+	r.tuningAtomic.Store(&norm)
 	return nil
 }
 
-// Reset clears queued updates, ramps and filter history, preserving the pose.
+// Tuning returns the latest normalized spatial tuning.
+func (r *Renderer) Tuning() Tuning {
+	if p := r.tuningAtomic.Load(); p != nil {
+		return *p
+	}
+	return Tuning{HeightScale: 1}
+}
+
+// Reset clears queued updates, ramps and filter history, preserving the pose,
+// object mix, and tuning.
 func (r *Renderer) Reset() {
 	r.current, r.target = [MaxObjects]gains{}, [MaxObjects]gains{}
 	r.remaining, r.count = 0, 0
@@ -92,6 +156,10 @@ func (r *Renderer) Reset() {
 	r.reached = false
 	r.hasLast = false
 	r.lastPose = r.rotation
+	r.mixState = r.ObjectMix()
+	r.lastMix = r.mixState
+	r.tuningState = r.Tuning()
+	r.lastTuning = r.tuningState
 	if r.ears != nil {
 		r.ears.reset()
 	}
@@ -173,10 +241,15 @@ func (r *Renderer) Render(f *Frame, dst []float32) error {
 		return invalid("too many pending updates")
 	}
 	r.reached = f.Discontinuity
+	r.mixState = r.ObjectMix()
+	r.tuningState = r.Tuning()
 	poseChanged := r.ears != nil && r.rotation != r.lastPose
-	if poseChanged {
-		// Re-pan any previously deferred OAMD updates under the new head pose
-		// so queued future transitions never snap back to an older orientation.
+	mixChanged := r.mixState != r.lastMix
+	tuningChanged := r.tuningState != r.lastTuning
+	stateChanged := poseChanged || mixChanged || tuningChanged
+	if stateChanged {
+		// Re-pan any previously deferred OAMD updates under the new state
+		// so queued future transitions never snap back to an older setting.
 		for i := range r.count {
 			r.repanEvent(&r.events[i])
 		}
@@ -205,8 +278,10 @@ func (r *Renderer) Render(f *Frame, dst []float32) error {
 		}
 		r.count++
 	}
-	if poseChanged {
+	if stateChanged {
 		r.lastPose = r.rotation
+		r.lastMix = r.mixState
+		r.lastTuning = r.tuningState
 		if r.started && r.hasLast && (r.count == 0 || r.events[0].at > 0) {
 			r.repanLastTarget()
 			if r.remaining == 0 {
@@ -230,13 +305,21 @@ func (r *Renderer) Render(f *Frame, dst []float32) error {
 		r.mix(f, speakers, at, e.at)
 		r.target = e.target
 		r.remaining = e.ramp
+		smoothChange := stateChanged && r.started && used == 0 && e.at == 0 && e.ramp == 0
+		if smoothChange {
+			nextAt := Samples
+			if used+1 < r.count && r.events[used+1].at < nextAt {
+				nextAt = r.events[used+1].at
+			}
+			r.remaining = min(poseRampSamples, nextAt)
+		}
 		r.hasLast = true
 		r.lastObjects = e.objects
 		r.lastLFE = e.lfe
 		r.lastBed = e.bed
 		r.lastDistribute = e.distribute
 		r.lastObj = e.raw
-		if e.ramp == 0 {
+		if e.ramp == 0 && !smoothChange {
 			r.reached = true
 		}
 		if !r.started || r.remaining == 0 {
@@ -248,6 +331,9 @@ func (r *Renderer) Render(f *Frame, dst []float32) error {
 		used++
 	}
 	r.mix(f, speakers, at, Samples)
+	if r.measureSpeakers {
+		r.lastSpeakerRMS = captureSpeakerRMS(speakers, len(r.labels))
+	}
 	r.count = copy(r.events[:], r.events[used:r.count])
 	for i := range r.count {
 		r.events[i].at -= Samples
