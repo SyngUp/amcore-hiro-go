@@ -668,7 +668,7 @@ func TestMuxInterleavedMP4_Co64AndExtendedMdat(t *testing.T) {
 		},
 		totalMdatBytes: uint64(math.MaxUint32) + 4096,
 	}
-	solved, err := solveFaststartLayout(vt, at, hugePlan, 28, 0, false)
+	solved, err := solveFaststartLayout(vt, at, nil, hugePlan, 28, 0, false)
 	if err != nil {
 		t.Fatalf("solveFaststartLayout(>4GiB): %v", err)
 	}
@@ -700,7 +700,7 @@ func TestMuxInterleavedMP4_Co64AndExtendedMdat(t *testing.T) {
 		},
 		totalMdatBytes: edgeRel + 100,
 	}
-	edgeSolved, err := solveFaststartLayout(vt, at, edgePlan, 28, 0, false)
+	edgeSolved, err := solveFaststartLayout(vt, at, nil, edgePlan, 28, 0, false)
 	if err != nil {
 		t.Fatalf("solveFaststartLayout(edge): %v", err)
 	}
