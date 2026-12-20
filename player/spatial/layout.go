@@ -172,18 +172,20 @@ func (l Layout) allowed(label string, o *Object) bool {
 
 func (r *Renderer) pan(m *Metadata, index int, o Object) gains {
 	var g gains
-	if !o.Active || o.Gain == 0 {
+	if !o.Active || o.Gain == 0 || !r.mixState.Audible(index) {
 		return g
 	}
 	if index == m.LFE {
 		g[3] = o.Gain
 		return g
 	}
+	tuning := r.tuningState
+	identityTuning := tuning.isIdentity()
 	p := position{o.X, o.Y, o.Z}
 	if label := m.Bed[index]; label != "" {
 		p = anchors[label]
 		o.Elevation = true
-		if !m.Distribute && r.rotation.yaw == 0 {
+		if !m.Distribute && r.rotation.yaw == 0 && identityTuning {
 			if ch := slices.Index(r.labels, label); ch >= 0 {
 				g[ch] = o.Gain
 				return g
@@ -202,7 +204,50 @@ func (r *Renderer) pan(m *Metadata, index int, o Object) gains {
 			}
 		}
 	}
-	p = r.rotation.apply(p)
+	if hs := tuning.HeightScale; hs != 0 && hs != 1 {
+		p.z = min(max(p.z*hs, -1), 1)
+	}
+	var distGain, focusGain float32 = 1, 1
+	var rx, ry, rz float32
+	if tuning.Offset != [3]float32{} {
+		rx, ry, rz = 2*p.x-1, 1-2*p.y, p.z
+		origDist := float32(math.Sqrt(float64(rx*rx + ry*ry + rz*rz)))
+		rx -= tuning.Offset[0]
+		ry -= tuning.Offset[1]
+		rz -= tuning.Offset[2]
+		dist := float32(math.Sqrt(float64(rx*rx + ry*ry + rz*rz)))
+		if origDist > 1e-4 {
+			distGain = min(max(1/max(float32(0.35), dist/origDist), 0.25), 2.0)
+		}
+		if r.rotation.yaw != 0 {
+			xy := complex(rx, ry) * r.rotation.yaw
+			rx, ry = real(xy), imag(xy)
+			yz := complex(ry, rz) * r.rotation.pitch
+			ry, rz = real(yz), imag(yz)
+			xz := complex(rx, rz) * r.rotation.roll
+			rx, rz = real(xz), imag(xz)
+		}
+		if wall := max(abs(rx), abs(ry), abs(rz)); wall > 0 {
+			f := 1 / wall
+			p = position{(rx*f + 1) / 2, (1 - ry*f) / 2, rz * f}
+		} else {
+			p = position{0.5, 0.5, 0}
+		}
+	} else {
+		p = r.rotation.apply(p)
+		if tuning.Focus > 0 {
+			rx, ry, rz = 2*p.x-1, 1-2*p.y, p.z
+		}
+	}
+	if tuning.Focus > 0 {
+		norm := float64(rx*rx + ry*ry + rz*rz)
+		if norm > 1e-8 {
+			cosTheta := min(max(float64(ry)/math.Sqrt(norm), -1), 1)
+			db := float64(tuning.Focus) * (-15.0 + 21.0*math.Pow((cosTheta+1.0)/2.0, 4.0))
+			focusGain = float32(math.Pow(10.0, db/20.0))
+		}
+	}
+	effGain := o.Gain * distGain * focusGain
 	if !o.Elevation {
 		p.z = 0
 	}
@@ -251,11 +296,11 @@ func (r *Renderer) pan(m *Metadata, index int, o Object) gains {
 	if o.Snap || power == 0 {
 		g = gains{}
 		if nearest >= 0 {
-			g[nearest] = o.Gain
+			g[nearest] = effGain
 		}
 		return g
 	}
-	scale := o.Gain / float32(math.Sqrt(float64(power)))
+	scale := effGain / float32(math.Sqrt(float64(power)))
 	for i := range g {
 		g[i] *= scale
 	}

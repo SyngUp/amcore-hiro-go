@@ -104,9 +104,18 @@ func paramsForRoom(mode BinauralRoom) (roomParams, bool) {
 }
 
 type binauralRoom struct {
-	mode   BinauralRoom
-	p      roomParams
-	delays [len(baseEarlyTaps)]int
+	mode       BinauralRoom
+	p          roomParams
+	startP     roomParams
+	targetP    roomParams
+	delays     [len(baseEarlyTaps)]int
+	prevDelays [len(baseEarlyTaps)]int
+	delayFade  bool
+	paramRem   int
+
+	wet       float32
+	wetTarget float32
+	wetRem    int
 
 	// Pre-HRIR early reflection state
 	earlyRing [len(virtualSpeakers)][earlyBufLen]float32
@@ -130,12 +139,84 @@ func newBinauralRoom(mode BinauralRoom) *binauralRoom {
 	if !ok {
 		return nil
 	}
-	r := &binauralRoom{mode: mode, p: p}
+	r := &binauralRoom{
+		mode:      mode,
+		p:         p,
+		targetP:   p,
+		wet:       1,
+		wetTarget: 1,
+	}
 	for i, tap := range baseEarlyTaps {
 		d := int(float32(tap.delay) * p.delayScale)
 		r.delays[i] = min(max(d, 32), earlyBufMask-1)
 	}
+	r.prevDelays = r.delays
 	return r
+}
+
+func lerpRoomParams(a, b roomParams, t float32) roomParams {
+	return roomParams{
+		earlyScale: a.earlyScale + (b.earlyScale-a.earlyScale)*t,
+		delayScale: a.delayScale + (b.delayScale-a.delayScale)*t,
+		earlyLP:    a.earlyLP + (b.earlyLP-a.earlyLP)*t,
+		lateSend:   a.lateSend + (b.lateSend-a.lateSend)*t,
+		lateWet:    a.lateWet + (b.lateWet-a.lateWet)*t,
+		feedback:   a.feedback + (b.feedback-a.feedback)*t,
+		damp:       a.damp + (b.damp-a.damp)*t,
+	}
+}
+
+func (r *binauralRoom) setMode(mode BinauralRoom, crossfade int) {
+	if mode == RoomDry {
+		r.mode = RoomDry
+		r.wetTarget = 0
+		if r.wet == 0 {
+			r.wetRem = 0
+			r.reset()
+			return
+		}
+		r.wetRem = max(crossfade, 1)
+		return
+	}
+	tp, ok := paramsForRoom(mode)
+	if !ok {
+		return
+	}
+	wasOff := r.wet == 0 && r.wetTarget == 0
+	r.mode = mode
+	if wasOff {
+		r.reset()
+		r.p = tp
+		r.targetP = tp
+		for i, tap := range baseEarlyTaps {
+			d := int(float32(tap.delay) * tp.delayScale)
+			r.delays[i] = min(max(d, 32), earlyBufMask-1)
+		}
+		r.prevDelays = r.delays
+		r.delayFade = false
+		r.paramRem = 0
+		r.wet = 0
+		r.wetTarget = 1
+		r.wetRem = max(crossfade, 1)
+		return
+	}
+	r.startP = r.p
+	r.targetP = tp
+	r.prevDelays = r.delays
+	for i, tap := range baseEarlyTaps {
+		d := int(float32(tap.delay) * tp.delayScale)
+		r.delays[i] = min(max(d, 32), earlyBufMask-1)
+	}
+	r.delayFade = r.prevDelays != r.delays
+	r.paramRem = max(crossfade, 1)
+	r.wetTarget = 1
+	if r.wet < 1 {
+		r.wetRem = max(crossfade, 1)
+	}
+}
+
+func (r *binauralRoom) active() bool {
+	return r != nil && (r.wet > 0 || r.wetTarget > 0)
 }
 
 func (r *binauralRoom) reset() {
@@ -153,14 +234,38 @@ func (r *binauralRoom) reset() {
 // injectEarly adds wall/ceiling early reflections directly into the interleaved
 // 12-channel virtual 7.1.4 buffer (in place) before HRIR convolution.
 func (r *binauralRoom) injectEarly(virtual []float32, frames int) {
-	if r == nil {
+	if !r.active() {
 		return
 	}
-	alpha := r.p.earlyLP
-	oneMinus := 1 - alpha
-	scale := r.p.earlyScale
+	wetStep := float32(0)
+	if r.wetRem > 0 {
+		wetStep = (r.wetTarget - r.wet) / float32(r.wetRem)
+	}
+	curWet := r.wet
+	curWetRem := r.wetRem
+	curParamRem := r.paramRem
+	p := r.p
 
 	for f := range frames {
+		if curWetRem > 0 {
+			curWet += wetStep
+			curWetRem--
+			if curWetRem == 0 {
+				curWet = r.wetTarget
+			}
+		}
+		var dFade float32 = 1
+		if curParamRem > 0 {
+			curParamRem--
+			t := float32(poseRampSamples-curParamRem) / float32(poseRampSamples)
+			t = min(max(t, 0), 1)
+			p = lerpRoomParams(r.startP, r.targetP, t)
+			dFade = t
+		}
+		alpha := p.earlyLP
+		oneMinus := 1 - alpha
+		scale := p.earlyScale * curWet
+
 		base := f * maxSpeakers
 		pos := r.earlyPos
 		// Record current direct virtual speaker energy through wall absorption LP.
@@ -171,10 +276,20 @@ func (r *binauralRoom) injectEarly(virtual []float32, frames int) {
 			r.earlyRing[ch][pos] = y
 		}
 		// Sum delayed early reflections into target virtual speakers.
-		for i, tap := range baseEarlyTaps {
-			rd := (pos - r.delays[i]) & earlyBufMask
-			v := r.earlyRing[tap.srcIdx][rd] * tap.gain * scale
-			virtual[base+virtualSpeakers[tap.dstIdx]] += v
+		if r.delayFade && dFade < 1 {
+			invFade := 1 - dFade
+			for i, tap := range baseEarlyTaps {
+				prev := r.earlyRing[tap.srcIdx][(pos-r.prevDelays[i])&earlyBufMask]
+				cur := r.earlyRing[tap.srcIdx][(pos-r.delays[i])&earlyBufMask]
+				v := (prev*invFade + cur*dFade) * tap.gain * scale
+				virtual[base+virtualSpeakers[tap.dstIdx]] += v
+			}
+		} else {
+			for i, tap := range baseEarlyTaps {
+				rd := (pos - r.delays[i]) & earlyBufMask
+				v := r.earlyRing[tap.srcIdx][rd] * tap.gain * scale
+				virtual[base+virtualSpeakers[tap.dstIdx]] += v
+			}
 		}
 		r.earlyPos = (pos + 1) & earlyBufMask
 	}
@@ -183,16 +298,43 @@ func (r *binauralRoom) injectEarly(virtual []float32, frames int) {
 // addLate mixes a stereo-decorrelated 4-line Hadamard FDN tail into interleaved
 // stereo dst in place.
 func (r *binauralRoom) addLate(dst []float32) {
-	if r == nil {
+	if !r.active() {
 		return
 	}
-	send := r.p.lateSend
-	wet := r.p.lateWet
-	fb := r.p.feedback
-	damp := r.p.damp
-	keep := 1 - damp
+	wetStep := float32(0)
+	if r.wetRem > 0 {
+		wetStep = (r.wetTarget - r.wet) / float32(r.wetRem)
+	}
+	p := r.p
 
 	for i := 0; i+1 < len(dst); i += 2 {
+		if r.wetRem > 0 {
+			r.wet += wetStep
+			r.wetRem--
+			if r.wetRem == 0 {
+				r.wet = r.wetTarget
+			}
+		}
+		if r.paramRem > 0 {
+			r.paramRem--
+			if r.paramRem == 0 {
+				p = r.targetP
+				r.p = p
+				r.delayFade = false
+				r.prevDelays = r.delays
+			} else {
+				t := float32(poseRampSamples-r.paramRem) / float32(poseRampSamples)
+				t = min(max(t, 0), 1)
+				p = lerpRoomParams(r.startP, r.targetP, t)
+				r.p = p
+			}
+		}
+		send := p.lateSend
+		wet := p.lateWet * r.wet
+		fb := p.feedback
+		damp := p.damp
+		keep := 1 - damp
+
 		inL, inR := dst[i]*send, dst[i+1]*send
 
 		y0 := r.d0[r.p0]
@@ -233,5 +375,8 @@ func (r *binauralRoom) addLate(dst []float32) {
 
 		dst[i] += (y0 + y2) * wet
 		dst[i+1] += (y1 - y3) * wet
+	}
+	if r.wet == 0 && r.wetTarget == 0 && r.wetRem == 0 {
+		r.reset()
 	}
 }

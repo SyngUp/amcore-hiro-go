@@ -201,3 +201,95 @@ func TestStereoInventoryLegacyHEAppearsOnce(t *testing.T) {
 		t.Fatalf("legacy HE inventory: %+v", got)
 	}
 }
+
+func TestStreamInventoryAndEC3Selection(t *testing.T) {
+	t.Parallel()
+	const catalog = "https://audio.apple.com/master"
+	master := makeMasterPlaylist(
+		`#EXT-X-STREAM-INF:AUDIO="audio-alac-stereo-192000-24",BANDWIDTH=4000000`, "192",
+		`#EXT-X-STREAM-INF:AUDIO="audio-alac-stereo-48000-24",BANDWIDTH=1000000`, "48",
+		`#EXT-X-STREAM-INF:AUDIO="audio-atmos-2768",CODECS="ec-3",BANDWIDTH=768000`, "ec3",
+		`#EXT-X-STREAM-INF:AUDIO="audio-stereo-256-binaural"`, "bin",
+		`#EXT-X-STREAM-INF:AUDIO="audio-stereo-256-downmix"`, "mix",
+		`#EXT-X-STREAM-INF:AUDIO="audio-stereo-256"`, "aac",
+		`#EXT-X-STREAM-INF:AUDIO="audio-HE-stereo-64"`, "he",
+	)
+	hints := AudioHints{MasterKnown: true, MasterURL: catalog, TraitsKnown: true, Traits: []string{"atmos", "lossless", "hi-res-lossless"}}
+	media := 0
+	opts := EnhancedSelectOptions{
+		FetchText: func(_ context.Context, uri string) (string, error) {
+			if uri == catalog {
+				return master, nil
+			}
+			media++
+			return makeMediaPlaylist("audio.mp4"), nil
+		},
+	}
+
+	// Stereo inventory still excludes atmos-ec3.
+	stereoOnly, err := ResolveStereoStreams(t.Context(), hints, opts)
+	if err != nil || len(stereoOnly) != 6 || media != 0 {
+		t.Fatalf("ResolveStereoStreams = %+v, err=%v, media=%d", stereoOnly, err, media)
+	}
+
+	// Spatial inventory includes atmos-ec3 in canonical order.
+	streams, err := ResolveStreams(t.Context(), hints, opts)
+	if err != nil || media != 0 {
+		t.Fatalf("ResolveStreams err=%v, media=%d", err, media)
+	}
+	wantSlots := []string{"hires", "lossless", "atmos-ec3", "atmos-binaural", "atmos-downmix", "high", "efficient"}
+	if len(streams) != len(wantSlots) {
+		t.Fatalf("got %d streams %+v, want %v", len(streams), streams, wantSlots)
+	}
+	for i, w := range wantSlots {
+		if streams[i].Slot != w {
+			t.Fatalf("slot[%d] = %q, want %q (%+v)", i, streams[i].Slot, w, streams[i])
+		}
+	}
+	if streams[2].Codec != "ec3" || streams[2].BitRate != 768000 {
+		t.Fatalf("atmos-ec3 stream = %+v, want codec=ec3 bitrate=768000", streams[2])
+	}
+
+	// Round-trip every spatial slot including atmos-ec3.
+	for _, s := range streams {
+		selected, got, err := (StreamRequest{Slot: s.Slot}).Select(t.Context(), hints, opts)
+		if err != nil || selected.Source != "catalog" || selected.Variant.Audio != s.AudioGroup ||
+			got.RequestedQuality != s.Slot || got.ActualQuality != s.Slot || got.Codec != s.Codec || got.FallbackReason != "" {
+			t.Fatalf("StreamRequest{Slot:%q}: sel=%+v res=%+v err=%v", s.Slot, selected, got, err)
+		}
+	}
+
+	// StreamRequest accepts AtmosEC3 while StereoRequest strips it.
+	_, gotEC3, err := (StreamRequest{Level: "hires", Atmos: AtmosEC3}).Select(t.Context(), hints, opts)
+	if err != nil || gotEC3.RequestedQuality != "atmos-ec3" || gotEC3.ActualQuality != "atmos-ec3" || gotEC3.Codec != "ec3" {
+		t.Fatalf("StreamRequest{Atmos:ec3}: %+v err=%v", gotEC3, err)
+	}
+	_, gotStereo, err := (StereoRequest{Level: "hires", Atmos: AtmosEC3}).Select(t.Context(), hints, opts)
+	if err != nil || gotStereo.RequestedQuality != "hires" || gotStereo.ActualQuality != "hires" || gotStereo.Codec != "alac" {
+		t.Fatalf("StereoRequest{Atmos:ec3} should strip ec3: %+v err=%v", gotStereo, err)
+	}
+
+	// Unknown slots remain rejected.
+	if _, _, err := (StreamRequest{Slot: "ac3"}).Select(t.Context(), hints, opts); !errors.Is(err, ErrQualityUnavailable) {
+		t.Fatalf("StreamRequest{Slot:ac3} err=%v, want ErrQualityUnavailable", err)
+	}
+
+	// Track without ec-3 falls back cleanly from AtmosEC3 to hires ALAC.
+	noEC3Master := makeMasterPlaylist(
+		`#EXT-X-STREAM-INF:AUDIO="audio-alac-stereo-192000-24",BANDWIDTH=4000000`, "192",
+		`#EXT-X-STREAM-INF:AUDIO="audio-stereo-256"`, "aac",
+	)
+	noEC3Opts := EnhancedSelectOptions{
+		FetchText: func(_ context.Context, uri string) (string, error) {
+			if uri == catalog {
+				return noEC3Master, nil
+			}
+			return makeMediaPlaylist("audio.mp4"), nil
+		},
+	}
+	noEC3Hints := AudioHints{MasterKnown: true, MasterURL: catalog, TraitsKnown: false}
+	_, fb, err := (StreamRequest{Level: "hires", Atmos: AtmosEC3}).Select(t.Context(), noEC3Hints, noEC3Opts)
+	if err != nil || fb.RequestedQuality != "atmos-ec3" || fb.ActualQuality != "hires" || fb.FallbackReason != FallbackUnavailable {
+		t.Fatalf("StreamRequest fallback without ec-3: %+v err=%v", fb, err)
+	}
+}

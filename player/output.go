@@ -161,20 +161,24 @@ type SignalPath struct {
 	SpatialRequested spatial.Layout          `json:"spatialRequested,omitempty"`
 	// SpatialFallback covers a different source rendition or an active
 	// output with a different speaker map, even at the same channel count.
-	SpatialFallback     bool               `json:"spatialFallback,omitempty"`
-	Source              Format             `json:"source"`
-	Decoded             Format             `json:"decoded"`
-	PCM                 string             `json:"pcm,omitempty"`
-	Verified            bool               `json:"verified"`
-	Output              audio.OutputStatus `json:"output"`
-	SoundCheck          bool               `json:"soundCheck"`
-	Gain                float64            `json:"gain"`
-	Speed               float64            `json:"speed"`
-	DSP                 bool               `json:"dsp"`
-	Resampled           bool               `json:"resampled"`
-	BitPerfectRequested bool               `json:"bitPerfectRequested"`
-	BitPerfect          bool               `json:"bitPerfect"`
-	HeadTracking        bool               `json:"headTracking,omitempty"`
+	SpatialFallback     bool                 `json:"spatialFallback,omitempty"`
+	Source              Format               `json:"source"`
+	Decoded             Format               `json:"decoded"`
+	PCM                 string               `json:"pcm,omitempty"`
+	Verified            bool                 `json:"verified"`
+	Output              audio.OutputStatus   `json:"output"`
+	SoundCheck          bool                 `json:"soundCheck"`
+	Gain                float64              `json:"gain"`
+	Speed               float64              `json:"speed"`
+	DSP                 bool                 `json:"dsp"`
+	Resampled           bool                 `json:"resampled"`
+	BitPerfectRequested bool                 `json:"bitPerfectRequested"`
+	BitPerfect          bool                 `json:"bitPerfect"`
+	HeadTracking        bool                 `json:"headTracking,omitempty"`
+	SpatialInteractive  bool                 `json:"spatialInteractive,omitempty"`
+	BinauralHead        string               `json:"binauralHead,omitempty"`
+	BinauralRoom        spatial.BinauralRoom `json:"binauralRoom,omitempty"`
+	BinauralDynamics    bool                 `json:"binauralDynamics,omitempty"`
 }
 
 // SignalPath reports the current audio chain, including the distinction
@@ -188,8 +192,18 @@ func (e *Engine) SignalPath() SignalPath {
 		DSP:                 e.dsp.active(),
 		BitPerfectRequested: e.directID != "",
 		HeadTracking:        e.spatialLayout == spatial.Binaural && e.headTracker != nil,
+		SpatialInteractive:  e.spatialInteractive,
 	}
 	path.SpatialRequested = e.spatialLayout
+	if e.spatialLayout == spatial.Binaural {
+		head := e.binauralOpts.Head
+		if head == "" && len(e.binauralOpts.CustomIR) == 0 {
+			head = spatial.DefaultHeadModel
+		}
+		path.BinauralHead = head
+		path.BinauralRoom = e.binauralOpts.Room
+		path.BinauralDynamics = e.binauralOpts.Dynamics
+	}
 	h := e.cur
 	if h == nil {
 		return path

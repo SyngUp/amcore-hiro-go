@@ -26,6 +26,12 @@ type flusher interface {
 	flush() (faded time.Duration, err error)
 }
 
+// A latencySetter adjusts its buffered lead time on the fly without closing
+// and reopening the audio device (avoiding dropouts on latency transitions).
+type latencySetter interface {
+	setLatency(l Latency)
+}
+
 // A holder is a device that knows how many frames it holds, written and
 // not yet heard, just after it took a write, and whether it is sure of
 // them: one that measures them is only after a while. A device without it
@@ -116,10 +122,10 @@ var reopens int
 // mixFor mixes into buf for an output open at latency lat, rate and layout the
 // gen-th time it was told to open, and reports whether anything plays; it
 // mixes nothing, and says why, once the output is to open again.
-func mixFor(buf []float32, lat Latency, rate int, layout speakerLayout, gen int, started bool) (busy bool, why reopen) {
+func mixFor(buf []float32, lat Latency, rate int, layout speakerLayout, gen int, started, liveLatency bool) (busy bool, why reopen) {
 	mu.Lock()
 	defer mu.Unlock()
-	if testMode || latency != lat || reopens != gen {
+	if testMode || (!liveLatency && latency != lat) || reopens != gen {
 		return false, stop
 	}
 	if flushAsked {
@@ -199,10 +205,10 @@ func takeFlush() bool {
 // parkedFor says what a device holding nothing does next, open at latency
 // lat, rate and layout the gen-th time: wait, while no player plays, or open
 // again, as mixFor would have it; else it mixes on.
-func parkedFor(lat Latency, rate int, layout speakerLayout, gen int) (wait, reopen bool) {
+func parkedFor(lat Latency, rate int, layout speakerLayout, gen int, liveLatency bool) (wait, reopen bool) {
 	mu.Lock()
 	defer mu.Unlock()
-	if testMode || latency != lat || reopens != gen {
+	if testMode || (!liveLatency && latency != lat) || reopens != gen {
 		return false, true
 	}
 	wr, wl := wantedFormat()
@@ -340,6 +346,7 @@ func run() {
 		idle, idled, checked := time.Duration(0), false, time.Duration(0)
 		per := frames(int64(n), opened)
 		f, _ := dev.(flusher)
+		ls, _ := dev.(latencySetter)
 		// AudioQueue holds the initial writes without playing any of them
 		// until it has filled all buffers, including after a flush.
 		pre, _ := dev.(interface{ prefilling() bool })
@@ -351,6 +358,12 @@ func run() {
 		parked, empty := false, false
 		defaultChanged := false
 		for {
+			if ls != nil {
+				if curLat := outputLatency(); curLat != lat {
+					lat = curLat
+					ls.setLatency(lat)
+				}
+			}
 			if takeFlush() && f != nil {
 				faded, err := f.flush()
 				if err != nil {
@@ -362,7 +375,7 @@ func run() {
 			if parked {
 				// Until something plays, or the device has been idle
 				// for as long as it stays open.
-				if wait, reopen := parkedFor(lat, rate, requested, gen); reopen {
+				if wait, reopen := parkedFor(lat, rate, requested, gen, ls != nil); reopen {
 					break
 				} else if wait {
 					start := time.Now()
@@ -383,7 +396,7 @@ func run() {
 				}
 				parked = false
 			}
-			busy, why := mixFor(buf, lat, rate, requested, gen, pre == nil || !pre.prefilling())
+			busy, why := mixFor(buf, lat, rate, requested, gen, pre == nil || !pre.prefilling(), ls != nil)
 			if why == flushPending {
 				continue
 			}

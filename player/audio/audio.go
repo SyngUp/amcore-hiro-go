@@ -767,16 +767,27 @@ func (l Latency) ahead() time.Duration {
 	return 40 * time.Millisecond
 }
 
-// SetLatency sets how far ahead the output mixes. An output already open
-// opens again, which drops what it held.
+// SetLatency sets how far ahead the output mixes. Platforms that do not support
+// live latency adjustments reopen the output device, which drops what it held.
 func SetLatency(l Latency) {
 	mu.Lock()
 	defer mu.Unlock()
 	if l != LatencyPlayback {
 		l = LatencyInteractive
 	}
-	latency = l
+	if latency != l {
+		latency = l
+		signalOutput()
+	}
 }
+
+// CurrentLatency returns the currently configured output latency mode.
+func CurrentLatency() Latency { return outputLatency() }
+
+// SupportsLiveLatency reports whether the active platform's audio output can
+// transition between LatencyPlayback and LatencyInteractive without reopening
+// the device or dropping buffered audio.
+func SupportsLiveLatency() bool { return runtime.GOOS == "js" }
 
 // outputLatency returns the latency set.
 func outputLatency() Latency {
