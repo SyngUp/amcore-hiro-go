@@ -73,6 +73,7 @@ type stream struct {
 	ring      []float32 // frames of keep channels
 	target    int       // samples requested for a scheduled crossfade
 	maxAhead  int       // optional decoded read-ahead cap in samples (0 = full ring)
+	minWrite  int       // minimum source frames required for a single output write
 	prebuffer int       // samples required before the first read
 	priming   bool      // after an open or seek, never on a loop wrap
 	notify    bool      // output is waiting for decoded samples
@@ -91,8 +92,12 @@ type stream struct {
 }
 
 func newStream(d Decoder, prebuffer, maxAhead int) *stream {
+	return newStreamWithFloor(d, prebuffer, maxAhead, 0)
+}
+
+func newStreamWithFloor(d Decoder, prebuffer, maxAhead, minWrite int) *stream {
 	ch := max(d.Channels(), 1)
-	s := &stream{d: d, channels: ch, keep: min(ch, MaxChannels), seekTo: -1}
+	s := &stream{d: d, channels: ch, keep: min(ch, MaxChannels), minWrite: max(minWrite, 0), seekTo: -1}
 	if capability, ok := d.(interface{ Seekable() bool }); ok {
 		s.linear = !capability.Seekable()
 	}
@@ -118,17 +123,43 @@ func (s *stream) readLimit() (limit, block int) {
 	limit = len(s.ring)
 	block = decodeBlockFrames
 	if s.maxAhead > 0 && s.maxAhead < limit && s.target <= len(s.ring) {
-		limit = s.maxAhead
-		if limit/s.keep <= 2*decodeBlockFrames {
+		capFrames := s.maxAhead / s.keep
+		if s.minWrite > 0 {
+			// Ensure a capped stream always holds at least one full output
+			// write plus one decode block of headroom so decode() refills past
+			// a full write before sleeping instead of leaving zeroed tails.
 			block = lowLatencyBlockFrames
+			if capFrames > 2*decodeBlockFrames || s.minWrite+lowLatencyBlockFrames > 2*decodeBlockFrames {
+				block = decodeBlockFrames
+			}
+			capFrames = max(capFrames, s.minWrite+block)
+		} else if capFrames <= 2*decodeBlockFrames {
+			block = lowLatencyBlockFrames
+		}
+		if capFrames*s.keep < limit {
+			limit = capFrames * s.keep
+		} else {
+			block = decodeBlockFrames
 		}
 	}
 	return limit, block
 }
 
-func (s *stream) setMaxAhead(frames int) {
+func (s *stream) setMinWrite(frames int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	frames = max(frames, 0)
+	if s.minWrite == frames {
+		return
+	}
+	s.minWrite = frames
+	s.cond.Signal()
+}
+
+func (s *stream) setMaxAhead(frames, minWrite int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.minWrite = max(minWrite, 0)
 	if frames <= 0 {
 		s.maxAhead = 0
 	} else {

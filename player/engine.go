@@ -467,6 +467,18 @@ func headtrackMaxAheadFrames(sampleRate int) int {
 	return max(spatial.Samples+512, sampleRate/24)
 }
 
+func spatialMaxAheadFrames(sampleRate int) int {
+	low := headtrackMaxAheadFrames(sampleRate)
+	if audio.CurrentLatency() != audio.LatencyPlayback {
+		return low
+	}
+	// Under LatencyPlayback (250 ms), output backends such as macOS AudioQueue
+	// mix in ~64 ms chunks (3072 frames @ 48 kHz). Keep at least ~83 ms of
+	// decoded headroom so interactive spatial mode stays responsive without
+	// starving a single playback buffer write before or after device open.
+	return max(low, sampleRate/12)
+}
+
 func (e *Engine) applySpatialModeLocked() {
 	headTrack := e.spatialLayout == spatial.Binaural && e.headTracker != nil
 	if headTrack {
@@ -498,10 +510,10 @@ func (e *Engine) applySpatialModeLocked() {
 	}
 	if e.lowLatencySpatialLocked() {
 		if e.cur != nil && e.cur.decoded.Spatial == spatial.Binaural {
-			e.cur.Player.SetMaxAhead(headtrackMaxAheadFrames(e.cur.decoded.SampleRate))
+			e.cur.Player.SetMaxAhead(spatialMaxAheadFrames(e.cur.decoded.SampleRate))
 		}
 		if e.ahead != nil && e.ahead.handle != nil && e.ahead.handle.decoded.Spatial == spatial.Binaural {
-			e.ahead.handle.Player.SetMaxAhead(headtrackMaxAheadFrames(e.ahead.handle.decoded.SampleRate))
+			e.ahead.handle.Player.SetMaxAhead(spatialMaxAheadFrames(e.ahead.handle.decoded.SampleRate))
 		}
 		return
 	}
@@ -1184,7 +1196,7 @@ func (e *Engine) decodeTrack(ctx context.Context, req TrackRequest, dl *Download
 	prebuffer, maxAhead := 0, 0
 	if format.Spatial == spatial.Binaural && lowLatency {
 		prebuffer = spatial.Samples
-		maxAhead = headtrackMaxAheadFrames(format.SampleRate)
+		maxAhead = spatialMaxAheadFrames(format.SampleRate)
 	} else if format.Spatial != "" {
 		// A fresh playback device can consume its entire 250 ms queue
 		// immediately. Keep two more 40 ms writes ready so the first
@@ -1265,7 +1277,7 @@ func (e *Engine) Activate(h *TrackHandle, req ActivationRequest) (Activation, er
 		h.spatial.SetTelemetry(e.telemetryActiveLocked())
 		if h.decoded.Spatial == spatial.Binaural {
 			if e.lowLatencySpatialLocked() {
-				h.Player.SetMaxAhead(headtrackMaxAheadFrames(h.decoded.SampleRate))
+				h.Player.SetMaxAhead(spatialMaxAheadFrames(h.decoded.SampleRate))
 			} else {
 				h.Player.SetMaxAhead(0)
 			}

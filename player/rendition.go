@@ -150,7 +150,7 @@ func (e *Engine) replaceRendition(old, h *TrackHandle, token uint64, offset int6
 		h.spatial.SetTelemetry(e.telemetryActiveLocked())
 	}
 	if e.lowLatencySpatialLocked() && h.decoded.Spatial == spatial.Binaural {
-		h.Player.SetMaxAhead(headtrackMaxAheadFrames(h.decoded.SampleRate))
+		h.Player.SetMaxAhead(spatialMaxAheadFrames(h.decoded.SampleRate))
 	}
 	e.pauseGen++
 	e.seekGen++

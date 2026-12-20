@@ -313,13 +313,13 @@ func run() {
 		}
 		if err != nil {
 			actual = stereoLayout
-			setFormat(opened, actual)
-			setErr(err)
 			dev, n = standIn(err != errUnsupported, opened), nullFrames(opened)
+			setFormat(opened, actual, n)
+			setErr(err)
 			// It holds nothing: what it takes is heard as it takes it.
 			setHeld(0, false)
 		} else {
-			setFormat(opened, actual)
+			setFormat(opened, actual, n)
 		}
 		// What the device holds, as it says, or else as it was asked to;
 		// one not sure yet is asked again as it plays.
@@ -467,6 +467,7 @@ func run() {
 			rewindHeard(0)
 		}
 		dev.close()
+		clearWriteFrames()
 		routeClosed()
 		if idled {
 			restoreDevice()

@@ -57,12 +57,49 @@ func wantedFormat() (int, speakerLayout) {
 	return wanted, wantedLayout
 }
 
-func setFormat(rate int, layout speakerLayout) {
+func writeFloorFor(voiceRate, speed float64) int {
+	if outWriteFrames <= 0 || sampleRate <= 0 || voiceRate <= 0 || speed <= 0 {
+		return 0
+	}
+	return int(math.Ceil(float64(outWriteFrames)*voiceRate*speed/float64(sampleRate))) + 3
+}
+
+func (v *voice) writeFloorLocked() int {
+	return writeFloorFor(v.rate, v.speed)
+}
+
+func (v *voice) syncMinWriteLocked() {
+	if s, ok := v.src.(*stream); ok {
+		s.setMinWrite(v.writeFloorLocked())
+	}
+}
+
+func syncStreamWriteFloorsLocked() {
+	for _, v := range voices {
+		v.syncMinWriteLocked()
+		if v.link != nil && v.link.next != nil && v.link.next.v != nil {
+			v.link.next.v.syncMinWriteLocked()
+		}
+	}
+}
+
+func setFormat(rate int, layout speakerLayout, writeFrames int) {
 	mu.Lock()
 	defer mu.Unlock()
 	if !testMode {
 		sampleRate, rampFrames = rate, max(rate/200, 1)
 		outChannels, outLayout = layout.channels(), layout
+		outWriteFrames = max(writeFrames, 0)
+		syncStreamWriteFloorsLocked()
+	}
+}
+
+func clearWriteFrames() {
+	mu.Lock()
+	defer mu.Unlock()
+	if !testMode {
+		outWriteFrames = 0
+		syncStreamWriteFloorsLocked()
 	}
 }
 

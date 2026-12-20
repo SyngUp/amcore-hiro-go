@@ -46,10 +46,11 @@ const defaultRate = 48000
 
 // The output's format and ramp length (5 ms), under mu: the device open runs at it.
 var (
-	sampleRate  = defaultRate
-	outChannels = channels
-	outLayout   = stereoLayout
-	rampFrames  = defaultRate / 200
+	sampleRate     = defaultRate
+	outChannels    = channels
+	outLayout      = stereoLayout
+	outWriteFrames = 0
+	rampFrames     = defaultRate / 200
 )
 
 // The rates the output opens at. A player's beyond them plays resampled.
@@ -287,7 +288,10 @@ func NewPlayerWithBuffer(d Decoder, prebuffer, maxAhead int) *Player {
 	// Snapshot all metadata before the decode goroutine owns the decoder.
 	rate, ch, length := d.SampleRate(), min(max(d.Channels(), 1), MaxChannels), d.Len()
 	layout := layoutFor(ch, ChannelMask(d))
-	s := newStream(d, prebuffer, maxAhead)
+	mu.Lock()
+	minWrite := writeFloorFor(float64(rate), 1)
+	mu.Unlock()
+	s := newStreamWithFloor(d, prebuffer, maxAhead, minWrite)
 	p := newPlayer(s, rate, ch, length)
 	p.v.layout = layout
 	// A player dropped while paused would leave its decoder waiting; one
@@ -307,8 +311,10 @@ func NewPlayerWithBuffer(d Decoder, prebuffer, maxAhead int) *Player {
 // SetMaxAhead adjusts the decoded read-ahead cap in source frames on a live
 // streaming player. Nonpositive values restore the full 1-second ring buffer.
 func (p *Player) SetMaxAhead(frames int) {
+	mu.Lock()
+	defer mu.Unlock()
 	if s, ok := p.v.src.(*stream); ok {
-		s.setMaxAhead(frames)
+		s.setMaxAhead(frames, p.v.writeFloorLocked())
 	}
 }
 
@@ -396,6 +402,7 @@ func (p *Player) Start(fadeIn time.Duration) error {
 		v.active = true
 		voices = append(voices, v)
 	}
+	v.syncMinWriteLocked()
 	// Also for one still among the voices: the output may be waiting,
 	// holding nothing, for a player to play (PauseAtOnce).
 	wakeOutput()
@@ -620,6 +627,7 @@ func (p *Player) SetSpeed(s float64) *Player {
 	}
 	if s > 0 && !math.IsInf(s, 0) {
 		p.v.speed = min(s, 16)
+		p.v.syncMinWriteLocked()
 	}
 	return p
 }

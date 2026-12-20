@@ -67,6 +67,7 @@ func (p *Player) ReplaceBuffered(next *Player, playing bool, offset int64) (bool
 		a.joinRamp, b.joinRamp = sampleRate*35/1000, sampleRate*35/1000
 		voices = append(voices, b)
 	}
+	b.syncMinWriteLocked()
 	return true, nil
 }
 
