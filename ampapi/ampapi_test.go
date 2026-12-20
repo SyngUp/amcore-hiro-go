@@ -511,6 +511,43 @@ func TestSongsBatchChunkingCatalogAndMotionArtwork(t *testing.T) {
 	}
 }
 
+func TestFormatArtworkURLSourceSizeAndQuality(t *testing.T) {
+	t.Parallel()
+	const (
+		bbTpl  = "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/source/{w}x{h}bb.jpg"
+		tokTpl = "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/source/{w}x{h}{c}.{f}"
+		qTpl   = "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/source/{w}x{h}{c}-{q}.{f}"
+	)
+	cases := []struct {
+		name   string
+		raw    string
+		format string
+		size   string
+		want   string
+	}{
+		{"bb default jpg", bbTpl, "jpg", "5000x5000", "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/source/5000x5000bb.jpg"},
+		{"bb jpg-100", bbTpl, "jpg-100", "5000x5000", "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/source/5000x5000bb-100.jpg"},
+		{"bb original png", bbTpl, "png", ArtworkSizeOriginal, "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/source/0x0ss.png"},
+		{"bb original jpg-100", bbTpl, "jpg-100", ArtworkSizeOriginal, "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/source/0x0ss-100.jpg"},
+		{"bb original jpg", bbTpl, "jpg", ArtworkSizeOriginal, "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/source/0x0ss.jpg"},
+		{"bb 0x0ss alias", bbTpl, "png", "0x0ss", "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/source/0x0ss.png"},
+		{"bb 0x0 alias", bbTpl, "jpg-100", "0x0", "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/source/0x0ss-100.jpg"},
+		{"bb png ignores quality", bbTpl, "png-100", ArtworkSizeOriginal, "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/source/0x0ss.png"},
+		{"tok original jpg-100", tokTpl, "jpg-100", ArtworkSizeOriginal, "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/source/0x0ss-100.jpg"},
+		{"tok original png", tokTpl, "png", ArtworkSizeOriginal, "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/source/0x0ss.png"},
+		{"qTpl original jpg-100", qTpl, "jpg-100", ArtworkSizeOriginal, "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/source/0x0ss-100.jpg"},
+		{"qTpl original default jpg", qTpl, "jpg", ArtworkSizeOriginal, "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/source/0x0ss.jpg"},
+		{"literal url untouched", "https://is1-ssl.mzstatic.com/image/thumb/a.jpg", "jpg-100", ArtworkSizeOriginal, "https://is1-ssl.mzstatic.com/image/thumb/a.jpg"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := FormatArtworkURL(tc.raw, tc.format, tc.size); got != tc.want {
+				t.Fatalf("FormatArtworkURL(%q, %q, %q) = %q, want %q", tc.raw, tc.format, tc.size, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestResolveNextURLAndInitialHopSecurity(t *testing.T) {
 	var evilHit atomic.Bool
 	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

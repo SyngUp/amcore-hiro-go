@@ -1626,34 +1626,99 @@ func (c *Client) resolveNextURL(next string) (string, error) {
 	return u.String(), nil
 }
 
+// ArtworkSizeOriginal requests Apple's source-size rendition (0x0ss) without
+// resizing or cropping.
+const ArtworkSizeOriginal = "original"
+
 // FormatArtworkURL expands Apple Music artwork URL templates ({w}x{h}, {w}, {h},
-// {f}, {c}) and rewrites bb.jpg when a different image format is requested.
+// {f}, {c}, {q}) and rewrites bb.jpg for the requested format, optional JPEG
+// quality suffix (e.g. "jpg-100"), and size (including "original"/"0x0"/"0x0ss"
+// for Apple's source-size 0x0ss rendition).
 func FormatArtworkURL(artworkURL, format, size string) string {
 	if artworkURL == "" {
 		return ""
 	}
-	if format == "" {
-		format = "jpg"
+	ext, quality := parseArtworkFormat(format)
+	crop := "bb"
+	var dims, w, h string
+	if isOriginalArtworkSize(size) {
+		crop = "ss"
+		dims, w, h = "0x0", "0", "0"
+	} else {
+		s := strings.TrimSpace(size)
+		if s == "" {
+			s = "600x600"
+		}
+		var ok bool
+		w, h, ok = strings.Cut(s, "x")
+		if !ok {
+			w, h = s, s
+		}
+		dims = w + "x" + h
 	}
-	if size == "" {
-		size = "600x600"
-	}
+
 	u := artworkURL
-	if format != "jpg" && strings.Contains(u, "bb.jpg") {
-		u = strings.Replace(u, "bb.jpg", "bb."+format, 1)
+	if idx := strings.LastIndex(u, "bb.jpg"); idx >= 0 {
+		suffix := crop
+		if quality != "" {
+			suffix += "-" + quality
+		}
+		suffix += "." + ext
+		u = u[:idx] + suffix + u[idx+len("bb.jpg"):]
 	}
-	w, h, ok := strings.Cut(size, "x")
-	if !ok {
-		w, h = size, size
-	}
-	u = strings.ReplaceAll(u, "{w}x{h}", size)
+	u = strings.ReplaceAll(u, "{w}x{h}", dims)
 	u = strings.ReplaceAll(u, "{w}", w)
 	u = strings.ReplaceAll(u, "{h}", h)
-	u = strings.ReplaceAll(u, "{c}", "bb")
-	u = strings.ReplaceAll(u, "-{q}", "")
-	u = strings.ReplaceAll(u, "{q}", "80")
-	u = strings.ReplaceAll(u, "{f}", format)
+	u = strings.ReplaceAll(u, "{c}", crop)
+	if quality != "" {
+		if strings.Contains(u, "{q}") {
+			u = strings.ReplaceAll(u, "{q}", quality)
+		} else if strings.Contains(u, ".{f}") {
+			u = strings.ReplaceAll(u, ".{f}", "-"+quality+".{f}")
+		}
+	} else {
+		u = strings.ReplaceAll(u, "-{q}", "")
+		u = strings.ReplaceAll(u, "{q}", "80")
+	}
+	u = strings.ReplaceAll(u, "{f}", ext)
 	return u
+}
+
+func parseArtworkFormat(format string) (ext, quality string) {
+	f := strings.ToLower(strings.TrimSpace(format))
+	if f == "" {
+		return "jpg", ""
+	}
+	if base, q, ok := strings.Cut(f, "-"); ok && base != "" && isValidArtworkQuality(q) {
+		if base == "png" {
+			return base, ""
+		}
+		return base, q
+	}
+	return f, ""
+}
+
+func isValidArtworkQuality(q string) bool {
+	if len(q) == 0 || len(q) > 3 {
+		return false
+	}
+	n := 0
+	for i := 0; i < len(q); i++ {
+		if q[i] < '0' || q[i] > '9' {
+			return false
+		}
+		n = n*10 + int(q[i]-'0')
+	}
+	return n >= 1 && n <= 100
+}
+
+func isOriginalArtworkSize(size string) bool {
+	switch strings.ToLower(strings.TrimSpace(size)) {
+	case ArtworkSizeOriginal, "0x0", "0x0ss":
+		return true
+	default:
+		return false
+	}
 }
 
 // FetchCover downloads the first responsive cover image from artworkURLs,
