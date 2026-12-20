@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/eac3"
+	"github.com/SyngUp/amcore-hiro-go/player/internal/jsyield"
 )
 
 const (
@@ -347,6 +348,11 @@ func (s *Stream) SetPosition(frame int64) error {
 		// farther back until one ramp completes, leaving at least one more
 		// whole unit for the headphone FIR before the requested sample.
 		for i := 0; s.skip >= 2*Samples; i++ {
+			jsyield.BeforeWork()
+			var fillStart time.Time
+			if runtime.GOOS == "js" {
+				fillStart = time.Now()
+			}
 			if s.err = s.fill(); s.err != nil {
 				return s.err
 			}
@@ -362,10 +368,10 @@ func (s *Stream) SetPosition(frame int64) error {
 			if i >= 3 && s.out.reached {
 				return nil
 			}
-			if runtime.GOOS == "js" && i%2 == 1 {
+			if runtime.GOOS == "js" {
 				// Let the browser's single main thread handle UI frames &
 				// clicks during multi-packet EC-3 preroll on pause/seek.
-				time.Sleep(time.Millisecond)
+				jsyield.AfterWork(time.Since(fillStart))
 			}
 		}
 	}
@@ -471,10 +477,18 @@ func (s *Stream) Read(dst []float32) (int, error) {
 			s.err = io.EOF
 			break
 		}
+		var fillStart time.Time
+		if runtime.GOOS == "js" && s.skip > 0 {
+			jsyield.BeforeWork()
+			fillStart = time.Now()
+		}
 		s.err = s.fill()
 		drop := min(s.skip, int64(len(s.rest)/ch))
 		s.skip -= drop
 		s.rest = s.rest[int(drop)*ch:]
+		if runtime.GOOS == "js" && len(s.rest) == 0 && s.err == nil && !fillStart.IsZero() {
+			jsyield.AfterWork(time.Since(fillStart))
+		}
 	}
 	if s.err != nil {
 		return 0, s.err
