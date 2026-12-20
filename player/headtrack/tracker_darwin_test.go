@@ -4,6 +4,7 @@ package headtrack
 
 import (
 	"errors"
+	"runtime"
 	"testing"
 
 	"github.com/ebitengine/purego"
@@ -17,6 +18,11 @@ import (
 // (via Tracker.Start()) passed a freed NSString* to NSDictionary and crashed
 // with SIGSEGV.
 func TestHasMotionUsageDescriptionSurvivesAutoreleasePoolDrain(t *testing.T) {
+	// NSAutoreleasePool is thread-local, so pin this goroutine to one OS thread
+	// while pushing and draining pools.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	if _, err := purego.Dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", purego.RTLD_LAZY|purego.RTLD_GLOBAL); err != nil {
 		t.Fatalf("dlopen Foundation: %v", err)
 	}
