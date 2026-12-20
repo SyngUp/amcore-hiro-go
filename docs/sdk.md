@@ -149,7 +149,7 @@ Use `stream.Selection()` for requested and actual tiers, codec, rate, precision,
 
 Use `playback.ResolveEnhancedVariants(ctx, opts)` with an empty `Codec` to list one source's renditions without fetching media or keys. `playback.SelectEnhancedStream` requires a concrete codec and validates its media playlist. These APIs and the playback helper share source selection. If the device has no HLS master, a usable 48 kHz catalog ALAC rendition remains eligible even when a higher tier was requested. Strict Hi-Res playback still requires more than 48 kHz.
 
-Keep `DeviceManifest`, `WebPlaybackFallback` and `InvalidateDeviceManifest` on the same login. Inventory evicts stale URLs and leaves retries to the caller. Stream selection and interactive playback can refresh a stale URL once. Never log the returned URLs.
+Keep `DeviceManifest` and `InvalidateDeviceManifest` on the same login. Inventory evicts stale URLs and leaves retries to the caller. Stream selection and interactive playback can refresh a stale URL once. Never log the returned URLs.
 
 Set `Request.Ahead` for speculative preparation. Store and request-gate operations still record cooldowns and skip extra attempts. A temporary failure ends speculative preparation. Only confirmed missing codecs enter the resolver's seven-day negative cache.
 

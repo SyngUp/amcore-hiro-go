@@ -24,9 +24,10 @@ import (
 )
 
 // Native downloads a catalog song using a single authenticated client and
-// a concrete HLS codec (including ALAC, AC-3 or EC-3). Legacy AAC and HE-AAC
-// use WebPlayback on that same account. Use amsdk.Session.DownloadSong for
-// automatic tier selection, library uploads and account routing.
+// a concrete HLS codec (including ALAC, AC-3 or EC-3). Audio-only tracks
+// without Enhanced HLS fall back to Classic AAC on that same account when AAC
+// is requested. Use amsdk.Session.DownloadSong for automatic tier selection,
+// library uploads and account routing.
 func Native(ctx context.Context, c *amcore.Client, adamID, quality string, dst File) (_ *Result, err error) {
 	if c == nil {
 		return nil, errors.New("download: native client required")
@@ -35,10 +36,9 @@ func Native(ctx context.Context, c *amcore.Client, adamID, quality string, dst F
 	return native(ctx, c, adamID, quality, dst)
 }
 
-// Keep dispatch, optional WebPlayback and key acquisition on the same client.
+// Keep dispatch and key acquisition on the same client.
 type nativeClient interface {
 	Dispatch(context.Context, string) (*amcore.DispatchResult, error)
-	WebPlaybackVariants(context.Context, string) ([]hls.AudioVariant, error)
 	FetchKey(context.Context, string, string) (*amcore.KeyMaterial, error)
 	CDNHeaders() map[string]string
 	HTTPClient() *http.Client
@@ -169,9 +169,6 @@ func native(ctx context.Context, c nativeClient, adamID, quality string, dst Fil
 			title = disp.Title
 			return disp.MasterURL, nil
 		},
-		WebPlaybackFallback: func(ctx context.Context) ([]hls.AudioVariant, error) {
-			return c.WebPlaybackVariants(ctx, adamID)
-		},
 		FetchText: func(ctx context.Context, uri string) (string, error) {
 			return mediahttp.Playlist(ctx, hc, uri, headers, 8<<20)
 		},
@@ -219,8 +216,8 @@ func native(ctx context.Context, c nativeClient, adamID, quality string, dst Fil
 }
 
 func nativeKeySource(ctx context.Context, c nativeClient, adamID string, sel *playback.EnhancedSelection) (mp4.KeySource, error) {
-	// The selector already removed unrelated codec keys and the synthetic
-	// WebPlayback prefetch key. Don't fetch unused keys for segmented media.
+	// The selector already removed unrelated codec keys. Don't fetch unused
+	// keys for segmented media.
 	active := make(map[string]bool)
 	for _, seg := range sel.Media.Segments {
 		if seg.KeyURI != "" {

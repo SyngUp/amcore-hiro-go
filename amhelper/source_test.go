@@ -22,34 +22,24 @@ import (
 type refreshEngine struct {
 	hookEngine
 	invalidations atomic.Int32
-	webCalls      atomic.Int32
 }
 
 func (e *refreshEngine) InvalidateM3U8(context.Context, string) { e.invalidations.Add(1) }
-func (e *refreshEngine) WebPlaybackVariants(context.Context, string) ([]hls.AudioVariant, error) {
-	e.webCalls.Add(1)
-	path := "expired"
-	if e.invalidations.Load() > 0 {
-		path = "good"
-	}
-	return []hls.AudioVariant{{Audio: "audio-stereo-256", URI: "https://aod.itunes.apple.com/" + path}}, nil
-}
 
 func TestPrepareCatalogFallbackAndStaleRefresh(t *testing.T) {
 	fp, ct, _ := loadFairPlayGolden(t)
 	mp4, head := buildEncryptedFairPlayMP4(t, ct, 4)
 	const base = "https://aod.itunes.apple.com/"
 	for _, tc := range []struct {
-		name, device, source, query             string
-		err                                     error
-		dispatches, expired, web, invalidations int32
+		name, device, source, query        string
+		err                                error
+		dispatches, expired, invalidations int32
 	}{
-		{"no HLS", "", "catalog", "device=1&master=" + base + "catalog", amcore.ErrNoHLSPlaylist, 1, 0, 0, 0},
-		{"empty", "", "catalog", "device=1&master=" + base + "catalog", nil, 1, 0, 0, 0},
-		{"legacy", base + "track.M4P?token=old", "catalog", "device=1&master=" + base + "catalog", nil, 1, 0, 0, 0},
-		{"expired master", base + "gone", "native", "", nil, 2, 0, 0, 1},
-		{"same expired media", base + "device", "native", "master=" + base + "stale", nil, 2, 1, 0, 1},
-		{"expired web", "", "webplayback", "kind=aac", amcore.ErrNoHLSPlaylist, 1, 1, 2, 1},
+		{"no HLS", "", "catalog", "device=1&master=" + base + "catalog", amcore.ErrNoHLSPlaylist, 1, 0, 0},
+		{"empty", "", "catalog", "device=1&master=" + base + "catalog", nil, 1, 0, 0},
+		{"legacy", base + "track.M4P?token=old", "catalog", "device=1&master=" + base + "catalog", nil, 1, 0, 0},
+		{"expired master", base + "gone", "native", "", nil, 2, 0, 1},
+		{"same expired media", base + "device", "native", "master=" + base + "stale", nil, 2, 1, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var expired, dispatches, good, probes atomic.Int32
@@ -103,12 +93,12 @@ song.mp4
 					Track
 					Timings Timings
 				}
-				if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &response) != nil || response.Timings.Source != source || (tc.web == 0 && response.SampleRate != 48000) {
+				if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &response) != nil || response.Timings.Source != source || response.SampleRate != 48000 {
 					t.Fatalf("prepare %d %s", w.Code, w.Body.String())
 				}
 			}
-			if dispatches.Load() != tc.dispatches || expired.Load() != tc.expired || good.Load() != 1 || probes.Load() != 1 || e.webCalls.Load() != tc.web || e.invalidations.Load() != tc.invalidations {
-				t.Fatalf("dispatch=%d expired=%d good=%d probes=%d web=%d invalidations=%d", dispatches.Load(), expired.Load(), good.Load(), probes.Load(), e.webCalls.Load(), e.invalidations.Load())
+			if dispatches.Load() != tc.dispatches || expired.Load() != tc.expired || good.Load() != 1 || probes.Load() != 1 || e.invalidations.Load() != tc.invalidations {
+				t.Fatalf("dispatch=%d expired=%d good=%d probes=%d invalidations=%d", dispatches.Load(), expired.Load(), good.Load(), probes.Load(), e.invalidations.Load())
 			}
 		})
 	}

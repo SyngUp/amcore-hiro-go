@@ -19,18 +19,14 @@ import (
 
 type manifestEngine struct {
 	amhelper.FairPlayEngine
-	master              string
-	dispatchErr, webErr error
-	calls               atomic.Int32
+	master      string
+	dispatchErr error
+	calls       atomic.Int32
 }
 
 func (e *manifestEngine) M3U8(context.Context, string) (string, error) {
 	e.calls.Add(1)
 	return e.master, e.dispatchErr
-}
-
-func (e *manifestEngine) WebPlaybackVariants(context.Context, string) ([]hls.AudioVariant, error) {
-	return nil, e.webErr
 }
 
 func TestHelperNegativeCacheRequiresConfirmedAbsence(t *testing.T) {
@@ -53,25 +49,23 @@ func TestHelperNegativeCacheRequiresConfirmedAbsence(t *testing.T) {
 	noHLS := fairplay.ErrNoHLSPlaylist
 	for _, tc := range []struct {
 		name, catalog, device string
-		dispatchErr, webErr   error
+		dispatchErr           error
 		missing               bool
 	}{
-		{"parsed master", "", "missing", nil, nil, true},
-		{"confirmed empty legacy list", "", "", noHLS, nil, true},
-		{"empty device URL", "", "", nil, nil, false},
-		{"catalog 503 then no HLS", "busy", "", noHLS, nil, false},
-		{"catalog 503 then missing codec", "busy", "missing", nil, nil, false},
-		{"expired media then no HLS", "media", "", noHLS, nil, false},
-		{"invalid master", "", "invalid", nil, nil, false},
-		{"timeout", "", "", context.DeadlineExceeded, nil, false},
-		{"disconnect", "", "", io.ErrUnexpectedEOF, nil, false},
-		{"rate limited", "", "", ampapi.RequestError{StatusCode: 429}, nil, false},
-		{"engine codec error", "", "", hls.ErrCodecNotFound, nil, false},
-		{"web auth failure", "", "", noHLS, ampapi.ErrInvalidMediaUserToken, false},
-		{"web outage", "", "", noHLS, ampapi.RequestError{StatusCode: 503}, false},
+		{"parsed master", "", "missing", nil, true},
+		{"confirmed no HLS", "", "", noHLS, true},
+		{"empty device URL", "", "", nil, false},
+		{"catalog 503 then no HLS", "busy", "", noHLS, false},
+		{"catalog 503 then missing codec", "busy", "missing", nil, false},
+		{"expired media then no HLS", "media", "", noHLS, false},
+		{"invalid master", "", "invalid", nil, false},
+		{"timeout", "", "", context.DeadlineExceeded, false},
+		{"disconnect", "", "", io.ErrUnexpectedEOF, false},
+		{"rate limited", "", "", ampapi.RequestError{StatusCode: 429}, false},
+		{"engine codec error", "", "", hls.ErrCodecNotFound, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e := &manifestEngine{dispatchErr: tc.dispatchErr, webErr: tc.webErr}
+			e := &manifestEngine{dispatchErr: tc.dispatchErr}
 			if tc.device != "" {
 				e.master = base + tc.device
 			}

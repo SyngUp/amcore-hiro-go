@@ -2,9 +2,13 @@ package amcore
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -206,4 +210,85 @@ func TestManagerManifestPreservesRetryBudget(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestDispatchReturnsErrNoHLSPlaylistAndM3U8CachesIt(t *testing.T) {
+	t.Parallel()
+	var dispatchCalls atomic.Int32
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		dispatchCalls.Add(1)
+		body := `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>songList</key><array><dict>` +
+			`<key>songId</key><string>1436643507</string>` +
+			`<key>assets</key><array><dict><key>flavor</key><string>HQ</string><key>URL</key><string>https://streamingaudio.itunes.apple.com/track.plus.aac.a.m4p</string></dict></array>` +
+			`</dict></array></dict></plist>`
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/x-apple-plist"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}, nil
+	})
+
+	cl := newDispatchTestClient(t, rt)
+	if _, err := cl.Dispatch(context.Background(), "1436643507"); !errors.Is(err, ErrNoHLSPlaylist) {
+		t.Fatalf("Client.Dispatch(legacy .m4p) err = %v, want ErrNoHLSPlaylist", err)
+	}
+
+	dispatchCalls.Store(0)
+	mgr, err := Open(t.TempDir(), ManagerOptions{DisableDiskKeyCache: true, DisableStoreGate: true})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer mgr.Close()
+	mgr.accounts = []*managedAccount{{id: "acct-in", region: "in", client: cl}}
+	mgr.defaultAccount = "acct-in"
+
+	ctx := WithAccount(context.Background(), "in")
+	if _, err := mgr.M3U8(ctx, "1436643507"); !errors.Is(err, ErrNoHLSPlaylist) {
+		t.Fatalf("first M3U8 err = %v, want ErrNoHLSPlaylist", err)
+	}
+	if _, err := mgr.M3U8(ctx, "1436643507"); !errors.Is(err, ErrNoHLSPlaylist) {
+		t.Fatalf("second M3U8 err = %v, want cached ErrNoHLSPlaylist", err)
+	}
+	if dispatchCalls.Load() != 1 {
+		t.Fatalf("dispatch calls = %d, want 1 (negative cached)", dispatchCalls.Load())
+	}
+
+	mgr.InvalidateM3U8(ctx, "1436643507")
+	if _, err := mgr.M3U8(ctx, "1436643507"); !errors.Is(err, ErrNoHLSPlaylist) {
+		t.Fatalf("post-invalidate M3U8 err = %v, want ErrNoHLSPlaylist", err)
+	}
+	if dispatchCalls.Load() != 2 {
+		t.Fatalf("dispatch calls after invalidate = %d, want 2", dispatchCalls.Load())
+	}
+}
+
+func TestIsPoolFailoverErrorHandlesAmpapiRequestError(t *testing.T) {
+	t.Parallel()
+	if !isPoolFailoverError(context.Background(), &ampapi.RequestError{StatusCode: http.StatusServiceUnavailable}) {
+		t.Fatalf("expected HTTP 503 ampapi.RequestError to trigger pool failover")
+	}
+	if !isPoolFailoverError(context.Background(), &ampapi.RequestError{StatusCode: http.StatusTooManyRequests}) {
+		t.Fatalf("expected HTTP 429 ampapi.RequestError to trigger pool failover")
+	}
+	if isPoolFailoverError(context.Background(), &ampapi.RequestError{StatusCode: http.StatusBadRequest}) {
+		t.Fatalf("HTTP 400 ampapi.RequestError must not trigger pool failover")
+	}
+}
+
+func makeTestFPSCertDER(t *testing.T) []byte {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("x509.CreateCertificate: %v", err)
+	}
+	return der
 }

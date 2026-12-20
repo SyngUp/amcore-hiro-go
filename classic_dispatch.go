@@ -315,7 +315,7 @@ func (c *classicCache) DeleteDispatchAccount(accountID string) {
 // ClassicDispatch resolves Classic non-fragmented assets (.m4p/.m4v) and their
 // account-bound key derivation context for adamID, serving from the bounded TTL
 // cache, deduplicating concurrent requests via singleflight, and load-balancing
-// across the same account pool used by [Manager.M3U8] and [Manager.WebPlaybackVariants].
+// across the same account pool used by [Manager.M3U8] and [Manager.Key].
 func (m *Manager) ClassicDispatch(ctx context.Context, adamID string) (*ClassicDispatch, error) {
 	adamID = strings.TrimSpace(adamID)
 	if adamID == "" {

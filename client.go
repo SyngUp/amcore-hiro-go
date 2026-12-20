@@ -874,17 +874,12 @@ func (c *Client) MasterPlaylistURL(ctx context.Context, adamID string) (string, 
 	return res.MasterURL, nil
 }
 
-// FetchKey builds a fresh SPC v2, posts it to Apple's /music/fps endpoint
-// (or acquireWebPlaybackLicense for WebPlayback skd://itunes.apple.com/afs_*
-// key URIs), and unwraps the returned CKC directly into a hardware-accelerated
-// *fairplay.Key.
+// FetchKey builds a fresh SPC v2, posts it to Apple's /music/fps endpoint, and
+// unwraps the returned CKC directly into a hardware-accelerated *fairplay.Key.
 func (c *Client) FetchKey(ctx context.Context, adamID, keyURI string) (*KeyMaterial, error) {
 	keyURI = strings.TrimSpace(keyURI)
 	if keyURI == "" {
 		return nil, errors.New("amcore: empty keyURI")
-	}
-	if IsWebPlaybackKeyURI(keyURI) {
-		return c.fetchWebPlaybackKey(ctx, adamID, keyURI)
 	}
 	certDER, err := c.FPSCertificate(ctx)
 	if err != nil {

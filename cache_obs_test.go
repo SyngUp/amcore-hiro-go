@@ -8,15 +8,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
-	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/classic"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 )
 
@@ -78,9 +76,8 @@ func TestManagerPlaybackCacheHitObservability(t *testing.T) {
 
 	const (
 		secretSignedM3U8 = "https://cdn.example/secret-token-xyz987/master.m3u8?auth=super-secret-sig"
-		secretWebURL     = "https://aod-ssl.itunes.apple.com/secret-wp-sig/track.cphq.aac.wa.m3u8?token=wp-secret"
+		secretClassicURL = "https://aod-ssl.itunes.apple.com/secret-classic-sig/track.m4p?token=classic-secret"
 		secretKeyURI     = "skd://itunes.apple.com/P000000000/s1/secret-key-uri"
-		secretMUT        = "secret-media-user-token-9999999999"
 	)
 	rawKey := bytes.Repeat([]byte{0xab}, 16)
 	rawIV := bytes.Repeat([]byte{0xcd}, 16)
@@ -91,10 +88,9 @@ func TestManagerPlaybackCacheHitObservability(t *testing.T) {
 	secrets := []string{
 		secretSignedM3U8,
 		"super-secret-sig",
-		secretWebURL,
-		"wp-secret",
+		secretClassicURL,
+		"classic-secret",
 		secretKeyURI,
-		secretMUT,
 		hex.EncodeToString(rawKey),
 		hex.EncodeToString(rawIV),
 		"test-password-token",
@@ -326,22 +322,17 @@ func TestManagerPlaybackCacheHitObservability(t *testing.T) {
 			},
 		},
 		{
-			name: "webplayback pooled and bound memory hits",
+			name: "classic pooled and bound memory hits",
 			run: func(t *testing.T) ([]PlaybackCacheEvent, []PlaybackCacheEvent) {
-				var wpCalls atomic.Int32
-				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					wpCalls.Add(1)
-					_, _ = fmt.Fprintf(w, `{"songList":[{"assets":[{"flavor":"30:cbcp256","URL":%q,"metadata":{"bitRate":256,"sampleRate":44100}}]}]}`, secretWebURL)
-				}))
-				defer srv.Close()
-
-				amp := ampapi.NewClient(ampapi.Config{
-					APIBase:           srv.URL,
-					WebPlaybackURL:    srv.URL + "/webPlayback",
-					AllowInsecureHTTP: true,
-					DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) {
-						return "dev-tok", time.Now().Add(time.Hour), nil
-					},
+				var classicCalls atomic.Int32
+				classicBody := classicAudioPlist(t, secretClassicURL, "Classic Song", "")
+				rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					classicCalls.Add(1)
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/x-apple-plist"}},
+						Body:       io.NopCloser(bytes.NewReader(classicBody)),
+					}, nil
 				})
 
 				dir := t.TempDir()
@@ -352,8 +343,7 @@ func TestManagerPlaybackCacheHitObservability(t *testing.T) {
 					cacheHits []PlaybackCacheEvent
 				)
 				m, err := Open(dir, ManagerOptions{
-					HTTPClient:       srv.Client(),
-					AMPClient:        amp,
+					HTTPClient:       &http.Client{Transport: rt},
 					DisableStoreGate: true,
 					OnPlaybackCacheHit: func(_ context.Context, ev PlaybackCacheEvent) {
 						mu.Lock()
@@ -366,20 +356,20 @@ func TestManagerPlaybackCacheHitObservability(t *testing.T) {
 				}
 				defer m.Close()
 
-				// Seed a fresh cached media-user-token on the account so WebPlaybackVariants hits srv directly.
-				cl := m.accounts[0].client
-				cl.tokMu.Lock()
-				cl.mediaToken = secretMUT
-				cl.tokFetched = time.Now()
-				cl.tokExpires = time.Now().Add(time.Hour)
-				cl.tokMu.Unlock()
+				seed, serr := classic.NewClassicSeedContext(classic.SeedContextOptions{
+					FallbackSeed: bytes.Repeat([]byte{0x11}, 384),
+				})
+				if serr != nil {
+					t.Fatal(serr)
+				}
+				m.accounts[0].client.classicSeed = seed
 
 				// Pooled Manager: miss then hit.
-				if v, err := m.WebPlaybackVariants(WithRegion(t.Context(), "jp"), "2001"); err != nil || len(v) != 1 {
-					t.Fatalf("pooled first WebPlaybackVariants = (%v, %v)", v, err)
+				if d, err := m.ClassicDispatch(WithRegion(t.Context(), "jp"), "2001"); err != nil || len(d.Assets) != 1 {
+					t.Fatalf("pooled first ClassicDispatch = (%v, %v)", d, err)
 				}
-				if v, err := m.WebPlaybackVariants(WithRegion(t.Context(), "jp"), "2001"); err != nil || len(v) != 1 {
-					t.Fatalf("pooled second WebPlaybackVariants = (%v, %v)", v, err)
+				if d, err := m.ClassicDispatch(WithRegion(t.Context(), "jp"), "2001"); err != nil || len(d.Assets) != 1 {
+					t.Fatalf("pooled second ClassicDispatch = (%v, %v)", d, err)
 				}
 
 				// Bound PlaybackAccount: miss then hit.
@@ -387,21 +377,21 @@ func TestManagerPlaybackCacheHitObservability(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if v, err := bound.WebPlaybackVariants(t.Context(), "2002"); err != nil || len(v) != 1 {
-					t.Fatalf("bound first WebPlaybackVariants = (%v, %v)", v, err)
+				if d, err := bound.ClassicDispatch(t.Context(), "2002"); err != nil || len(d.Assets) != 1 {
+					t.Fatalf("bound first ClassicDispatch = (%v, %v)", d, err)
 				}
-				if v, err := bound.WebPlaybackVariants(t.Context(), "2002"); err != nil || len(v) != 1 {
-					t.Fatalf("bound second WebPlaybackVariants = (%v, %v)", v, err)
+				if d, err := bound.ClassicDispatch(t.Context(), "2002"); err != nil || len(d.Assets) != 1 {
+					t.Fatalf("bound second ClassicDispatch = (%v, %v)", d, err)
 				}
 
-				if wpCalls.Load() != 2 {
-					t.Fatalf("wpCalls = %d, want 2 (one pooled miss + one bound miss)", wpCalls.Load())
+				if classicCalls.Load() != 2 {
+					t.Fatalf("classicCalls = %d, want 2 (one pooled miss + one bound miss)", classicCalls.Load())
 				}
 				mu.Lock()
 				defer mu.Unlock()
 				return append([]PlaybackCacheEvent(nil), cacheHits...), []PlaybackCacheEvent{
-					{Op: "webplayback", AdamID: "2001", Tier: "memory", Bound: false},
-					{Op: "webplayback", AdamID: "2002", Tier: "memory", Bound: true},
+					{Op: "classic", AdamID: "2001", Tier: "memory", Bound: false},
+					{Op: "classic", AdamID: "2002", Tier: "memory", Bound: true},
 				}
 			},
 		},

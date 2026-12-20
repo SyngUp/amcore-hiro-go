@@ -36,9 +36,7 @@ type Stream struct {
 	Set
 	Variant hls.AudioVariant
 	Media   hls.MediaPlaylist
-	// Keep the parsed playlist intact. WebPlayback excludes the prefetch
-	// placeholder from the keys used for decryption.
-	Keys []string
+	Keys    []string
 }
 
 type Options struct {
@@ -49,9 +47,8 @@ type Options struct {
 	FetchMaster func(context.Context, string) (string, error)
 	Device      func(context.Context) (string, error)
 	Invalidate  func(context.Context)
-	WebPlayback func(context.Context) ([]hls.AudioVariant, error)
-	// ConfirmMissing checks the legacy list after an explicit no-HLS
-	// dispatch before reporting a cacheable miss for a non-legacy codec.
+	// ConfirmMissing treats an explicit no-HLS dispatch (without prior
+	// fetch errors) as a cacheable codec miss instead of ErrNoManifest.
 	ConfirmMissing bool
 
 	// Leave Consume nil for inventory. A failed consumption may trigger one
@@ -68,7 +65,6 @@ func LegacyAsset(rawURL string) bool {
 func playable(variants []hls.AudioVariant) []hls.AudioVariant {
 	invalid := func(v hls.AudioVariant) bool { return strings.TrimSpace(v.URI) == "" || LegacyAsset(v.URI) }
 	if slices.ContainsFunc(variants, invalid) {
-		// WebPlayback may return a shared cache entry.
 		return slices.DeleteFunc(slices.Clone(variants), invalid)
 	}
 	return variants
@@ -146,17 +142,10 @@ func (r *resolver) consume(ctx context.Context, set Set, best hls.AudioVariant) 
 	if LegacyAsset(media.MediaURI) {
 		return errors.New("media playlist references legacy .m4p asset")
 	}
-	keys := media.Keys
-	if set.Source == "webplayback" {
-		keys = hls.WebPlaybackKeys(media.Keys, r.Codec)
-		if len(keys) == 0 {
-			return errors.New("webPlayback media playlist missing FairPlay content key")
-		}
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return r.Consume(ctx, Stream{Set: set, Variant: best, Media: media, Keys: keys})
+	return r.Consume(ctx, Stream{Set: set, Variant: best, Media: media, Keys: media.Keys})
 }
 
 func stopped(ctx context.Context, err error) bool {
@@ -281,61 +270,11 @@ func (r *resolver) resolve(ctx context.Context) (Set, error) {
 		}
 		lastErr = preferFailure(lastErr, err)
 	}
-	return r.web(ctx, noHLS, lastErr)
-}
-
-func (r *resolver) web(ctx context.Context, noHLS bool, lastErr error) (Set, error) {
-	legacyCodec := r.Codec == "" || r.Codec == hls.CodecAAC || r.Codec == hls.CodecHE
-	if lastErr != nil && (!legacyCodec || r.WebPlayback == nil) {
+	if lastErr != nil {
 		return Set{}, lastErr
 	}
-	if r.WebPlayback == nil {
-		return Set{}, ErrNoManifest
+	if r.ConfirmMissing && noHLS && r.Codec != "" {
+		return Set{}, ErrMissing
 	}
-	if !legacyCodec {
-		if !r.ConfirmMissing {
-			return Set{}, hls.CodecNotFoundError{Codec: r.Codec}
-		}
-		if !noHLS {
-			return Set{}, ErrNoManifest
-		}
-	}
-	for attempt := 0; ; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return Set{}, err
-		}
-		variants, err := r.WebPlayback(ctx)
-		if err != nil {
-			return Set{}, fmt.Errorf("request webPlayback variants: %w", err)
-		}
-		set := Set{Source: "webplayback", Variants: playable(variants)}
-		if !legacyCodec {
-			// A legacy response cannot supply non-AAC media. An unexpected
-			// matching entry is inconclusive, never evidence of absence.
-			if _, err := hls.SelectAudioVariant(set.Variants, r.Codec, hls.SelectOptions{}); err == nil {
-				return Set{}, ErrNoManifest
-			}
-			return Set{}, ErrMissing
-		}
-		if len(set.Variants) == 0 {
-			if lastErr != nil {
-				return Set{}, lastErr
-			}
-			if r.ConfirmMissing && noHLS && r.Codec != "" {
-				return Set{}, ErrMissing
-			}
-			return Set{}, ErrNoManifest
-		}
-		err = r.accept(ctx, set)
-		if err == ErrMissing && !noHLS && lastErr == nil && r.ConfirmMissing {
-			return Set{}, ErrNoManifest
-		}
-		if err == nil {
-			return set, nil
-		}
-		if attempt != 0 || !r.refresh(ctx, err) {
-			return Set{}, preferFailure(lastErr, err)
-		}
-		lastErr = err
-	}
+	return Set{}, ErrNoManifest
 }

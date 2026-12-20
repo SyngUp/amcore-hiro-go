@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -464,10 +463,4 @@ func FilterKeysForCodec(keys []string, codec string) []string {
 		return out
 	}
 	return dedup
-}
-
-// WebPlaybackKeys selects content keys only. Unlike native masters,
-// WebPlayback renditions cannot use the placeholder prefetch key.
-func WebPlaybackKeys(keys []string, codec string) []string {
-	return slices.DeleteFunc(FilterKeysForCodec(keys, codec), func(k string) bool { return k == PrefetchKey })
 }

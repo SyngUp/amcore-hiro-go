@@ -15,10 +15,6 @@ const (
 	PrefetchAdamID = "0"
 	PrefetchKeyURI = hls.PrefetchKey
 
-	// WebPlaybackKeyURIPrefix identifies Apple WebPlayback FairPlay content key
-	// URIs acquired via acquireWebPlaybackLicense rather than /music/fps.
-	WebPlaybackKeyURIPrefix = "skd://itunes.apple.com/afs_"
-
 	LoginStatusLoggedIn     = "logged_in"
 	LoginStatusNeedsTwoStep = "needs_2fa"
 

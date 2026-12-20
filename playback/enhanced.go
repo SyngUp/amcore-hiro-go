@@ -54,19 +54,16 @@ type EnhancedSelectOptions struct {
 
 	// DeviceManifest resolves the native master (e.g. via amcore.Manager.M3U8).
 	DeviceManifest func(ctx context.Context) (string, error)
-	// InvalidateDeviceManifest evicts stale device and WebPlayback URLs
+	// InvalidateDeviceManifest evicts stale device manifest URLs
 	// (e.g. via amcore.Manager.InvalidateM3U8).
 	InvalidateDeviceManifest func(ctx context.Context)
-	// WebPlaybackFallback supplies legacy AAC / HE-AAC media playlist
-	// variants when no device master is available.
-	WebPlaybackFallback func(ctx context.Context) ([]hls.AudioVariant, error)
 }
 
 // EnhancedVariants is one source's full set of renditions. URLs may be
 // signed; do not log or persist them.
 type EnhancedVariants struct {
-	MasterURL string // Empty for WebPlayback, which supplies variants directly.
-	Source    string // "catalog", "device", or "webplayback"
+	MasterURL string
+	Source    string // "catalog" or "device"
 	Variants  []hls.AudioVariant
 }
 
@@ -77,7 +74,7 @@ type EnhancedSelection struct {
 	Media     hls.MediaPlaylist
 	MediaURI  string
 	Keys      []string // Codec-specific keys in sample description order.
-	Source    string   // "catalog", "device", or "webplayback"
+	Source    string   // "catalog" or "device"
 }
 
 // ResolveEnhancedVariants inventories one source without fetching media
@@ -91,8 +88,8 @@ func ResolveEnhancedVariants(ctx context.Context, opts EnhancedSelectOptions) (*
 }
 
 // SelectEnhancedStream resolves a concrete codec, accepting a source only
-// after its media playlist parses. A stale device or WebPlayback URL can be
-// refreshed once. Cancellation and upstream cooldowns stop all fallback.
+// after its media playlist parses. A stale device URL can be refreshed once.
+// Cancellation and upstream cooldowns stop all fallback.
 func SelectEnhancedStream(ctx context.Context, opts EnhancedSelectOptions) (*EnhancedSelection, error) {
 	var sel EnhancedSelection
 	if _, err := opts.resolve(ctx, &sel); err != nil {
@@ -118,14 +115,10 @@ func (o EnhancedSelectOptions) resolve(ctx context.Context, selection *EnhancedS
 		Catalog: o.EnhancedHLS, Codec: o.Codec, HiRes: o.HiResLossless,
 		Limits:      hls.SelectOptions{MaxSampleRate: o.MaxSampleRate, MaxBitDepth: o.MaxBitDepth, MaxBitRate: o.MaxBitRate},
 		FetchMaster: o.fetch, FetchMedia: o.fetch, Device: o.DeviceManifest, Invalidate: o.InvalidateDeviceManifest,
-		WebPlayback: o.WebPlaybackFallback,
 	}
 	if selection != nil {
 		opts.Consume = func(_ context.Context, stream hlssource.Stream) error {
-			keys := stream.Keys
-			if stream.Source != "webplayback" {
-				keys = hls.FilterKeysForCodec(keys, codec)
-			}
+			keys := hls.FilterKeysForCodec(stream.Keys, codec)
 			*selection = EnhancedSelection{
 				MasterURL: stream.MasterURL, Source: stream.Source, Variant: stream.Variant,
 				Media: stream.Media, MediaURI: stream.Media.MediaURI, Keys: keys,
