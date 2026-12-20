@@ -55,6 +55,7 @@ func (p *Player) QueueNext(next *Player, overlap time.Duration) (*Transition, er
 		t.waitForTail = s.reserveTail(math.Ceil(overlap.Seconds()*v.rate*v.speed) + max(v.rate, 4096))
 	}
 	v.link, n.queued = t, t
+	n.syncMinWriteLocked()
 	return t, nil
 }
 

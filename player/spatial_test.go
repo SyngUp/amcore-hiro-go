@@ -334,3 +334,24 @@ func TestEngineSpatialInteractiveAndSignalPath(t *testing.T) {
 		t.Fatalf("non-binaural SignalPath should omit binaural fields: %+v", path)
 	}
 }
+
+func TestSpatialMaxAheadRespectsPlaybackLatency(t *testing.T) {
+	prev := audio.CurrentLatency()
+	t.Cleanup(func() { audio.SetLatency(prev) })
+
+	audio.SetLatency(audio.LatencyPlayback)
+	if got := spatialMaxAheadFrames(48000); got < 4000 {
+		t.Fatalf("spatialMaxAheadFrames(48000) under LatencyPlayback = %d, want >= 4000", got)
+	}
+	if got := spatialMaxAheadFrames(44100); got < 3675 {
+		t.Fatalf("spatialMaxAheadFrames(44100) under LatencyPlayback = %d, want >= 3675", got)
+	}
+	if got := spatialMaxAheadFrames(96000); got < 8000 {
+		t.Fatalf("spatialMaxAheadFrames(96000) under LatencyPlayback = %d, want >= 8000", got)
+	}
+
+	audio.SetLatency(audio.LatencyInteractive)
+	if got, want := spatialMaxAheadFrames(48000), headtrackMaxAheadFrames(48000); got != want {
+		t.Fatalf("spatialMaxAheadFrames(48000) under LatencyInteractive = %d, want %d", got, want)
+	}
+}

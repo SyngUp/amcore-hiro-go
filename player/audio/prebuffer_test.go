@@ -2,8 +2,11 @@ package audio
 
 import (
 	"io"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 )
 
 // Pause at the end of the sixth decoded packet, after renderer priming.
@@ -132,7 +135,7 @@ func TestStreamMaxAheadCapsReadAhead(t *testing.T) {
 		}
 
 		// Restoring 0 removes the cap and lets the 1-second ring fill.
-		s.setMaxAhead(0)
+		s.setMaxAhead(0, 0)
 		synctest.Wait()
 		s.mu.Lock()
 		uncapped := s.n / s.keep
@@ -141,4 +144,215 @@ func TestStreamMaxAheadCapsReadAhead(t *testing.T) {
 			t.Fatalf("uncapped buffered %d frames, want near %d", uncapped, defaultRate)
 		}
 	})
+}
+
+type constDecoder struct {
+	rate, ch int
+	val      float32
+	pos, len int64
+}
+
+func (d *constDecoder) SampleRate() int { return d.rate }
+func (d *constDecoder) Channels() int   { return d.ch }
+func (d *constDecoder) Len() int64      { return d.len }
+func (d *constDecoder) SetPosition(frame int64) error {
+	d.pos = frame
+	return nil
+}
+func (d *constDecoder) Read(dst []float32) (int, error) {
+	rem := int(d.len - d.pos)
+	if rem <= 0 {
+		return 0, io.EOF
+	}
+	frames := min(len(dst)/d.ch, rem)
+	n := frames * d.ch
+	for i := range n {
+		dst[i] = d.val
+	}
+	d.pos += int64(frames)
+	if d.pos >= d.len {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+type chunkCaptureDevice struct {
+	bufs    chan []float32
+	proceed chan struct{}
+	done    chan struct{}
+	closed  atomic.Bool
+}
+
+func (d *chunkCaptureDevice) write(samples []float32) error {
+	cp := append([]float32(nil), samples...)
+	select {
+	case d.bufs <- cp:
+	case <-d.done:
+		return io.EOF
+	}
+	if d.proceed != nil {
+		select {
+		case <-d.proceed:
+		case <-d.done:
+			return io.EOF
+		}
+	}
+	return nil
+}
+
+func (d *chunkCaptureDevice) close() {
+	if d.closed.CompareAndSwap(false, true) {
+		close(d.done)
+	}
+}
+
+type flushingChunkCaptureDevice struct{ *chunkCaptureDevice }
+
+func (d flushingChunkCaptureDevice) flush() (time.Duration, error) { return 0, nil }
+
+// Regression test for macOS LatencyPlayback (3072-frame AudioQueue writes @ 48 kHz)
+// when SetMaxAhead(2048) is applied mid-stream (entering Spatial Stage) or at startup.
+// Before the fix, once the initial 1-second ring drained, every 3072-frame write
+// ran out after 2048 frames and left the tail 1024 frames zeroed out.
+func TestMaxAheadFloorsToOutputWriteChunk(t *testing.T) {
+	cases := []struct {
+		name      string
+		rate      int
+		bufFrames int
+		maxAhead  int
+		flushing  bool
+		midStream bool
+	}{
+		{name: "macos_48k_flushing_midstream", rate: 48000, bufFrames: 3072, maxAhead: 2048, flushing: true, midStream: true},
+		{name: "macos_48k_flushing_startup", rate: 48000, bufFrames: 3072, maxAhead: 2048, flushing: true, midStream: false},
+		{name: "nonflushing_48k_midstream", rate: 48000, bufFrames: 3072, maxAhead: 2048, flushing: false, midStream: true},
+		{name: "macos_96k_flushing_midstream", rate: 96000, bufFrames: 6144, maxAhead: 4000, flushing: true, midStream: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setup(t)
+			SetLatency(LatencyPlayback)
+			t.Cleanup(func() { SetLatency(LatencyInteractive) })
+
+			var opens, closes atomic.Int32
+			var openedMu sync.Mutex
+			var opened []*chunkCaptureDevice
+			devs := make(chan *chunkCaptureDevice, 4)
+			openOutput = func(ahead time.Duration, rate int) (device, int, error) {
+				opens.Add(1)
+				base := &chunkCaptureDevice{
+					bufs: make(chan []float32),
+					done: make(chan struct{}),
+				}
+				if !tc.flushing {
+					base.proceed = make(chan struct{})
+				}
+				openedMu.Lock()
+				opened = append(opened, base)
+				openedMu.Unlock()
+				devs <- base
+				if tc.flushing {
+					return trackedFlusher{tracked{flushingChunkCaptureDevice{base}, &closes}}, tc.bufFrames, nil
+				}
+				return tracked{base, &closes}, tc.bufFrames, nil
+			}
+			mu.Lock()
+			testMode = false
+			mu.Unlock()
+			t.Cleanup(func() {
+				mu.Lock()
+				testMode = true
+				mu.Unlock()
+				for start := time.Now(); closes.Load() != opens.Load(); time.Sleep(time.Millisecond) {
+					openedMu.Lock()
+					for _, d := range opened {
+						d.close()
+					}
+					openedMu.Unlock()
+					select {
+					case wake <- struct{}{}:
+					default:
+					}
+					if time.Since(start) > 10*time.Second {
+						t.Error("the output never closed its device")
+						break
+					}
+				}
+				openOutput = openDevice
+			})
+
+			dec := &constDecoder{rate: tc.rate, ch: 2, val: 0.5, len: int64(tc.rate * 5)}
+			var p *Player
+			if tc.midStream {
+				p = NewPlayerWithBuffer(dec, 0, 0)
+			} else {
+				p = NewPlayerWithBuffer(dec, 1536, tc.maxAhead)
+			}
+			defer p.Close()
+			st := p.v.src.(*stream)
+			if !tc.flushing {
+				// Non-flushing outputs do not wait on readyForWrite before
+				// their first mix; wait for the decoder goroutine to prime.
+				deadline := time.Now().Add(2 * time.Second)
+				for time.Now().Before(deadline) {
+					st.mu.Lock()
+					primed := st.n >= tc.bufFrames*st.keep
+					st.mu.Unlock()
+					if primed {
+						break
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}
+			p.Play()
+
+			dev := waitFor(t, "output open", devs)
+			// Drain >1.5s of audio (25 buffers of 64ms) so the initial 1-second
+			// ring buffer is completely flushed and steady-state maxAhead runs.
+			const writes = 25
+			for w := range writes {
+				if tc.midStream && w == 2 {
+					p.SetMaxAhead(tc.maxAhead)
+				}
+				buf := waitFor(t, "device write", dev.bufs)
+				if len(buf) != tc.bufFrames*2 {
+					t.Fatalf("write %d: got %d samples, want %d", w, len(buf), tc.bufFrames*2)
+				}
+				// Skip frame 0..rampFrames on write 0 (initial fade-in/hist priming);
+				// every sample thereafter must remain continuous and non-zero.
+				start := 0
+				if w == 0 {
+					start = (tc.rate/200 + 8) * 2
+				}
+				for i := start; i < len(buf); i++ {
+					if buf[i] < 0.25 {
+						t.Fatalf("write %d underrun at frame %d/%d: sample=%v (maxAhead=%d)",
+							w, i/2, tc.bufFrames, buf[i], tc.maxAhead)
+					}
+				}
+				if dev.proceed != nil {
+					// Simulate real-time playback pacing for non-flushing devices:
+					// wait until the decode goroutine finishes refilling the capped
+					// ring before requesting the next output write.
+					deadline := time.Now().Add(2 * time.Second)
+					for time.Now().Before(deadline) {
+						st.mu.Lock()
+						limit, block := st.readLimit()
+						ready := st.atEOF || limit-st.n < block*st.keep
+						st.mu.Unlock()
+						if ready {
+							break
+						}
+						time.Sleep(time.Millisecond)
+					}
+					select {
+					case dev.proceed <- struct{}{}:
+					case <-dev.done:
+					}
+				}
+			}
+			p.Close()
+		})
+	}
 }

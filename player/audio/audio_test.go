@@ -23,6 +23,7 @@ func setup(t *testing.T) {
 	volume = 1
 	held, unheard = 0, 0
 	sampleRate, rampFrames, wanted = defaultRate, defaultRate/200, defaultRate
+	outWriteFrames = 0
 	mu.Unlock()
 }
 
