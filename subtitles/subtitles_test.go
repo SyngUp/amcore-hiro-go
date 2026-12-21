@@ -237,3 +237,109 @@ func buildMinimalFMP4ForSubtitleTest(t *testing.T, handler, codec string, ts uin
 	}
 	return buf.Bytes()
 }
+
+func makeCdatSample(pairs ...[2]byte) []byte {
+	body := make([]byte, 0, len(pairs)*2)
+	for _, p := range pairs {
+		body = append(body, p[0], p[1])
+	}
+	out := make([]byte, 8+len(body))
+	binary.BigEndian.PutUint32(out[0:4], uint32(len(out)))
+	copy(out[4:8], "cdat")
+	copy(out[8:], body)
+	return out
+}
+
+func TestExtractFromMP4RebasesNonZeroTFDTAndFragmentOrigin(t *testing.T) {
+	t.Parallel()
+	// Simulate Apple Music HLS fMP4 where track 1 (vide, ts=24000) starts at
+	// tfdt=240000 (10.000s) and track 2 (clcp, ts=30000) starts later at
+	// tfdt=402000 (13.400s) with an EDM clear at 462000 (15.400s).
+	init := mp4ff.CreateEmptyInit()
+	init.AddEmptyTrack(24000, "vide", "eng")
+	avcC := &mp4ff.AvcCBox{DecConfRec: avc.DecConfRec{AVCProfileIndication: 100, AVCLevelIndication: 40}}
+	vse := mp4ff.CreateVisualSampleEntryBox("avc1", 1920, 1080, avcC)
+	init.Moov.Traks[0].Mdia.Minf.Stbl.Stsd.AddChild(vse)
+
+	init.AddEmptyTrack(30000, "subt", "eng")
+	init.Moov.Traks[1].Mdia.Hdlr.HandlerType = "clcp"
+	c608Raw := []byte{0, 0, 0, 16, 'c', '6', '0', '8', 0, 0, 0, 0, 0, 0, 0, 1}
+	c608, err := mp4ff.DecodeBox(0, bytes.NewReader(c608Raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	init.Moov.Traks[1].Mdia.Minf.Stbl.Stsd.AddChild(c608)
+
+	var initBuf bytes.Buffer
+	if err := init.Encode(&initBuf); err != nil {
+		t.Fatal(err)
+	}
+
+	// Video fragment starting at tfdt = 240000 (10.000s).
+	vFrag, err := mp4ff.CreateFragment(1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vFrag.AddFullSample(mp4ff.FullSample{
+		Sample:     mp4ff.Sample{Flags: 0x02000000, Dur: 1001, Size: 8},
+		DecodeTime: 240000,
+		Data:       []byte{0, 0, 0, 4, 0x65, 1, 2, 3},
+	})
+
+	// CLCP fragment 1 at 13.400s (402000 / 30000): RCL + ENM + PAC row 15 + "Hi" + EOC.
+	cc1Data := makeCdatSample(
+		[2]byte{0x14, 0x20}, // RCL
+		[2]byte{0x14, 0x2E}, // ENM
+		[2]byte{0x14, 0x70}, // PAC row 15
+		[2]byte{'H', 'i'},
+		[2]byte{0x14, 0x2F}, // EOC
+	)
+	cFrag1, err := mp4ff.CreateFragment(2, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cFrag1.AddFullSample(mp4ff.FullSample{
+		Sample:     mp4ff.Sample{Flags: 0x02000000, Dur: 30000, Size: uint32(len(cc1Data))},
+		DecodeTime: 402000,
+		Data:       cc1Data,
+	})
+
+	// CLCP fragment 2 at 15.400s (462000 / 30000): EDM.
+	cc2Data := makeCdatSample([2]byte{0x14, 0x2C})
+	cFrag2, err := mp4ff.CreateFragment(3, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cFrag2.AddFullSample(mp4ff.FullSample{
+		Sample:     mp4ff.Sample{Flags: 0x02000000, Dur: 30000, Size: uint32(len(cc2Data))},
+		DecodeTime: 462000,
+		Data:       cc2Data,
+	})
+
+	var segBuf bytes.Buffer
+	for _, fr := range []*mp4ff.Fragment{vFrag, cFrag1, cFrag2} {
+		if err := fr.Encode(&segBuf); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Verify FragmentMediaOrigin prefers vide track's 10.000s origin (not clcp's 13.400s).
+	origin, ok := subtitles.FragmentMediaOrigin(init, segBuf.Bytes())
+	if !ok || origin != 10*time.Second {
+		t.Fatalf("FragmentMediaOrigin = (%v, %v), want (10s, true)", origin, ok)
+	}
+
+	// Verify ExtractFromMP4 rebases cues against the 10.000s video origin -> 3.400s..5.400s.
+	full := append(initBuf.Bytes(), segBuf.Bytes()...)
+	tracks, err := subtitles.ExtractFromMP4(bytes.NewReader(full))
+	if err != nil {
+		t.Fatalf("ExtractFromMP4: %v", err)
+	}
+	if len(tracks) != 1 || len(tracks[0].Cues) != 1 {
+		t.Fatalf("tracks = %+v, want 1 track with 1 cue", tracks)
+	}
+	got := tracks[0].Cues[0]
+	if got.Text != "Hi" || got.Start != 3400*time.Millisecond || got.End != 5400*time.Millisecond {
+		t.Fatalf("got cue = %+v, want 3.4s..5.4s %q", got, "Hi")
+	}
+}
