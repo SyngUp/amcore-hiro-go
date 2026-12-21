@@ -34,6 +34,8 @@ func ExtractFromMP4(r io.ReadSeeker) ([]Track, error) {
 		return nil, nil
 	}
 
+	fragOrigin := fragmentedPresentationOrigin(f)
+
 	var out []Track
 
 	// 1) Standard tx3g (sbtl) timed text tracks.
@@ -45,7 +47,7 @@ func ExtractFromMP4(r io.ReadSeeker) ([]Track, error) {
 		if !trakHasSampleEntry(trak, "tx3g") {
 			continue
 		}
-		cues := extractTx3gTrack(f, trak, r)
+		cues := extractTx3gTrack(f, trak, r, fragOrigin)
 		if len(cues) == 0 {
 			continue
 		}
@@ -65,7 +67,7 @@ func ExtractFromMP4(r io.ReadSeeker) ([]Track, error) {
 		if trakHandler(trak) != "clcp" {
 			continue
 		}
-		cues := extractClcpTrack(f, trak, r)
+		cues := extractClcpTrack(f, trak, r, fragOrigin)
 		if len(cues) == 0 {
 			continue
 		}
@@ -90,7 +92,7 @@ func ExtractFromMP4(r io.ReadSeeker) ([]Track, error) {
 		if !ok {
 			continue
 		}
-		cues := extractVideoSEITrack(f, trak, r, nalLen, isHEVC)
+		cues := extractVideoSEITrack(f, trak, r, nalLen, isHEVC, fragOrigin)
 		if len(cues) == 0 {
 			continue
 		}
@@ -183,20 +185,210 @@ func ExtractFragmentCC1Packets(init *mp4ff.InitSegment, fragBytes []byte) ([]CEA
 	return packets, nil
 }
 
+// FragmentMediaOrigin returns the earliest baseMediaDecodeTime (tfdt) in
+// fragBytes for the primary media timeline (preferring vide, then soun, then
+// clcp/sbtl/text). Apple Music HLS fMP4 VODs commonly start at tfdt=10s while
+// players and muxed MP4 outputs rebase presentation time to 0s.
+func FragmentMediaOrigin(init *mp4ff.InitSegment, fragBytes []byte) (time.Duration, bool) {
+	if init == nil || init.Moov == nil || len(fragBytes) == 0 {
+		return 0, false
+	}
+	type trackMeta struct {
+		handler   string
+		timescale uint32
+	}
+	meta := make(map[uint32]trackMeta, len(init.Moov.Traks))
+	for _, trak := range init.Moov.Traks {
+		if trak.Tkhd == nil || trak.Mdia == nil || trak.Mdia.Mdhd == nil {
+			continue
+		}
+		ts := trak.Mdia.Mdhd.Timescale
+		if ts == 0 {
+			continue
+		}
+		meta[trak.Tkhd.TrackID] = trackMeta{
+			handler:   trakHandler(trak),
+			timescale: ts,
+		}
+	}
+	if len(meta) == 0 {
+		return 0, false
+	}
+	var (
+		hasVide, hasSoun, hasSub bool
+		videMin, sounMin, subMin time.Duration
+	)
+	record := func(handler string, d time.Duration) {
+		switch handler {
+		case "vide":
+			if !hasVide || d < videMin {
+				videMin, hasVide = d, true
+			}
+		case "soun":
+			if !hasSoun || d < sounMin {
+				sounMin, hasSoun = d, true
+			}
+		case "clcp", "sbtl", "text":
+			if !hasSub || d < subMin {
+				subMin, hasSub = d, true
+			}
+		}
+	}
+	pos := uint64(0)
+	for int(pos) < len(fragBytes) {
+		hdr, err := mp4ff.DecodeHeader(bytes.NewReader(fragBytes[pos:]))
+		if err != nil || hdr.Size < uint64(hdr.Hdrlen) || pos+hdr.Size > uint64(len(fragBytes)) {
+			break
+		}
+		boxEnd := pos + hdr.Size
+		if hdr.Name == "moof" {
+			box, err := mp4ff.DecodeBox(pos, bytes.NewReader(fragBytes[pos:boxEnd]))
+			if err == nil {
+				if moof, ok := box.(*mp4ff.MoofBox); ok {
+					for _, tf := range moof.Trafs {
+						if tf.Tfhd == nil || tf.Tfdt == nil {
+							continue
+						}
+						tm, ok := meta[tf.Tfhd.TrackID]
+						if !ok {
+							continue
+						}
+						record(tm.handler, ticksToDuration(int64(tf.Tfdt.BaseMediaDecodeTime()), tm.timescale))
+					}
+				}
+			}
+		}
+		pos = boxEnd
+	}
+	switch {
+	case hasVide:
+		return videMin, true
+	case hasSoun:
+		return sounMin, true
+	case hasSub:
+		return subMin, true
+	default:
+		return 0, false
+	}
+}
+
+func fragmentedPresentationOrigin(f *mp4ff.File) time.Duration {
+	if f == nil || f.Moov == nil || len(f.Segments) == 0 {
+		return 0
+	}
+	type trackMeta struct {
+		handler   string
+		timescale uint32
+	}
+	meta := make(map[uint32]trackMeta, len(f.Moov.Traks))
+	for _, trak := range f.Moov.Traks {
+		if trak.Tkhd == nil || trak.Mdia == nil || trak.Mdia.Mdhd == nil {
+			continue
+		}
+		ts := trak.Mdia.Mdhd.Timescale
+		if ts == 0 {
+			continue
+		}
+		meta[trak.Tkhd.TrackID] = trackMeta{
+			handler:   trakHandler(trak),
+			timescale: ts,
+		}
+	}
+	var (
+		hasVide, hasSoun, hasSub bool
+		videMin, sounMin, subMin time.Duration
+	)
+	for _, seg := range f.Segments {
+		for _, frag := range seg.Fragments {
+			if frag == nil || frag.Moof == nil {
+				continue
+			}
+			for _, tf := range frag.Moof.Trafs {
+				if tf.Tfhd == nil || tf.Tfdt == nil {
+					continue
+				}
+				tm, ok := meta[tf.Tfhd.TrackID]
+				if !ok {
+					continue
+				}
+				d := ticksToDuration(int64(tf.Tfdt.BaseMediaDecodeTime()), tm.timescale)
+				switch tm.handler {
+				case "vide":
+					if !hasVide || d < videMin {
+						videMin, hasVide = d, true
+					}
+				case "soun":
+					if !hasSoun || d < sounMin {
+						sounMin, hasSoun = d, true
+					}
+				case "clcp", "sbtl", "text":
+					if !hasSub || d < subMin {
+						subMin, hasSub = d, true
+					}
+				}
+			}
+		}
+	}
+	switch {
+	case hasVide:
+		return videMin
+	case hasSoun:
+		return sounMin
+	case hasSub:
+		return subMin
+	default:
+		return 0
+	}
+}
+
+func progressiveEditOffset(moov *mp4ff.MoovBox, trak *mp4ff.TrakBox) time.Duration {
+	if moov == nil || trak == nil || trak.Edts == nil || len(trak.Edts.Elst) == 0 {
+		return 0
+	}
+	mvhdTS := uint32(1000)
+	if moov.Mvhd != nil && moov.Mvhd.Timescale > 0 {
+		mvhdTS = moov.Mvhd.Timescale
+	}
+	mdhdTS := trakTimescale(trak)
+	if mdhdTS == 0 {
+		return 0
+	}
+	var offset time.Duration
+	for _, elst := range trak.Edts.Elst {
+		for _, e := range elst.Entries {
+			if e.MediaTime < 0 {
+				offset += ticksToDuration(int64(e.SegmentDuration), mvhdTS)
+				continue
+			}
+			if e.MediaTime > 0 {
+				offset -= ticksToDuration(e.MediaTime, mdhdTS)
+			}
+			return offset
+		}
+	}
+	return offset
+}
+
 type extractedSample struct {
 	pts  int64
 	dur  uint32
 	data []byte
 }
 
-func extractTx3gTrack(f *mp4ff.File, trak *mp4ff.TrakBox, r io.ReadSeeker) []Cue {
+func extractTx3gTrack(f *mp4ff.File, trak *mp4ff.TrakBox, r io.ReadSeeker, fragOrigin time.Duration) []Cue {
 	ts := trakTimescale(trak)
 	if ts == 0 {
 		return nil
 	}
-	smps := collectTrackSamples(f, trak, r)
+	smps, fragmented := collectTrackSamples(f, trak, r)
 	if len(smps) == 0 {
 		return nil
+	}
+	var shift time.Duration
+	if fragmented {
+		shift = -fragOrigin
+	} else {
+		shift = progressiveEditOffset(f.Moov, trak)
 	}
 	var cues []Cue
 	for _, s := range smps {
@@ -211,26 +403,32 @@ func extractTx3gTrack(f *mp4ff.File, trak *mp4ff.TrakBox, r io.ReadSeeker) []Cue
 		if txt == "" {
 			continue
 		}
-		start := ticksToDuration(s.pts, ts)
-		end := ticksToDuration(s.pts+int64(s.dur), ts)
+		start := max(time.Duration(0), ticksToDuration(s.pts, ts)+shift)
+		end := max(start, ticksToDuration(s.pts+int64(s.dur), ts)+shift)
 		cues = append(cues, Cue{Start: start, End: end, Text: txt})
 	}
 	return NormalizeCues(cues)
 }
 
-func extractClcpTrack(f *mp4ff.File, trak *mp4ff.TrakBox, r io.ReadSeeker) []Cue {
+func extractClcpTrack(f *mp4ff.File, trak *mp4ff.TrakBox, r io.ReadSeeker, fragOrigin time.Duration) []Cue {
 	ts := trakTimescale(trak)
 	if ts == 0 {
 		return nil
 	}
-	smps := collectTrackSamples(f, trak, r)
+	smps, fragmented := collectTrackSamples(f, trak, r)
 	if len(smps) == 0 {
 		return nil
+	}
+	var shift time.Duration
+	if fragmented {
+		shift = -fragOrigin
+	} else {
+		shift = progressiveEditOffset(f.Moov, trak)
 	}
 	var pkts []CEA608Packet
 	seq := 0
 	for _, s := range smps {
-		pts := ticksToDuration(s.pts, ts)
+		pts := max(time.Duration(0), ticksToDuration(s.pts, ts)+shift)
 		for _, pair := range ExtractCC1FromClcpSample(s.data) {
 			pkts = append(pkts, CEA608Packet{PTS: pts, Seq: seq, B1: pair[0], B2: pair[1]})
 			seq++
@@ -239,19 +437,25 @@ func extractClcpTrack(f *mp4ff.File, trak *mp4ff.TrakBox, r io.ReadSeeker) []Cue
 	return DecodeCEA608(pkts)
 }
 
-func extractVideoSEITrack(f *mp4ff.File, trak *mp4ff.TrakBox, r io.ReadSeeker, nalLen int, isHEVC bool) []Cue {
+func extractVideoSEITrack(f *mp4ff.File, trak *mp4ff.TrakBox, r io.ReadSeeker, nalLen int, isHEVC bool, fragOrigin time.Duration) []Cue {
 	ts := trakTimescale(trak)
 	if ts == 0 {
 		return nil
 	}
-	smps := collectTrackSamples(f, trak, r)
+	smps, fragmented := collectTrackSamples(f, trak, r)
 	if len(smps) == 0 {
 		return nil
+	}
+	var shift time.Duration
+	if fragmented {
+		shift = -fragOrigin
+	} else {
+		shift = progressiveEditOffset(f.Moov, trak)
 	}
 	var pkts []CEA608Packet
 	seq := 0
 	for _, s := range smps {
-		pts := ticksToDuration(s.pts, ts)
+		pts := max(time.Duration(0), ticksToDuration(s.pts, ts)+shift)
 		for _, pair := range ExtractCC1FromSample(s.data, nalLen, isHEVC) {
 			pkts = append(pkts, CEA608Packet{PTS: pts, Seq: seq, B1: pair[0], B2: pair[1]})
 			seq++
@@ -260,7 +464,7 @@ func extractVideoSEITrack(f *mp4ff.File, trak *mp4ff.TrakBox, r io.ReadSeeker, n
 	return DecodeCEA608(pkts)
 }
 
-func collectTrackSamples(f *mp4ff.File, trak *mp4ff.TrakBox, r io.ReadSeeker) []extractedSample {
+func collectTrackSamples(f *mp4ff.File, trak *mp4ff.TrakBox, r io.ReadSeeker) ([]extractedSample, bool) {
 	var out []extractedSample
 
 	// Progressive MP4 samples from stbl.
@@ -305,14 +509,14 @@ func collectTrackSamples(f *mp4ff.File, trak *mp4ff.TrakBox, r io.ReadSeeker) []
 				out = append(out, extractedSample{pts: dts + cto, dur: dur, data: buf})
 			}
 			if len(out) > 0 {
-				return out
+				return out, false
 			}
 		}
 	}
 
 	// Fragmented MP4 samples from moof/mdat segments.
 	if trak.Tkhd == nil {
-		return nil
+		return nil, false
 	}
 	trackID := trak.Tkhd.TrackID
 	trex := findTrex(f.Moov, trackID)
@@ -321,7 +525,7 @@ func collectTrackSamples(f *mp4ff.File, trak *mp4ff.TrakBox, r io.ReadSeeker) []
 			out = append(out, extractFragmentTrackSamples(frag, trackID, trex, r)...)
 		}
 	}
-	return out
+	return out, true
 }
 
 func extractFragmentTrackSamples(frag *mp4ff.Fragment, trackID uint32, trex *mp4ff.TrexBox, r io.ReadSeeker) []extractedSample {
