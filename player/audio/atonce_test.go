@@ -47,6 +47,11 @@ type trackedFlusher struct{ tracked }
 
 func (d trackedFlusher) flush() (time.Duration, error) { return d.device.(flusher).flush() }
 
+// A trackedFlusherParker is a tracked flusher that also observes park transitions.
+type trackedFlusherParker struct{ trackedFlusher }
+
+func (d trackedFlusherParker) setParked(paused bool) { d.device.(parker).setParked(paused) }
+
 // A trackedHolder is a tracked device that says what it holds.
 type trackedHolder struct{ tracked }
 
@@ -68,7 +73,11 @@ func outputTo(t *testing.T, open func(rate int) device) {
 		opens.Add(1)
 		d := tracked{open(rate), &closes}
 		if _, ok := d.device.(flusher); ok {
-			return trackedFlusher{d}, nullFrames(rate), nil
+			tf := trackedFlusher{d}
+			if _, ok := d.device.(parker); ok {
+				return trackedFlusherParker{tf}, nullFrames(rate), nil
+			}
+			return tf, nullFrames(rate), nil
 		}
 		if _, ok := d.device.(holder); ok {
 			return trackedHolder{d}, nullFrames(rate), nil

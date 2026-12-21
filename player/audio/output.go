@@ -32,6 +32,13 @@ type latencySetter interface {
 	setLatency(l Latency)
 }
 
+// A parker is notified when a flushing device enters or leaves parked wait
+// (nothing playing). Seeks flush without entering wait, so park is called only
+// for real pauses and subsequent resumes.
+type parker interface {
+	setParked(paused bool)
+}
+
 // A holder is a device that knows how many frames it holds, written and
 // not yet heard, just after it took a write, and whether it is sure of
 // them: one that measures them is only after a while. A device without it
@@ -347,6 +354,7 @@ func run() {
 		per := frames(int64(n), opened)
 		f, _ := dev.(flusher)
 		ls, _ := dev.(latencySetter)
+		pk, _ := dev.(parker)
 		// AudioQueue holds the initial writes without playing any of them
 		// until it has filled all buffers, including after a flush.
 		pre, _ := dev.(interface{ prefilling() bool })
@@ -356,6 +364,7 @@ func run() {
 		// soon as it's mixed, not behind what the device holds ahead.
 		// empty is its holding nothing still, until it is written to.
 		parked, empty := false, false
+		parkedNotified := false
 		defaultChanged := false
 		for {
 			if ls != nil {
@@ -378,6 +387,10 @@ func run() {
 				if wait, reopen := parkedFor(lat, rate, requested, gen, ls != nil); reopen {
 					break
 				} else if wait {
+					if pk != nil && !parkedNotified {
+						pk.setParked(true)
+						parkedNotified = true
+					}
 					start := time.Now()
 					select {
 					case <-wake:
@@ -393,6 +406,10 @@ func run() {
 						break
 					}
 					continue
+				}
+				if pk != nil && parkedNotified {
+					pk.setParked(false)
+					parkedNotified = false
 				}
 				parked = false
 			}

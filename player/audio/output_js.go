@@ -12,10 +12,26 @@ import (
 
 // A context belongs to the page, not to an individual song or queue. Only
 // UnlockBrowser (called directly by a user gesture) creates or resumes it.
+//
+// On WebKit (macOS/iPadOS/iOS Safari and iOS browsers), Web Audio direct
+// AudioContext.destination output can silently drop to zeros in WebKit's GPU
+// audio process and cannot keep background/Lock Screen playback alive on iOS.
+// Routing the AudioWorkletNode exclusively through a persistent
+// MediaStreamAudioDestinationNode -> HTMLAudioElement sink avoids both issues
+// without altering non-WebKit direct routing or setSinkId support.
 type browserContext struct {
-	ac    js.Value
-	done  chan struct{}
-	start *activation // guarded by browser.Mutex
+	ac           js.Value
+	streamDest   js.Value // MediaStreamAudioDestinationNode on WebKit; undefined elsewhere
+	audio        js.Value // persistent HTMLAudioElement playing streamDest.stream on WebKit
+	onState      js.Func
+	hasState     bool
+	onVisibility js.Func
+	hasVis       bool
+	done         chan struct{}
+	start        *activation    // guarded by browser.Mutex
+	active       *browserDevice // guarded by browser.Mutex
+	wantPlay     bool           // guarded by browser.Mutex
+	mediaGen     uint64         // guarded by browser.Mutex
 }
 
 type activation struct {
@@ -33,8 +49,15 @@ func (b *browserContext) activate(p js.Value, revoke string) {
 		if revoke != "" {
 			js.Global().Get("URL").Call("revokeObjectURL", revoke)
 		}
-		if a.err != nil && currentContext() == b {
-			setErr(a.err)
+		if a.err != nil {
+			browser.Lock()
+			if browser.current == b {
+				b.wantPlay = false
+				b.mediaGen++
+				pauseMediaSilently(b.audio)
+				setErr(a.err)
+			}
+			browser.Unlock()
 		}
 		close(a.ready)
 	}()
@@ -52,6 +75,149 @@ func browserError(err *error) {
 			return
 		}
 		panic(r)
+	}
+}
+
+func isCurrentWebKit() bool {
+	defer func() { _ = recover() }()
+	nav := js.Global().Get("navigator")
+	if !nav.Truthy() {
+		return false
+	}
+	return isWebKitBrowser(nav.Get("vendor").String(), nav.Get("userAgent").String())
+}
+
+// configureAudioSession declares media playback intent on browsers supporting
+// the Audio Session API (Safari 16.4+), bypassing iOS's hardware silent switch.
+func configureAudioSession() {
+	defer func() { _ = recover() }()
+	nav := js.Global().Get("navigator")
+	if !nav.Truthy() {
+		return
+	}
+	session := nav.Get("audioSession")
+	if !session.Truthy() {
+		return
+	}
+	if session.Get("type").String() != "playback" {
+		session.Set("type", "playback")
+	}
+}
+
+// ignorePromiseRejection attaches Function.prototype as a CSP-safe no-op catch
+// handler (no eval / new Function) so fire-and-forget play/resume promises
+// never trigger unhandledrejection events.
+func ignorePromiseRejection(p js.Value) {
+	if p.Truthy() && p.Get("catch").Type() == js.TypeFunction {
+		p.Call("catch", js.Global().Get("Function").Get("prototype"))
+	}
+}
+
+func playMediaSilently(el js.Value) {
+	defer func() { _ = recover() }()
+	if !el.Truthy() {
+		return
+	}
+	ignorePromiseRejection(el.Call("play"))
+}
+
+func pauseMediaSilently(el js.Value) {
+	defer func() { _ = recover() }()
+	if !el.Truthy() {
+		return
+	}
+	el.Call("pause")
+}
+
+func initMediaStreamSink(ac js.Value) (streamDest, audio js.Value) {
+	defer func() {
+		if recover() != nil {
+			streamDest, audio = js.Undefined(), js.Undefined()
+		}
+	}()
+	if !isCurrentWebKit() {
+		return js.Undefined(), js.Undefined()
+	}
+	if ac.Get("createMediaStreamDestination").Type() != js.TypeFunction {
+		return js.Undefined(), js.Undefined()
+	}
+	doc := js.Global().Get("document")
+	if !doc.Truthy() || doc.Get("createElement").Type() != js.TypeFunction {
+		return js.Undefined(), js.Undefined()
+	}
+	dest := ac.Call("createMediaStreamDestination")
+	if !dest.Truthy() || !dest.Get("stream").Truthy() {
+		return js.Undefined(), js.Undefined()
+	}
+	el := doc.Call("createElement", "audio")
+	if !el.Truthy() {
+		return js.Undefined(), js.Undefined()
+	}
+	el.Set("playsInline", true)
+	el.Call("setAttribute", "playsinline", "")
+	el.Set("autoplay", false)
+	el.Set("muted", false)
+	el.Set("volume", 1.0)
+	el.Set("srcObject", dest.Get("stream"))
+	return dest, el
+}
+
+func (b *browserContext) installRecovery() {
+	defer func() { _ = recover() }()
+	if b.ac.Get("addEventListener").Type() == js.TypeFunction {
+		b.onState = js.FuncOf(func(js.Value, []js.Value) any {
+			b.recoverIfNeeded(false)
+			return nil
+		})
+		b.hasState = true
+		b.ac.Call("addEventListener", "statechange", b.onState)
+	}
+	doc := js.Global().Get("document")
+	if doc.Truthy() && doc.Get("addEventListener").Type() == js.TypeFunction {
+		b.onVisibility = js.FuncOf(func(js.Value, []js.Value) any {
+			if !doc.Get("hidden").Bool() {
+				b.recoverIfNeeded(true)
+			}
+			return nil
+		})
+		b.hasVis = true
+		doc.Call("addEventListener", "visibilitychange", b.onVisibility)
+	}
+}
+
+func (b *browserContext) removeRecovery() {
+	defer func() { _ = recover() }()
+	if b.hasState {
+		b.ac.Call("removeEventListener", "statechange", b.onState)
+		b.onState.Release()
+		b.hasState = false
+	}
+	if b.hasVis {
+		if doc := js.Global().Get("document"); doc.Truthy() {
+			doc.Call("removeEventListener", "visibilitychange", b.onVisibility)
+		}
+		b.onVisibility.Release()
+		b.hasVis = false
+	}
+}
+
+func (b *browserContext) recoverIfNeeded(fromVisibility bool) {
+	defer func() { _ = recover() }()
+	browser.Lock()
+	if browser.current != b || !b.wantPlay {
+		browser.Unlock()
+		return
+	}
+	ac, audioEl := b.ac, b.audio
+	browser.Unlock()
+
+	state := ac.Get("state").String()
+	if state == "suspended" || (fromVisibility && state == "interrupted") {
+		configureAudioSession()
+		ignorePromiseRejection(ac.Call("resume"))
+	}
+	if audioEl.Truthy() && audioEl.Get("paused").Bool() {
+		playMediaSilently(audioEl)
 	}
 }
 
@@ -103,6 +269,7 @@ func UnlockBrowser(workletURL string) (err error) {
 	defer browserError(&err)
 	browser.Lock()
 	defer browser.Unlock()
+	configureAudioSession()
 	if b := browser.current; b != nil {
 		select {
 		case <-b.start.ready:
@@ -113,8 +280,18 @@ func UnlockBrowser(workletURL string) (err error) {
 			if b.ac.Get("state").String() != "running" {
 				b.activate(b.ac.Call("resume"), "")
 			}
+			if b.audio.Truthy() {
+				b.wantPlay = true
+				b.mediaGen++
+				playMediaSilently(b.audio)
+			}
 			return nil
 		default:
+			if b.audio.Truthy() {
+				b.wantPlay = true
+				b.mediaGen++
+				playMediaSilently(b.audio)
+			}
 			return nil
 		}
 	}
@@ -123,10 +300,21 @@ func UnlockBrowser(workletURL string) (err error) {
 		return errors.New("audio: Web Audio worklet unavailable")
 	}
 	ac := ctor.New()
-	b := &browserContext{ac: ac, done: make(chan struct{})}
+	streamDest, audioEl := initMediaStreamSink(ac)
+	b := &browserContext{
+		ac:         ac,
+		streamDest: streamDest,
+		audio:      audioEl,
+		done:       make(chan struct{}),
+		wantPlay:   audioEl.Truthy(),
+	}
 	installed := false
 	defer func() {
 		if !installed {
+			pauseMediaSilently(audioEl)
+			if audioEl.Truthy() {
+				audioEl.Set("srcObject", js.Null())
+			}
 			ac.Call("close")
 		}
 	}()
@@ -141,6 +329,12 @@ func UnlockBrowser(workletURL string) (err error) {
 		revoke = workletURL
 	}
 	p := js.Global().Get("Promise").Call("all", []any{ac.Call("resume"), worklet.Call("addModule", workletURL)})
+	if audioEl.Truthy() {
+		// Start playback synchronously on the user gesture stack so Safari
+		// authorizes the persistent HTMLAudioElement sink before openDevice.
+		playMediaSilently(audioEl)
+	}
+	b.installRecovery()
 	browser.current, installed = b, true
 	mu.Lock()
 	fixedMixRate = ac.Get("sampleRate").Int()
@@ -189,6 +383,17 @@ func CloseBrowser() {
 func closeBrowserLocked() {
 	if b := browser.current; b != nil {
 		browser.current = nil
+		b.active = nil
+		b.wantPlay = false
+		b.mediaGen++
+		b.removeRecovery()
+		pauseMediaSilently(b.audio)
+		if b.audio.Truthy() {
+			func() {
+				defer func() { _ = recover() }()
+				b.audio.Set("srcObject", js.Null())
+			}()
+		}
 		close(b.done)
 		if b.ac.Get("state").String() != "closed" {
 			b.ac.Call("close")
@@ -200,7 +405,12 @@ func closeBrowserLocked() {
 }
 
 // BrowserSinkSupported reports capability, not permission to use a device.
+// WebKit routes through a MediaStreamAudioDestinationNode + HTMLAudioElement
+// sink where AudioContext.setSinkId would not steer output.
 func BrowserSinkSupported() bool {
+	if isCurrentWebKit() {
+		return false
+	}
 	c := js.Global().Get("AudioContext")
 	n := js.Global().Get("navigator")
 	return c.Truthy() && c.Get("prototype").Get("setSinkId").Truthy() &&
@@ -255,6 +465,7 @@ type browserDevice struct {
 	rate                int
 	targetDepth         int
 	generation, pending int
+	lastFade            time.Duration
 }
 
 func browserAheadDepth(ahead time.Duration, rate int) int {
@@ -330,7 +541,23 @@ func openNamedDevice(r route, ahead time.Duration, rate int) (_ device, _ int, e
 	}()
 	d.port.Set("onmessage", d.ack)
 	node.Set("onprocessorerror", d.failure)
-	node.Call("connect", b.ac.Get("destination"))
+	if b.streamDest.Truthy() {
+		// Connect exclusively to the MediaStream sink so WebKit never outputs
+		// duplicate audio if direct AudioContext.destination also plays.
+		node.Call("connect", b.streamDest)
+	} else {
+		node.Call("connect", b.ac.Get("destination"))
+	}
+	browser.Lock()
+	if browser.current == b {
+		b.active = d
+		b.wantPlay = true
+		b.mediaGen++
+		if b.audio.Truthy() && b.audio.Get("paused").Bool() {
+			playMediaSilently(b.audio)
+		}
+	}
+	browser.Unlock()
 	connected = true
 	return d, browserFrames, nil
 }
@@ -342,6 +569,42 @@ func (d *browserDevice) outputStatus() OutputStatus {
 func (d *browserDevice) setLatency(l Latency) {
 	depth := browserAheadDepth(l.ahead(), d.rate)
 	d.targetDepth = min(depth, cap(d.credit))
+}
+
+func (d *browserDevice) setParked(paused bool) {
+	browser.Lock()
+	defer browser.Unlock()
+	if browser.current != d.b || d.b.active != d {
+		return
+	}
+	d.b.wantPlay = !paused
+	d.b.mediaGen++
+	if !d.b.audio.Truthy() {
+		return
+	}
+	if !paused {
+		if d.b.audio.Get("paused").Bool() {
+			playMediaSilently(d.b.audio)
+		}
+		return
+	}
+	// Let the worklet's short pause fade-out (~10 ms) finish before pausing
+	// the HTMLAudioElement so pause stays click-free without racing resume.
+	fade := d.lastFade
+	d.lastFade = 0
+	if fade <= 0 {
+		pauseMediaSilently(d.b.audio)
+		return
+	}
+	gen := d.b.mediaGen
+	b := d.b
+	time.AfterFunc(fade, func() {
+		browser.Lock()
+		defer browser.Unlock()
+		if browser.current == b && b.mediaGen == gen && !b.wantPlay {
+			pauseMediaSilently(b.audio)
+		}
+	})
 }
 
 func (d *browserDevice) smoothClock() bool { return true }
@@ -390,10 +653,20 @@ func (d *browserDevice) flush() (_ time.Duration, err error) {
 		<-d.credit
 	}
 	d.port.Call("postMessage", map[string]any{"fadeFrames": int(fade)})
-	return frames(fade, int(rate)), nil
+	faded := frames(fade, int(rate))
+	d.lastFade = faded
+	return faded, nil
 }
 
 func (d *browserDevice) close() {
+	browser.Lock()
+	if browser.current == d.b && d.b.active == d {
+		d.b.active = nil
+		d.b.wantPlay = false
+		d.b.mediaGen++
+		pauseMediaSilently(d.b.audio)
+	}
+	browser.Unlock()
 	d.port.Set("onmessage", js.Null())
 	d.node.Set("onprocessorerror", js.Null())
 	d.port.Call("postMessage", "close")
