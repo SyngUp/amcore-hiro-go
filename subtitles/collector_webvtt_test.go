@@ -58,9 +58,9 @@ func TestCC1CollectorOutOfOrderOriginRebaseAndSeekGapIsolation(t *testing.T) {
 		t.Fatalf("rebased seg2 cues = %+v, want [12s, 14s]", cues)
 	}
 
-	// Segment 0 arrives with exact origin 10s (segStart=0, fragOrigin=10s) and cue at [11s, 13s] -> [1s, 3s].
+	// Segment 0 arrives with exact origin 10s (segStart=0, segDur=5s, fragOrigin=10s) and cue at [11s, 13s] -> [1s, 3s].
 	// Notice segment 1 is NOT seen, so segment 0 and segment 2 are decoded as separate contiguous runs!
-	col.ObserveOrigin(0, 0, 10*time.Second)
+	col.ObserveOriginWithDuration(0, 0, 5*time.Second, 10*time.Second)
 	seg0Pkts := makePopOnPackets(11*time.Second, 13*time.Second, "Line Zero")
 	// Append an unclosed EOC at 14s in seg0 to verify gap isolation doesn't let seg0 bleed into seg2's state.
 	seg0Pkts = append(seg0Pkts,
@@ -97,6 +97,49 @@ func TestCC1CollectorOutOfOrderOriginRebaseAndSeekGapIsolation(t *testing.T) {
 	cuesGap := colNoOrigin.Add(2, makePopOnPackets(5500*time.Millisecond, 7*time.Second, "Next"))
 	if len(cuesGap) != 2 || cuesGap[0].Text != "Go" || cuesGap[0].End > 5500*time.Millisecond {
 		t.Fatalf("unclosed cue crossed seek gap into next run: %+v", cuesGap)
+	}
+}
+
+func TestCC1CollectorVariableDurationGaps(t *testing.T) {
+	t.Parallel()
+
+	// Case 1: 6s + 2s variable segments (seg 0 = [0s,6s], seg 1 = [6s,8s] skipped, seg 2 = [8s,12s]).
+	// Unclosed caption starts at 5s in seg 0.
+	// Without duration: must NOT guess 4s average and drop the 5s caption; clamps only to next run start (8s).
+	var colNoDur CC1Collector
+	colNoDur.ObserveOrigin(0, 0, 0)
+	colNoDur.ObserveOrigin(2, 8*time.Second, 8*time.Second)
+	colNoDur.Add(2, makePopOnPackets(9*time.Second, 11*time.Second, "After"))
+	cuesNoDur := colNoDur.Add(0, []CEA608Packet{
+		{PTS: 4800 * time.Millisecond, Seq: 1, B1: 0x14, B2: 0x20},
+		{PTS: 4900 * time.Millisecond, Seq: 2, B1: 0x14, B2: 0x60},
+		{PTS: 4950 * time.Millisecond, Seq: 3, B1: 'O', B2: 'K'},
+		{PTS: 5 * time.Second, Seq: 4, B1: 0x14, B2: 0x2F},
+	})
+	if len(cuesNoDur) != 2 || cuesNoDur[0].Text != "OK" || cuesNoDur[0].Start != 5*time.Second || cuesNoDur[0].End > 8*time.Second {
+		t.Fatalf("6s+2s without duration dropped or overflowed cue: %+v", cuesNoDur)
+	}
+
+	// With explicit seg 0 duration 6s: truncates accurately at 6s!
+	cuesExact6 := colNoDur.ObserveSegmentDuration(0, 6*time.Second)
+	if len(cuesExact6) != 2 || cuesExact6[0].Text != "OK" || cuesExact6[0].Start != 5*time.Second || cuesExact6[0].End != 6*time.Second {
+		t.Fatalf("6s+2s with duration=6s got %+v, want OK [5s, 6s]", cuesExact6)
+	}
+
+	// Case 2: 2s + 6s variable segments (seg 0 = [0s,2s], seg 1 = [2s,8s] skipped, seg 2 = [8s,12s]).
+	// With explicit seg 0 duration 2s: unclosed caption at 1s truncates cleanly at 2s (no bleed into [2s,8s]).
+	var col26 CC1Collector
+	col26.ObserveOriginWithDuration(0, 0, 2*time.Second, 0)
+	col26.ObserveOrigin(2, 8*time.Second, 8*time.Second)
+	col26.Add(2, makePopOnPackets(9*time.Second, 11*time.Second, "Later"))
+	cues26 := col26.Add(0, []CEA608Packet{
+		{PTS: 800 * time.Millisecond, Seq: 1, B1: 0x14, B2: 0x20},
+		{PTS: 900 * time.Millisecond, Seq: 2, B1: 0x14, B2: 0x60},
+		{PTS: 950 * time.Millisecond, Seq: 3, B1: 'H', B2: 'i'},
+		{PTS: 1 * time.Second, Seq: 4, B1: 0x14, B2: 0x2F},
+	})
+	if len(cues26) != 2 || cues26[0].Text != "Hi" || cues26[0].Start != 1*time.Second || cues26[0].End != 2*time.Second {
+		t.Fatalf("2s+6s with duration=2s got %+v, want Hi [1s, 2s]", cues26)
 	}
 }
 
@@ -206,5 +249,52 @@ func TestFetchHLSWebVTTWithExtXMapCommonHeader(t *testing.T) {
 	}
 	if len(cues11) != 2 || cues11[0].Start != 1*time.Second || cues11[1].Start != 4*time.Second {
 		t.Fatalf("origin=11s rebased cues = %+v, want starts 1s and 4s", cues11)
+	}
+}
+
+func TestFetchHLSWebVTTExtXMapNotRetroactiveAndEmptySegment(t *testing.T) {
+	t.Parallel()
+	// seg0 appears BEFORE EXT-X-MAP (carries its own 0-offset WEBVTT without X-TIMESTAMP-MAP).
+	// seg1 appears AFTER EXT-X-MAP and returns 0 bytes (valid cue-less segment per RFC 8216 §3.5).
+	// seg2 appears AFTER EXT-X-MAP and inherits X-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000.
+	const seg0 = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nBefore Map\n"
+	const mapHeader = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n"
+	const seg2 = "00:00:05.000 --> 00:00:07.000\nAfter Map\n"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/mixed.m3u8":
+			_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-VERSION:7\n#EXTINF:4.0,\nseg0.vtt\n#EXT-X-MAP:URI=\"header.vtt\"\n#EXTINF:4.0,\nseg1_empty.vtt\n#EXTINF:4.0,\nseg2.vtt\n#EXT-X-ENDLIST\n"))
+		case "/seg0.vtt":
+			_, _ = w.Write([]byte(seg0))
+		case "/header.vtt":
+			_, _ = w.Write([]byte(mapHeader))
+		case "/seg1_empty.vtt":
+			w.WriteHeader(http.StatusOK) // 0-byte empty body
+		case "/seg2.vtt":
+			_, _ = w.Write([]byte(seg2))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Origin=11s (990000 ticks):
+	// - seg0 has NO EXT-X-MAP (not retroactively affected) -> stays at [1s, 2s]!
+	// - seg1 is 0 bytes under valid EXT-X-MAP -> skipped cleanly!
+	// - seg2 inherits EXT-X-MAP (900000 ticks) -> rebased by -1s to [4s, 6s]!
+	origin := 11 * time.Second
+	cues, err := FetchHLSWebVTTWithOrigin(t.Context(), srv.Client(), srv.URL+"/mixed.m3u8", &origin)
+	if err != nil {
+		t.Fatalf("FetchHLSWebVTTWithOrigin(mixed): %v", err)
+	}
+	if len(cues) != 2 {
+		t.Fatalf("cues len = %d, want 2: %+v", len(cues), cues)
+	}
+	if cues[0].Text != "Before Map" || cues[0].Start != 1*time.Second || cues[0].End != 2*time.Second {
+		t.Fatalf("seg0 retroactively altered by later EXT-X-MAP: %+v", cues[0])
+	}
+	if cues[1].Text != "After Map" || cues[1].Start != 4*time.Second || cues[1].End != 6*time.Second {
+		t.Fatalf("seg2 did not apply EXT-X-MAP: %+v", cues[1])
 	}
 }

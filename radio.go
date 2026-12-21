@@ -1018,7 +1018,45 @@ func radioLicenseCode(v any) string {
 	}
 }
 
-func classifyRadioLicenseError(doc map[string]any, httpStatus int) error {
+func formatRadioLicenseDetail(statusText, code, failureType, message string) string {
+	var parts []string
+	if statusText != "" {
+		parts = append(parts, "status="+statusText)
+	}
+	if code != "" {
+		parts = append(parts, "code="+code)
+	}
+	if failureType != "" {
+		parts = append(parts, "failureType="+failureType)
+	}
+	detail := "amcore: radio streaming-key-delivery rejected the SPC"
+	if len(parts) > 0 {
+		detail += " (" + strings.Join(parts, ", ") + ")"
+	}
+	if message != "" {
+		detail += ": " + message
+	}
+	return detail
+}
+
+func radioLicenseFields(doc map[string]any) (failureType, code, statusText, message string, statusInt int) {
+	failureType = radioLicenseCode(doc["failureType"])
+	code = radioLicenseCode(doc["errorCode"])
+	if code == "0" {
+		code = ""
+	}
+	statusText = radioLicenseCode(doc["status"])
+	statusInt, _ = strconv.Atoi(statusText)
+	message = strings.TrimSpace(anyString(doc["customerMessage"]))
+	if message == "" {
+		if dialog, ok := doc["dialog"].(map[string]any); ok {
+			message = strings.TrimSpace(anyString(dialog["message"]))
+		}
+	}
+	return failureType, code, statusText, message, statusInt
+}
+
+func classifyRadioLicenseSpecificError(doc map[string]any, httpStatus int) error {
 	if doc == nil {
 		return nil
 	}
@@ -1026,40 +1064,8 @@ func classifyRadioLicenseError(doc map[string]any, httpStatus int) error {
 		return fmt.Errorf("%w: radio streaming-key-delivery", ErrDeviceLimitReached)
 	}
 
-	failureType := radioLicenseCode(doc["failureType"])
-	code := radioLicenseCode(doc["errorCode"])
-	if code == "0" {
-		code = ""
-	}
-	statusText := radioLicenseCode(doc["status"])
-	statusInt, _ := strconv.Atoi(statusText)
-	message := strings.TrimSpace(anyString(doc["customerMessage"]))
-	if message == "" {
-		if dialog, ok := doc["dialog"].(map[string]any); ok {
-			message = strings.TrimSpace(anyString(dialog["message"]))
-		}
-	}
-
-	formatDetail := func() string {
-		var parts []string
-		if statusText != "" {
-			parts = append(parts, "status="+statusText)
-		}
-		if code != "" {
-			parts = append(parts, "code="+code)
-		}
-		if failureType != "" {
-			parts = append(parts, "failureType="+failureType)
-		}
-		detail := "amcore: radio streaming-key-delivery rejected the SPC"
-		if len(parts) > 0 {
-			detail += " (" + strings.Join(parts, ", ") + ")"
-		}
-		if message != "" {
-			detail += ": " + message
-		}
-		return detail
-	}
+	failureType, code, statusText, message, statusInt := radioLicenseFields(doc)
+	detail := formatRadioLicenseDetail(statusText, code, failureType, message)
 
 	// Check regional refusals across failureType, errorCode, and status
 	// regardless of whether status is present or zero.
@@ -1072,7 +1078,7 @@ func classifyRadioLicenseError(doc map[string]any, httpStatus int) error {
 				CustomerMessage: message,
 			}
 			return &regionalUnavailableError{
-				msg:   fmt.Sprintf("%s: %s", formatDetail(), pe.Error()),
+				msg:   fmt.Sprintf("%s: %s", detail, pe.Error()),
 				cause: pe,
 			}
 		case "3046", "-1002":
@@ -1083,7 +1089,7 @@ func classifyRadioLicenseError(doc map[string]any, httpStatus int) error {
 				CustomerMessage: message,
 			}
 			return &regionalUnavailableError{
-				msg:   fmt.Sprintf("%s: %s", formatDetail(), le.Error()),
+				msg:   fmt.Sprintf("%s: %s", detail, le.Error()),
 				cause: le,
 			}
 		}
@@ -1097,39 +1103,49 @@ func classifyRadioLicenseError(doc map[string]any, httpStatus int) error {
 			FailureType:     "2002",
 			CustomerMessage: message,
 		}
-		return fmt.Errorf("%w: %s: %w", ErrSessionExpired, formatDetail(), pe)
+		return fmt.Errorf("%w: %s: %w", ErrSessionExpired, detail, pe)
 	}
 
 	if sf := account.ClassifySessionFailure(httpStatus, doc); sf != nil {
 		return fmt.Errorf("%w: radio streaming-key-delivery %s", ErrSessionExpired, sf.Reason)
 	}
-
-	if st, ok := doc["status"]; ok && st != nil {
-		rejected := false
-		if b, isBool := st.(bool); isBool {
-			rejected = b
-			if rejected && statusText == "" {
-				statusText = "true"
-			}
-		} else if f, ok := st.(float64); ok && int(f) != 0 {
-			rejected = true
-		} else if s, ok := st.(string); ok && strings.TrimSpace(s) != "" && strings.TrimSpace(s) != "0" {
-			rejected = true
-		}
-		if rejected {
-			return fmt.Errorf("%s: %w", formatDetail(), ampapi.LicenseError{
-				KeySystem:       ampapi.KeySystemFairPlay,
-				Status:          statusInt,
-				ErrorCode:       code,
-				CustomerMessage: message,
-			})
-		}
-	}
 	return nil
 }
 
+func classifyRadioLicenseGenericStatus(doc map[string]any) error {
+	if doc == nil {
+		return nil
+	}
+	st, ok := doc["status"]
+	if !ok || st == nil {
+		return nil
+	}
+	failureType, code, statusText, message, statusInt := radioLicenseFields(doc)
+	rejected := false
+	if b, isBool := st.(bool); isBool {
+		rejected = b
+		if rejected && statusText == "" {
+			statusText = "true"
+		}
+	} else if f, ok := st.(float64); ok && int(f) != 0 {
+		rejected = true
+	} else if s, ok := st.(string); ok && strings.TrimSpace(s) != "" && strings.TrimSpace(s) != "0" {
+		rejected = true
+	}
+	if !rejected {
+		return nil
+	}
+	detail := formatRadioLicenseDetail(statusText, code, failureType, message)
+	return fmt.Errorf("%s: %w", detail, ampapi.LicenseError{
+		KeySystem:       ampapi.KeySystemFairPlay,
+		Status:          statusInt,
+		ErrorCode:       code,
+		CustomerMessage: message,
+	})
+}
+
 func extractRadioLicenseCKC(rawDoc map[string]any, fmtKind string, httpStatus int) ([]byte, error) {
-	if err := classifyRadioLicenseError(rawDoc, httpStatus); err != nil {
+	if err := classifyRadioLicenseSpecificError(rawDoc, httpStatus); err != nil {
 		return nil, err
 	}
 	var entry map[string]any
@@ -1148,12 +1164,21 @@ func extractRadioLicenseCKC(rawDoc map[string]any, fmtKind string, httpStatus in
 		entry = rawDoc
 	}
 	if entry == nil {
+		if err := classifyRadioLicenseGenericStatus(rawDoc); err != nil {
+			return nil, err
+		}
 		return nil, errors.New("amcore: radio streaming-key-delivery returned no license entry")
 	}
 	if fmtKind != RadioLicenseFormatRadio {
-		if err := classifyRadioLicenseError(entry, httpStatus); err != nil {
+		if err := classifyRadioLicenseSpecificError(entry, httpStatus); err != nil {
 			return nil, err
 		}
+		if err := classifyRadioLicenseGenericStatus(entry); err != nil {
+			return nil, err
+		}
+	}
+	if err := classifyRadioLicenseGenericStatus(rawDoc); err != nil {
+		return nil, err
 	}
 	encoded := strings.TrimSpace(anyString(entry["license"]))
 	if encoded == "" {

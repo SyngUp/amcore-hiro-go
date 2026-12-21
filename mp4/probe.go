@@ -294,7 +294,10 @@ func readTrakVideoEntriesAt(r io.ReaderAt, start, end int64) ([]videoEntryMeta, 
 								info.PixelAspectNum = hSp
 								info.PixelAspectDen = vSp
 								if info.Width > 0 && hSp != vSp {
-									info.DisplayWidth = int(math.Round(float64(info.Width) * float64(hSp) / float64(vSp)))
+									scaled := math.Round(float64(info.Width) * float64(hSp) / float64(vSp))
+									if !math.IsNaN(scaled) && !math.IsInf(scaled, 0) && scaled >= 1 && scaled <= maxProbeInt {
+										info.DisplayWidth = int(scaled)
+									}
 								}
 							}
 						}
@@ -446,7 +449,13 @@ func readStszSummaryAt(r io.ReaderAt, body, end int64) (sampleCount uint32, tota
 
 var (
 	maxProbeDurationNS = math.Nextafter(float64(math.MaxInt64), 0)
-	maxProbeBitrate    = math.Nextafter(float64(math.MaxInt), 0)
+	maxProbeInt        = func() float64 {
+		f := float64(math.MaxInt)
+		if int64(f) < 0 || uint64(f) > uint64(math.MaxInt) {
+			return math.Nextafter(f, 0)
+		}
+		return f
+	}()
 )
 
 func safeDurationFromSeconds(sec float64) time.Duration {
@@ -465,7 +474,7 @@ func safeBitrateFromBytes(bytes uint64, durSec float64) int {
 		return 0
 	}
 	bps := math.Round(float64(bytes) * 8 / durSec)
-	if math.IsNaN(bps) || math.IsInf(bps, 0) || bps <= 0 || bps > maxProbeBitrate {
+	if math.IsNaN(bps) || math.IsInf(bps, 0) || bps <= 0 || bps > maxProbeInt {
 		return 0
 	}
 	return int(bps)

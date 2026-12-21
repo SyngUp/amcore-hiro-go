@@ -427,8 +427,13 @@ func TestProbeVideoInfoOverflowGuards(t *testing.T) {
 	hdlr := buildTestBox("hdlr", hdlrPayload)
 
 	entryPayload := make([]byte, 78)
-	binary.BigEndian.PutUint16(entryPayload[24:26], 1920)
+	binary.BigEndian.PutUint16(entryPayload[24:26], 65535)
 	binary.BigEndian.PutUint16(entryPayload[26:28], 1080)
+	// Huge pasp (0xFFFFFFFF:1) on width=65535 overflows 32-bit int (GOARCH=386) if unchecked.
+	paspPayload := make([]byte, 8)
+	binary.BigEndian.PutUint32(paspPayload[0:4], 0xFFFFFFFF)
+	binary.BigEndian.PutUint32(paspPayload[4:8], 1)
+	entryPayload = append(entryPayload, buildTestBox("pasp", paspPayload)...)
 	stsdPayload := make([]byte, 8)
 	binary.BigEndian.PutUint32(stsdPayload[4:8], 1)
 	stsdPayload = append(stsdPayload, buildTestBox("avc1", entryPayload)...)
@@ -465,5 +470,11 @@ func TestProbeVideoInfoOverflowGuards(t *testing.T) {
 	}
 	if got.Bitrate != 0 {
 		t.Fatalf("Bitrate = %d, want 0 on stsz bitrate overflow", got.Bitrate)
+	}
+	if got.DisplayWidth <= 0 || got.DisplayHeight <= 0 {
+		t.Fatalf("DisplayWidth/DisplayHeight overflowed: %dx%d", got.DisplayWidth, got.DisplayHeight)
+	}
+	if ^uint(0)>>32 == 0 && got.DisplayWidth != 65535 {
+		t.Fatalf("32-bit DisplayWidth = %d, want coded fallback 65535 on pasp overflow", got.DisplayWidth)
 	}
 }

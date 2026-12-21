@@ -97,16 +97,19 @@ func cloneByteRange(br *hls.ByteRange) *hls.ByteRange {
 	return &cp
 }
 
-func newPiece(playlistURL, uri string, br *hls.ByteRange, duration float64) Piece {
+func newPiece(playlistURL, uri string, br *hls.ByteRange, duration float64) (Piece, error) {
 	var r *hls.ByteRange
-	if br != nil && br.Length > 0 {
+	if br != nil {
+		if br.Length <= 0 || br.Offset < 0 || br.Offset > math.MaxInt64-br.Length {
+			return Piece{}, fmt.Errorf("hls/fmp4: invalid byte range (%d@%d)", br.Length, br.Offset)
+		}
 		r = &hls.ByteRange{Offset: br.Offset, Length: br.Length, HasOffset: true}
 	}
 	return Piece{
 		URL:      hls.ResourceURL(playlistURL, uri),
 		Range:    r,
 		Duration: duration,
-	}
+	}, nil
 }
 
 // NewTrack builds a validated continuous [Track] from a parsed encrypted HLS
@@ -116,15 +119,23 @@ func NewTrack(playlistURL, codec string, pl hls.EncryptedMediaPlaylist, key, iv 
 	if !pl.IsContinuous() {
 		return Track{}, ErrDiscontinuousPlaylist
 	}
+	initPiece, err := newPiece(playlistURL, pl.InitURI, pl.InitRange, 0)
+	if err != nil {
+		return Track{}, err
+	}
 	t := Track{
 		Codec:    codec,
 		Key:      append([]byte(nil), key...),
 		IV:       append([]byte(nil), iv...),
-		Init:     newPiece(playlistURL, pl.InitURI, pl.InitRange, 0),
+		Init:     initPiece,
 		Segments: make([]Piece, 0, len(pl.Segments)),
 	}
 	for _, s := range pl.Segments {
-		t.Segments = append(t.Segments, newPiece(playlistURL, s.URI, s.ByteRange, s.Duration))
+		segPiece, err := newPiece(playlistURL, s.URI, s.ByteRange, s.Duration)
+		if err != nil {
+			return Track{}, err
+		}
+		t.Segments = append(t.Segments, segPiece)
 	}
 	if err := ValidateTrack(t); err != nil {
 		return Track{}, err
@@ -132,15 +143,21 @@ func NewTrack(playlistURL, codec string, pl hls.EncryptedMediaPlaylist, key, iv 
 	return t, nil
 }
 
-// ValidateTrack checks that t carries a safe codec string, an init URL, and at
-// least one positive-duration media segment.
+// ValidateTrack checks that t carries a safe codec string, an init URL, valid
+// byte ranges (when present), and at least one positive-duration media segment.
 func ValidateTrack(t Track) error {
 	if t.Codec == "" || strings.ContainsAny(t.Codec, "\"\r\n,") || t.Init.URL == "" || len(t.Segments) == 0 {
 		return errors.New("hls/fmp4: missing codec, initialization or media segments")
 	}
+	if t.Init.Range != nil && (t.Init.Range.Length <= 0 || t.Init.Range.Offset < 0 || t.Init.Range.Offset > math.MaxInt64-t.Init.Range.Length) {
+		return errors.New("hls/fmp4: invalid init byte range")
+	}
 	for _, s := range t.Segments {
 		if s.URL == "" || s.Duration <= 0 || math.IsNaN(s.Duration) || math.IsInf(s.Duration, 0) {
 			return errors.New("hls/fmp4: invalid media segment")
+		}
+		if s.Range != nil && (s.Range.Length <= 0 || s.Range.Offset < 0 || s.Range.Offset > math.MaxInt64-s.Range.Length) {
+			return errors.New("hls/fmp4: invalid media byte range")
 		}
 	}
 	return nil

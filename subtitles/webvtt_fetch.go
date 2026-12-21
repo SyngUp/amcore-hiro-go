@@ -2,6 +2,7 @@ package subtitles
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -76,12 +77,10 @@ func FetchHLSWebVTTSegmentsWithOptions(ctx context.Context, playlistURL string, 
 	mapHeaders := make(map[mapCacheKey]string)
 	segments := make([]string, 0, len(pl.Segments))
 	for _, seg := range pl.Segments {
+		// Per RFC 8216 §4.3.2.5, EXT-X-MAP applies only to segments declared
+		// after it (never retroactively from pl.InitURI to earlier segments).
 		mapURI := seg.MapURI
 		mapRange := seg.MapRange
-		if mapURI == "" && pl.InitURI != "" {
-			mapURI = pl.InitURI
-			mapRange = pl.InitRange
-		}
 		var headerText string
 		if mapURI != "" {
 			mapURL := hls.ResourceURL(playlistURL, mapURI)
@@ -105,6 +104,11 @@ func FetchHLSWebVTTSegmentsWithOptions(ctx context.Context, playlistURL string, 
 		segURL := hls.ResourceURL(playlistURL, seg.URI)
 		sb, err := hls.FetchResourceWithOptions(ctx, segURL, seg.ByteRange, resOpts)
 		if err != nil {
+			// Per RFC 8216 §3.5, a cue-less WebVTT segment covered by a valid
+			// EXT-X-MAP common header may legitimately return an empty 200 body.
+			if headerText != "" && seg.ByteRange == nil && errors.Is(err, hls.ErrEmptyResponse) {
+				continue
+			}
 			return nil, err
 		}
 		segText := string(sb)

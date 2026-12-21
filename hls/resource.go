@@ -15,6 +15,9 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/internal/httprange"
 )
 
+// ErrEmptyResponse reports an HTTP 200 resource fetch whose body contained 0 bytes.
+var ErrEmptyResponse = errors.New("hls: empty response")
+
 // ResourceURL copies the signed query string (such as Apple's CDN accessKey)
 // from a variant or rendition playlist URL onto a same-origin init or media
 // segment URL when RFC 3986 relative resolution left it without a query.
@@ -150,7 +153,7 @@ func StreamResourceWithOptions(ctx context.Context, rawURL string, br *ByteRange
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("hls: empty response (0 bytes) fetching %s", rawURL)
+		return fmt.Errorf("%w (0 bytes) fetching %s", ErrEmptyResponse, rawURL)
 	}
 	if opts.MaxBytes > 0 && n > opts.MaxBytes {
 		return fmt.Errorf("hls: response exceeds %d bytes: %w", opts.MaxBytes, ErrVideoTooLarge)

@@ -249,17 +249,19 @@ func (m *Manager) InvalidateWebPlaybackMusicVideo(ctx context.Context, adamID st
 		return
 	}
 	if sel, regionOnly := selectorFromContext(ctx); sel != "" {
-		if scopes := m.invalidationScopes(sel, regionOnly); len(scopes) > 0 {
-			m.mvWebPlayback.DeleteFunc(func(k string) bool {
-				for _, s := range scopes {
-					if k == m3u8CacheKey(s, adamID) {
-						return true
-					}
-				}
-				return false
-			})
+		scopes := m.invalidationScopes(sel, regionOnly)
+		if len(scopes) == 0 {
 			return
 		}
+		m.mvWebPlayback.DeleteFunc(func(k string) bool {
+			for _, s := range scopes {
+				if k == m3u8CacheKey(s, adamID) {
+					return true
+				}
+			}
+			return false
+		})
+		return
 	}
 	m.mvWebPlayback.DeleteFunc(func(k string) bool {
 		return strings.HasSuffix(k, "\x00"+adamID)

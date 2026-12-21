@@ -572,4 +572,38 @@ seg2.m4s
 	if droppedPL.IsContinuous() {
 		t.Fatal("EXT-X-MAP dropping BYTERANGE on same URI must report IsContinuous=false")
 	}
+
+	// Introducing EXT-X-MAP mid-playlist (after segment 0 had no MAP) must report IsContinuous=false.
+	midMapBody := `#EXTM3U
+#EXT-X-VERSION:7
+#EXTINF:6.0,
+seg0.m4s
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:6.0,
+seg1.m4s
+#EXT-X-ENDLIST
+`
+	midMapPL, err := ParseEncryptedMediaPlaylist(midMapBody, plURL)
+	if err != nil {
+		t.Fatalf("ParseEncryptedMediaPlaylist(mid map): %v", err)
+	}
+	if midMapPL.IsContinuous() {
+		t.Fatal("introducing EXT-X-MAP mid-playlist must report IsContinuous=false")
+	}
+
+	// Single segment with non-nil zero-length BYTERANGE (0@120) must NOT match ContiguousSingleFile.
+	zeroRangeBody := `#EXTM3U
+#EXT-X-VERSION:7
+#EXTINF:6.0,
+#EXT-X-BYTERANGE:0@120
+seg0.m4s
+#EXT-X-ENDLIST
+`
+	zeroRangePL, err := ParseEncryptedMediaPlaylist(zeroRangeBody, plURL)
+	if err != nil {
+		t.Fatalf("ParseEncryptedMediaPlaylist(zero range): %v", err)
+	}
+	if _, ok := zeroRangePL.ContiguousSingleFile(plURL, 0); ok {
+		t.Fatal("non-nil zero-length BYTERANGE must not match ContiguousSingleFile")
+	}
 }

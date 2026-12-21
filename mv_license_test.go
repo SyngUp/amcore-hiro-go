@@ -762,4 +762,78 @@ func TestExtractRadioLicenseCKCRegionAndTokenErrorEdgeCases(t *testing.T) {
 	}, RadioLicenseFormatRadio, http.StatusOK); !errors.Is(err, ErrSessionExpired) || !ampapi.IsUserTokenRejected(err) {
 		t.Fatalf("status=1 failureType=2002 err = %v, want ErrSessionExpired + IsUserTokenRejected", err)
 	}
+
+	// 5) Nested streaming format: outer status=1 must NOT mask inner 3076 or 2002.
+	if _, err := extractRadioLicenseCKC(map[string]any{
+		"status": float64(1),
+		"streaming-response": map[string]any{
+			"streaming-keys": []any{
+				map[string]any{"status": float64(3076), "customerMessage": "region blocked"},
+			},
+		},
+	}, RadioLicenseFormatStreaming, http.StatusOK); !errors.Is(err, ErrRegionalUnavailable) || !ampapi.IsRegionUnavailable(err) {
+		t.Fatalf("nested streaming outer status=1 inner 3076 err = %v, want ErrRegionalUnavailable + IsRegionUnavailable", err)
+	}
+	if _, err := extractRadioLicenseCKC(map[string]any{
+		"status": float64(1),
+		"streaming-response": map[string]any{
+			"streaming-keys": []any{
+				map[string]any{"status": float64(1), "failureType": "2002"},
+			},
+		},
+	}, RadioLicenseFormatStreaming, http.StatusOK); !errors.Is(err, ErrSessionExpired) || !ampapi.IsUserTokenRejected(err) {
+		t.Fatalf("nested streaming outer status=1 inner 2002 err = %v, want ErrSessionExpired + IsUserTokenRejected", err)
+	}
+
+	// 6) Nested podcast format: outer status=1 must NOT mask inner 3076 or 2002.
+	if _, err := extractRadioLicenseCKC(map[string]any{
+		"status": float64(1),
+		"license-responses": []any{
+			map[string]any{"status": float64(3076)},
+		},
+	}, RadioLicenseFormatPodcast, http.StatusOK); !errors.Is(err, ErrRegionalUnavailable) || !ampapi.IsRegionUnavailable(err) {
+		t.Fatalf("nested podcast outer status=1 inner 3076 err = %v, want ErrRegionalUnavailable + IsRegionUnavailable", err)
+	}
+	if _, err := extractRadioLicenseCKC(map[string]any{
+		"status": float64(1),
+		"license-responses": []any{
+			map[string]any{"status": float64(2002)},
+		},
+	}, RadioLicenseFormatPodcast, http.StatusOK); !errors.Is(err, ErrSessionExpired) || !ampapi.IsUserTokenRejected(err) {
+		t.Fatalf("nested podcast outer status=1 inner 2002 err = %v, want ErrSessionExpired + IsUserTokenRejected", err)
+	}
+}
+
+func TestInvalidateWebPlaybackUnmatchedSelectorDoesNotEvictOtherAccounts(t *testing.T) {
+	t.Parallel()
+	mgr, err := Open(t.TempDir(), ManagerOptions{DisableDiskKeyCache: true, DisableStoreGate: true})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer mgr.Close()
+
+	cl := makeMVTestClient(t, "inv-jp@example.com", "143462-9,29", "5001", "tok-inv-jp-0123456789012345", mgr.amp, nil)
+	mgr.accounts = []*managedAccount{{id: "inv-jp", name: "inv-jp", region: "jp", client: cl}}
+	mgr.defaultAccount = "inv-jp"
+
+	jpKey := m3u8CacheKey(mgr.regionScopeLocked("jp"), "mv-keep")
+	mgr.mvWebPlayback.Put(jpKey, ampapi.WebPlaybackVideo{HLSPlaylistURL: "https://mvod.itunes.apple.com/keep.m3u8"}, 256, time.Minute)
+
+	// Unmatched explicit account selector must NOT fall back to global eviction.
+	mgr.InvalidateWebPlaybackMusicVideo(WithAccount(t.Context(), "nonexistent-account"), "mv-keep")
+	if _, ok := mgr.mvWebPlayback.Get(jpKey); !ok {
+		t.Fatal("unmatched WithAccount selector globally evicted JP cache entry")
+	}
+
+	// Unmatched explicit selector (unknown region via WithAccount) must NOT evict JP either.
+	mgr.InvalidateWebPlaybackMusicVideo(WithAccount(t.Context(), "us"), "mv-keep")
+	if _, ok := mgr.mvWebPlayback.Get(jpKey); !ok {
+		t.Fatal("unmatched selector 'us' globally evicted JP cache entry")
+	}
+
+	// Empty selector (no WithAccount/WithRegion) still performs global eviction.
+	mgr.InvalidateWebPlaybackMusicVideo(t.Context(), "mv-keep")
+	if _, ok := mgr.mvWebPlayback.Get(jpKey); ok {
+		t.Fatal("global InvalidateWebPlaybackMusicVideo did not evict JP entry")
+	}
 }

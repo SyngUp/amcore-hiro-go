@@ -15,6 +15,7 @@ type CC1Collector struct {
 	mu          sync.Mutex
 	seenSeg     map[int]bool
 	segStarts   map[int]time.Duration
+	segDurs     map[int]time.Duration
 	bySeg       map[int][]CEA608Packet
 	hasOrigin   bool
 	originExact bool
@@ -28,6 +29,14 @@ type CC1Collector struct {
 // segment 0 is never fetched. Returns freshly re-decoded cues when the origin
 // or segment continuity changes after packets were already collected.
 func (c *CC1Collector) ObserveOrigin(segIdx int, segStart, fragOrigin time.Duration) []Cue {
+	return c.ObserveOriginWithDuration(segIdx, segStart, 0, fragOrigin)
+}
+
+// ObserveOriginWithDuration records both the observed media-track tfdt origin
+// and the nominal HLS EXTINF duration (when segDur > 0) for video segment
+// segIdx so unclosed captions before a skipped seek gap truncate at the exact
+// segment end (segStart + segDur).
+func (c *CC1Collector) ObserveOriginWithDuration(segIdx int, segStart, segDur, fragOrigin time.Duration) []Cue {
 	candidate := max(time.Duration(0), fragOrigin-segStart)
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -43,6 +52,15 @@ func (c *CC1Collector) ObserveOrigin(segIdx int, segStart, fragOrigin time.Durat
 	c.segStarts[segIdx] = segStart
 
 	changed := !prevSeen || !hadStart || prevStart != segStart
+	if segDur > 0 {
+		if c.segDurs == nil {
+			c.segDurs = make(map[int]time.Duration)
+		}
+		if prevDur, ok := c.segDurs[segIdx]; !ok || prevDur != segDur {
+			c.segDurs[segIdx] = segDur
+			changed = true
+		}
+	}
 	if segIdx == 0 && !c.originExact {
 		if !c.hasOrigin || c.origin != candidate {
 			c.origin = candidate
@@ -56,6 +74,28 @@ func (c *CC1Collector) ObserveOrigin(segIdx int, segStart, fragOrigin time.Durat
 		changed = true
 	}
 	if !changed || len(c.bySeg) == 0 {
+		return nil
+	}
+	return c.decodeLocked()
+}
+
+// ObserveSegmentDuration records the nominal HLS segment duration for segIdx
+// so unclosed captions at the end of a non-contiguous run truncate accurately
+// at segStart + dur even across variable-duration segments.
+func (c *CC1Collector) ObserveSegmentDuration(segIdx int, dur time.Duration) []Cue {
+	if dur <= 0 {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.segDurs == nil {
+		c.segDurs = make(map[int]time.Duration)
+	}
+	if prev, ok := c.segDurs[segIdx]; ok && prev == dur {
+		return nil
+	}
+	c.segDurs[segIdx] = dur
+	if len(c.bySeg) == 0 {
 		return nil
 	}
 	return c.decodeLocked()
@@ -138,18 +178,32 @@ func (c *CC1Collector) decodeLocked() []Cue {
 		}
 		if i < len(runs)-1 {
 			next := runs[i+1]
-			var maxEnd time.Duration
-			if endStart, okE := c.segStarts[run.endSeg]; okE {
-				if nextStart, okN := c.segStarts[next.startSeg]; okN && nextStart > endStart {
-					segGap := next.startSeg - run.endSeg
-					estEnd := endStart + (nextStart-endStart)/time.Duration(segGap)
-					maxEnd = min(estEnd, nextStart)
+			var (
+				maxEnd    time.Duration
+				hasMaxEnd bool
+			)
+			clampUpper := func(bound time.Duration) {
+				if !hasMaxEnd || bound < maxEnd {
+					maxEnd = bound
+					hasMaxEnd = true
 				}
 			}
-			if next.hasPTS && (maxEnd == 0 || next.minPTS < maxEnd) {
-				maxEnd = next.minPTS
+			// When exact segment duration is known, truncate precisely at
+			// segStart + segDur; otherwise clamp only against the known next
+			// contiguous run start (never guessing an average across variable
+			// segment durations, which could truncate or drop valid captions).
+			if endStart, okS := c.segStarts[run.endSeg]; okS {
+				if endDur, okD := c.segDurs[run.endSeg]; okD && endDur > 0 {
+					clampUpper(endStart + endDur)
+				}
 			}
-			merged = append(merged, decodeCEA608Bounded(run.pkts, maxEnd, true)...)
+			if nextStart, okN := c.segStarts[next.startSeg]; okN {
+				clampUpper(nextStart)
+			}
+			if next.hasPTS {
+				clampUpper(next.minPTS)
+			}
+			merged = append(merged, decodeCEA608Bounded(run.pkts, maxEnd, hasMaxEnd)...)
 		} else {
 			merged = append(merged, DecodeCEA608(run.pkts)...)
 		}

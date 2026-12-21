@@ -120,21 +120,30 @@ func equalByteRange(a, b *ByteRange) bool {
 }
 
 // IsContinuous reports whether p has at least one media segment and no
-// discontinuities or mid-playlist EXT-X-MAP changes (including adding,
-// changing, or dropping a BYTERANGE on the same MAP URI).
+// discontinuities or mid-playlist EXT-X-MAP changes (including introducing,
+// altering, or dropping a MAP URI or BYTERANGE after segment 0).
 func (p EncryptedMediaPlaylist) IsContinuous() bool {
 	if len(p.Segments) == 0 {
+		return false
+	}
+	baseMapURI := p.Segments[0].MapURI
+	baseMapRange := p.Segments[0].MapRange
+	if baseMapURI == "" && baseMapRange == nil {
+		for _, s := range p.Segments {
+			if s.Discontinuity || s.MapURI != "" || s.MapRange != nil {
+				return false
+			}
+		}
+		return true
+	}
+	if p.InitURI != "" && (baseMapURI != p.InitURI || !equalByteRange(baseMapRange, p.InitRange)) {
 		return false
 	}
 	for _, s := range p.Segments {
 		if s.Discontinuity {
 			return false
 		}
-		if s.MapURI != "" {
-			if s.MapURI != p.InitURI || !equalByteRange(s.MapRange, p.InitRange) {
-				return false
-			}
-		} else if s.MapRange != nil && !equalByteRange(s.MapRange, p.InitRange) {
+		if s.MapURI != baseMapURI || !equalByteRange(s.MapRange, baseMapRange) {
 			return false
 		}
 	}
@@ -151,7 +160,7 @@ func (p EncryptedMediaPlaylist) ContiguousSingleFile(playlistURL string, minByte
 		return SingleFileSpec{}, false
 	}
 	if p.InitURI == "" {
-		if len(p.Segments) == 1 && (p.Segments[0].ByteRange == nil || p.Segments[0].ByteRange.Length <= 0) {
+		if len(p.Segments) == 1 && p.Segments[0].ByteRange == nil {
 			return SingleFileSpec{
 				URL: ResourceURL(playlistURL, p.Segments[0].URI),
 			}, true

@@ -145,6 +145,21 @@ seg.m4s
 	if _, err := NewTrack(plURL, "avc1.640028", pl, nil, nil); !errors.Is(err, ErrDiscontinuousPlaylist) {
 		t.Fatalf("discontinuous err = %v, want ErrDiscontinuousPlaylist", err)
 	}
+
+	// Non-nil zero-length ByteRange (#EXT-X-BYTERANGE:0@120) must return an error instead of dropping Range to nil.
+	zeroPL, err := hls.ParseEncryptedMediaPlaylist(`#EXTM3U
+#EXT-X-MAP:URI="init.mp4",BYTERANGE="500@0"
+#EXTINF:4.0,
+#EXT-X-BYTERANGE:0@120
+seg.m4s
+#EXT-X-ENDLIST
+`, plURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewTrack(plURL, "avc1.640028", zeroPL, nil, nil); err == nil {
+		t.Fatal("expected error for non-nil zero-length ByteRange in NewTrack")
+	}
 }
 
 func TestInitCacheIsolationAndCloning(t *testing.T) {
