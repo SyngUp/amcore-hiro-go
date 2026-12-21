@@ -1003,12 +1003,134 @@ func (c *Client) fetchRadioCertificate(ctx context.Context, certURL string) ([]b
 	return raw, nil
 }
 
-func extractRadioLicenseCKC(rawDoc map[string]any, fmtKind string, httpStatus int) ([]byte, error) {
-	if account.IsDeviceLimitDoc(rawDoc) {
-		return nil, fmt.Errorf("%w: radio streaming-key-delivery", ErrDeviceLimitReached)
+func radioLicenseCode(v any) string {
+	if v == nil {
+		return ""
 	}
-	if sf := account.ClassifySessionFailure(httpStatus, rawDoc); sf != nil {
-		return nil, fmt.Errorf("%w: radio streaming-key-delivery %s", ErrSessionExpired, sf.Reason)
+	if _, isBool := v.(bool); isBool {
+		return ""
+	}
+	switch x := v.(type) {
+	case float64:
+		return strconv.FormatInt(int64(x), 10)
+	default:
+		return strings.TrimSpace(anyString(v))
+	}
+}
+
+func classifyRadioLicenseError(doc map[string]any, httpStatus int) error {
+	if doc == nil {
+		return nil
+	}
+	if account.IsDeviceLimitDoc(doc) {
+		return fmt.Errorf("%w: radio streaming-key-delivery", ErrDeviceLimitReached)
+	}
+
+	failureType := radioLicenseCode(doc["failureType"])
+	code := radioLicenseCode(doc["errorCode"])
+	if code == "0" {
+		code = ""
+	}
+	statusText := radioLicenseCode(doc["status"])
+	statusInt, _ := strconv.Atoi(statusText)
+	message := strings.TrimSpace(anyString(doc["customerMessage"]))
+	if message == "" {
+		if dialog, ok := doc["dialog"].(map[string]any); ok {
+			message = strings.TrimSpace(anyString(dialog["message"]))
+		}
+	}
+
+	formatDetail := func() string {
+		var parts []string
+		if statusText != "" {
+			parts = append(parts, "status="+statusText)
+		}
+		if code != "" {
+			parts = append(parts, "code="+code)
+		}
+		if failureType != "" {
+			parts = append(parts, "failureType="+failureType)
+		}
+		detail := "amcore: radio streaming-key-delivery rejected the SPC"
+		if len(parts) > 0 {
+			detail += " (" + strings.Join(parts, ", ") + ")"
+		}
+		if message != "" {
+			detail += ": " + message
+		}
+		return detail
+	}
+
+	// Check regional refusals across failureType, errorCode, and status
+	// regardless of whether status is present or zero.
+	for _, c := range []string{failureType, code, statusText} {
+		switch c {
+		case "3076", "3077":
+			pe := ampapi.PlaybackError{
+				Endpoint:        "streaming-key-delivery",
+				FailureType:     c,
+				CustomerMessage: message,
+			}
+			return &regionalUnavailableError{
+				msg:   fmt.Sprintf("%s: %s", formatDetail(), pe.Error()),
+				cause: pe,
+			}
+		case "3046", "-1002":
+			le := ampapi.LicenseError{
+				KeySystem:       ampapi.KeySystemFairPlay,
+				Status:          statusInt,
+				ErrorCode:       code,
+				CustomerMessage: message,
+			}
+			return &regionalUnavailableError{
+				msg:   fmt.Sprintf("%s: %s", formatDetail(), le.Error()),
+				cause: le,
+			}
+		}
+	}
+
+	// Preserve PlaybackError(2002) alongside ErrSessionExpired so callers can
+	// match both errors.Is(_, ErrSessionExpired) and ampapi.IsUserTokenRejected.
+	if failureType == "2002" || code == "2002" || statusText == "2002" {
+		pe := ampapi.PlaybackError{
+			Endpoint:        "streaming-key-delivery",
+			FailureType:     "2002",
+			CustomerMessage: message,
+		}
+		return fmt.Errorf("%w: %s: %w", ErrSessionExpired, formatDetail(), pe)
+	}
+
+	if sf := account.ClassifySessionFailure(httpStatus, doc); sf != nil {
+		return fmt.Errorf("%w: radio streaming-key-delivery %s", ErrSessionExpired, sf.Reason)
+	}
+
+	if st, ok := doc["status"]; ok && st != nil {
+		rejected := false
+		if b, isBool := st.(bool); isBool {
+			rejected = b
+			if rejected && statusText == "" {
+				statusText = "true"
+			}
+		} else if f, ok := st.(float64); ok && int(f) != 0 {
+			rejected = true
+		} else if s, ok := st.(string); ok && strings.TrimSpace(s) != "" && strings.TrimSpace(s) != "0" {
+			rejected = true
+		}
+		if rejected {
+			return fmt.Errorf("%s: %w", formatDetail(), ampapi.LicenseError{
+				KeySystem:       ampapi.KeySystemFairPlay,
+				Status:          statusInt,
+				ErrorCode:       code,
+				CustomerMessage: message,
+			})
+		}
+	}
+	return nil
+}
+
+func extractRadioLicenseCKC(rawDoc map[string]any, fmtKind string, httpStatus int) ([]byte, error) {
+	if err := classifyRadioLicenseError(rawDoc, httpStatus); err != nil {
+		return nil, err
 	}
 	var entry map[string]any
 	switch fmtKind {
@@ -1028,106 +1150,9 @@ func extractRadioLicenseCKC(rawDoc map[string]any, fmtKind string, httpStatus in
 	if entry == nil {
 		return nil, errors.New("amcore: radio streaming-key-delivery returned no license entry")
 	}
-	if account.IsDeviceLimitDoc(entry) {
-		return nil, fmt.Errorf("%w: radio streaming-key-delivery", ErrDeviceLimitReached)
-	}
-	if sf := account.ClassifySessionFailure(httpStatus, entry); sf != nil {
-		return nil, fmt.Errorf("%w: radio streaming-key-delivery %s", ErrSessionExpired, sf.Reason)
-	}
-	if st, ok := entry["status"]; ok && st != nil {
-		rejected := false
-		statusText := anyString(st)
-		if b, isBool := st.(bool); isBool {
-			rejected = b
-		} else if f, ok := st.(float64); ok && int(f) != 0 {
-			rejected = true
-		} else if s, ok := st.(string); ok && strings.TrimSpace(s) != "" && strings.TrimSpace(s) != "0" {
-			rejected = true
-		}
-		if rejected {
-			failureType := strings.TrimSpace(anyString(entry["failureType"]))
-			message := strings.TrimSpace(anyString(entry["customerMessage"]))
-			if message == "" {
-				if dialog, ok := entry["dialog"].(map[string]any); ok {
-					message = strings.TrimSpace(anyString(dialog["message"]))
-				}
-			}
-			parts := []string{"status=" + statusText}
-			code := strings.TrimSpace(anyString(entry["errorCode"]))
-			if code != "" {
-				parts = append(parts, "code="+code)
-			}
-			if failureType != "" {
-				parts = append(parts, "failureType="+failureType)
-			}
-			detail := "amcore: radio streaming-key-delivery rejected the SPC (" + strings.Join(parts, ", ") + ")"
-			if message != "" {
-				detail += ": " + message
-			}
-			statusInt, _ := strconv.Atoi(strings.TrimSpace(statusText))
-			switch {
-			case failureType == "2002" || statusInt == 2002 || code == "2002":
-				pe := ampapi.PlaybackError{
-					Endpoint:        "streaming-key-delivery",
-					FailureType:     "2002",
-					CustomerMessage: message,
-				}
-				return nil, fmt.Errorf("%w: %s: %w", ErrSessionExpired, detail, pe)
-			case failureType == "3076" || failureType == "3077":
-				pe := ampapi.PlaybackError{
-					Endpoint:        "streaming-key-delivery",
-					FailureType:     failureType,
-					CustomerMessage: message,
-				}
-				return nil, &regionalUnavailableError{
-					msg:   fmt.Sprintf("%s: %s", detail, pe.Error()),
-					cause: pe,
-				}
-			case statusInt == 3076 || statusInt == 3077:
-				pe := ampapi.PlaybackError{
-					Endpoint:        "streaming-key-delivery",
-					FailureType:     strconv.Itoa(statusInt),
-					CustomerMessage: message,
-				}
-				return nil, &regionalUnavailableError{
-					msg:   fmt.Sprintf("%s: %s", detail, pe.Error()),
-					cause: pe,
-				}
-			case code == "3076" || code == "3077":
-				pe := ampapi.PlaybackError{
-					Endpoint:        "streaming-key-delivery",
-					FailureType:     code,
-					CustomerMessage: message,
-				}
-				return nil, &regionalUnavailableError{
-					msg:   fmt.Sprintf("%s: %s", detail, pe.Error()),
-					cause: pe,
-				}
-			case failureType == "3046" || statusInt == 3046 || statusInt == -1002 || code == "3046" || code == "-1002":
-				if code == "0" {
-					code = ""
-				}
-				le := ampapi.LicenseError{
-					KeySystem:       ampapi.KeySystemFairPlay,
-					Status:          statusInt,
-					ErrorCode:       code,
-					CustomerMessage: message,
-				}
-				return nil, &regionalUnavailableError{
-					msg:   fmt.Sprintf("%s: %s", detail, le.Error()),
-					cause: le,
-				}
-			default:
-				if code == "0" {
-					code = ""
-				}
-				return nil, fmt.Errorf("%s: %w", detail, ampapi.LicenseError{
-					KeySystem:       ampapi.KeySystemFairPlay,
-					Status:          statusInt,
-					ErrorCode:       code,
-					CustomerMessage: message,
-				})
-			}
+	if fmtKind != RadioLicenseFormatRadio {
+		if err := classifyRadioLicenseError(entry, httpStatus); err != nil {
+			return nil, err
 		}
 	}
 	encoded := strings.TrimSpace(anyString(entry["license"]))

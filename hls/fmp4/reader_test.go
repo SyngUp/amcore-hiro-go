@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -306,5 +307,92 @@ func TestReaderDualTrackTimelineSeekPrimeAndCBCSDecrypt(t *testing.T) {
 	}
 	if initFetches.Load() != before {
 		t.Fatalf("InitCache missed on reopen: fetches %d -> %d", before, initFetches.Load())
+	}
+}
+
+func TestReaderConcurrentReadSegmentPairPreservesPrimedAudio(t *testing.T) {
+	t.Parallel()
+	vInit, vFrags := buildClearFMP4Track(t, 1, "video", 90000, []uint64{900000, 1260000})
+	aInit, aFrags := buildClearFMP4Track(t, 2, "audio", 48000, []uint64{480000, 624000})
+
+	var a0Fetches atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v_init.mp4":
+			_, _ = w.Write(vInit)
+		case "/v_0.m4s":
+			_, _ = w.Write(vFrags[0])
+		case "/v_1.m4s":
+			_, _ = w.Write(vFrags[1])
+		case "/a_init.mp4":
+			_, _ = w.Write(aInit)
+		case "/a_0.m4s":
+			a0Fetches.Add(1)
+			_, _ = w.Write(aFrags[0])
+		case "/a_1.m4s":
+			_, _ = w.Write(aFrags[1])
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	plan := &Plan{
+		Video: Track{
+			Codec: "avc1.640028",
+			Init:  Piece{URL: srv.URL + "/v_init.mp4"},
+			Segments: []Piece{
+				{URL: srv.URL + "/v_0.m4s", Duration: 4.0},
+				{URL: srv.URL + "/v_1.m4s", Duration: 4.0},
+			},
+		},
+		Audio: Track{
+			Codec: "mp4a.40.2",
+			Init:  Piece{URL: srv.URL + "/a_init.mp4"},
+			Segments: []Piece{
+				{URL: srv.URL + "/a_0.m4s", Duration: 3.0},
+				{URL: srv.URL + "/a_1.m4s", Duration: 5.0},
+			},
+		},
+	}
+
+	rd, err := Open(t.Context(), srv.Client(), plan)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	primed, err := rd.PrimeAudio(t.Context())
+	if err != nil {
+		t.Fatalf("PrimeAudio: %v", err)
+	}
+	if a0Fetches.Load() != 1 {
+		t.Fatalf("PrimeAudio fetches = %d, want 1", a0Fetches.Load())
+	}
+
+	// Reading non-0 timeline entry (index 1 has audio=1, video=-1) concurrently
+	// with index 0 must neither race nor discard primed audio segment 0.
+	var (
+		wg         sync.WaitGroup
+		a0Got      []byte
+		a1Got      []byte
+		err0, err1 error
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, a1Got, err1 = rd.ReadSegmentPair(t.Context(), 1)
+	}()
+	go func() {
+		defer wg.Done()
+		_, a0Got, err0 = rd.ReadSegmentPair(t.Context(), 0)
+	}()
+	wg.Wait()
+	if err0 != nil || err1 != nil {
+		t.Fatalf("concurrent ReadSegmentPair err0=%v err1=%v", err0, err1)
+	}
+	if !bytes.Equal(a0Got, primed) || len(a1Got) == 0 {
+		t.Fatalf("unexpected concurrent audio outputs: a0Equal=%v len(a1)=%d", bytes.Equal(a0Got, primed), len(a1Got))
+	}
+	if a0Fetches.Load() != 1 {
+		t.Fatalf("primed audio 0 was discarded and re-fetched: fetches=%d, want 1", a0Fetches.Load())
 	}
 }

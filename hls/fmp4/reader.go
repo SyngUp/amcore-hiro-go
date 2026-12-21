@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	mp4ff "github.com/Eyevinn/mp4ff/mp4"
@@ -329,6 +330,7 @@ type timelineEntry struct {
 type Reader struct {
 	Video, Audio *TrackReader
 	timeline     []timelineEntry
+	firstAudioMu sync.Mutex
 	firstAudio   []byte
 }
 
@@ -453,12 +455,16 @@ func (r *Reader) SegmentIndexForTime(t time.Duration) int {
 // presentation origin before reading the first timeline entry.
 func (r *Reader) PrimeAudio(ctx context.Context) ([]byte, error) {
 	a, err := r.Audio.Read(ctx, 0)
-	r.firstAudio = a
+	if err == nil {
+		r.firstAudioMu.Lock()
+		r.firstAudio = a
+		r.firstAudioMu.Unlock()
+	}
 	return a, err
 }
 
 // ReadSegmentPair reads the video and/or audio fragment(s) scheduled at merged
-// timeline index i.
+// timeline index i. Safe for concurrent calls across distinct timeline indices.
 func (r *Reader) ReadSegmentPair(ctx context.Context, i int) (video, audio []byte, err error) {
 	if r == nil || i < 0 || i >= len(r.timeline) {
 		return nil, nil, errors.New("hls/fmp4: invalid timeline index")
@@ -467,11 +473,16 @@ func (r *Reader) ReadSegmentPair(ctx context.Context, i int) (video, audio []byt
 	if e.video >= 0 {
 		video, err = r.Video.Read(ctx, e.video)
 	}
-	if e.audio == 0 && r.firstAudio != nil {
-		audio = r.firstAudio
-	} else if err == nil && e.audio >= 0 {
-		audio, err = r.Audio.Read(ctx, e.audio)
+	if err == nil && e.audio >= 0 {
+		if e.audio == 0 {
+			r.firstAudioMu.Lock()
+			audio = r.firstAudio
+			r.firstAudio = nil
+			r.firstAudioMu.Unlock()
+		}
+		if audio == nil {
+			audio, err = r.Audio.Read(ctx, e.audio)
+		}
 	}
-	r.firstAudio = nil
 	return video, audio, err
 }

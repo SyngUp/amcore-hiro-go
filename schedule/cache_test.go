@@ -399,3 +399,35 @@ func TestCacheDeleteFuncAndCountFunc(t *testing.T) {
 		t.Fatalf("scopeB:1 = (%d, %v), want (30, true)", v, ok)
 	}
 }
+
+func TestCacheClearDetachesInFlight(t *testing.T) {
+	t.Parallel()
+	c := NewCache[string, int](1 << 20)
+	c.Put("existing", 1, 64, time.Minute)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		v, err := c.Do(t.Context(), "inflight", time.Minute, nil, func(context.Context) (int, error) {
+			close(started)
+			<-release
+			return 99, nil
+		})
+		if err != nil || v != 99 {
+			t.Errorf("in-flight Do = (%d, %v), want (99, nil)", v, err)
+		}
+	}()
+	<-started
+	c.Clear()
+	close(release)
+	<-done
+
+	if _, ok := c.Get("existing"); ok {
+		t.Fatal("existing entry survived Clear")
+	}
+	if _, ok := c.Get("inflight"); ok {
+		t.Fatal("in-flight entry published into cache after Clear")
+	}
+}

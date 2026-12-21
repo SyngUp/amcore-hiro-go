@@ -417,3 +417,53 @@ func TestProbeVideoInfoFFmpegHDRAndSAR(t *testing.T) {
 		t.Fatalf("Bitrate=%d Duration=%v", got.Bitrate, got.Duration)
 	}
 }
+
+func TestProbeVideoInfoOverflowGuards(t *testing.T) {
+	t.Parallel()
+	// 1) v1 mvhd with duration near MaxUint64 (timescale=1) would overflow time.Duration
+	// to negative if unchecked; must report 0 (unknown).
+	hdlrPayload := make([]byte, 16)
+	copy(hdlrPayload[8:12], "vide")
+	hdlr := buildTestBox("hdlr", hdlrPayload)
+
+	entryPayload := make([]byte, 78)
+	binary.BigEndian.PutUint16(entryPayload[24:26], 1920)
+	binary.BigEndian.PutUint16(entryPayload[26:28], 1080)
+	stsdPayload := make([]byte, 8)
+	binary.BigEndian.PutUint32(stsdPayload[4:8], 1)
+	stsdPayload = append(stsdPayload, buildTestBox("avc1", entryPayload)...)
+
+	// Huge uniform stsz (0xFFFFFFFF * 0xFFFFFFFF bytes) with 1ms mdhd duration overflows int bitrate.
+	stszPayload := make([]byte, 12)
+	binary.BigEndian.PutUint32(stszPayload[4:8], 0xFFFFFFFF)
+	binary.BigEndian.PutUint32(stszPayload[8:12], 0xFFFFFFFF)
+
+	stbl := buildTestBox("stbl", append(buildTestBox("stsd", stsdPayload), buildTestBox("stsz", stszPayload)...))
+	minf := buildTestBox("minf", stbl)
+
+	mdhdV0 := make([]byte, 24)
+	binary.BigEndian.PutUint32(mdhdV0[12:16], 1000) // timescale = 1000
+	binary.BigEndian.PutUint32(mdhdV0[16:20], 1)    // duration = 1ms
+	mdia := buildTestBox("mdia", bytes.Join([][]byte{buildTestBox("mdhd", mdhdV0), hdlr, minf}, nil))
+	trak := buildTestBox("trak", mdia)
+
+	mvhdV1 := make([]byte, 32)
+	mvhdV1[0] = 1                                    // version 1
+	binary.BigEndian.PutUint32(mvhdV1[20:24], 1)     // timescale = 1
+	binary.BigEndian.PutUint64(mvhdV1[24:32], 1<<62) // ~4.6e18 seconds (> MaxInt64 ns)
+	moov := buildTestBox("moov", append(buildTestBox("mvhd", mvhdV1), trak...))
+	ftyp := buildTestBox("ftyp", []byte("mp42\x00\x00\x00\x00mp42isom"))
+	mdat := buildTestBox("mdat", []byte("payload"))
+	data := bytes.Join([][]byte{ftyp, moov, mdat}, nil)
+
+	got, err := ProbeVideoInfo(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatalf("ProbeVideoInfo(overflow): %v", err)
+	}
+	if got.Duration != 0 {
+		t.Fatalf("Duration = %v, want 0 on v1 overflow", got.Duration)
+	}
+	if got.Bitrate != 0 {
+		t.Fatalf("Bitrate = %d, want 0 on stsz bitrate overflow", got.Bitrate)
+	}
+}

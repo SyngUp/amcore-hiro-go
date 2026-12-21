@@ -25,7 +25,7 @@ func ResourceURL(playlistURL, resourceURL string) string {
 		return resourceURL
 	}
 	tu, err := url.Parse(resourceURL)
-	if err != nil || tu.RawQuery != "" {
+	if err != nil || tu.RawQuery != "" || tu.ForceQuery {
 		return resourceURL
 	}
 	if strings.EqualFold(bu.Scheme, tu.Scheme) && strings.EqualFold(bu.Host, tu.Host) {
@@ -84,9 +84,9 @@ func StreamResourceWithOptions(ctx context.Context, rawURL string, br *ByteRange
 	if hc == nil {
 		hc = http.DefaultClient
 	}
-	isRange := br != nil && br.Length > 0
+	isRange := br != nil
 	if isRange {
-		if br.Offset < 0 || br.Offset > math.MaxInt64-br.Length {
+		if br.Length <= 0 || br.Offset < 0 || br.Offset > math.MaxInt64-br.Length {
 			return fmt.Errorf("hls: invalid byte range (%d+%d)", br.Offset, br.Length)
 		}
 		if opts.MaxBytes > 0 && br.Length > opts.MaxBytes {

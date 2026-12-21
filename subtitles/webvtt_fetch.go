@@ -67,14 +67,51 @@ func FetchHLSWebVTTSegmentsWithOptions(ctx context.Context, playlistURL string, 
 	if len(pl.Segments) == 0 {
 		return nil, nil
 	}
+	type mapCacheKey struct {
+		url      string
+		hasRange bool
+		offset   int64
+		length   int64
+	}
+	mapHeaders := make(map[mapCacheKey]string)
 	segments := make([]string, 0, len(pl.Segments))
 	for _, seg := range pl.Segments {
+		mapURI := seg.MapURI
+		mapRange := seg.MapRange
+		if mapURI == "" && pl.InitURI != "" {
+			mapURI = pl.InitURI
+			mapRange = pl.InitRange
+		}
+		var headerText string
+		if mapURI != "" {
+			mapURL := hls.ResourceURL(playlistURL, mapURI)
+			mk := mapCacheKey{url: mapURL}
+			if mapRange != nil {
+				mk.hasRange = true
+				mk.offset = mapRange.Offset
+				mk.length = mapRange.Length
+			}
+			var cached bool
+			headerText, cached = mapHeaders[mk]
+			if !cached {
+				mb, err := hls.FetchResourceWithOptions(ctx, mapURL, mapRange, resOpts)
+				if err != nil {
+					return nil, err
+				}
+				headerText = strings.TrimRight(strings.TrimPrefix(string(mb), "\uFEFF"), "\r\n")
+				mapHeaders[mk] = headerText
+			}
+		}
 		segURL := hls.ResourceURL(playlistURL, seg.URI)
 		sb, err := hls.FetchResourceWithOptions(ctx, segURL, seg.ByteRange, resOpts)
 		if err != nil {
 			return nil, err
 		}
-		segments = append(segments, string(sb))
+		segText := string(sb)
+		if headerText != "" {
+			segText = headerText + "\n\n" + strings.TrimPrefix(segText, "\uFEFF")
+		}
+		segments = append(segments, segText)
 	}
 	return segments, nil
 }

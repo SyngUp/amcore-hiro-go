@@ -299,11 +299,10 @@ func (m *Manager) acquireFairPlayMusicVideoKey(
 		}
 	}
 
-	scope := pool.scope
-	if !pool.explicit && bound == nil {
-		scope = "global"
-	}
-	cacheKey := mvKeyCacheKey(scope, keyURI, opts.KeyServerURL, opts.CertDER)
+	// Always scope singleflight and cache entries to pool.scope so distinct
+	// storefronts (especially under CrossRegionOff) and explicit/bound logins
+	// never coalesce flights or leak errors across isolation boundaries.
+	cacheKey := mvKeyCacheKey(pool.scope, keyURI, opts.KeyServerURL, opts.CertDER)
 	if cache != nil && m.mvKeyTTL > 0 {
 		if km, hit := cache.Get(cacheKey); hit {
 			m.notifyPlaybackCacheHit(ctx, "mv_key", adamID, "memory", bound != nil)

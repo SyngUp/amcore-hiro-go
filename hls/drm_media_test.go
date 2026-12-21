@@ -552,4 +552,24 @@ track.mp4
 	if _, ok := disc.ContiguousSingleFile(plURL, 0); ok {
 		t.Fatal("discontinuous playlist must not match ContiguousSingleFile")
 	}
+
+	// Dropping BYTERANGE on a subsequent EXT-X-MAP with the same URI must report IsContinuous=false.
+	droppedRangeBody := `#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-MAP:URI="track.mp4",BYTERANGE="1000@0"
+#EXTINF:6.0,
+#EXT-X-BYTERANGE:4000@1000
+track.mp4
+#EXT-X-MAP:URI="track.mp4"
+#EXTINF:6.0,
+seg2.m4s
+#EXT-X-ENDLIST
+`
+	droppedPL, err := ParseEncryptedMediaPlaylist(droppedRangeBody, plURL)
+	if err != nil {
+		t.Fatalf("ParseEncryptedMediaPlaylist(dropped map range): %v", err)
+	}
+	if droppedPL.IsContinuous() {
+		t.Fatal("EXT-X-MAP dropping BYTERANGE on same URI must report IsContinuous=false")
+	}
 }

@@ -76,12 +76,27 @@ func TestCC1CollectorOutOfOrderOriginRebaseAndSeekGapIsolation(t *testing.T) {
 	if cues[0].Text != "Line Zero" || cues[0].Start != 1*time.Second || cues[0].End != 3*time.Second {
 		t.Fatalf("cue[0] = %+v", cues[0])
 	}
-	// Run 0 flushed at lastPTS+3s = 7s (not bleeding until 12s!).
-	if cues[1].Text != "Hi" || cues[1].Start != 4*time.Second || cues[1].End != 7*time.Second {
-		t.Fatalf("cue[1] = %+v, want Hi [4s, 7s]", cues[1])
+	// Run 0 unclosed caption at 4s must truncate at the known segment-0 boundary
+	// (5s, derived from seg0=0s and seg2=10s) rather than extending +3s to 7s across the gap.
+	if cues[1].Text != "Hi" || cues[1].Start != 4*time.Second || cues[1].End != 5*time.Second {
+		t.Fatalf("cue[1] = %+v, want Hi [4s, 5s]", cues[1])
 	}
 	if cues[2].Text != "Line Two" || cues[2].Start != 12*time.Second || cues[2].End != 14*time.Second {
 		t.Fatalf("cue[2] = %+v, want Line Two [12s, 14s]", cues[2])
+	}
+
+	// Without ObserveOrigin, an unclosed cue before a gap still truncates at the
+	// next run's earliest PTS (5s) instead of extending +3s to 7s into the next run.
+	var colNoOrigin CC1Collector
+	colNoOrigin.Add(0, []CEA608Packet{
+		{PTS: 3500 * time.Millisecond, Seq: 1, B1: 0x14, B2: 0x20},
+		{PTS: 3600 * time.Millisecond, Seq: 2, B1: 0x14, B2: 0x60},
+		{PTS: 3700 * time.Millisecond, Seq: 3, B1: 'G', B2: 'o'},
+		{PTS: 4 * time.Second, Seq: 4, B1: 0x14, B2: 0x2F},
+	})
+	cuesGap := colNoOrigin.Add(2, makePopOnPackets(5500*time.Millisecond, 7*time.Second, "Next"))
+	if len(cuesGap) != 2 || cuesGap[0].Text != "Go" || cuesGap[0].End > 5500*time.Millisecond {
+		t.Fatalf("unclosed cue crossed seek gap into next run: %+v", cuesGap)
 	}
 }
 
@@ -144,5 +159,52 @@ func TestFetchHLSWebVTTDirectAndSegmentedWithOriginAndSignedQuery(t *testing.T) 
 	annotated := AnnotateClosedCaptionTracks([]Track{{Kind: KindCC, Cues: segCues}}, master, "cc1")
 	if len(annotated) != 1 || annotated[0].Language != "en" || annotated[0].Name != "English" {
 		t.Fatalf("annotated = %+v", annotated)
+	}
+}
+
+func TestFetchHLSWebVTTWithExtXMapCommonHeader(t *testing.T) {
+	t.Parallel()
+	const mapHeader = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n"
+	const segA = "00:00:02.000 --> 00:00:04.000\nMapped line A\n"
+	const segB = "00:00:05.000 --> 00:00:07.000\nMapped line B\n"
+
+	var mapFetches int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/mapped.m3u8":
+			_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"header.vtt\"\n#EXTINF:5.0,\nsegA.vtt\n#EXTINF:5.0,\nsegB.vtt\n#EXT-X-ENDLIST\n"))
+		case "/header.vtt":
+			mapFetches++
+			_, _ = w.Write([]byte(mapHeader))
+		case "/segA.vtt":
+			_, _ = w.Write([]byte(segA))
+		case "/segB.vtt":
+			_, _ = w.Write([]byte(segB))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Media origin is 10s (900000 ticks), so X-TIMESTAMP-MAP from EXT-X-MAP rebases 2s->2s and 5s->5s.
+	origin := 10 * time.Second
+	cues, err := FetchHLSWebVTTWithOrigin(t.Context(), srv.Client(), srv.URL+"/mapped.m3u8", &origin)
+	if err != nil {
+		t.Fatalf("FetchHLSWebVTTWithOrigin(EXT-X-MAP): %v", err)
+	}
+	if mapFetches != 1 {
+		t.Fatalf("EXT-X-MAP fetched %d times, want 1", mapFetches)
+	}
+	if len(cues) != 2 || cues[0].Text != "Mapped line A" || cues[0].Start != 2*time.Second || cues[1].Text != "Mapped line B" || cues[1].Start != 5*time.Second {
+		t.Fatalf("EXT-X-MAP cues = %+v", cues)
+	}
+	// Rebase against 11s origin (990000 ticks) shifts cues by -1s, proving X-TIMESTAMP-MAP from EXT-X-MAP took effect.
+	origin11 := 11 * time.Second
+	cues11, err := FetchHLSWebVTTWithOrigin(t.Context(), srv.Client(), srv.URL+"/mapped.m3u8", &origin11)
+	if err != nil {
+		t.Fatalf("FetchHLSWebVTTWithOrigin(origin=11s): %v", err)
+	}
+	if len(cues11) != 2 || cues11[0].Start != 1*time.Second || cues11[1].Start != 4*time.Second {
+		t.Fatalf("origin=11s rebased cues = %+v, want starts 1s and 4s", cues11)
 	}
 }

@@ -350,7 +350,8 @@ func (c *Cache[K, V]) CountFunc(pred func(K) bool) int {
 	return count
 }
 
-// Clear evicts all completed entries from the cache.
+// Clear evicts all completed entries from the cache and detaches any in-flight
+// fetches so they cannot publish stale values after clearing.
 func (c *Cache[K, V]) Clear() {
 	if c == nil {
 		return
@@ -358,6 +359,7 @@ func (c *Cache[K, V]) Clear() {
 	c.flights.mu.Lock()
 	defer c.flights.mu.Unlock()
 	clear(c.entries)
+	clear(c.flights.entries)
 	c.lru.Init()
 	c.totalBytes = 0
 }

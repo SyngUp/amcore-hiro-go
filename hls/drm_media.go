@@ -112,8 +112,16 @@ type SingleFileSpec struct {
 	TotalSize int64
 }
 
+func equalByteRange(a, b *ByteRange) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
 // IsContinuous reports whether p has at least one media segment and no
-// discontinuities or mid-playlist EXT-X-MAP changes.
+// discontinuities or mid-playlist EXT-X-MAP changes (including adding,
+// changing, or dropping a BYTERANGE on the same MAP URI).
 func (p EncryptedMediaPlaylist) IsContinuous() bool {
 	if len(p.Segments) == 0 {
 		return false
@@ -122,10 +130,11 @@ func (p EncryptedMediaPlaylist) IsContinuous() bool {
 		if s.Discontinuity {
 			return false
 		}
-		if s.MapURI != "" && s.MapURI != p.InitURI {
-			return false
-		}
-		if s.MapRange != nil && (p.InitRange == nil || *s.MapRange != *p.InitRange) {
+		if s.MapURI != "" {
+			if s.MapURI != p.InitURI || !equalByteRange(s.MapRange, p.InitRange) {
+				return false
+			}
+		} else if s.MapRange != nil && !equalByteRange(s.MapRange, p.InitRange) {
 			return false
 		}
 	}

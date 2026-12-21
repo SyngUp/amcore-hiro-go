@@ -24,6 +24,11 @@ func TestResourceURL(t *testing.T) {
 	if got := ResourceURL(pl, withQuery); got != withQuery {
 		t.Fatalf("existing query modified: %q", got)
 	}
+	// Same-origin URL with explicit empty query ("?") preserves ForceQuery and does NOT inherit playlist query.
+	emptyQuery := "https://mvod.itunes.apple.com/path/seg0.m4s?"
+	if got := ResourceURL(pl, emptyQuery); got != emptyQuery {
+		t.Fatalf("explicit empty query modified: got %q, want %q", got, emptyQuery)
+	}
 	// Cross-origin URL NEVER receives the playlist's signed query.
 	cross := "https://other.example.com/path/seg0.m4s"
 	if got := ResourceURL(pl, cross); got != cross {
@@ -111,6 +116,15 @@ func TestFetchAndStreamResourceRangeValidation(t *testing.T) {
 	// Empty 200 response must fail.
 	if _, err := FetchResource(t.Context(), srv.Client(), srv.URL+"/empty", nil); err == nil {
 		t.Fatal("expected error for empty 200 response")
+	}
+
+	// Non-nil zero-length ByteRange (e.g. ParseByteRange("0@4")) must fail without falling back to full GET.
+	zeroBR, err := ParseByteRange("0@4")
+	if err != nil {
+		t.Fatalf("ParseByteRange(0@4): %v", err)
+	}
+	if _, err := FetchResource(t.Context(), srv.Client(), srv.URL+"/ok", &zeroBR); err == nil {
+		t.Fatal("expected error for non-nil zero-length ByteRange")
 	}
 
 	// MaxBytes cap enforced for both Range and full responses.

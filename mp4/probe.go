@@ -142,7 +142,7 @@ func readVideoEntriesAt(r io.ReaderAt, size int64) ([]VideoStreamInfo, error) {
 			durSec = em.trackDurSec
 		}
 		if durSec > 0 {
-			info.Duration = time.Duration(durSec * float64(time.Second))
+			info.Duration = safeDurationFromSeconds(durSec)
 		}
 		trackDurSec := em.trackDurSec
 		if trackDurSec <= 0 {
@@ -156,11 +156,13 @@ func readVideoEntriesAt(r io.ReaderAt, size int64) ([]VideoStreamInfo, error) {
 		}
 		switch {
 		case em.videoBytes > 0 && trackDurSec > 0:
-			info.Bitrate = int(math.Round(float64(em.videoBytes) * 8 / trackDurSec))
+			info.Bitrate = safeBitrateFromBytes(em.videoBytes, trackDurSec)
 		case em.btrtAvgBitrate > 0:
-			info.Bitrate = int(em.btrtAvgBitrate)
+			if uint64(em.btrtAvgBitrate) <= uint64(math.MaxInt) {
+				info.Bitrate = int(em.btrtAvgBitrate)
+			}
 		case size > 0 && trackDurSec > 0:
-			info.Bitrate = int(math.Round(float64(size) * 8 / trackDurSec))
+			info.Bitrate = safeBitrateFromBytes(uint64(size), trackDurSec)
 		}
 		out[i] = info
 	}
@@ -440,6 +442,33 @@ func readStszSummaryAt(r io.ReaderAt, body, end int64) (sampleCount uint32, tota
 		rem -= n
 	}
 	return count, sum
+}
+
+var (
+	maxProbeDurationNS = math.Nextafter(float64(math.MaxInt64), 0)
+	maxProbeBitrate    = math.Nextafter(float64(math.MaxInt), 0)
+)
+
+func safeDurationFromSeconds(sec float64) time.Duration {
+	if sec <= 0 || math.IsNaN(sec) || math.IsInf(sec, 0) {
+		return 0
+	}
+	ns := sec * float64(time.Second)
+	if math.IsNaN(ns) || math.IsInf(ns, 0) || ns <= 0 || ns > maxProbeDurationNS {
+		return 0
+	}
+	return time.Duration(ns)
+}
+
+func safeBitrateFromBytes(bytes uint64, durSec float64) int {
+	if bytes == 0 || durSec <= 0 || math.IsNaN(durSec) || math.IsInf(durSec, 0) {
+		return 0
+	}
+	bps := math.Round(float64(bytes) * 8 / durSec)
+	if math.IsNaN(bps) || math.IsInf(bps, 0) || bps <= 0 || bps > maxProbeBitrate {
+		return 0
+	}
+	return int(bps)
 }
 
 func roundVideoFrameRate(fps float64) float64 {

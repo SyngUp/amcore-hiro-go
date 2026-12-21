@@ -14,6 +14,7 @@ import (
 type CC1Collector struct {
 	mu          sync.Mutex
 	seenSeg     map[int]bool
+	segStarts   map[int]time.Duration
 	bySeg       map[int][]CEA608Packet
 	hasOrigin   bool
 	originExact bool
@@ -35,8 +36,13 @@ func (c *CC1Collector) ObserveOrigin(segIdx int, segStart, fragOrigin time.Durat
 	}
 	prevSeen := c.seenSeg[segIdx]
 	c.seenSeg[segIdx] = true
+	if c.segStarts == nil {
+		c.segStarts = make(map[int]time.Duration)
+	}
+	prevStart, hadStart := c.segStarts[segIdx]
+	c.segStarts[segIdx] = segStart
 
-	changed := !prevSeen
+	changed := !prevSeen || !hadStart || prevStart != segStart
 	if segIdx == 0 && !c.originExact {
 		if !c.hasOrigin || c.origin != candidate {
 			c.origin = candidate
@@ -93,21 +99,22 @@ func (c *CC1Collector) decodeLocked() []Cue {
 	}
 	slices.Sort(seen)
 
-	origin := c.origin
-	var merged []Cue
-	decodeRun := func(run []CEA608Packet) {
-		if len(run) == 0 {
-			return
-		}
-		merged = append(merged, DecodeCEA608(run)...)
+	type segRun struct {
+		startSeg int
+		endSeg   int
+		pkts     []CEA608Packet
+		minPTS   time.Duration
+		hasPTS   bool
 	}
-
-	var run []CEA608Packet
+	origin := c.origin
+	var runs []segRun
 	for i, segIdx := range seen {
-		if i > 0 && segIdx != seen[i-1]+1 {
-			decodeRun(run)
-			run = run[:0]
+		if i == 0 || segIdx != seen[i-1]+1 {
+			runs = append(runs, segRun{startSeg: segIdx, endSeg: segIdx})
+		} else {
+			runs[len(runs)-1].endSeg = segIdx
 		}
+		cur := &runs[len(runs)-1]
 		for _, pkt := range c.bySeg[segIdx] {
 			if origin > 0 {
 				if pkt.PTS > origin {
@@ -116,9 +123,36 @@ func (c *CC1Collector) decodeLocked() []Cue {
 					pkt.PTS = 0
 				}
 			}
-			run = append(run, pkt)
+			if !cur.hasPTS || pkt.PTS < cur.minPTS {
+				cur.minPTS = pkt.PTS
+				cur.hasPTS = true
+			}
+			cur.pkts = append(cur.pkts, pkt)
 		}
 	}
-	decodeRun(run)
+
+	var merged []Cue
+	for i, run := range runs {
+		if len(run.pkts) == 0 {
+			continue
+		}
+		if i < len(runs)-1 {
+			next := runs[i+1]
+			var maxEnd time.Duration
+			if endStart, okE := c.segStarts[run.endSeg]; okE {
+				if nextStart, okN := c.segStarts[next.startSeg]; okN && nextStart > endStart {
+					segGap := next.startSeg - run.endSeg
+					estEnd := endStart + (nextStart-endStart)/time.Duration(segGap)
+					maxEnd = min(estEnd, nextStart)
+				}
+			}
+			if next.hasPTS && (maxEnd == 0 || next.minPTS < maxEnd) {
+				maxEnd = next.minPTS
+			}
+			merged = append(merged, decodeCEA608Bounded(run.pkts, maxEnd, true)...)
+		} else {
+			merged = append(merged, DecodeCEA608(run.pkts)...)
+		}
+	}
 	return NormalizeCues(merged)
 }

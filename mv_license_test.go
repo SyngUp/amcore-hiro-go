@@ -603,7 +603,7 @@ func TestManagerAndBoundMVFairPlayKeyCacheAndFailover(t *testing.T) {
 	}
 
 	// Seed pooled MV key cache and verify cache hit returns cloned slices + emits OnPlaybackCacheHit.
-	poolKey := mvKeyCacheKey("global", keyURI, "", nil)
+	poolKey := mvKeyCacheKey(mgr.regionScopeLocked("jp"), keyURI, "", nil)
 	mgr.mvKeys.Put(poolKey, orig.Clone(), mvKeyMaterialCost(orig), time.Minute)
 
 	got1, err := mgr.AcquireFairPlayMusicVideoKey(WithRegion(t.Context(), "jp"), "1800001", keyURI, FairPlayMusicVideoKeyOptions{})
@@ -655,5 +655,111 @@ func TestManagerAndBoundMVFairPlayKeyCacheAndFailover(t *testing.T) {
 	defer hitMu.Unlock()
 	if len(hitEvents) != 3 || hitEvents[0].Op != "mv_key" || hitEvents[0].Bound || !hitEvents[2].Bound {
 		t.Fatalf("unexpected hitEvents = %+v", hitEvents)
+	}
+}
+
+func TestManagerMVKeyIsolatesStorefrontFlights(t *testing.T) {
+	t.Parallel()
+	mgr, err := Open(t.TempDir(), ManagerOptions{
+		DisableDiskKeyCache: true,
+		DisableStoreGate:    true,
+		CrossRegionMode:     CrossRegionOff,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer mgr.Close()
+
+	jpStarted := make(chan struct{})
+	releaseJP := make(chan struct{})
+	jpRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		close(jpStarted)
+		<-releaseJP
+		return nil, errors.New("jp-simulated-network-error")
+	})
+	usRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, errors.New("us-distinct-error")
+	})
+
+	clJP := makeMVTestClient(t, "iso-jp@example.com", "143462-9,29", "4001", "tok-iso-jp-0123456789012345", mgr.amp, jpRT)
+	clUS := makeMVTestClient(t, "iso-us@example.com", "143441-1,29", "4002", "tok-iso-us-0123456789012345", mgr.amp, usRT)
+	// Bypass cert fetch by giving each client a non-empty dummy certDER? Instead test via AcquireFairPlayMusicVideoKey
+	// reaching each client's FPSCertificate HTTP transport distinctly (distinct errors prove zero cross-storefront flight sharing).
+	mgr.accounts = []*managedAccount{
+		{id: "iso-jp", name: "iso-jp", region: "jp", client: clJP},
+		{id: "iso-us", name: "iso-us", region: "us", client: clUS},
+	}
+	mgr.defaultAccount = "iso-jp"
+
+	const keyURI = "skd://itunes.apple.com/P99/c1"
+	jpDone := make(chan error, 1)
+	go func() {
+		_, err := mgr.AcquireFairPlayMusicVideoKey(WithRegion(t.Context(), "jp"), "1999", keyURI, FairPlayMusicVideoKeyOptions{})
+		jpDone <- err
+	}()
+	<-jpStarted
+
+	// Concurrent US call for the exact same keyURI must NOT wait on or receive JP's flight/error.
+	_, usErr := mgr.AcquireFairPlayMusicVideoKey(WithRegion(t.Context(), "us"), "1999", keyURI, FairPlayMusicVideoKeyOptions{})
+	close(releaseJP)
+	jpErr := <-jpDone
+
+	if usErr == nil || !errors.Is(usErr, usErr) || usErr.Error() == jpErr.Error() {
+		t.Fatalf("US err=%v JP err=%v (expected isolated distinct errors)", usErr, jpErr)
+	}
+	if jpErr == nil || jpErr.Error() == "" {
+		t.Fatalf("expected JP error, got %v", jpErr)
+	}
+	if got := usErr.Error(); got == "" || got == jpErr.Error() || !containsSubstr(got, "us-distinct-error") {
+		t.Fatalf("US leaked JP flight error: got %q, want us-distinct-error", got)
+	}
+	if got := jpErr.Error(); !containsSubstr(got, "jp-simulated-network-error") {
+		t.Fatalf("JP err = %q, want jp-simulated-network-error", got)
+	}
+}
+
+func containsSubstr(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
+}
+
+func TestExtractRadioLicenseCKCRegionAndTokenErrorEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	// 1) failureType=3076 with no status field must still return ErrRegionalUnavailable + IsRegionUnavailable.
+	if _, err := extractRadioLicenseCKC(map[string]any{
+		"failureType":     "3076",
+		"customerMessage": "not available in region",
+	}, RadioLicenseFormatRadio, http.StatusOK); !errors.Is(err, ErrRegionalUnavailable) || !ampapi.IsRegionUnavailable(err) {
+		t.Fatalf("failureType=3076 (no status) err = %v, want ErrRegionalUnavailable + IsRegionUnavailable", err)
+	}
+
+	// 2) status=0, errorCode=3046 must return ErrRegionalUnavailable.
+	if _, err := extractRadioLicenseCKC(map[string]any{
+		"status":    float64(0),
+		"errorCode": "3046",
+	}, RadioLicenseFormatRadio, http.StatusOK); !errors.Is(err, ErrRegionalUnavailable) {
+		t.Fatalf("status=0 errorCode=3046 err = %v, want ErrRegionalUnavailable", err)
+	}
+
+	// 3) status=1, failureType=-1002 must return ErrRegionalUnavailable.
+	if _, err := extractRadioLicenseCKC(map[string]any{
+		"status":      float64(1),
+		"failureType": "-1002",
+	}, RadioLicenseFormatRadio, http.StatusOK); !errors.Is(err, ErrRegionalUnavailable) {
+		t.Fatalf("status=1 failureType=-1002 err = %v, want ErrRegionalUnavailable", err)
+	}
+
+	// 4) status=1, failureType=2002 must preserve BOTH ErrSessionExpired AND ampapi.IsUserTokenRejected.
+	if _, err := extractRadioLicenseCKC(map[string]any{
+		"status":          float64(1),
+		"failureType":     "2002",
+		"customerMessage": "expired",
+	}, RadioLicenseFormatRadio, http.StatusOK); !errors.Is(err, ErrSessionExpired) || !ampapi.IsUserTokenRejected(err) {
+		t.Fatalf("status=1 failureType=2002 err = %v, want ErrSessionExpired + IsUserTokenRejected", err)
 	}
 }
