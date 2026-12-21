@@ -4,6 +4,7 @@ package subtitles
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
 	"strconv"
@@ -154,18 +155,71 @@ func formatVTTTime(d time.Duration) string {
 
 var vttTagRe = regexp.MustCompile(`<[^>]+>`)
 
+const (
+	mpegtsClock = int64(90000)
+	mpegtsMod   = int64(1) << 33
+	mpegtsHalf  = mpegtsMod / 2
+)
+
+// WebVTTOptions configures HLS WebVTT parsing and segment merging.
+type WebVTTOptions struct {
+	// MediaOrigin, when non-nil, supplies the paired media stream's initial
+	// presentation timestamp (e.g. fMP4 tfdt=10s from FragmentMediaOrigin or
+	// MP4PresentationOrigin). Segments carrying an RFC 8216 X-TIMESTAMP-MAP
+	// header are rebased via 90 kHz MPEG-TS ticks onto the 0-based output
+	// timeline.
+	MediaOrigin *time.Duration
+	// MaxDuration optionally clamps cues to [0, MaxDuration] when > 0.
+	MaxDuration time.Duration
+}
+
+type vttTimestampMap struct {
+	localMS int64
+	mpegts  int64
+}
+
 // ParseWebVTT parses a WebVTT document (including HLS segmented WebVTT files
 // with X-TIMESTAMP-MAP headers) into normalized Cues.
 func ParseWebVTT(body string) []Cue {
+	return ParseWebVTTWithOptions(body, WebVTTOptions{})
+}
+
+// ParseWebVTTWithOptions parses a WebVTT document using opts for optional
+// X-TIMESTAMP-MAP rebasing and duration clamping.
+func ParseWebVTTWithOptions(body string, opts WebVTTOptions) []Cue {
 	body = strings.TrimPrefix(body, "\uFEFF")
 	body = strings.ReplaceAll(body, "\r\n", "\n")
 	body = strings.ReplaceAll(body, "\r", "\n")
 	lines := strings.Split(body, "\n")
 
-	var cues []Cue
+	var (
+		hasBase90k bool
+		base90k    int64
+		maxMS      int64
+	)
+	if opts.MediaOrigin != nil {
+		hasBase90k = true
+		base90k = durationToMPEGTS90k(*opts.MediaOrigin)
+	}
+	if opts.MaxDuration > 0 {
+		maxMS = opts.MaxDuration.Milliseconds()
+	}
+
+	var (
+		tsMap *vttTimestampMap
+		cues  []Cue
+	)
 	for i := 0; i < len(lines); i++ {
 		line := strings.TrimSpace(lines[i])
-		if line == "" || strings.HasPrefix(line, "WEBVTT") || strings.HasPrefix(line, "X-TIMESTAMP-MAP") {
+		if line == "" || line == "WEBVTT" ||
+			strings.HasPrefix(line, "WEBVTT ") || strings.HasPrefix(line, "WEBVTT\t") ||
+			strings.HasPrefix(line, "Kind:") || strings.HasPrefix(line, "Language:") {
+			continue
+		}
+		if strings.HasPrefix(line, "X-TIMESTAMP-MAP") {
+			if parsed, ok := parseXTimestampMap(line); ok {
+				tsMap = &parsed
+			}
 			continue
 		}
 		if strings.HasPrefix(line, "NOTE") || strings.HasPrefix(line, "STYLE") || strings.HasPrefix(line, "REGION") {
@@ -187,6 +241,15 @@ func ParseWebVTT(body string) []Cue {
 		if !ok {
 			continue
 		}
+		// Apple's CEA-608 WebVTT packager occasionally inserts one blank line
+		// between a cue timing line and its payload text; recover that payload
+		// when the following non-empty line is not a new cue/header block.
+		if i+2 < len(lines) &&
+			strings.TrimSpace(lines[i+1]) == "" &&
+			strings.TrimSpace(lines[i+2]) != "" &&
+			!isVTTBlockStart(lines, i+2) {
+			i++
+		}
 		var textLines []string
 		for i+1 < len(lines) {
 			next := lines[i+1]
@@ -200,24 +263,124 @@ func ParseWebVTT(body string) []Cue {
 			}
 			i++
 		}
-		if len(textLines) > 0 {
-			cues = append(cues, Cue{
-				Start: start,
-				End:   end,
-				Text:  strings.Join(textLines, "\n"),
-			})
+		if len(textLines) == 0 {
+			continue
 		}
+		startMS := start.Milliseconds()
+		endMS := end.Milliseconds()
+		if tsMap != nil && hasBase90k {
+			startMS = rebaseVTTMS(startMS, *tsMap, base90k)
+			endMS = rebaseVTTMS(endMS, *tsMap, base90k)
+		}
+		if endMS <= 0 {
+			continue
+		}
+		if startMS < 0 {
+			startMS = 0
+		}
+		if maxMS > 0 {
+			if startMS >= maxMS {
+				continue
+			}
+			if endMS > maxMS {
+				endMS = maxMS
+			}
+		}
+		if endMS <= startMS {
+			continue
+		}
+		cues = append(cues, Cue{
+			Start: time.Duration(startMS) * time.Millisecond,
+			End:   time.Duration(endMS) * time.Millisecond,
+			Text:  strings.Join(textLines, "\n"),
+		})
 	}
 	return NormalizeCues(cues)
 }
 
 // MergeWebVTTSegments parses and deduplicates cues across ordered HLS WebVTT segments.
 func MergeWebVTTSegments(segments []string) []Cue {
+	return MergeWebVTTSegmentsWithOptions(segments, WebVTTOptions{})
+}
+
+// MergeWebVTTSegmentsWithOptions parses, optionally rebases via X-TIMESTAMP-MAP,
+// and deduplicates cues across ordered HLS WebVTT segments.
+func MergeWebVTTSegmentsWithOptions(segments []string, opts WebVTTOptions) []Cue {
 	var all []Cue
 	for _, seg := range segments {
-		all = append(all, ParseWebVTT(seg)...)
+		all = append(all, ParseWebVTTWithOptions(seg, opts)...)
 	}
 	return NormalizeCues(all)
+}
+
+func durationToMPEGTS90k(d time.Duration) int64 {
+	ticks := int64(math.Round(d.Seconds() * float64(mpegtsClock)))
+	return ((ticks % mpegtsMod) + mpegtsMod) % mpegtsMod
+}
+
+func parseXTimestampMap(line string) (vttTimestampMap, bool) {
+	_, raw, ok := strings.Cut(line, "=")
+	if !ok {
+		return vttTimestampMap{}, false
+	}
+	var (
+		hasLocal, hasMPEGTS bool
+		localMS, mpegts     int64
+	)
+	for _, part := range strings.Split(strings.TrimSpace(raw), ",") {
+		k, v, ok := strings.Cut(strings.TrimSpace(part), ":")
+		if !ok {
+			continue
+		}
+		val := strings.TrimSpace(v)
+		switch strings.ToUpper(strings.TrimSpace(k)) {
+		case "LOCAL":
+			if d, parsed := parseVTTTimestamp(val); parsed {
+				localMS = d.Milliseconds()
+				hasLocal = true
+			}
+		case "MPEGTS":
+			if n, err := strconv.ParseInt(val, 10, 64); err == nil {
+				mpegts = n
+				hasMPEGTS = true
+			}
+		}
+	}
+	if !hasLocal || !hasMPEGTS {
+		return vttTimestampMap{}, false
+	}
+	return vttTimestampMap{localMS: localMS, mpegts: mpegts}, true
+}
+
+func rebaseVTTMS(cueMS int64, tsMap vttTimestampMap, mediaBase90k int64) int64 {
+	cuePTS := ((tsMap.mpegts+(cueMS-tsMap.localMS)*90)%mpegtsMod + mpegtsMod) % mpegtsMod
+	delta := ((cuePTS-mediaBase90k)%mpegtsMod + mpegtsMod) % mpegtsMod
+	if delta >= mpegtsHalf {
+		delta -= mpegtsMod
+	}
+	return int64(math.Round(float64(delta) / 90.0))
+}
+
+func isVTTBlockStart(lines []string, idx int) bool {
+	if idx < 0 || idx >= len(lines) {
+		return false
+	}
+	trimmed := strings.TrimSpace(lines[idx])
+	if trimmed == "" {
+		return false
+	}
+	if _, _, ok := parseVTTTimingLine(trimmed); ok {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "STYLE") || strings.HasPrefix(trimmed, "REGION") || strings.HasPrefix(trimmed, "NOTE") {
+		return true
+	}
+	if idx+1 < len(lines) {
+		if _, _, ok := parseVTTTimingLine(strings.TrimSpace(lines[idx+1])); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func parseVTTTimingLine(line string) (time.Duration, time.Duration, bool) {

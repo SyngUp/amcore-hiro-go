@@ -272,6 +272,111 @@ func FragmentMediaOrigin(init *mp4ff.InitSegment, fragBytes []byte) (time.Durati
 	}
 }
 
+// MP4PresentationOrigin reads the earliest fragmented MP4 baseMediaDecodeTime
+// (tfdt) from r without loading mdat payloads, preferring vide, then soun, then
+// clcp/sbtl/text. It returns (0, false) for progressive MP4 files without moof
+// fragments or when no track carries a tfdt box.
+func MP4PresentationOrigin(r io.ReadSeeker) (time.Duration, bool) {
+	if r == nil {
+		return 0, false
+	}
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return 0, false
+	}
+	type trackMeta struct {
+		handler   string
+		timescale uint32
+	}
+	var (
+		meta                   map[uint32]trackMeta
+		hasVide, hasSoun, hasS bool
+		videMin, sounMin, sMin time.Duration
+	)
+	for {
+		boxStart, err := r.Seek(0, io.SeekCurrent)
+		if err != nil {
+			break
+		}
+		hdr, err := mp4ff.DecodeHeader(r)
+		if err != nil || hdr.Size < uint64(hdr.Hdrlen) {
+			break
+		}
+		boxEnd := boxStart + int64(hdr.Size)
+		switch hdr.Name {
+		case "moov":
+			if _, err := r.Seek(boxStart, io.SeekStart); err != nil {
+				return 0, false
+			}
+			box, err := mp4ff.DecodeBox(uint64(boxStart), r)
+			if err == nil {
+				if moov, ok := box.(*mp4ff.MoovBox); ok {
+					meta = make(map[uint32]trackMeta, len(moov.Traks))
+					for _, trak := range moov.Traks {
+						if trak.Tkhd == nil || trak.Mdia == nil || trak.Mdia.Mdhd == nil || trak.Mdia.Mdhd.Timescale == 0 {
+							continue
+						}
+						meta[trak.Tkhd.TrackID] = trackMeta{
+							handler:   trakHandler(trak),
+							timescale: trak.Mdia.Mdhd.Timescale,
+						}
+					}
+				}
+			}
+		case "moof":
+			if len(meta) > 0 {
+				if _, err := r.Seek(boxStart, io.SeekStart); err != nil {
+					return 0, false
+				}
+				box, err := mp4ff.DecodeBox(uint64(boxStart), r)
+				if err == nil {
+					if moof, ok := box.(*mp4ff.MoofBox); ok {
+						for _, tf := range moof.Trafs {
+							if tf.Tfhd == nil || tf.Tfdt == nil {
+								continue
+							}
+							tm, ok := meta[tf.Tfhd.TrackID]
+							if !ok {
+								continue
+							}
+							d := ticksToDuration(int64(tf.Tfdt.BaseMediaDecodeTime()), tm.timescale)
+							switch tm.handler {
+							case "vide":
+								if !hasVide || d < videMin {
+									videMin, hasVide = d, true
+								}
+							case "soun":
+								if !hasSoun || d < sounMin {
+									sounMin, hasSoun = d, true
+								}
+							case "clcp", "sbtl", "text":
+								if !hasS || d < sMin {
+									sMin, hasS = d, true
+								}
+							}
+						}
+					}
+				}
+				if hasVide {
+					return videMin, true
+				}
+			}
+		}
+		if _, err := r.Seek(boxEnd, io.SeekStart); err != nil {
+			break
+		}
+	}
+	switch {
+	case hasVide:
+		return videMin, true
+	case hasSoun:
+		return sounMin, true
+	case hasS:
+		return sMin, true
+	default:
+		return 0, false
+	}
+}
+
 func fragmentedPresentationOrigin(f *mp4ff.File) time.Duration {
 	if f == nil || f.Moov == nil || len(f.Segments) == 0 {
 		return 0

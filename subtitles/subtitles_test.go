@@ -331,6 +331,10 @@ func TestExtractFromMP4RebasesNonZeroTFDTAndFragmentOrigin(t *testing.T) {
 
 	// Verify ExtractFromMP4 rebases cues against the 10.000s video origin -> 3.400s..5.400s.
 	full := append(initBuf.Bytes(), segBuf.Bytes()...)
+	mp4Orig, ok := subtitles.MP4PresentationOrigin(bytes.NewReader(full))
+	if !ok || mp4Orig != 10*time.Second {
+		t.Fatalf("MP4PresentationOrigin = (%v, %v), want (10s, true)", mp4Orig, ok)
+	}
 	tracks, err := subtitles.ExtractFromMP4(bytes.NewReader(full))
 	if err != nil {
 		t.Fatalf("ExtractFromMP4: %v", err)
@@ -341,5 +345,51 @@ func TestExtractFromMP4RebasesNonZeroTFDTAndFragmentOrigin(t *testing.T) {
 	got := tracks[0].Cues[0]
 	if got.Text != "Hi" || got.Start != 3400*time.Millisecond || got.End != 5400*time.Millisecond {
 		t.Fatalf("got cue = %+v, want 3.4s..5.4s %q", got, "Hi")
+	}
+}
+
+func TestWebVTTTimestampMapAndAppleBlankLine(t *testing.T) {
+	t.Parallel()
+	// Segment 0 starts at 10.000s (900000 @ 90kHz) with Apple's spurious blank
+	// line between timing and text; segment 1 starts at 20.000s (1800000 @ 90kHz)
+	// with LOCAL=00:00:00.000 so cue 00:00:02.500 maps to 12.500s on the 0-based
+	// timeline, plus an empty cue immediately followed by a real cue.
+	seg0 := "WEBVTT\nKind: captions\nLanguage: en\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n" +
+		"00:00:03.400 --> 00:00:05.400\n\n" +
+		"First line after blank\n\n" +
+		"00:00:06.000 --> 00:00:07.000\n\n" +
+		"00:00:07.500 --> 00:00:09.000\n" +
+		"Second line\n"
+	seg1 := "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:1800000\n\n" +
+		"00:00:02.500 --> 00:00:05.000\n" +
+		"Third line\n"
+
+	origin := 10 * time.Second
+	cues := subtitles.MergeWebVTTSegmentsWithOptions([]string{seg0, seg1}, subtitles.WebVTTOptions{
+		MediaOrigin: &origin,
+		MaxDuration: 14 * time.Second,
+	})
+	if len(cues) != 3 {
+		t.Fatalf("cues = %+v, want 3 cues", cues)
+	}
+	if cues[0].Text != "First line after blank" || cues[0].Start != 3400*time.Millisecond || cues[0].End != 5400*time.Millisecond {
+		t.Fatalf("cue[0] = %+v", cues[0])
+	}
+	if cues[1].Text != "Second line" || cues[1].Start != 7500*time.Millisecond || cues[1].End != 9000*time.Millisecond {
+		t.Fatalf("cue[1] = %+v", cues[1])
+	}
+	if cues[2].Text != "Third line" || cues[2].Start != 12500*time.Millisecond || cues[2].End != 14000*time.Millisecond {
+		t.Fatalf("cue[2] = %+v (expected MaxDuration clamp to 14s)", cues[2])
+	}
+
+	// Verify 33-bit MPEG-TS wraparound (just below 2^33 wrapping past 0).
+	const mpegtsMod = int64(1) << 33
+	wrapTicks := float64(mpegtsMod - 90000)
+	wrapOrigin := time.Duration(wrapTicks / 90000.0 * float64(time.Second))
+	wrapSeg := "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:90000,LOCAL:00:00:00.000\n\n00:00:01.000 --> 00:00:03.000\nWrapped\n"
+	wrapped := subtitles.ParseWebVTTWithOptions(wrapSeg, subtitles.WebVTTOptions{MediaOrigin: &wrapOrigin})
+	if len(wrapped) != 1 || wrapped[0].Text != "Wrapped" ||
+		wrapped[0].Start != 3000*time.Millisecond || wrapped[0].End != 5000*time.Millisecond {
+		t.Fatalf("wrapped = %+v, want 3s..5s Wrapped", wrapped)
 	}
 }
