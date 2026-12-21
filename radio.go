@@ -1004,6 +1004,9 @@ func (c *Client) fetchRadioCertificate(ctx context.Context, certURL string) ([]b
 }
 
 func extractRadioLicenseCKC(rawDoc map[string]any, fmtKind string, httpStatus int) ([]byte, error) {
+	if account.IsDeviceLimitDoc(rawDoc) {
+		return nil, fmt.Errorf("%w: radio streaming-key-delivery", ErrDeviceLimitReached)
+	}
 	if sf := account.ClassifySessionFailure(httpStatus, rawDoc); sf != nil {
 		return nil, fmt.Errorf("%w: radio streaming-key-delivery %s", ErrSessionExpired, sf.Reason)
 	}
@@ -1024,6 +1027,9 @@ func extractRadioLicenseCKC(rawDoc map[string]any, fmtKind string, httpStatus in
 	}
 	if entry == nil {
 		return nil, errors.New("amcore: radio streaming-key-delivery returned no license entry")
+	}
+	if account.IsDeviceLimitDoc(entry) {
+		return nil, fmt.Errorf("%w: radio streaming-key-delivery", ErrDeviceLimitReached)
 	}
 	if sf := account.ClassifySessionFailure(httpStatus, entry); sf != nil {
 		return nil, fmt.Errorf("%w: radio streaming-key-delivery %s", ErrSessionExpired, sf.Reason)
@@ -1060,18 +1066,57 @@ func extractRadioLicenseCKC(rawDoc map[string]any, fmtKind string, httpStatus in
 			}
 			statusInt, _ := strconv.Atoi(strings.TrimSpace(statusText))
 			switch {
-			case failureType == "3076" || failureType == "3077" || failureType == "2002":
-				return nil, fmt.Errorf("%s: %w", detail, ampapi.PlaybackError{
+			case failureType == "2002" || statusInt == 2002 || code == "2002":
+				pe := ampapi.PlaybackError{
+					Endpoint:        "streaming-key-delivery",
+					FailureType:     "2002",
+					CustomerMessage: message,
+				}
+				return nil, fmt.Errorf("%w: %s: %w", ErrSessionExpired, detail, pe)
+			case failureType == "3076" || failureType == "3077":
+				pe := ampapi.PlaybackError{
 					Endpoint:        "streaming-key-delivery",
 					FailureType:     failureType,
 					CustomerMessage: message,
-				})
-			case statusInt == 3076 || statusInt == 3077 || statusInt == 2002:
-				return nil, fmt.Errorf("%s: %w", detail, ampapi.PlaybackError{
+				}
+				return nil, &regionalUnavailableError{
+					msg:   fmt.Sprintf("%s: %s", detail, pe.Error()),
+					cause: pe,
+				}
+			case statusInt == 3076 || statusInt == 3077:
+				pe := ampapi.PlaybackError{
 					Endpoint:        "streaming-key-delivery",
 					FailureType:     strconv.Itoa(statusInt),
 					CustomerMessage: message,
-				})
+				}
+				return nil, &regionalUnavailableError{
+					msg:   fmt.Sprintf("%s: %s", detail, pe.Error()),
+					cause: pe,
+				}
+			case code == "3076" || code == "3077":
+				pe := ampapi.PlaybackError{
+					Endpoint:        "streaming-key-delivery",
+					FailureType:     code,
+					CustomerMessage: message,
+				}
+				return nil, &regionalUnavailableError{
+					msg:   fmt.Sprintf("%s: %s", detail, pe.Error()),
+					cause: pe,
+				}
+			case failureType == "3046" || statusInt == 3046 || statusInt == -1002 || code == "3046" || code == "-1002":
+				if code == "0" {
+					code = ""
+				}
+				le := ampapi.LicenseError{
+					KeySystem:       ampapi.KeySystemFairPlay,
+					Status:          statusInt,
+					ErrorCode:       code,
+					CustomerMessage: message,
+				}
+				return nil, &regionalUnavailableError{
+					msg:   fmt.Sprintf("%s: %s", detail, le.Error()),
+					cause: le,
+				}
 			default:
 				if code == "0" {
 					code = ""

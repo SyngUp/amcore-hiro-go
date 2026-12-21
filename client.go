@@ -69,6 +69,21 @@ type KeyMaterial struct {
 	ExtendedPayload []byte
 }
 
+// Clone returns a copy of k whose mutable byte slices are independent of k.
+func (k *KeyMaterial) Clone() *KeyMaterial {
+	if k == nil {
+		return nil
+	}
+	return &KeyMaterial{
+		Key:             k.Key,
+		KeyURI:          k.KeyURI,
+		CKC:             append([]byte(nil), k.CKC...),
+		ContentIV:       append([]byte(nil), k.ContentIV...),
+		Extended:        k.Extended,
+		ExtendedPayload: append([]byte(nil), k.ExtendedPayload...),
+	}
+}
+
 // DispatchResult holds the parsed subPlaybackDispatch response.
 type DispatchResult struct {
 	MasterURL     string
@@ -545,10 +560,13 @@ func (e *storeStatusError) Unwrap() error {
 }
 
 type regionalUnavailableError struct {
-	msg string
+	msg   string
+	cause error
 }
 
 func (e *regionalUnavailableError) Error() string { return e.msg }
+
+func (e *regionalUnavailableError) Unwrap() error { return e.cause }
 
 func (e *regionalUnavailableError) Is(target error) bool {
 	return target == ErrRegionalUnavailable

@@ -22,12 +22,13 @@ func (b *PlaybackAccount) CacheStats(ctx context.Context) (cache.Report, error) 
 	n, dir := len(b.keys.items), b.keys.diskDir
 	b.keys.mu.Unlock()
 	keys, err := (cache.Files{Dir: dir, Match: isKeyFile}).Usage(ctx)
-	keys.Entries = n
+	keys.Entries = n + b.mvKeys.Len()
 	var manifests cache.Usage
+	scope := b.account.playbackScope()
 	if m := b.manager.m3u8; m != nil {
 		m.mu.Lock()
 		for _, el := range m.items {
-			if el.Value.(*m3u8CacheItem).accountID == b.account.playbackScope() {
+			if el.Value.(*m3u8CacheItem).accountID == scope {
 				manifests.Entries++
 			}
 		}
@@ -36,11 +37,17 @@ func (b *PlaybackAccount) CacheStats(ctx context.Context) (cache.Report, error) 
 	if cl := b.manager.classicCache; cl != nil {
 		cl.mu.Lock()
 		for _, el := range cl.items {
-			if el.Value.(*classicCacheItem).accountID == b.account.playbackScope() {
+			if el.Value.(*classicCacheItem).accountID == scope {
 				manifests.Entries++
 			}
 		}
 		cl.mu.Unlock()
+	}
+	if b.manager.mvWebPlayback != nil {
+		prefix := m3u8CacheKey(scope, "")
+		manifests.Entries += b.manager.mvWebPlayback.CountFunc(func(k string) bool {
+			return strings.HasPrefix(k, prefix)
+		})
 	}
 	return cache.Report{cache.Keys: keys, cache.Manifests: manifests}, err
 }
@@ -58,6 +65,7 @@ func (b *PlaybackAccount) ClearCache(ctx context.Context, kinds ...cache.Kind) e
 	}
 	if cache.Includes(kinds, cache.Keys) {
 		b.keys.Clear()
+		b.mvKeys.Clear()
 		_, err := (cache.Files{Dir: b.keys.diskDir, Match: isKeyFile}).Clear(ctx)
 		return err
 	}

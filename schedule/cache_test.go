@@ -356,3 +356,46 @@ func TestCacheDoBatchFetchError(t *testing.T) {
 		}
 	}
 }
+
+func TestCacheDeleteFuncAndCountFunc(t *testing.T) {
+	t.Parallel()
+	c := NewCache[string, int](1 << 20)
+	c.Put("scopeA:1", 10, 64, time.Minute)
+	c.Put("scopeA:2", 20, 64, time.Minute)
+	c.Put("scopeB:1", 30, 64, time.Minute)
+
+	if n := c.CountFunc(func(k string) bool { return len(k) >= 6 && k[:6] == "scopeA" }); n != 2 {
+		t.Fatalf("CountFunc(scopeA) = %d, want 2", n)
+	}
+
+	// Start an in-flight miss for scopeA:3, evict scopeA via DeleteFunc before it completes,
+	// and verify the late completion does NOT publish into the cache.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		v, err := c.Do(t.Context(), "scopeA:3", time.Minute, nil, func(context.Context) (int, error) {
+			close(started)
+			<-release
+			return 30, nil
+		})
+		if err != nil || v != 30 {
+			t.Errorf("in-flight Do = (%d, %v), want (30, nil)", v, err)
+		}
+	}()
+	<-started
+	c.DeleteFunc(func(k string) bool { return len(k) >= 6 && k[:6] == "scopeA" })
+	close(release)
+	<-done
+
+	if _, ok := c.Get("scopeA:1"); ok {
+		t.Fatal("scopeA:1 should have been deleted")
+	}
+	if _, ok := c.Get("scopeA:3"); ok {
+		t.Fatal("evicted in-flight scopeA:3 must not publish after DeleteFunc")
+	}
+	if v, ok := c.Get("scopeB:1"); !ok || v != 30 {
+		t.Fatalf("scopeB:1 = (%d, %v), want (30, true)", v, ok)
+	}
+}

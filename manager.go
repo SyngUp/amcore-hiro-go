@@ -161,6 +161,13 @@ type ManagerOptions struct {
 	M3U8CacheTTL time.Duration
 	// DisableM3U8Cache disables the Manager-level master M3U8 cache.
 	DisableM3U8Cache bool
+	// MVWebPlaybackCacheTTL configures how long resolved music-video webPlayback
+	// manifests are cached in memory (<= 0 uses default 15m). Disabled when
+	// DisableM3U8Cache is true (concurrent requests still coalesce via singleflight).
+	MVWebPlaybackCacheTTL time.Duration
+	// MVKeyCacheTTL configures how long unwrapped music-video FairPlay keys are
+	// cached in bounded in-memory LRU storage (<= 0 uses default 30m).
+	MVKeyCacheTTL time.Duration
 	// StoreMaxParallel, StoreRequestsPerSecond, and StoreRequestBurst configure
 	// each account's StoreGate pacing subPlaybackDispatch and /music/fps calls
 	// (<= 0 falls back to DefaultStore* conservative defaults).
@@ -334,6 +341,10 @@ type Manager struct {
 	keys                 *KeyStore
 	m3u8                 *m3u8Cache
 	classicCache         *classicCache
+	mvWebPlayback        *schedule.Cache[string, ampapi.WebPlaybackVideo]
+	mvWebPlaybackTTL     time.Duration
+	mvKeys               *schedule.Cache[string, *KeyMaterial]
+	mvKeyTTL             time.Duration
 	disableStoreGate     bool
 	storeMaxParallel     int
 	storeRPS             int
@@ -407,6 +418,20 @@ func Open(stateDir string, opts ManagerOptions) (*Manager, error) {
 		m3u8Store = newM3U8Cache(opts.M3U8CacheSize, opts.M3U8CacheTTL)
 		classicStore = newClassicCache(opts.M3U8CacheSize, opts.M3U8CacheTTL)
 	}
+	mvWPTTL := opts.MVWebPlaybackCacheTTL
+	if mvWPTTL <= 0 {
+		mvWPTTL = defaultMVWebPlaybackCacheTTL
+		if opts.M3U8CacheTTL > 0 && opts.M3U8CacheTTL < mvWPTTL {
+			mvWPTTL = opts.M3U8CacheTTL
+		}
+	}
+	if opts.DisableM3U8Cache {
+		mvWPTTL = 0
+	}
+	mvKeyTTL := opts.MVKeyCacheTTL
+	if mvKeyTTL <= 0 {
+		mvKeyTTL = defaultMVKeyCacheTTL
+	}
 
 	hc := opts.HTTPClient
 	if hc == nil {
@@ -424,6 +449,10 @@ func Open(stateDir string, opts ManagerOptions) (*Manager, error) {
 		keys:                 ks,
 		m3u8:                 m3u8Store,
 		classicCache:         classicStore,
+		mvWebPlayback:        schedule.NewCache[string, ampapi.WebPlaybackVideo](defaultMVWebPlaybackCacheBytes),
+		mvWebPlaybackTTL:     mvWPTTL,
+		mvKeys:               schedule.NewCache[string, *KeyMaterial](defaultMVKeyCacheBytes),
+		mvKeyTTL:             mvKeyTTL,
 		disableStoreGate:     opts.DisableStoreGate,
 		storeMaxParallel:     opts.StoreMaxParallel,
 		storeRPS:             opts.StoreRequestsPerSecond,
@@ -2425,6 +2454,9 @@ func (m *Manager) evictTargetManifestCache(targetRegion, adamID string, asset pl
 			m.m3u8.Delete(scope, id)
 		case assetClassic:
 			m.classicCache.Delete(scope, id)
+		case assetMV:
+			k := m3u8CacheKey(scope, id)
+			m.mvWebPlayback.DeleteFunc(func(key string) bool { return key == k })
 		}
 	}
 	m.manifestMu.Unlock()
@@ -2437,11 +2469,16 @@ func (m *Manager) invalidateManifests(scopes []string, adamID string) {
 	if len(scopes) == 0 {
 		m.m3u8.DeleteAdamID(adamID)
 		m.classicCache.DeleteAdamID(adamID)
+		m.mvWebPlayback.DeleteFunc(func(k string) bool {
+			return strings.HasSuffix(k, "\x00"+adamID)
+		})
 		return
 	}
 	for _, scope := range scopes {
 		m.m3u8.Delete(scope, adamID)
 		m.classicCache.Delete(scope, adamID)
+		k := m3u8CacheKey(scope, adamID)
+		m.mvWebPlayback.DeleteFunc(func(key string) bool { return key == k })
 	}
 }
 
@@ -2541,7 +2578,9 @@ func (m *Manager) key(ctx context.Context, adamID, keyURI string, keys *KeyStore
 
 // InvalidateKey evicts keyURI from memory and disk key caches.
 func (m *Manager) InvalidateKey(keyURI string) {
-	m.keys.Delete(strings.TrimSpace(keyURI))
+	keyURI = strings.TrimSpace(keyURI)
+	m.keys.Delete(keyURI)
+	m.InvalidateMusicVideoKey(keyURI)
 }
 
 func dedupeKeyURIs(keyURIs []string) []string {
