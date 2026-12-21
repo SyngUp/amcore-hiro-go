@@ -73,6 +73,14 @@ type MVSelectOptions struct {
 	// KEYFORMAT does not exclude another device that can play the variant.
 	AllowPlayReadySL2000 bool
 	AllowWidevineL3      bool
+	// StrictDynamicRange, when true with DynamicRange == VideoRangeSDR,
+	// strictly excludes HDR and Dolby Vision variants (returning ErrNoVariants
+	// when no SDR variant exists) rather than only deprioritizing them.
+	StrictDynamicRange bool
+	// RequireHEVC4K, when true, excludes 2160p/4K variants that do not use
+	// HEVC/Dolby Vision and prefers HEVC when Allow4K is enabled and Quality
+	// targets 4K ("", "best", "4k", "2160p").
+	RequireHEVC4K bool
 }
 
 // DRMKey holds one #EXT-X-KEY declaration from a multi-DRM HLS media playlist.
@@ -93,6 +101,92 @@ type EncryptedMediaPlaylist struct {
 	Keys      []DRMKey
 	Duration  float64
 	EndList   bool
+}
+
+// SingleFileSpec describes an encrypted HLS media playlist backed by a single
+// contiguous byte-range resource (or a single whole-file segment) suitable for
+// parallel segmented HTTP Range downloading.
+type SingleFileSpec struct {
+	URL       string
+	InitLen   int64
+	TotalSize int64
+}
+
+// IsContinuous reports whether p has at least one media segment and no
+// discontinuities or mid-playlist EXT-X-MAP changes.
+func (p EncryptedMediaPlaylist) IsContinuous() bool {
+	if len(p.Segments) == 0 {
+		return false
+	}
+	for _, s := range p.Segments {
+		if s.Discontinuity {
+			return false
+		}
+		if s.MapURI != "" && s.MapURI != p.InitURI {
+			return false
+		}
+		if s.MapRange != nil && (p.InitRange == nil || *s.MapRange != *p.InitRange) {
+			return false
+		}
+	}
+	return true
+}
+
+// ContiguousSingleFile reports whether p is backed by one URL (with signed
+// same-origin query parameters preserved from playlistURL) whose init + media
+// segments form a single contiguous prefix starting at byte 0, or a single
+// whole-file segment without byte ranges. When minByteRangeTotal > 0,
+// byte-range layouts smaller than minByteRangeTotal return (_, false).
+func (p EncryptedMediaPlaylist) ContiguousSingleFile(playlistURL string, minByteRangeTotal int64) (SingleFileSpec, bool) {
+	if !p.IsContinuous() {
+		return SingleFileSpec{}, false
+	}
+	if p.InitURI == "" {
+		if len(p.Segments) == 1 && (p.Segments[0].ByteRange == nil || p.Segments[0].ByteRange.Length <= 0) {
+			return SingleFileSpec{
+				URL: ResourceURL(playlistURL, p.Segments[0].URI),
+			}, true
+		}
+		return SingleFileSpec{}, false
+	}
+	if p.InitRange == nil || p.InitRange.Offset != 0 || p.InitRange.Length <= 0 {
+		return SingleFileSpec{}, false
+	}
+	baseURL := ResourceURL(playlistURL, p.InitURI)
+	cursor := p.InitRange.Length
+	for _, seg := range p.Segments {
+		if ResourceURL(playlistURL, seg.URI) != baseURL {
+			return SingleFileSpec{}, false
+		}
+		if seg.ByteRange == nil || seg.ByteRange.Length <= 0 || seg.ByteRange.Offset != cursor {
+			return SingleFileSpec{}, false
+		}
+		cursor += seg.ByteRange.Length
+	}
+	if minByteRangeTotal > 0 && cursor < minByteRangeTotal {
+		return SingleFileSpec{}, false
+	}
+	return SingleFileSpec{
+		URL:       baseURL,
+		InitLen:   p.InitRange.Length,
+		TotalSize: cursor,
+	}, true
+}
+
+// EstimatedBytes returns the total declared byte size across p's init map and
+// media segments when every segment declares a positive ByteRange, or 0.
+func (p EncryptedMediaPlaylist) EstimatedBytes() int64 {
+	var total int64
+	if p.InitRange != nil && p.InitRange.Length > 0 {
+		total += p.InitRange.Length
+	}
+	for _, seg := range p.Segments {
+		if seg.ByteRange == nil || seg.ByteRange.Length <= 0 {
+			return 0
+		}
+		total += seg.ByteRange.Length
+	}
+	return total
 }
 
 // KeyFor returns the first DRMKey matching format (case-insensitive).
@@ -338,6 +432,33 @@ func (v VideoVariant) EffectiveHeight() int {
 	}
 }
 
+// QualityTier maps v's dimensions to a canonical quality tier label
+// ("2160p", "1080p", "720p", "480p", "sd", or "").
+func (v VideoVariant) QualityTier() string {
+	return VideoQualityTier(v.Width, v.Height)
+}
+
+// VideoQualityTier maps pixel dimensions to a canonical quality tier label
+// ("2160p", "1080p", "720p", "480p", "sd", or ""), accounting for wide aspect
+// ratio cinema masters (e.g. 3832x1608 -> "2160p").
+func VideoQualityTier(width, height int) string {
+	eff := (VideoVariant{Width: width, Height: height}).EffectiveHeight()
+	switch {
+	case eff >= 2160:
+		return "2160p"
+	case eff >= 1080:
+		return "1080p"
+	case eff >= 720:
+		return "720p"
+	case eff >= 480:
+		return "480p"
+	case eff > 0:
+		return "sd"
+	default:
+		return ""
+	}
+}
+
 // IsDolbyVision reports whether v declares a Dolby Vision video codec (dvh1/dvhe).
 func (v VideoVariant) IsDolbyVision() bool {
 	low := strings.ToLower(v.Codecs)
@@ -480,14 +601,24 @@ func OrderMVVideoVariants(variants []VideoVariant, opts MVSelectOptions) ([]Vide
 	if codecPref == "" {
 		codecPref = VideoCodecHEVC
 	}
+	if opts.RequireHEVC4K && opts.Allow4K && (tier == "best" || tier == "4k" || tier == "2160p") {
+		codecPref = VideoCodecHEVC
+	}
 	rangePref := opts.DynamicRange
 	if rangePref == "" {
 		rangePref = VideoRangeHDR
 	}
+	sdrOnly := opts.StrictDynamicRange && strings.EqualFold(strings.TrimSpace(string(rangePref)), string(VideoRangeSDR))
 
 	var videos []VideoVariant
 	for _, v := range variants {
 		if !v.IsVideo() || strings.TrimSpace(v.URI) == "" {
+			continue
+		}
+		if sdrOnly && !v.IsSDR() {
+			continue
+		}
+		if opts.RequireHEVC4K && v.EffectiveHeight() >= 2160 && !v.IsHEVC() {
 			continue
 		}
 		pr := opts.AllowPlayReadySL2000 || opts.AllowPlayReadySL3000

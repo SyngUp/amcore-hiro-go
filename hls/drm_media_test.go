@@ -423,3 +423,133 @@ func TestOrderMVVideoVariantsBuiltInFairPlay(t *testing.T) {
 		}
 	}
 }
+
+func TestOrderMVVideoVariantsStrictSDRAndRequireHEVC4K(t *testing.T) {
+	t.Parallel()
+	variants := []VideoVariant{
+		{URI: "4k-avc", Width: 3840, Height: 2160, Codecs: "avc1.640033", VideoRange: "SDR", Bandwidth: 25_000_000, AllowedCPC: PlayReadyKeyFormat + ":SL3000"},
+		{URI: "4k-hdr", Width: 3832, Height: 1608, Codecs: "hvc1.2.4.L150.B0", VideoRange: "PQ", Bandwidth: 20_000_000, AllowedCPC: PlayReadyKeyFormat + ":SL3000"},
+		{URI: "4k-dv", Width: 3832, Height: 1608, Codecs: "dvh1.05.06", VideoRange: "PQ", Bandwidth: 22_000_000, AllowedCPC: PlayReadyKeyFormat + ":SL3000"},
+		{URI: "1080-sdr-hevc", Width: 1920, Height: 1080, Codecs: "hvc1.1.6.L120.90", VideoRange: "SDR", Bandwidth: 8_000_000},
+		{URI: "1080-sdr-avc", Width: 1920, Height: 1080, Codecs: "avc1.640028", VideoRange: "SDR", Bandwidth: 9_000_000},
+	}
+
+	// Strict SDR excludes HDR/DV and RequireHEVC4K excludes 4k-avc.
+	gotSDR, err := OrderMVVideoVariants(variants, MVSelectOptions{
+		Quality:              "best",
+		Codec:                VideoCodecHEVC,
+		DynamicRange:         VideoRangeSDR,
+		Allow4K:              true,
+		AllowPlayReadySL3000: true,
+		StrictDynamicRange:   true,
+		RequireHEVC4K:        true,
+	})
+	if err != nil {
+		t.Fatalf("OrderMVVideoVariants(strict sdr): %v", err)
+	}
+	if len(gotSDR) != 2 || gotSDR[0].URI != "1080-sdr-hevc" || gotSDR[1].URI != "1080-sdr-avc" {
+		t.Fatalf("strict SDR got %+v", gotSDR)
+	}
+
+	// Strict SDR on HDR-only list returns ErrNoVariants.
+	hdrOnly := []VideoVariant{variants[1], variants[2]}
+	if _, err := OrderMVVideoVariants(hdrOnly, MVSelectOptions{
+		Quality:              "best",
+		DynamicRange:         VideoRangeSDR,
+		Allow4K:              true,
+		AllowPlayReadySL3000: true,
+		StrictDynamicRange:   true,
+	}); err != ErrNoVariants {
+		t.Fatalf("strict SDR on HDR-only err = %v, want ErrNoVariants", err)
+	}
+
+	// RequireHEVC4K prefers HEVC 4K even if caller passed VideoCodecH264.
+	got4K, err := OrderMVVideoVariants(variants, MVSelectOptions{
+		Quality:              "2160p",
+		Codec:                VideoCodecH264,
+		DynamicRange:         VideoRangeHDR,
+		Allow4K:              true,
+		AllowPlayReadySL3000: true,
+		RequireHEVC4K:        true,
+	})
+	if err != nil {
+		t.Fatalf("OrderMVVideoVariants(RequireHEVC4K): %v", err)
+	}
+	if got4K[0].URI != "4k-hdr" {
+		t.Fatalf("RequireHEVC4K top = %q, want 4k-hdr", got4K[0].URI)
+	}
+	for _, v := range got4K {
+		if v.URI == "4k-avc" {
+			t.Fatal("RequireHEVC4K must exclude non-HEVC 4K variant")
+		}
+	}
+
+	// VideoQualityTier helper.
+	if got := VideoQualityTier(3832, 1608); got != "2160p" {
+		t.Fatalf("VideoQualityTier(3832, 1608) = %q, want 2160p", got)
+	}
+	if got := (VideoVariant{Width: 640, Height: 480}).QualityTier(); got != "480p" {
+		t.Fatalf("QualityTier(640x480) = %q, want 480p", got)
+	}
+	if got := VideoQualityTier(320, 180); got != "sd" {
+		t.Fatalf("VideoQualityTier(320, 180) = %q, want sd", got)
+	}
+}
+
+func TestEncryptedMediaPlaylistContiguousSingleFileAndContinuity(t *testing.T) {
+	t.Parallel()
+	const plURL = "https://mvod.itunes.apple.com/mv/v.m3u8?accessKey=tok123"
+	body := `#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-MAP:URI="track.mp4",BYTERANGE="1000@0"
+#EXTINF:6.0,
+#EXT-X-BYTERANGE:4000@1000
+track.mp4
+#EXTINF:6.0,
+#EXT-X-BYTERANGE:5000@5000
+track.mp4
+#EXT-X-ENDLIST
+`
+	pl, err := ParseEncryptedMediaPlaylist(body, plURL)
+	if err != nil {
+		t.Fatalf("ParseEncryptedMediaPlaylist: %v", err)
+	}
+	if !pl.IsContinuous() {
+		t.Fatal("expected continuous playlist")
+	}
+	if est := pl.EstimatedBytes(); est != 10000 {
+		t.Fatalf("EstimatedBytes = %d, want 10000", est)
+	}
+	spec, ok := pl.ContiguousSingleFile(plURL, 5000)
+	if !ok {
+		t.Fatal("expected ContiguousSingleFile ok=true")
+	}
+	if spec.URL != "https://mvod.itunes.apple.com/mv/track.mp4?accessKey=tok123" || spec.InitLen != 1000 || spec.TotalSize != 10000 {
+		t.Fatalf("unexpected spec = %+v", spec)
+	}
+	// Below minByteRangeTotal returns false.
+	if _, ok := pl.ContiguousSingleFile(plURL, 20000); ok {
+		t.Fatal("expected ok=false when below minByteRangeTotal")
+	}
+
+	// Gap in byte ranges returns false.
+	gapped := pl
+	gapped.Segments = append([]Segment(nil), pl.Segments...)
+	br := *gapped.Segments[1].ByteRange
+	br.Offset = 6000
+	gapped.Segments[1].ByteRange = &br
+	if _, ok := gapped.ContiguousSingleFile(plURL, 0); ok {
+		t.Fatal("gapped byte ranges must not be treated as contiguous single file")
+	}
+
+	// Discontinuity marks IsContinuous() == false.
+	disc := pl
+	disc.Segments = append([]Segment(nil), pl.Segments...)
+	disc.Segments[1].Discontinuity = true
+	if disc.IsContinuous() {
+		t.Fatal("discontinuous playlist must report IsContinuous=false")
+	}
+	if _, ok := disc.ContiguousSingleFile(plURL, 0); ok {
+		t.Fatal("discontinuous playlist must not match ContiguousSingleFile")
+	}
+}
