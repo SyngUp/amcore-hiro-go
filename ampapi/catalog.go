@@ -186,10 +186,12 @@ type ArtistSection struct {
 	Albums []Collection
 }
 
-// ArtistDiscography holds an artist and its releases grouped by native views.
+// ArtistDiscography holds an artist and its releases grouped by native views,
+// plus the artist's catalog music videos when IncludeMusicVideos is enabled.
 type ArtistDiscography struct {
 	Artist
-	Sections []ArtistSection
+	Sections    []ArtistSection
+	MusicVideos []Song
 }
 
 // AlbumsFor returns the releases for include ("albums", "singles", "live",
@@ -1171,6 +1173,10 @@ func (c *Client) ArtistDiscography(ctx context.Context, storefront, id string, v
 		err    error
 	}
 	results := make([]shelfResult, len(views))
+	var (
+		musicVideos    []Song
+		musicVideosErr error
+	)
 	pageDefaults := c.catalogQuery(url.Values{"limit": {"100"}})
 	var wg sync.WaitGroup
 	for i, v := range views {
@@ -1189,6 +1195,13 @@ func (c *Client) ArtistDiscography(ctx context.Context, storefront, id string, v
 			results[idx].albums = dedupeMappedAlbums(rawAlbums, artistViewSectionID(view), raw)
 		}(i, v, first)
 	}
+	if c.includeMusicVideos {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			musicVideos, musicVideosErr = c.ArtistMusicVideos(ctx, storefront, id)
+		}()
+	}
 	wg.Wait()
 
 	sections := make([]ArtistSection, 0, len(views))
@@ -1204,10 +1217,61 @@ func (c *Client) ArtistDiscography(ctx context.Context, storefront, id string, v
 			})
 		}
 	}
+	if musicVideosErr != nil {
+		// Treat missing/unavailable music-video relationships as empty so
+		// discography reads never fail for artists without music videos.
+		musicVideos = nil
+	}
 	return ArtistDiscography{
-		Artist:   mapArtist(raw),
-		Sections: sections,
+		Artist:      mapArtist(raw),
+		Sections:    sections,
+		MusicVideos: musicVideos,
 	}, nil
+}
+
+// ArtistMusicVideos fetches all catalog music videos for an artist via
+// /v1/catalog/{storefront}/artists/{id}/music-videos, paginated with limit=100,
+// deduplicated by ID and ordered newest-first. HTTP 404 is treated as empty.
+func (c *Client) ArtistMusicVideos(ctx context.Context, storefront, id string) ([]Song, error) {
+	params := c.catalogQuery(url.Values{
+		"limit":   {"100"},
+		"include": {"artists"},
+	})
+	endpoint := fmt.Sprintf("%s/v1/catalog/%s/artists/%s/music-videos", c.apiBase, url.PathEscape(storefront), url.PathEscape(id))
+	var first rawSongPage
+	if err := c.get(ctx, endpoint, params, &first); err != nil {
+		if IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	rawSongs, err := c.allTrackPages(ctx, first, false)
+	if err != nil {
+		return nil, err
+	}
+	videos := make([]Song, 0, len(rawSongs))
+	seen := make(map[string]struct{}, len(rawSongs))
+	for _, raw := range rawSongs {
+		if raw.ID == "" {
+			continue
+		}
+		if _, dup := seen[raw.ID]; dup {
+			continue
+		}
+		seen[raw.ID] = struct{}{}
+		if raw.Type == "" {
+			raw.Type = "music-videos"
+		}
+		s := mapSong(raw)
+		if s.ArtistID == "" {
+			s.ArtistID = id
+		}
+		videos = append(videos, s)
+	}
+	sort.SliceStable(videos, func(i, j int) bool {
+		return videos[i].ReleaseDate > videos[j].ReleaseDate
+	})
+	return videos, nil
 }
 
 func dedupeMappedAlbums(rawAlbums []rawAlbum, releaseKind string, artist rawArtist) []Collection {

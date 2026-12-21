@@ -416,3 +416,49 @@ func TestAlbumBatchStopsAtRateLimit(t *testing.T) {
 		t.Fatalf("requests=%d, want only the first chunk and its retry, with Retry-After preserved, got %v", attempts.Load(), err)
 	}
 }
+
+func TestItemsMusicVideosIncludesCatalog(t *testing.T) {
+	t.Parallel()
+	var gotPath, gotInclude string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotInclude = r.URL.Query().Get("include")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"meta":{"total":1},
+			"data":[{
+				"id":"v.1",
+				"type":"library-music-videos",
+				"attributes":{
+					"name":"Delicate",
+					"artistName":"Taylor Swift",
+					"durationInMillis":235000,
+					"playParams":{"id":"v.1","catalogId":"1358176127","kind":"musicVideo"}
+				},
+				"relationships":{
+					"catalog":{
+						"data":[{"id":"1358176127","type":"music-videos","attributes":{"url":"https://music.apple.com/jp/music-video/delicate/1358176127"}}]
+					}
+				}
+			}]
+		}`))
+	}))
+	defer srv.Close()
+
+	c := New(ampapi.NewClient(ampapi.Config{
+		APIBase: srv.URL, AllowInsecureHTTP: true,
+		DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) {
+			return "dev-token", time.Now().Add(time.Hour), nil
+		},
+	}))
+	page, err := c.Items(t.Context(), "mut", KindMusicVideos, ItemsOptions{NewestFirst: true, Limit: 25})
+	if err != nil {
+		t.Fatalf("Items(KindMusicVideos): %v", err)
+	}
+	if gotPath != "/v1/me/library/music-videos" || gotInclude != "catalog" {
+		t.Fatalf("request path=%q include=%q", gotPath, gotInclude)
+	}
+	if page.Total != 1 || len(page.Items) != 1 || !page.Items[0].IsVideo || page.Items[0].CatalogID != "1358176127" || page.Items[0].CatalogURL == "" {
+		t.Fatalf("unexpected page: %+v", page)
+	}
+}
