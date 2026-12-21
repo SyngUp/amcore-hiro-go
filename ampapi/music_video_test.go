@@ -181,3 +181,77 @@ func TestCollectionIncludeMusicVideos(t *testing.T) {
 		t.Fatalf("IncludeMusicVideos StationNextTracks = %+v", stMV)
 	}
 }
+
+func TestArtistMusicVideosAndDiscography(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/catalog/jp/artists/159260351":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{
+					"id":         "159260351",
+					"type":       "artists",
+					"attributes": map[string]any{"name": "Taylor Swift"},
+					"views": map[string]any{
+						"full-albums": map[string]any{
+							"data": []map[string]any{{
+								"id":         "alb-1",
+								"type":       "albums",
+								"attributes": map[string]any{"name": "reputation", "releaseDate": "2017-11-10"},
+							}},
+						},
+					},
+				}},
+			})
+		case "/v1/catalog/jp/artists/159260351/music-videos":
+			if r.URL.Query().Get("offset") == "1" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": []map[string]any{{
+						"id":   "1358176127",
+						"type": "music-videos",
+						"attributes": map[string]any{
+							"name":        "Delicate",
+							"artistName":  "Taylor Swift",
+							"releaseDate": "2018-03-11",
+						},
+					}},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"next": "/v1/catalog/jp/artists/159260351/music-videos?offset=1",
+				"data": []map[string]any{{
+					"id":   "1460866705",
+					"type": "music-videos",
+					"attributes": map[string]any{
+						"name":        "ME!",
+						"artistName":  "Taylor Swift",
+						"releaseDate": "2019-04-26",
+					},
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(Config{
+		HTTPClient:             srv.Client(),
+		APIBase:                srv.URL,
+		AllowInsecureHTTP:      true,
+		DeveloperTokenProvider: testStaticToken,
+		IncludeMusicVideos:     true,
+	})
+	disc, err := client.ArtistDiscography(context.Background(), "jp", "159260351")
+	if err != nil {
+		t.Fatalf("ArtistDiscography: %v", err)
+	}
+	if len(disc.MusicVideos) != 2 || disc.MusicVideos[0].ID != "1460866705" || disc.MusicVideos[1].ID != "1358176127" {
+		t.Fatalf("disc.MusicVideos = %+v, want [1460866705, 1358176127]", disc.MusicVideos)
+	}
+	if !disc.MusicVideos[0].IsMusicVideo() || disc.MusicVideos[0].ArtistID != "159260351" {
+		t.Fatalf("unexpected music video metadata: %+v", disc.MusicVideos[0])
+	}
+}

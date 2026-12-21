@@ -30,7 +30,7 @@ func (c *Client) Items(ctx context.Context, mediaUserToken string, kind Kind, op
 		params.Set("l", lang)
 	}
 	switch kind {
-	case KindAlbums, KindArtists:
+	case KindAlbums, KindArtists, KindMusicVideos:
 		params.Set("include", "catalog")
 	case KindSongs, KindPlaylists:
 	default:
