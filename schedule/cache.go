@@ -313,7 +313,45 @@ func (c *Cache[K, V]) Delete(key K) {
 	}
 }
 
-// Clear evicts all completed entries from the cache.
+// DeleteFunc removes every completed entry matching pred and detaches any
+// matching in-flight fetches so they cannot publish stale values after eviction.
+func (c *Cache[K, V]) DeleteFunc(pred func(K) bool) {
+	if c == nil || pred == nil {
+		return
+	}
+	c.flights.mu.Lock()
+	defer c.flights.mu.Unlock()
+	for k, entry := range c.entries {
+		if pred(k) {
+			c.removeLocked(entry)
+		}
+	}
+	for k := range c.flights.entries {
+		if pred(k) {
+			delete(c.flights.entries, k)
+		}
+	}
+}
+
+// CountFunc reports the number of unexpired completed entries matching pred.
+func (c *Cache[K, V]) CountFunc(pred func(K) bool) int {
+	if c == nil || pred == nil {
+		return 0
+	}
+	now := time.Now()
+	c.flights.mu.Lock()
+	defer c.flights.mu.Unlock()
+	count := 0
+	for k, entry := range c.entries {
+		if now.Before(entry.expiresAt) && pred(k) {
+			count++
+		}
+	}
+	return count
+}
+
+// Clear evicts all completed entries from the cache and detaches any in-flight
+// fetches so they cannot publish stale values after clearing.
 func (c *Cache[K, V]) Clear() {
 	if c == nil {
 		return
@@ -321,6 +359,7 @@ func (c *Cache[K, V]) Clear() {
 	c.flights.mu.Lock()
 	defer c.flights.mu.Unlock()
 	clear(c.entries)
+	clear(c.flights.entries)
 	c.lru.Init()
 	c.totalBytes = 0
 }

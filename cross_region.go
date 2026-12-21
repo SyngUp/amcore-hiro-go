@@ -52,6 +52,7 @@ type playbackAsset uint8
 const (
 	assetHLS playbackAsset = iota
 	assetClassic
+	assetMV
 )
 
 const (
@@ -616,6 +617,32 @@ func (m *Manager) MarkTargetPlayable(targetRegion string, adamIDs []string) {
 			continue
 		}
 		m.crossRegion.markTargetPlayableCatalog(now, target, id, assetHLS)
+		m.crossRegion.markTargetPlayableCatalog(now, target, id, assetMV)
+	}
+}
+
+// MarkTargetMusicVideoPlayable attests that music video adamIDs are known
+// playable in targetRegion (zero HTTP calls), enabling [CrossRegionEAFP] peer
+// scheduling for [Manager.WebPlaybackMusicVideo], [Manager.AcquireDRMLicense],
+// and [Manager.AcquireFairPlayMusicVideoKey].
+func (m *Manager) MarkTargetMusicVideoPlayable(targetRegion string, adamIDs []string) {
+	if m == nil || len(adamIDs) == 0 {
+		return
+	}
+	target, _ := m.resolveTargetAndPeerRegions(targetRegion)
+	if target == "" {
+		target = normRegion(targetRegion)
+	}
+	if target == "" {
+		return
+	}
+	now := m.now()
+	for _, raw := range adamIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || id == PrefetchAdamID {
+			continue
+		}
+		m.crossRegion.markTargetPlayableCatalog(now, target, id, assetMV)
 	}
 }
 

@@ -85,4 +85,5 @@ func (m *Manager) clearManifestScope(scope string) {
 	m.forgetManifestFlightsLocked(func(k string) bool { return strings.HasPrefix(k, prefix) })
 	m.m3u8.DeleteAccount(scope)
 	m.classicCache.DeleteAccount(scope)
+	m.mvWebPlayback.DeleteFunc(func(k string) bool { return strings.HasPrefix(k, prefix) })
 }

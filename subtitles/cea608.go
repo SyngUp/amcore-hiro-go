@@ -241,6 +241,10 @@ func (s *ceaScreen) text() string {
 // DecodeCEA608 sorts packets by presentation timestamp (PTS) and decodes
 // Channel 1 (CC1) Pop-on, Paint-on, and Roll-up closed captions into timed Cues.
 func DecodeCEA608(packets []CEA608Packet) []Cue {
+	return decodeCEA608Bounded(packets, 0, false)
+}
+
+func decodeCEA608Bounded(packets []CEA608Packet, maxEnd time.Duration, hasMaxEnd bool) []Cue {
 	if len(packets) == 0 {
 		return nil
 	}
@@ -257,7 +261,31 @@ func DecodeCEA608(packets []CEA608Packet) []Cue {
 	for _, pkt := range sorted {
 		dec.Feed(pkt.PTS, pkt.B1, pkt.B2)
 	}
-	return dec.Flush(sorted[len(sorted)-1].PTS + 3*time.Second)
+	lastPTS := sorted[len(sorted)-1].PTS
+	if !hasMaxEnd {
+		return dec.Flush(lastPTS + 3*time.Second)
+	}
+	// Non-contiguous run before a seek gap: truncate unclosed tail captions at
+	// the known run/gap time boundary instead of fabricating a +3s/+2s tail.
+	if dec.activeText != "" {
+		end := lastPTS
+		if end <= dec.activeStart {
+			if maxEnd > dec.activeStart {
+				end = min(maxEnd, lastPTS+3*time.Second)
+			}
+		} else if maxEnd > 0 && end > maxEnd {
+			end = maxEnd
+		}
+		if end > dec.activeStart {
+			dec.cues = append(dec.cues, Cue{
+				Start: dec.activeStart,
+				End:   end,
+				Text:  dec.activeText,
+			})
+		}
+		dec.activeText = ""
+	}
+	return NormalizeCues(dec.cues)
 }
 
 type ceaMode uint8

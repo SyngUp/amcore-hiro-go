@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"strings"
+	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/eac3"
 )
@@ -23,15 +26,24 @@ type AudioStreamInfo struct {
 // When the sample entry is encrypted ("drmi" / "encv") and carries sinf/frma,
 // Codec holds the original clear 4CC (e.g. "avc1" or "hvc1") and Encrypted is true.
 type VideoStreamInfo struct {
-	Codec     string
-	Width     int
-	Height    int
-	Encrypted bool
+	Codec          string
+	Width          int
+	Height         int
+	Encrypted      bool
+	DisplayWidth   int
+	DisplayHeight  int
+	PixelAspectNum uint32
+	PixelAspectDen uint32
+	VideoRange     string        // "SDR", "PQ", "HLG", or "DV"
+	FrameRate      float64       // Estimated frames per second, 0 when unavailable
+	Bitrate        int           // Estimated video bitrate in bits/sec, 0 when unavailable
+	Duration       time.Duration // Movie/track duration from mvhd/mdhd, 0 when unavailable
 }
 
 const (
 	maxCatalogIDAtomBytes     = 64
 	maxReadableLyricsAtomSize = 4 << 20
+	maxProbeStszBytes         = 64 << 20
 )
 
 // ErrNoAudioTrack is returned by [ProbeAudioInfo] when an MP4 container has no
@@ -90,35 +102,82 @@ func readVideoEntriesAt(r io.ReaderAt, size int64) ([]VideoStreamInfo, error) {
 		return nil, errors.New("mp4: missing moov box")
 	}
 
-	var entries []VideoStreamInfo
+	var (
+		movieDurSec float64
+		entries     []videoEntryMeta
+	)
 	moovStart := moov.start + moov.headerSize
 	moovEnd := moov.start + moov.size
 	for off := moovStart; off < moovEnd; {
-		trakStart, trakEnd, trakHdr, ok, err := nextMP4BoxAt(r, off, moovEnd)
+		childStart, childEnd, childHdr, ok, err := nextMP4BoxAt(r, off, moovEnd)
 		if err != nil {
 			return nil, fmt.Errorf("mp4: read boxes: %w", err)
 		}
 		if !ok {
 			break
 		}
-		off = trakEnd
+		off = childEnd
 		var typ [4]byte
-		if _, err := r.ReadAt(typ[:], trakStart+4); err != nil {
+		if _, err := r.ReadAt(typ[:], childStart+4); err != nil {
 			return nil, fmt.Errorf("mp4: read boxes: %w", err)
 		}
-		if string(typ[:]) != "trak" {
-			continue
+		switch string(typ[:]) {
+		case "mvhd":
+			if dur, ok := readHeaderDurationAt(r, childStart+childHdr, childEnd); ok && dur > 0 {
+				movieDurSec = dur
+			}
+		case "trak":
+			trakEntries, err := readTrakVideoEntriesAt(r, childStart+childHdr, childEnd)
+			if err != nil {
+				return nil, fmt.Errorf("mp4: read boxes: %w", err)
+			}
+			entries = append(entries, trakEntries...)
 		}
-		trakEntries, err := readTrakVideoEntriesAt(r, trakStart+trakHdr, trakEnd)
-		if err != nil {
-			return nil, fmt.Errorf("mp4: read boxes: %w", err)
-		}
-		entries = append(entries, trakEntries...)
 	}
-	return entries, nil
+	out := make([]VideoStreamInfo, len(entries))
+	for i, em := range entries {
+		info := em.info
+		durSec := movieDurSec
+		if durSec <= 0 {
+			durSec = em.trackDurSec
+		}
+		if durSec > 0 {
+			info.Duration = safeDurationFromSeconds(durSec)
+		}
+		trackDurSec := em.trackDurSec
+		if trackDurSec <= 0 {
+			trackDurSec = movieDurSec
+		}
+		if em.sampleCount > 0 && trackDurSec > 0 {
+			fps := float64(em.sampleCount) / trackDurSec
+			if fps >= 1 && fps <= 240 {
+				info.FrameRate = roundVideoFrameRate(fps)
+			}
+		}
+		switch {
+		case em.videoBytes > 0 && trackDurSec > 0:
+			info.Bitrate = safeBitrateFromBytes(em.videoBytes, trackDurSec)
+		case em.btrtAvgBitrate > 0:
+			if uint64(em.btrtAvgBitrate) <= uint64(math.MaxInt) {
+				info.Bitrate = int(em.btrtAvgBitrate)
+			}
+		case size > 0 && trackDurSec > 0:
+			info.Bitrate = safeBitrateFromBytes(uint64(size), trackDurSec)
+		}
+		out[i] = info
+	}
+	return out, nil
 }
 
-func readTrakVideoEntriesAt(r io.ReaderAt, start, end int64) ([]VideoStreamInfo, error) {
+type videoEntryMeta struct {
+	info           VideoStreamInfo
+	trackDurSec    float64
+	sampleCount    uint32
+	videoBytes     uint64
+	btrtAvgBitrate uint32
+}
+
+func readTrakVideoEntriesAt(r io.ReaderAt, start, end int64) ([]videoEntryMeta, error) {
 	mdiaStart, mdiaEnd, mdiaHdr, ok, err := findMP4ChildBoxAt(r, start, end, "mdia")
 	if err != nil || !ok {
 		return nil, err
@@ -134,6 +193,12 @@ func readTrakVideoEntriesAt(r io.ReaderAt, start, end int64) ([]VideoStreamInfo,
 	if string(h[:]) != "vide" {
 		return nil, nil
 	}
+	var trackDurSec float64
+	if mdhdStart, mdhdEnd, mdhdHdr, hasMdhd, err := findMP4ChildBoxAt(r, mdiaStart+mdiaHdr, mdiaEnd, "mdhd"); err == nil && hasMdhd {
+		if dur, ok := readHeaderDurationAt(r, mdhdStart+mdhdHdr, mdhdEnd); ok && dur > 0 {
+			trackDurSec = dur
+		}
+	}
 	minfStart, minfEnd, minfHdr, ok, err := findMP4ChildBoxAt(r, mdiaStart+mdiaHdr, mdiaEnd, "minf")
 	if err != nil || !ok {
 		return nil, err
@@ -141,6 +206,13 @@ func readTrakVideoEntriesAt(r io.ReaderAt, start, end int64) ([]VideoStreamInfo,
 	stblStart, stblEnd, stblHdr, ok, err := findMP4ChildBoxAt(r, minfStart+minfHdr, minfEnd, "stbl")
 	if err != nil || !ok {
 		return nil, err
+	}
+	var (
+		sampleCount uint32
+		videoBytes  uint64
+	)
+	if stszStart, stszEnd, stszHdr, hasStsz, err := findMP4ChildBoxAt(r, stblStart+stblHdr, stblEnd, "stsz"); err == nil && hasStsz {
+		sampleCount, videoBytes = readStszSummaryAt(r, stszStart+stszHdr, stszEnd)
 	}
 	stsdStart, stsdEnd, stsdHdr, ok, err := findMP4ChildBoxAt(r, stblStart+stblHdr, stblEnd, "stsd")
 	if err != nil || !ok {
@@ -155,7 +227,7 @@ func readTrakVideoEntriesAt(r io.ReaderAt, start, end int64) ([]VideoStreamInfo,
 		return nil, err
 	}
 	count := binary.BigEndian.Uint32(countBuf[:])
-	var out []VideoStreamInfo
+	var out []videoEntryMeta
 	off := body + 8
 	for i := uint32(0); i < count && off < stsdEnd; i++ {
 		eStart, eEnd, eHdr, ok, err := nextMP4BoxAt(r, off, stsdEnd)
@@ -181,24 +253,107 @@ func readTrakVideoEntriesAt(r io.ReaderAt, start, end int64) ([]VideoStreamInfo,
 			}
 			info.Width = int(binary.BigEndian.Uint16(dims[0:2]))
 			info.Height = int(binary.BigEndian.Uint16(dims[2:4]))
+			info.DisplayWidth = info.Width
+			info.DisplayHeight = info.Height
 		}
-		if (info.Codec == "drmi" || info.Codec == "encv") && eStart+eHdr+78 < eEnd {
-			info.Encrypted = true
-			if orig, ok := readSinfFrmaAt(r, eStart+eHdr+78, eEnd); ok {
-				info.Codec = orig
+		var (
+			btrtAvg    uint32
+			hasDoVi    bool
+			colrRange  string
+			hasHDRMeta bool
+		)
+		if eStart+eHdr+78 < eEnd {
+			if info.Codec == "drmi" || info.Codec == "encv" {
+				info.Encrypted = true
+			}
+			for childOff := eStart + eHdr + 78; childOff < eEnd; {
+				cStart, cEnd, cHdr, ok, err := nextMP4BoxAt(r, childOff, eEnd)
+				if err != nil || !ok {
+					break
+				}
+				childOff = cEnd
+				var cTyp [4]byte
+				if _, err := r.ReadAt(cTyp[:], cStart+4); err != nil {
+					break
+				}
+				cBody := cStart + cHdr
+				switch strings.ToLower(string(cTyp[:])) {
+				case "sinf":
+					if info.Encrypted {
+						if orig, ok := readFrmaInSinfAt(r, cBody, cEnd); ok {
+							info.Codec = orig
+						}
+					}
+				case "pasp":
+					if cBody+8 <= cEnd {
+						var pasp [8]byte
+						if _, err := r.ReadAt(pasp[:], cBody); err == nil {
+							hSp := binary.BigEndian.Uint32(pasp[0:4])
+							vSp := binary.BigEndian.Uint32(pasp[4:8])
+							if hSp > 0 && vSp > 0 {
+								info.PixelAspectNum = hSp
+								info.PixelAspectDen = vSp
+								if info.Width > 0 && hSp != vSp {
+									scaled := math.Round(float64(info.Width) * float64(hSp) / float64(vSp))
+									if !math.IsNaN(scaled) && !math.IsInf(scaled, 0) && scaled >= 1 && scaled <= maxProbeInt {
+										info.DisplayWidth = int(scaled)
+									}
+								}
+							}
+						}
+					}
+				case "colr":
+					if cBody+10 <= cEnd {
+						var colr [10]byte
+						if _, err := r.ReadAt(colr[:], cBody); err == nil {
+							ct := string(colr[0:4])
+							if ct == "nclx" || ct == "nclc" {
+								switch binary.BigEndian.Uint16(colr[6:8]) {
+								case 16:
+									colrRange = "PQ"
+								case 18:
+									colrRange = "HLG"
+								}
+							}
+						}
+					}
+				case "dvcc", "dvvc", "dvwc":
+					hasDoVi = true
+				case "mdcv", "clli":
+					hasHDRMeta = true
+				case "btrt":
+					if cBody+12 <= cEnd {
+						var btrt [12]byte
+						if _, err := r.ReadAt(btrt[:], cBody); err == nil {
+							btrtAvg = binary.BigEndian.Uint32(btrt[8:12])
+						}
+					}
+				}
 			}
 		}
-		out = append(out, info)
+		switch {
+		case hasDoVi || strings.HasPrefix(strings.ToLower(strings.TrimSpace(info.Codec)), "dvh"):
+			info.VideoRange = "DV"
+		case colrRange != "":
+			info.VideoRange = colrRange
+		case hasHDRMeta:
+			info.VideoRange = "PQ"
+		default:
+			info.VideoRange = "SDR"
+		}
+		out = append(out, videoEntryMeta{
+			info:           info,
+			trackDurSec:    trackDurSec,
+			sampleCount:    sampleCount,
+			videoBytes:     videoBytes,
+			btrtAvgBitrate: btrtAvg,
+		})
 	}
 	return out, nil
 }
 
-func readSinfFrmaAt(r io.ReaderAt, start, end int64) (string, bool) {
-	sinfStart, sinfEnd, sinfHdr, ok, err := findMP4ChildBoxAt(r, start, end, "sinf")
-	if err != nil || !ok {
-		return "", false
-	}
-	frmaStart, frmaEnd, frmaHdr, ok, err := findMP4ChildBoxAt(r, sinfStart+sinfHdr, sinfEnd, "frma")
+func readFrmaInSinfAt(r io.ReaderAt, start, end int64) (string, bool) {
+	frmaStart, frmaEnd, frmaHdr, ok, err := findMP4ChildBoxAt(r, start, end, "frma")
 	if err != nil || !ok || frmaStart+frmaHdr+4 > frmaEnd {
 		return "", false
 	}
@@ -207,6 +362,138 @@ func readSinfFrmaAt(r io.ReaderAt, start, end int64) (string, bool) {
 		return "", false
 	}
 	return string(orig[:]), true
+}
+
+// readHeaderDurationAt reads timescale and duration from an mvhd or mdhd FullBox
+// body (ISO/IEC 14496-12 §8.2.2 and §8.4.2).
+func readHeaderDurationAt(r io.ReaderAt, body, end int64) (float64, bool) {
+	if body+20 > end {
+		return 0, false
+	}
+	var verBuf [1]byte
+	if _, err := r.ReadAt(verBuf[:], body); err != nil {
+		return 0, false
+	}
+	switch verBuf[0] {
+	case 0:
+		var buf [8]byte
+		if _, err := r.ReadAt(buf[:], body+12); err != nil {
+			return 0, false
+		}
+		ts := binary.BigEndian.Uint32(buf[0:4])
+		dur := binary.BigEndian.Uint32(buf[4:8])
+		if ts == 0 || dur == 0 || dur == 0xFFFFFFFF {
+			return 0, false
+		}
+		return float64(dur) / float64(ts), true
+	case 1:
+		if body+32 > end {
+			return 0, false
+		}
+		var buf [12]byte
+		if _, err := r.ReadAt(buf[:], body+20); err != nil {
+			return 0, false
+		}
+		ts := binary.BigEndian.Uint32(buf[0:4])
+		dur := binary.BigEndian.Uint64(buf[4:12])
+		if ts == 0 || dur == 0 || dur == 0xFFFFFFFFFFFFFFFF {
+			return 0, false
+		}
+		return float64(dur) / float64(ts), true
+	default:
+		return 0, false
+	}
+}
+
+// readStszSummaryAt reads sample_count and total video sample bytes from an
+// stsz FullBox body (ISO/IEC 14496-12 §8.7.3.2) using bounded streaming chunks.
+func readStszSummaryAt(r io.ReaderAt, body, end int64) (sampleCount uint32, totalBytes uint64) {
+	if body+12 > end {
+		return 0, 0
+	}
+	var hdr [12]byte
+	if _, err := r.ReadAt(hdr[:], body); err != nil {
+		return 0, 0
+	}
+	uniform := binary.BigEndian.Uint32(hdr[4:8])
+	count := binary.BigEndian.Uint32(hdr[8:12])
+	if count == 0 {
+		return 0, 0
+	}
+	if uniform > 0 {
+		return count, uint64(uniform) * uint64(count)
+	}
+	tableBytes := int64(count) * 4
+	avail := end - (body + 12)
+	if avail < tableBytes || tableBytes > maxProbeStszBytes {
+		return count, 0
+	}
+	const chunkSize = 16 * 1024
+	var buf [chunkSize]byte
+	off := body + 12
+	rem := tableBytes
+	var sum uint64
+	for rem > 0 {
+		n := min(rem, int64(len(buf)))
+		if _, err := r.ReadAt(buf[:n], off); err != nil {
+			return count, 0
+		}
+		for i := int64(0); i+4 <= n; i += 4 {
+			sum += uint64(binary.BigEndian.Uint32(buf[i : i+4]))
+		}
+		off += n
+		rem -= n
+	}
+	return count, sum
+}
+
+var (
+	maxProbeDurationNS = math.Nextafter(float64(math.MaxInt64), 0)
+	maxProbeInt        = func() float64 {
+		f := float64(math.MaxInt)
+		if int64(f) < 0 || uint64(f) > uint64(math.MaxInt) {
+			return math.Nextafter(f, 0)
+		}
+		return f
+	}()
+)
+
+func safeDurationFromSeconds(sec float64) time.Duration {
+	if sec <= 0 || math.IsNaN(sec) || math.IsInf(sec, 0) {
+		return 0
+	}
+	ns := sec * float64(time.Second)
+	if math.IsNaN(ns) || math.IsInf(ns, 0) || ns <= 0 || ns > maxProbeDurationNS {
+		return 0
+	}
+	return time.Duration(ns)
+}
+
+func safeBitrateFromBytes(bytes uint64, durSec float64) int {
+	if bytes == 0 || durSec <= 0 || math.IsNaN(durSec) || math.IsInf(durSec, 0) {
+		return 0
+	}
+	bps := math.Round(float64(bytes) * 8 / durSec)
+	if math.IsNaN(bps) || math.IsInf(bps, 0) || bps <= 0 || bps > maxProbeInt {
+		return 0
+	}
+	return int(bps)
+}
+
+func roundVideoFrameRate(fps float64) float64 {
+	// Snap common cinema/NTSC fractional rates cleanly by nearest match while
+	// keeping 23.976/24, 29.97/30, and 59.94/60 strictly distinct.
+	standard := []float64{23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60, 120}
+	best, bestDiff := 0.0, 0.015
+	for _, s := range standard {
+		if d := math.Abs(fps - s); d < bestDiff {
+			best, bestDiff = s, d
+		}
+	}
+	if best > 0 {
+		return best
+	}
+	return math.Round(fps*100) / 100
 }
 
 func readAudioEntriesAt(r io.ReaderAt, size int64) ([]AudioStreamInfo, error) {

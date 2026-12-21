@@ -12,6 +12,7 @@ import (
 
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
+	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
 
 // PlaybackAccount binds playback to one signed-in identity even when the
@@ -21,6 +22,7 @@ type PlaybackAccount struct {
 	manager *Manager
 	account *managedAccount
 	keys    *KeyStore
+	mvKeys  *schedule.Cache[string, *KeyMaterial]
 }
 
 // BindPlayback resolves a selector once. New logins, including a replacement
@@ -51,7 +53,12 @@ func (m *Manager) BindPlayback(selector string) (*PlaybackAccount, error) {
 	}
 	keys := NewKeyStore(dir, mem)
 	keys.SetMaxDisk(disk)
-	return &PlaybackAccount{manager: m, account: a, keys: keys}, nil
+	return &PlaybackAccount{
+		manager: m,
+		account: a,
+		keys:    keys,
+		mvKeys:  schedule.NewCache[string, *KeyMaterial](defaultMVKeyCacheBytes),
+	}, nil
 }
 
 // Lifetime is canceled when this particular login is removed, replaced,
@@ -135,12 +142,30 @@ func (b *PlaybackAccount) RadioKeyWithOptions(ctx context.Context, _, uri, cert 
 }
 
 // WebPlaybackMusicVideo resolves the enhanced-HLS music-video manifest for the
-// bound account.
+// bound account using its isolated cache scope and singleflight group without
+// cross-region trials or pool spillover.
 func (b *PlaybackAccount) WebPlaybackMusicVideo(ctx context.Context, adamID string) (ampapi.WebPlaybackVideo, error) {
 	if _, err := b.Info(); err != nil {
 		return ampapi.WebPlaybackVideo{}, err
 	}
-	return b.account.client.WebPlaybackMusicVideo(ctx, adamID)
+	adamID = strings.TrimSpace(adamID)
+	if adamID == "" {
+		return ampapi.WebPlaybackVideo{}, errors.New("amcore: empty adamID")
+	}
+	pool := b.account.playbackPool()
+	pool.asset = assetMV
+	return b.manager.webPlaybackMusicVideo(WithAccount(ctx, b.account.id), adamID, pool)
+}
+
+// InvalidateWebPlaybackMusicVideo evicts this bound account's cached
+// music-video webPlayback entry for adamID.
+func (b *PlaybackAccount) InvalidateWebPlaybackMusicVideo(_ context.Context, adamID string) {
+	adamID = strings.TrimSpace(adamID)
+	if adamID == "" || b.manager.mvWebPlayback == nil {
+		return
+	}
+	k := m3u8CacheKey(b.account.playbackScope(), adamID)
+	b.manager.mvWebPlayback.DeleteFunc(func(key string) bool { return key == k })
 }
 
 // FetchRadioKeyWithOptions acquires a FairPlay key for the bound account,
@@ -153,12 +178,48 @@ func (b *PlaybackAccount) FetchRadioKeyWithOptions(ctx context.Context, keyURI s
 }
 
 // AcquireFairPlayMusicVideoKey acquires and unwraps a FairPlay content key for
-// an enhanced-HLS music video track on this bound login.
+// an enhanced-HLS music video track on this bound login, using its isolated
+// in-memory LRU cache and singleflight without cross-region spillover.
 func (b *PlaybackAccount) AcquireFairPlayMusicVideoKey(ctx context.Context, adamID, keyURI string, opts FairPlayMusicVideoKeyOptions) (*KeyMaterial, error) {
 	if _, err := b.Info(); err != nil {
 		return nil, err
 	}
-	return b.account.client.AcquireFairPlayMusicVideoKey(ctx, adamID, keyURI, opts)
+	adamID = strings.TrimSpace(adamID)
+	keyURI = strings.TrimSpace(keyURI)
+	if adamID == "" || keyURI == "" {
+		return nil, errors.New("amcore: adamID and keyURI are required")
+	}
+	return b.manager.acquireFairPlayMusicVideoKey(WithAccount(ctx, b.account.id), adamID, keyURI, opts, b.mvKeys, b.account)
+}
+
+// InvalidateMusicVideoKey evicts keyURI from this bound account's in-memory
+// music-video FairPlay key cache.
+func (b *PlaybackAccount) InvalidateMusicVideoKey(keyURI string) {
+	keyURI = strings.TrimSpace(keyURI)
+	if keyURI == "" || b.mvKeys == nil {
+		return
+	}
+	needle := "\x00" + keyURI + "\x00"
+	b.mvKeys.DeleteFunc(func(k string) bool { return strings.Contains(k, needle) })
+}
+
+// AcquireDRMLicense exchanges a PlayReady or Widevine challenge on this bound
+// login without cross-region trials or pool spillover.
+func (b *PlaybackAccount) AcquireDRMLicense(ctx context.Context, adamID, keySystem, keyURI string, challenge []byte) ([]byte, error) {
+	if _, err := b.Info(); err != nil {
+		return nil, err
+	}
+	adamID = strings.TrimSpace(adamID)
+	keySystem = strings.TrimSpace(keySystem)
+	keyURI = strings.TrimSpace(keyURI)
+	if adamID == "" || keySystem == "" || keyURI == "" || len(challenge) == 0 {
+		return nil, errors.New("amcore: adamID, keySystem, keyURI, and challenge are required")
+	}
+	pool := b.account.playbackPool()
+	pool.asset = assetMV
+	return runWithPlaybackPool(ctx, ctx, b.manager, "mv_license", pool, adamID, func(attemptCtx context.Context, a *managedAccount) ([]byte, error) {
+		return a.client.AcquireDRMLicense(attemptCtx, adamID, keySystem, keyURI, challenge)
+	})
 }
 
 // FPSCertificate returns the bound account's FPS certificate bundle.
