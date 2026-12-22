@@ -118,6 +118,10 @@ type ClientOptions struct {
 	DisableStoreGate bool
 	// ClassicSeed optionally overrides the instance-scoped Classic seed context.
 	ClassicSeed *classic.ClassicSeedContext
+	// StorageCodec optionally seals and opens persisted session.json and device.json
+	// files. When nil, plaintext JSON is used and encrypted envelopes return
+	// ErrCredentialLocked.
+	StorageCodec StorageCodec
 }
 
 // Client is a pure-Go Apple Music protocol client backed by a provisioned

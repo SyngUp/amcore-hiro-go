@@ -212,6 +212,10 @@ type ManagerOptions struct {
 	// before account-pool dispatch. When nil, cache lookups incur zero extra
 	// allocations or lock contention.
 	OnPlaybackCacheHit func(ctx context.Context, ev PlaybackCacheEvent)
+	// StorageCodec optionally seals and opens persisted device.json and
+	// session.json files. When non-nil, plaintext files loaded on Open are
+	// eagerly migrated to encrypted envelopes after whole-account preflight.
+	StorageCodec StorageCodec
 }
 
 type managedAccount struct {
@@ -2281,6 +2285,28 @@ func (m *Manager) RemoveAccount(selector string) error {
 		_ = writeAtomic(m.defaultStatePath(), []byte(m.defaultAccount+"\n"), 0o600)
 	}
 	return nil
+}
+
+var errCredentialFeatureNotImplemented = errors.New("amcore: credential storage feature not implemented")
+
+// ExportAccountFiles returns validated plaintext device.json, session.json, and
+// optional identity.json bytes for an unlocked account matching selector.
+func (m *Manager) ExportAccountFiles(selector string) (AccountFiles, error) {
+	return AccountFiles{}, errCredentialFeatureNotImplemented
+}
+
+// ImportAccountFiles validates plaintext device.json and session.json payloads,
+// seals them with the active StorageCodec, commits them transactionally, and
+// hot-loads the account into Manager without requiring a restart.
+func (m *Manager) ImportAccountFiles(ctx context.Context, files AccountFiles, overwrite bool) (AccountInfo, error) {
+	return AccountInfo{}, errCredentialFeatureNotImplemented
+}
+
+// ResetLockedAccount explicitly removes confirmed credential files for a locked
+// account (never deleting unrelated files or recursively deleting stateDir) so
+// the user can sign in again.
+func (m *Manager) ResetLockedAccount(selector string) error {
+	return errCredentialFeatureNotImplemented
 }
 
 func detachedFlightContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
