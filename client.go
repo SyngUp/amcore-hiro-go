@@ -139,6 +139,7 @@ type Client struct {
 	sessionPath   string
 	certPath      string
 	classicSeed   *classic.ClassicSeedContext
+	storageCodec  StorageCodec
 
 	certMu           sync.Mutex
 	certDER          []byte
@@ -260,6 +261,7 @@ func newClient(profile *account.DeviceProfile, session *account.StoreSession, op
 		sessionPath:      sessionPath,
 		certPath:         opts.CertPath,
 		classicSeed:      loadClassicSeedContext(opts.StateDir, profile, opts.ClassicSeed),
+		storageCodec:     opts.StorageCodec,
 		radioCertFlights: map[string]*bytesFlight{},
 	}
 	if mut := strings.TrimSpace(session.MediaUserToken); mut != "" {
@@ -288,26 +290,27 @@ func (c *Client) cacheMediaToken(token string, fetched time.Time) {
 	c.tokExpires = base.Add(mediaTokenTTL)
 }
 
-// OpenStateDir loads device.json and session.json (falling back to store.json)
-// from a state directory.
+// OpenStateDir loads device.json and session.json (falling back to store.json
+// only when session.json does not exist) from a state directory. When
+// opts.StorageCodec is non-nil, validated plaintext files are eagerly migrated
+// to encrypted envelopes only after whole-account preflight succeeds.
 func OpenStateDir(stateDir string, opts ClientOptions) (*Client, error) {
-	profile, err := account.LoadProfile(filepath.Join(stateDir, "device.json"))
-	if err != nil {
-		return nil, fmt.Errorf("amcore: load device.json: %w", err)
+	pf := preflightAccountDir(stateDir, opts.StorageCodec)
+	if pf.devErr != nil {
+		return nil, fmt.Errorf("amcore: load device.json: %w", pf.devErr)
 	}
-	sessPath := filepath.Join(stateDir, "session.json")
-	session, err := account.LoadStoreSession(sessPath)
-	if errors.Is(err, os.ErrNotExist) {
-		sessPath = filepath.Join(stateDir, "store.json")
-		session, err = account.LoadStoreSession(sessPath)
+	if pf.sessErr != nil {
+		return nil, fmt.Errorf("amcore: load session: %w", pf.sessErr)
 	}
-	if err != nil {
-		return nil, fmt.Errorf("amcore: load session: %w", err)
+	if opts.StorageCodec != nil {
+		if err := migratePlaintextAccountDir(stateDir, pf, opts.StorageCodec); err != nil {
+			return nil, fmt.Errorf("amcore: migrate account credentials: %w", err)
+		}
 	}
 	if opts.StateDir == "" {
 		opts.StateDir = stateDir
 	}
-	return newClient(profile, session, opts, sessPath)
+	return newClient(pf.profile, pf.session, opts, pf.sessPath)
 }
 
 // Profile returns the underlying DeviceProfile.
@@ -1105,19 +1108,30 @@ func writeAtomic(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	name := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(name)
+		}
+	}()
 	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		_ = os.Remove(name)
+		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Chmod(perm); err != nil {
-		tmp.Close()
-		_ = os.Remove(name)
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
-		_ = os.Remove(name)
 		return err
 	}
-	return os.Rename(name, path)
+	if err := os.Rename(name, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

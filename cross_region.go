@@ -728,7 +728,7 @@ func (m *Manager) resolveTargetAndPeerRegions(targetRegion string) (target strin
 		var def *managedAccount
 		if m.defaultAccount != "" {
 			for _, a := range m.accounts {
-				if a.matches(m.defaultAccount) && !m.isSchedulingExcludedLocked(a) {
+				if !a.locked && a.matches(m.defaultAccount) && !m.isSchedulingExcludedLocked(a) {
 					def = a
 					break
 				}
@@ -736,7 +736,7 @@ func (m *Manager) resolveTargetAndPeerRegions(targetRegion string) (target strin
 		}
 		if def == nil {
 			for _, a := range m.accounts {
-				if !m.isSchedulingExcludedLocked(a) {
+				if !a.locked && !m.isSchedulingExcludedLocked(a) {
 					def = a
 					break
 				}
@@ -751,7 +751,7 @@ func (m *Manager) resolveTargetAndPeerRegions(targetRegion string) (target strin
 	}
 	seen := map[string]bool{target: true}
 	for _, a := range m.accounts {
-		if m.isSchedulingExcludedLocked(a) {
+		if a.locked || m.isSchedulingExcludedLocked(a) {
 			continue
 		}
 		reg := normRegion(a.regionCode())
