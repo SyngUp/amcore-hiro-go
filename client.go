@@ -296,6 +296,9 @@ func (c *Client) cacheMediaToken(token string, fetched time.Time) {
 // to encrypted envelopes only after whole-account preflight succeeds.
 func OpenStateDir(stateDir string, opts ClientOptions) (*Client, error) {
 	pf := preflightAccountDir(stateDir, opts.StorageCodec)
+	if pf.recoverErr != nil {
+		return nil, pf.recoverErr
+	}
 	if pf.devErr != nil {
 		return nil, fmt.Errorf("amcore: load device.json: %w", pf.devErr)
 	}
@@ -1133,5 +1136,15 @@ func writeAtomic(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	cleanup = false
+	syncDir(dir)
 	return nil
+}
+
+func syncDir(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
 }

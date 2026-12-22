@@ -294,18 +294,28 @@ func (a *managedAccount) clearDegraded() {
 }
 
 type pendingLogin struct {
-	id        string
-	username  string
-	password  []byte
-	dir       string
-	devID     fairplay.DeviceIdentity
-	profile   *account.DeviceProfile
-	client    *account.StoreClient
-	loginFn   func(ctx context.Context, username, password, code string) (*account.StoreSession, error)
-	busy      bool
-	cancelled bool
-	failures  int
-	created   time.Time
+	id         string
+	username   string
+	password   []byte
+	dir        string
+	devID      fairplay.DeviceIdentity
+	profile    *account.DeviceProfile
+	client     *account.StoreClient
+	loginFn    func(ctx context.Context, username, password, code string) (*account.StoreSession, error)
+	busy       bool
+	cancelled  bool
+	failures   int
+	created    time.Time
+	baseRev    uint64
+	hasBaseRev bool
+}
+
+func (p *pendingLogin) wipeSecret() {
+	if p == nil {
+		return
+	}
+	clear(p.password)
+	p.password = nil
 }
 
 func (p *pendingLogin) wipe() {
@@ -672,6 +682,11 @@ func (m *Manager) loadAccounts() {
 
 func (m *Manager) loadAccount(dir, id string) {
 	pf := preflightAccountDir(dir, m.storageCodec)
+	if pf.recoverErr != nil {
+		slog.Warn("amcore: pending commit recovery failed", "dir", dir, "error", pf.recoverErr)
+		m.recordLockedAccount(dir, id)
+		return
+	}
 	if !pf.devExists && !pf.sessExists {
 		return
 	}
@@ -685,8 +700,10 @@ func (m *Manager) loadAccount(dir, id string) {
 		if m.storageCodec != nil && !pf.devEncrypted && len(pf.devRaw) > 0 {
 			if sealed, err := m.storageCodec.Seal(account.PurposeDevice, pf.devRaw); err != nil {
 				slog.Warn("amcore: cannot migrate orphan device.json", "error", err)
+				m.recordLockedAccount(dir, id)
 			} else if err := writeAtomic(pf.devPath, sealed, 0o600); err != nil {
 				slog.Warn("amcore: cannot write migrated orphan device.json", "error", err)
+				m.recordLockedAccount(dir, id)
 			}
 		}
 		return
@@ -704,6 +721,8 @@ func (m *Manager) loadAccount(dir, id string) {
 	if m.storageCodec != nil {
 		if err := migratePlaintextAccountDir(dir, pf, m.storageCodec); err != nil {
 			slog.Warn("amcore: cannot migrate account credentials", "dir", dir, "error", err)
+			m.recordLockedAccount(dir, id)
+			return
 		}
 	}
 	cl, err := newClient(pf.profile, pf.session, m.clientOptions(dir), pf.sessPath)
@@ -866,6 +885,11 @@ func (m *Manager) loginAccountLocked(user string) (*managedAccount, error) {
 			if strings.EqualFold(a.name, user) || matchesLoginID(a.id, user) ||
 				(a.dir == m.stateDir && strings.EqualFold(identityUsername(a.dir), user)) {
 				return nil, ErrCredentialLocked
+			}
+			if a.dir == m.stateDir && identityUsername(a.dir) == "" {
+				if rootProf, rerr := account.LoadProfileWithCodec(filepath.Join(a.dir, "device.json"), m.storageCodec); rerr == nil && matchesLoginDevice(rootProf, user) {
+					return nil, ErrCredentialLocked
+				}
 			}
 			continue
 		}
@@ -1965,6 +1989,7 @@ func (m *Manager) StartLogin(ctx context.Context, username, password string) (Lo
 		m.mu.Unlock()
 		return LoginResult{}, ErrAccountLimit
 	}
+	startRev := m.poolRevision
 	m.mu.Unlock()
 
 	acctDir, profile, loadErr := m.loginDevice(user, existing)
@@ -1972,6 +1997,15 @@ func (m *Manager) StartLogin(ctx context.Context, username, password string) (Lo
 		// Provisioning over an unreadable profile could consume another device
 		// slot and destroy the only copy of this device's state.
 		return LoginResult{}, fmt.Errorf("amcore: load login device: %w", loadErr)
+	}
+	m.mu.RLock()
+	dirLocked := m.isDirLockedInMemoryLocked(acctDir)
+	m.mu.RUnlock()
+	if dirLocked {
+		return LoginResult{}, ErrCredentialLocked
+	}
+	if err := m.checkDirLockedOnDisk(acctDir); err != nil {
+		return LoginResult{}, err
 	}
 	devID, idErr := resolveLoginIdentity(acctDir, user, profile)
 	if idErr != nil {
@@ -2013,14 +2047,16 @@ func (m *Manager) StartLogin(ctx context.Context, username, password string) (Lo
 			prev.wipe()
 		}
 		m.logins[id] = &pendingLogin{
-			id:       id,
-			username: user,
-			password: []byte(password),
-			dir:      acctDir,
-			devID:    devID,
-			profile:  profile,
-			client:   sc,
-			created:  now,
+			id:         id,
+			username:   user,
+			password:   []byte(password),
+			dir:        acctDir,
+			devID:      devID,
+			profile:    profile,
+			client:     sc,
+			created:    now,
+			baseRev:    startRev,
+			hasBaseRev: true,
 		}
 		m.mu.Unlock()
 		return LoginResult{
@@ -2049,7 +2085,10 @@ func (m *Manager) StartLogin(ctx context.Context, username, password string) (Lo
 	if sess.Storefront != "" {
 		profile.Storefront = sess.Storefront
 	}
-	info, err := m.finalizeAccount(ctx, id, user, acctDir, profile, sess)
+	info, err := m.finalizeAccountChecked(ctx, id, user, acctDir, profile, sess, finalizeGuard{
+		hasBaseRev: true,
+		baseRev:    startRev,
+	})
 	if err != nil {
 		return LoginResult{}, err
 	}
@@ -2125,6 +2164,10 @@ func (m *Manager) SubmitTwoFactor(ctx context.Context, loginID, code string) (Lo
 	profile := pending.profile
 	client := pending.client
 	loginFn := pending.loginFn
+	baseRev := m.poolRevision
+	if pending.hasBaseRev {
+		baseRev = pending.baseRev
+	}
 	m.mu.Unlock()
 
 	var (
@@ -2144,17 +2187,18 @@ func (m *Manager) SubmitTwoFactor(ctx context.Context, loginID, code string) (Lo
 	doneNow := m.now()
 	cancelled := pending.cancelled
 	expired := doneNow.Sub(pending.created) > m.loginTTL()
-	pending.busy = false
-	if profile != nil && m.logins[id] == pending {
+	stillActive := m.logins[id] == pending
+	if profile != nil && stillActive {
 		pending.profile = profile
 	}
 	if err != nil {
+		pending.busy = false
 		retryableCodeErr := !cancelled && ctx.Err() == nil &&
 			(errors.Is(err, account.ErrTwoFactorCodeRejected) || errors.Is(err, account.ErrTwoFactorRequired))
 		if retryableCodeErr {
 			pending.failures++
-			if expired || pending.failures >= m.loginMaxFailures() || m.logins[id] != pending {
-				if m.logins[id] == pending {
+			if expired || pending.failures >= m.loginMaxFailures() || !stillActive {
+				if stillActive {
 					delete(m.logins, id)
 				}
 				pending.wipe()
@@ -2162,7 +2206,7 @@ func (m *Manager) SubmitTwoFactor(ctx context.Context, loginID, code string) (Lo
 			m.mu.Unlock()
 			return LoginResult{}, ErrInvalidTwoStepCode
 		}
-		if m.logins[id] == pending {
+		if stillActive {
 			delete(m.logins, id)
 		}
 		pending.wipe()
@@ -2175,15 +2219,31 @@ func (m *Manager) SubmitTwoFactor(ctx context.Context, loginID, code string) (Lo
 		}
 		return LoginResult{}, fmt.Errorf("%w: %v", ErrAuthenticationFailed, err)
 	}
-	if m.logins[id] == pending {
-		delete(m.logins, id)
-	}
-	pending.wipe()
-	m.mu.Unlock()
-
-	if cancelled || expired {
+	// Wipe the plaintext password immediately, but keep pending registered
+	// (busy=true) until finalizeAccountChecked commits under m.mu so any
+	// concurrent ImportAccountFiles/CancelLogin supersedes this 2FA flow.
+	pending.wipeSecret()
+	if cancelled || expired || !stillActive {
+		if stillActive {
+			delete(m.logins, id)
+		}
+		pending.busy = false
+		pending.wipe()
+		m.mu.Unlock()
 		return LoginResult{}, ErrLoginSessionNotFound
 	}
+	m.mu.Unlock()
+
+	releasePending := func() {
+		m.mu.Lock()
+		if m.logins[id] == pending {
+			delete(m.logins, id)
+		}
+		pending.busy = false
+		pending.wipe()
+		m.mu.Unlock()
+	}
+
 	if profile == nil {
 		provOpts := account.ProvisionStoreOptions{Storefront: sess.Storefront}
 		if client != nil {
@@ -2191,13 +2251,18 @@ func (m *Manager) SubmitTwoFactor(ctx context.Context, loginID, code string) (Lo
 		}
 		profile, err = account.ProvisionStoreWithOptions(ctx, m.http, devID, provOpts)
 		if err != nil {
+			releasePending()
 			return LoginResult{}, fmt.Errorf("amcore: provision device: %w", err)
 		}
 	}
 	if sess.Storefront != "" {
 		profile.Storefront = sess.Storefront
 	}
-	info, err := m.finalizeAccount(ctx, id, username, dir, profile, sess)
+	info, err := m.finalizeAccountChecked(ctx, id, username, dir, profile, sess, finalizeGuard{
+		pending:    pending,
+		hasBaseRev: true,
+		baseRev:    baseRev,
+	})
 	if err != nil {
 		return LoginResult{}, err
 	}
@@ -2208,7 +2273,17 @@ func (m *Manager) SubmitTwoFactor(ctx context.Context, loginID, code string) (Lo
 	}, nil
 }
 
+type finalizeGuard struct {
+	pending    *pendingLogin
+	hasBaseRev bool
+	baseRev    uint64
+}
+
 func (m *Manager) finalizeAccount(ctx context.Context, id, username, dir string, profile *account.DeviceProfile, sess *account.StoreSession) (AccountInfo, error) {
+	return m.finalizeAccountChecked(ctx, id, username, dir, profile, sess, finalizeGuard{})
+}
+
+func (m *Manager) finalizeAccountChecked(ctx context.Context, id, username, dir string, profile *account.DeviceProfile, sess *account.StoreSession, guard finalizeGuard) (AccountInfo, error) {
 	if profile != nil && strings.TrimSpace(profile.Agent) != "" {
 		profile.Agent = profile.UserAgent()
 	}
@@ -2216,21 +2291,59 @@ func (m *Manager) finalizeAccount(ctx context.Context, id, username, dir string,
 	// exposing a session path that still belongs to the previous login.
 	cl, err := NewClient(profile, sess, m.clientOptions(""))
 	if err != nil {
+		if guard.pending != nil {
+			m.mu.Lock()
+			if m.logins[id] == guard.pending {
+				delete(m.logins, id)
+			}
+			guard.pending.busy = false
+			guard.pending.wipe()
+			m.mu.Unlock()
+		}
 		return AccountInfo{}, err
 	}
 	reg := cl.lookupRegion(ctx)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	loginID := id
+	if guard.pending != nil {
+		defer func() {
+			if m.logins[loginID] == guard.pending {
+				delete(m.logins, loginID)
+			}
+			guard.pending.busy = false
+			guard.pending.wipe()
+		}()
+		if guard.pending.cancelled || m.logins[loginID] != guard.pending {
+			return AccountInfo{}, ErrLoginSessionNotFound
+		}
+	}
 	// Keep legacy accounts in place. Their public ID, default selection and
 	// device all survive a replacement, including when given a canonical path.
 	if m.bindingsClosed {
 		return AccountInfo{}, os.ErrClosed
 	}
-	loginID := id
 	old, err := m.loginAccountLocked(username)
 	if err != nil {
 		return AccountInfo{}, err
+	}
+	if guard.hasBaseRev {
+		superseded := old != nil && old.loginRevision > guard.baseRev
+		if !superseded {
+			for _, a := range m.accounts {
+				if !a.locked && a.dsid != "" && a.dsid == sess.DSID && a.loginRevision > guard.baseRev {
+					superseded = true
+					break
+				}
+			}
+		}
+		if superseded {
+			if guard.pending != nil {
+				return AccountInfo{}, ErrLoginSessionNotFound
+			}
+			return AccountInfo{}, ErrAccountExists
+		}
 	}
 	if old != nil {
 		if old.dsid != "" && old.dsid != sess.DSID {
@@ -2289,17 +2402,22 @@ func (m *Manager) finalizeAccount(ctx context.Context, id, username, dir string,
 	}
 
 	sessionPath := filepath.Join(dir, "session.json")
-	if err := commitAccountFiles(dir, []stagedFile{
-		{name: "device.json", data: devData},
-		{name: "identity.json", data: idJSON},
-		{name: "session.json", data: sessData},
+	if err := account.WithSessionWriteLock(func() error {
+		if err := commitAccountFiles(dir, []stagedFile{
+			{name: "device.json", data: devData},
+			{name: "identity.json", data: idJSON},
+			{name: "session.json", data: sessData},
+		}); err != nil {
+			return err
+		}
+		if m.storageCodec != nil {
+			if err := os.Remove(filepath.Join(dir, "store.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+				slog.Warn("amcore: cannot remove legacy store.json shadow", "error", err)
+			}
+		}
+		return nil
 	}); err != nil {
 		return AccountInfo{}, err
-	}
-	if m.storageCodec != nil {
-		if err := os.Remove(filepath.Join(dir, "store.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
-			slog.Warn("amcore: cannot remove legacy store.json shadow", "error", err)
-		}
 	}
 	cl.stateDir = dir
 	cl.tokMu.Lock()
@@ -2318,7 +2436,9 @@ func (m *Manager) finalizeAccount(ctx context.Context, id, username, dir string,
 	if reg == "" {
 		m.observeStorefront(ma)
 	}
-	m.clearPendingLoginLocked(loginID)
+	if guard.pending == nil {
+		m.clearPendingLoginLocked(loginID)
+	}
 	m.poolRevision++
 	ma.loginRevision = m.poolRevision
 	if old != nil {
@@ -2371,15 +2491,18 @@ func (m *Manager) RemoveAccount(selector string) error {
 	}
 	// Remove fallbacks first so a failed logout leaves the primary
 	// session intact. Never recursively delete a caller-owned directory.
-	for _, dir := range append(slices.Clone(a.duplicateDirs), a.dir) {
-		if dir == "" {
-			continue
-		}
-		for _, name := range []string{"store.json", "session.json"} {
-			if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := account.WithSessionWriteLock(func() error {
+		for _, dir := range append(slices.Clone(a.duplicateDirs), a.dir) {
+			if dir == "" {
+				continue
+			}
+			if err := removeSessionAndCommitMarkers(dir); err != nil {
 				return fmt.Errorf("amcore: remove login: %w", err)
 			}
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	m.clearPendingLoginLocked(a.id)
 	for id, p := range m.logins {

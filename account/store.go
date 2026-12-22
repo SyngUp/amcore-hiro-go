@@ -485,12 +485,10 @@ func editSessionTokensWithCodec(path string, login *StoreSession, tokens AMPToke
 			return os.ErrClosed
 		}
 	}
-	if tokens == (AMPTokens{}) {
-		if login != nil {
-			current := firstNonEmpty(stringField(doc, "mediaUserToken"), stringField(doc, "media_user_token"))
-			if strings.TrimSpace(current) != strings.TrimSpace(login.MediaUserToken) {
-				return nil
-			}
+	if login != nil && tokens == (AMPTokens{}) {
+		current := firstNonEmpty(stringField(doc, "mediaUserToken"), stringField(doc, "media_user_token"))
+		if strings.TrimSpace(current) != strings.TrimSpace(login.MediaUserToken) {
+			return nil
 		}
 		for _, key := range []string{"mediaUserToken", "media_user_token", "mediaUserTokenAcquiredAt", "media_user_token_acquired_at"} {
 			delete(doc, key)

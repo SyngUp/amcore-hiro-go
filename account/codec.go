@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"sync"
 )
 
 const (
@@ -22,6 +23,8 @@ var (
 	// ErrCredentialCorrupt reports that a credential file is truncated, malformed,
 	// or failed AEAD authentication under the active key.
 	ErrCredentialCorrupt = errors.New("auth: credential file is corrupt")
+
+	profileWrites sync.Mutex
 )
 
 // StorageCodec seals and opens persisted account credential payloads
@@ -31,6 +34,15 @@ var (
 type StorageCodec interface {
 	Seal(purpose string, plaintext []byte) ([]byte, error)
 	Open(purpose string, raw []byte) ([]byte, error)
+}
+
+// WithSessionWriteLock runs fn while holding the package-level session write
+// lock, serializing multi-file session commits and removals against concurrent
+// token persistence in PersistAMPTokensWithCodec and UpdateSessionAMPTokensWithCodec.
+func WithSessionWriteLock(fn func() error) error {
+	sessionWrites.Lock()
+	defer sessionWrites.Unlock()
+	return fn()
 }
 
 // IsEncryptedEnvelope reports whether raw is a JSON-encoded encrypted
@@ -65,6 +77,20 @@ func sealCredentialPayload(purpose string, plaintext []byte, codec StorageCodec)
 	return codec.Seal(purpose, plaintext)
 }
 
+func checkNilCodecOverwrite(path string) error {
+	existing, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if IsEncryptedEnvelope(existing) {
+		return ErrCredentialLocked
+	}
+	return nil
+}
+
 // LoadProfileWithCodec loads a Hiro-compatible device.json using codec (nil
 // accepts plaintext only and returns ErrCredentialLocked for encrypted envelopes).
 func LoadProfileWithCodec(path string, codec StorageCodec) (*DeviceProfile, error) {
@@ -80,7 +106,8 @@ func LoadProfileWithCodec(path string, codec StorageCodec) (*DeviceProfile, erro
 }
 
 // SaveProfileWithCodec atomically persists p to path using codec (nil writes
-// plaintext JSON with 0600 permissions).
+// plaintext JSON with 0600 permissions and refuses to overwrite an existing
+// encrypted envelope).
 func SaveProfileWithCodec(path string, p *DeviceProfile, codec StorageCodec) error {
 	if p == nil {
 		return errors.New("auth: nil device profile")
@@ -92,6 +119,13 @@ func SaveProfileWithCodec(path string, p *DeviceProfile, codec StorageCodec) err
 	out, err := sealCredentialPayload(PurposeDevice, raw, codec)
 	if err != nil {
 		return err
+	}
+	profileWrites.Lock()
+	defer profileWrites.Unlock()
+	if codec == nil {
+		if err := checkNilCodecOverwrite(path); err != nil {
+			return err
+		}
 	}
 	return writeFileAtomic(path, out, 0o600)
 }
@@ -112,7 +146,8 @@ func LoadStoreSessionWithCodec(path string, codec StorageCodec) (*StoreSession, 
 }
 
 // SaveRunSessionWithCodec atomically persists s to path using codec (nil writes
-// plaintext JSON with 0600 permissions).
+// plaintext JSON with 0600 permissions and refuses to overwrite an existing
+// encrypted envelope).
 func SaveRunSessionWithCodec(path string, s *StoreSession, codec StorageCodec) error {
 	raw, err := MarshalRunSession(s)
 	if err != nil {
@@ -124,6 +159,11 @@ func SaveRunSessionWithCodec(path string, s *StoreSession, codec StorageCodec) e
 	}
 	sessionWrites.Lock()
 	defer sessionWrites.Unlock()
+	if codec == nil {
+		if err := checkNilCodecOverwrite(path); err != nil {
+			return err
+		}
+	}
 	return writeFileAtomic(path, out, 0o600)
 }
 

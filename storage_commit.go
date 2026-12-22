@@ -68,11 +68,11 @@ func isSafeStageName(name string) bool {
 	if strings.ContainsAny(name, `/\`) {
 		return false
 	}
-	return strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".stage")
+	return strings.HasPrefix(name, ".") && (strings.HasSuffix(name, ".stage") || strings.HasSuffix(name, ".staged"))
 }
 
 func isCredentialMarkerTemp(name string) bool {
-	if !strings.HasSuffix(name, ".stage") && !strings.HasSuffix(name, ".tmp") {
+	if !strings.HasSuffix(name, ".stage") && !strings.HasSuffix(name, ".staged") && !strings.HasSuffix(name, ".tmp") {
 		return false
 	}
 	for _, prefix := range []string{
@@ -93,6 +93,9 @@ func isCredentialMarkerTemp(name string) bool {
 // files, records a durable commit.pending marker, renames each staged file into
 // place, and removes the marker. Any failure before commit.pending cleans up
 // all staging files without modifying target files.
+//
+// Callers must hold account.WithSessionWriteLock when committing session files
+// so token updates cannot race with multi-file replacement.
 func commitAccountFiles(dir string, files []stagedFile) error {
 	if len(files) == 0 {
 		return nil
@@ -139,6 +142,8 @@ func commitAccountFiles(dir string, files []stagedFile) error {
 			return err
 		}
 	}
+	syncDir(dir)
+
 	markerRaw, err := json.Marshal(commitPendingRecord{Files: entries})
 	if err != nil {
 		cleanupStages()
@@ -155,52 +160,76 @@ func commitAccountFiles(dir string, files []stagedFile) error {
 			return err
 		}
 	}
+	syncDir(dir)
 	if err := os.Remove(markerPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	syncDir(dir)
 	return nil
 }
 
 // recoverPendingCommit replays any interrupted multi-file commit recorded by
-// commit.pending in dir before reading credential files.
-func recoverPendingCommit(dir string) {
+// commit.pending in dir before reading credential files. Returns a non-nil
+// error if commit.pending could not be recovered and remains on disk.
+func recoverPendingCommit(dir string) error {
 	markerPath := filepath.Join(dir, commitPendingFile)
 	raw, err := os.ReadFile(markerPath)
 	if err != nil {
-		return
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("amcore: read %s: %w", commitPendingFile, err)
 	}
 	var rec commitPendingRecord
 	if err := json.Unmarshal(raw, &rec); err != nil || len(rec.Files) == 0 {
 		slog.Warn("amcore: removing malformed commit.pending marker", "dir", dir)
-		_ = os.Remove(markerPath)
-		return
+		if rerr := os.Remove(markerPath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			return fmt.Errorf("amcore: remove malformed %s: %w", commitPendingFile, rerr)
+		}
+		syncDir(dir)
+		return nil
 	}
 	for _, e := range rec.Files {
 		if !isSafeCredentialTarget(e.Target) || !isSafeStageName(e.Stage) {
 			slog.Warn("amcore: removing invalid commit.pending marker", "dir", dir)
-			_ = os.Remove(markerPath)
-			return
+			if rerr := os.Remove(markerPath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				return fmt.Errorf("amcore: remove invalid %s: %w", commitPendingFile, rerr)
+			}
+			syncDir(dir)
+			return nil
 		}
 	}
-	allDone := true
+	var firstErr error
 	for _, e := range rec.Files {
 		stagePath := filepath.Join(dir, e.Stage)
 		targetPath := filepath.Join(dir, e.Target)
 		if _, err := os.Stat(stagePath); err == nil {
 			if err := os.Rename(stagePath, targetPath); err != nil {
 				slog.Warn("amcore: recover pending commit rename failed", "target", e.Target, "error", err)
-				allDone = false
+				if firstErr == nil {
+					firstErr = err
+				}
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {
-			allDone = false
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
-	if allDone {
-		_ = os.Remove(markerPath)
+	if firstErr != nil {
+		return fmt.Errorf("amcore: recover pending commit: %w", firstErr)
 	}
+	syncDir(dir)
+	if err := os.Remove(markerPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("amcore: remove %s: %w", commitPendingFile, err)
+	}
+	syncDir(dir)
+	return nil
 }
 
 type accountDirPreflight struct {
+	recoverErr error
+
 	devPath      string
 	devRaw       []byte
 	devExists    bool
@@ -222,12 +251,17 @@ type accountDirPreflight struct {
 // to credential files). Falls back from session.json to store.json ONLY when
 // session.json returns os.ErrNotExist.
 func preflightAccountDir(dir string, codec StorageCodec) accountDirPreflight {
-	recoverPendingCommit(dir)
+	if err := recoverPendingCommit(dir); err != nil {
+		return accountDirPreflight{
+			recoverErr: err,
+			devPath:    filepath.Join(dir, "device.json"),
+			sessPath:   filepath.Join(dir, "session.json"),
+		}
+	}
 	return preflightAccountDirReadOnly(dir, codec)
 }
 
 func preflightAccountDirReadOnly(dir string, codec StorageCodec) accountDirPreflight {
-
 	pf := accountDirPreflight{
 		devPath:  filepath.Join(dir, "device.json"),
 		sessPath: filepath.Join(dir, "session.json"),
@@ -263,6 +297,7 @@ func preflightAccountDirReadOnly(dir string, codec StorageCodec) accountDirPrefl
 		if storeReadErr != nil {
 			pf.sessPath = storePath
 			pf.sessErr = storeReadErr
+			sessReadErr = storeReadErr
 			if !errors.Is(storeReadErr, os.ErrNotExist) {
 				pf.sessExists = true
 				pf.usedStoreFallback = true
@@ -335,7 +370,9 @@ func migratePlaintextAccountDir(dir string, pf accountDirPreflight, codec Storag
 	if len(toCommit) == 0 {
 		return nil
 	}
-	return commitAccountFiles(dir, toCommit)
+	return account.WithSessionWriteLock(func() error {
+		return commitAccountFiles(dir, toCommit)
+	})
 }
 
 func (m *Manager) recordLockedAccount(dir, id string) {
@@ -351,12 +388,21 @@ func (m *Manager) recordLockedAccount(dir, id string) {
 		name = id
 	}
 	for _, a := range m.accounts {
-		if a.id == id || a.dir == dir {
+		if a.dir == dir || slices.Contains(a.duplicateDirs, dir) {
 			return
 		}
-		if a.locked && name != "" && name != id && strings.EqualFold(a.name, name) &&
-			(matchesLoginID(id, a.name) || matchesLoginID(a.id, name)) {
+		if a.locked && (a.id == id ||
+			(name != "" && name != id && strings.EqualFold(a.name, name) &&
+				(matchesLoginID(id, a.name) || matchesLoginID(a.id, name))) ||
+			(a.name != "" && matchesLoginID(id, a.name)) ||
+			(name != "" && matchesLoginID(a.id, name))) {
 			a.duplicateDirs = append(a.duplicateDirs, dir)
+			if a.name == a.id && name != "" && name != id {
+				a.name = name
+			}
+			return
+		}
+		if a.id == id {
 			return
 		}
 	}
@@ -366,6 +412,50 @@ func (m *Manager) recordLockedAccount(dir, id string) {
 		dir:    dir,
 		locked: true,
 	})
+}
+
+// removeSessionAndCommitMarkers removes commit.pending, any staged/temp commit
+// markers, store.json, and session.json from dir while preserving device.json,
+// identity.json, and unrelated files.
+func removeSessionAndCommitMarkers(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	markerPath := filepath.Join(dir, commitPendingFile)
+	if raw, err := os.ReadFile(markerPath); err == nil {
+		var rec commitPendingRecord
+		if json.Unmarshal(raw, &rec) == nil {
+			for _, e := range rec.Files {
+				if isSafeStageName(e.Stage) {
+					if rerr := os.Remove(filepath.Join(dir, e.Stage)); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+						return rerr
+					}
+				}
+			}
+		}
+	}
+	if err := os.Remove(markerPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if entries, err := os.ReadDir(dir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			if isCredentialMarkerTemp(e.Name()) {
+				if rerr := os.Remove(filepath.Join(dir, e.Name())); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+					return rerr
+				}
+			}
+		}
+	}
+	for _, name := range []string{"store.json", "session.json"} {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	syncDir(dir)
+	return nil
 }
 
 func removeCredentialFiles(dir string, isStateRoot bool) error {
@@ -402,9 +492,12 @@ func removeCredentialFiles(dir string, isStateRoot bool) error {
 				}
 			}
 		}
+		syncDir(dir)
 		if !isStateRoot {
 			if rem, err := os.ReadDir(dir); err == nil && len(rem) == 0 {
-				_ = os.Remove(dir)
+				if os.Remove(dir) == nil {
+					syncDir(filepath.Dir(dir))
+				}
 			}
 		}
 	}
@@ -506,6 +599,21 @@ func (m *Manager) checkDirLockedOnDisk(dir string) error {
 	return nil
 }
 
+func (m *Manager) isDirLockedInMemoryLocked(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	for _, a := range m.accounts {
+		if !a.locked {
+			continue
+		}
+		if a.dir == dir || slices.Contains(a.duplicateDirs, dir) {
+			return true
+		}
+	}
+	return false
+}
+
 // ImportAccountFiles validates plaintext device.json and session.json payloads,
 // seals them with the active StorageCodec, commits them transactionally, and
 // hot-loads the account into Manager without requiring a restart.
@@ -544,13 +652,13 @@ func (m *Manager) ImportAccountFiles(ctx context.Context, files AccountFiles, ov
 	}
 
 	var importUser string
+	var importIDDoc map[string]any
 	hasIdentity := len(bytes.TrimSpace(files.IdentityJSON)) > 0
 	if hasIdentity {
-		var idDoc map[string]any
-		if err := json.Unmarshal(files.IdentityJSON, &idDoc); err != nil || idDoc == nil {
+		if err := json.Unmarshal(files.IdentityJSON, &importIDDoc); err != nil || importIDDoc == nil {
 			return AccountInfo{}, fmt.Errorf("%w: invalid identity.json", ErrCredentialsUnusable)
 		}
-		if u, ok := idDoc["username"].(string); ok {
+		if u, ok := importIDDoc["username"].(string); ok {
 			importUser = strings.TrimSpace(u)
 		}
 	}
@@ -585,6 +693,11 @@ func (m *Manager) ImportAccountFiles(ctx context.Context, files AccountFiles, ov
 			(importUser != "" && (strings.EqualFold(a.name, importUser) || matchesLoginID(a.id, importUser) || a.matches(importUser))) {
 			return AccountInfo{}, ErrCredentialLocked
 		}
+		if a.dir == m.stateDir && importUser != "" && identityUsername(a.dir) == "" {
+			if rootProf, rerr := account.LoadProfileWithCodec(filepath.Join(a.dir, "device.json"), m.storageCodec); rerr == nil && matchesLoginDevice(rootProf, importUser) {
+				return AccountInfo{}, ErrCredentialLocked
+			}
+		}
 	}
 	checkDirs := []string{canonicalDir}
 	if importUser != "" {
@@ -615,28 +728,64 @@ func (m *Manager) ImportAccountFiles(ctx context.Context, files AccountFiles, ov
 
 	id := canonicalID
 	dir := canonicalDir
+	identityData := files.IdentityJSON
 	if old != nil {
 		if !overwrite {
 			return AccountInfo{}, fmt.Errorf("%w: dsid %s", ErrAccountExists, sess.DSID)
 		}
+		if importUser != "" {
+			for _, a := range m.accounts {
+				if a == old {
+					continue
+				}
+				if strings.EqualFold(a.name, importUser) || matchesLoginID(a.id, importUser) || a.matches(importUser) {
+					if a.locked {
+						return AccountInfo{}, ErrCredentialLocked
+					}
+					return AccountInfo{}, fmt.Errorf("%w: username %q belongs to another account", ErrCredentialsUnusable, importUser)
+				}
+			}
+		}
 		id = old.id
 		dir = old.dir
-		if importUser == "" && old.name != "" {
-			name = old.name
+		if importUser == "" {
+			preservedUser := identityUsername(old.dir)
+			if preservedUser == "" && old.name != "" && old.name != old.dsid && old.name != old.id {
+				preservedUser = old.name
+			}
+			if preservedUser != "" {
+				name = preservedUser
+				if hasIdentity {
+					merged := make(map[string]any, len(importIDDoc)+1)
+					for k, v := range importIDDoc {
+						merged[k] = v
+					}
+					merged["username"] = preservedUser
+					marshaled, merr := json.MarshalIndent(merged, "", "  ")
+					if merr != nil {
+						return AccountInfo{}, merr
+					}
+					identityData = marshaled
+				}
+			} else if old.name != "" {
+				name = old.name
+			}
 		}
 	} else {
 		if len(m.accounts) >= maxManagedAccounts {
 			return AccountInfo{}, ErrAccountLimit
 		}
 		for _, a := range m.accounts {
-			if a.id == id || a.dir == dir {
+			collides := a.id == id || a.dir == dir ||
+				(importUser != "" && (strings.EqualFold(a.name, importUser) || matchesLoginID(a.id, importUser) || a.matches(importUser)))
+			if collides {
 				if a.locked {
 					return AccountInfo{}, ErrCredentialLocked
 				}
-				if !overwrite {
+				if !overwrite && (a.id == id || a.dir == dir) {
 					return AccountInfo{}, fmt.Errorf("%w: %s", ErrAccountExists, id)
 				}
-				return AccountInfo{}, fmt.Errorf("%w: conflicting account directory", ErrCredentialsUnusable)
+				return AccountInfo{}, fmt.Errorf("%w: conflicting account directory or username", ErrCredentialsUnusable)
 			}
 		}
 	}
@@ -660,14 +809,19 @@ func (m *Manager) ImportAccountFiles(ctx context.Context, files AccountFiles, ov
 		{name: "session.json", data: sessSealed},
 	}
 	if hasIdentity {
-		staged = append(staged, stagedFile{name: "identity.json", data: files.IdentityJSON})
+		staged = append(staged, stagedFile{name: "identity.json", data: identityData})
 	}
-	if err := commitAccountFiles(dir, staged); err != nil {
+	if err := account.WithSessionWriteLock(func() error {
+		if err := commitAccountFiles(dir, staged); err != nil {
+			return err
+		}
+		// Remove any obsolete store.json shadow file once session.json is committed.
+		if err := os.Remove(filepath.Join(dir, "store.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("amcore: cannot remove legacy store.json shadow", "error", err)
+		}
+		return nil
+	}); err != nil {
 		return AccountInfo{}, err
-	}
-	// Remove any obsolete store.json shadow file once session.json is committed.
-	if err := os.Remove(filepath.Join(dir, "store.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
-		slog.Warn("amcore: cannot remove legacy store.json shadow", "error", err)
 	}
 
 	sessionPath := filepath.Join(dir, "session.json")
@@ -688,8 +842,16 @@ func (m *Manager) ImportAccountFiles(ctx context.Context, files AccountFiles, ov
 		m.observeStorefront(ma)
 	}
 	m.clearPendingLoginLocked(id)
+	m.clearPendingLoginLocked(canonicalID)
 	for pid, p := range m.logins {
-		if p != nil && dir != "" && p.dir == dir {
+		if p == nil {
+			continue
+		}
+		if (dir != "" && p.dir == dir) ||
+			(canonicalDir != "" && p.dir == canonicalDir) ||
+			(name != "" && strings.EqualFold(p.username, name)) ||
+			(importUser != "" && strings.EqualFold(p.username, importUser)) ||
+			(old != nil && old.name != "" && strings.EqualFold(p.username, old.name)) {
 			m.clearPendingLoginLocked(pid)
 		}
 	}
@@ -728,13 +890,18 @@ func (m *Manager) ResetLockedAccount(selector string) error {
 	if !a.locked {
 		return fmt.Errorf("amcore: account %q is not locked", a.id)
 	}
-	for _, dir := range append(slices.Clone(a.duplicateDirs), a.dir) {
-		if dir == "" {
-			continue
+	if err := account.WithSessionWriteLock(func() error {
+		for _, dir := range append(slices.Clone(a.duplicateDirs), a.dir) {
+			if dir == "" {
+				continue
+			}
+			if err := removeCredentialFiles(dir, dir == m.stateDir); err != nil {
+				return fmt.Errorf("amcore: reset locked account: %w", err)
+			}
 		}
-		if err := removeCredentialFiles(dir, dir == m.stateDir); err != nil {
-			return fmt.Errorf("amcore: reset locked account: %w", err)
-		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	m.clearPendingLoginLocked(a.id)
 	for pid, p := range m.logins {

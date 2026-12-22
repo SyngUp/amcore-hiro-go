@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestIsEncryptedEnvelopeEdgeCases(t *testing.T) {
@@ -67,6 +68,126 @@ func TestCodecNilPreservesLegacyAndRefusesEncrypted(t *testing.T) {
 	}
 }
 
+func TestNilCodecSaveRefusesOverwriteEncryptedEnvelope(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	codec := newTestAEADCodec(0x71)
+	devPath := filepath.Join(dir, "device.json")
+	sessPath := filepath.Join(dir, "session.json")
+
+	prof := testFixtureProfile()
+	sess := testFixtureSession()
+
+	if err := SaveProfileWithCodec(devPath, prof, codec); err != nil {
+		t.Fatalf("SaveProfileWithCodec(encrypted): %v", err)
+	}
+	if err := SaveRunSessionWithCodec(sessPath, sess, codec); err != nil {
+		t.Fatalf("SaveRunSessionWithCodec(encrypted): %v", err)
+	}
+	beforeDev, err := os.ReadFile(devPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeSess, err := os.ReadFile(sessPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SaveProfileWithCodec(devPath, prof, nil); !errors.Is(err, ErrCredentialLocked) {
+		t.Fatalf("SaveProfileWithCodec(nil over encrypted) err = %v, want ErrCredentialLocked", err)
+	}
+	if err := SaveProfile(devPath, prof); !errors.Is(err, ErrCredentialLocked) {
+		t.Fatalf("SaveProfile(over encrypted) err = %v, want ErrCredentialLocked", err)
+	}
+	if err := SaveRunSessionWithCodec(sessPath, sess, nil); !errors.Is(err, ErrCredentialLocked) {
+		t.Fatalf("SaveRunSessionWithCodec(nil over encrypted) err = %v, want ErrCredentialLocked", err)
+	}
+	if err := SaveRunSession(sessPath, sess); !errors.Is(err, ErrCredentialLocked) {
+		t.Fatalf("SaveRunSession(over encrypted) err = %v, want ErrCredentialLocked", err)
+	}
+
+	afterDev, err := os.ReadFile(devPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterSess, err := os.ReadFile(sessPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(beforeDev, afterDev) {
+		t.Fatal("refused nil-codec SaveProfile modified encrypted device.json")
+	}
+	if !bytes.Equal(beforeSess, afterSess) {
+		t.Fatal("refused nil-codec SaveRunSession modified encrypted session.json")
+	}
+}
+
+type blockingSealCodec struct {
+	inner       StorageCodec
+	sealEntered chan struct{}
+	releaseSeal chan struct{}
+}
+
+func (b *blockingSealCodec) Seal(purpose string, plaintext []byte) ([]byte, error) {
+	select {
+	case <-b.sealEntered:
+	default:
+		close(b.sealEntered)
+	}
+	<-b.releaseSeal
+	return b.inner.Seal(purpose, plaintext)
+}
+
+func (b *blockingSealCodec) Open(purpose string, raw []byte) ([]byte, error) {
+	return b.inner.Open(purpose, raw)
+}
+
+func TestWithSessionWriteLockSerializesTokenUpdates(t *testing.T) {
+	dir := t.TempDir()
+	base := newTestAEADCodec(0x72)
+	sessPath := filepath.Join(dir, "session.json")
+	sess := testFixtureSession()
+	if err := SaveRunSessionWithCodec(sessPath, sess, base); err != nil {
+		t.Fatal(err)
+	}
+
+	bc := &blockingSealCodec{
+		inner:       base,
+		sealEntered: make(chan struct{}),
+		releaseSeal: make(chan struct{}),
+	}
+
+	tokenDone := make(chan error, 1)
+	go func() {
+		tokenDone <- sess.PersistAMPTokensWithCodec(sessPath, AMPTokens{MediaUserToken: "MUT_LOCKED"}, bc)
+	}()
+
+	<-bc.sealEntered
+
+	lockEntered := make(chan struct{})
+	lockDone := make(chan error, 1)
+	go func() {
+		lockDone <- WithSessionWriteLock(func() error {
+			close(lockEntered)
+			return nil
+		})
+	}()
+
+	select {
+	case <-lockEntered:
+		t.Fatal("WithSessionWriteLock entered while PersistAMPTokensWithCodec was mid-Seal")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(bc.releaseSeal)
+	if err := <-tokenDone; err != nil {
+		t.Fatalf("PersistAMPTokensWithCodec: %v", err)
+	}
+	if err := <-lockDone; err != nil {
+		t.Fatalf("WithSessionWriteLock: %v", err)
+	}
+}
+
 func TestPersistAMPTokensWithCodecErrorsAndMissingFile(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -103,11 +224,12 @@ func TestPersistAMPTokensWithCodecErrorsAndMissingFile(t *testing.T) {
 		t.Fatalf("PersistAMPTokensWithCodec(stale DSID) err = %v, want os.ErrClosed", err)
 	}
 
-	// UpdateSessionAMPTokensWithCodec clears mediaUserToken on empty AMPTokens{} while preserving unknown fields & big ints.
+	// UpdateSessionAMPTokens / UpdateSessionAMPTokensWithCodec (login == nil) with empty AMPTokens{}
+	// MUST preserve existing mediaUserToken, unknown fields, and big ints.
 	plainDoc := map[string]any{
 		"dsid":           "9876543210",
 		"passwordToken":  "PT_SUPER_SECRET_TOKEN",
-		"mediaUserToken": "MUT_CLEAR_ME",
+		"mediaUserToken": "MUT_PRESERVE_ME",
 		"bigNum":         json.Number("9007199254740993999"),
 		"keep":           "yes",
 	}
@@ -117,15 +239,46 @@ func TestPersistAMPTokensWithCodecErrorsAndMissingFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := UpdateSessionAMPTokensWithCodec(sessPath, AMPTokens{}, codec); err != nil {
-		t.Fatalf("UpdateSessionAMPTokensWithCodec(clear): %v", err)
+		t.Fatalf("UpdateSessionAMPTokensWithCodec(empty): %v", err)
+	}
+	afterEmptyUpdate, _ := os.ReadFile(sessPath)
+	openedAfterUpdate, err := codec.Open(PurposeSession, afterEmptyUpdate)
+	if err != nil {
+		t.Fatalf("open after empty update: %v", err)
+	}
+	if !strings.Contains(string(openedAfterUpdate), "MUT_PRESERVE_ME") {
+		t.Fatalf("UpdateSessionAMPTokensWithCodec(empty) unexpectedly cleared mediaUserToken: %s", string(openedAfterUpdate))
+	}
+	if !strings.Contains(string(openedAfterUpdate), "9007199254740993999") || !strings.Contains(string(openedAfterUpdate), `"keep"`) {
+		t.Fatalf("lost unknown field or big int: %s", string(openedAfterUpdate))
+	}
+
+	// Plaintext legacy UpdateSessionAMPTokens(path, AMPTokens{}) also preserves existing mediaUserToken.
+	plainPath := filepath.Join(dir, "plain_session.json")
+	if err := os.WriteFile(plainPath, plainRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateSessionAMPTokens(plainPath, AMPTokens{}); err != nil {
+		t.Fatalf("UpdateSessionAMPTokens(empty): %v", err)
+	}
+	loadedPlain, err := LoadStoreSession(plainPath)
+	if err != nil || loadedPlain.MediaUserToken != "MUT_PRESERVE_ME" {
+		t.Fatalf("UpdateSessionAMPTokens(empty) altered plaintext MUT: sess=%+v err=%v", loadedPlain, err)
+	}
+
+	// PersistAMPTokensWithCodec (login != nil) with empty AMPTokens{} clears matching mediaUserToken
+	// while preserving unknown fields and big ints.
+	sess.MediaUserToken = "MUT_PRESERVE_ME"
+	if err := sess.PersistAMPTokensWithCodec(sessPath, AMPTokens{}, codec); err != nil {
+		t.Fatalf("PersistAMPTokensWithCodec(clear): %v", err)
 	}
 	afterRaw, _ := os.ReadFile(sessPath)
 	opened, err := codec.Open(PurposeSession, afterRaw)
 	if err != nil {
 		t.Fatalf("open after clear: %v", err)
 	}
-	if strings.Contains(string(opened), "MUT_CLEAR_ME") {
-		t.Fatalf("mediaUserToken not cleared: %s", string(opened))
+	if strings.Contains(string(opened), "MUT_PRESERVE_ME") {
+		t.Fatalf("PersistAMPTokensWithCodec(empty) did not clear mediaUserToken: %s", string(opened))
 	}
 	if !strings.Contains(string(opened), "9007199254740993999") || !strings.Contains(string(opened), `"keep"`) {
 		t.Fatalf("lost unknown field or big int: %s", string(opened))
@@ -155,4 +308,7 @@ func TestWriteFileAtomicCleansTempOnRenameFailure(t *testing.T) {
 			t.Fatalf("leftover temp file after rename failure: %s", e.Name())
 		}
 	}
+	// Best-effort syncDir must not fail or panic on valid or invalid paths.
+	syncDir(dir)
+	syncDir(filepath.Join(dir, "does-not-exist"))
 }
