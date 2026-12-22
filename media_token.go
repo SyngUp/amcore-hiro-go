@@ -112,7 +112,7 @@ func (c *Client) finishMediaToken(f *tokenFlight, tokens account.AMPTokens, err 
 	if tokens.AcquiredAt > 0 {
 		fetched = time.UnixMilli(int64(tokens.AcquiredAt * 1000))
 	}
-	if err := c.session.PersistAMPTokens(c.sessionPath, tokens); err != nil {
+	if err := c.session.PersistAMPTokensWithCodec(c.sessionPath, tokens, c.storageCodec); err != nil {
 		if errors.Is(err, os.ErrClosed) {
 			c.retireTokensLocked()
 			f.err = os.ErrClosed
@@ -139,7 +139,7 @@ func (c *Client) rejectMediaTokenLocked(token string) {
 	}
 	c.tokRejected, c.mediaToken = token, ""
 	c.tokRetryAt = time.Time{}
-	if err := c.session.PersistAMPTokens(c.sessionPath, account.AMPTokens{}); err != nil {
+	if err := c.session.PersistAMPTokensWithCodec(c.sessionPath, account.AMPTokens{}, c.storageCodec); err != nil {
 		if errors.Is(err, os.ErrClosed) {
 			c.retireTokensLocked()
 		} else {

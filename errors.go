@@ -28,8 +28,11 @@ const (
 var (
 	ErrNoAccount             = errors.New("amcore: no logged-in account")
 	ErrAccountNotFound       = errors.New("amcore: account not found")
+	ErrAccountExists         = errors.New("amcore: account already exists")
 	ErrAlreadyLoggedIn       = errors.New("amcore: account already logged in")
 	ErrAccountLimit          = errors.New("amcore: account limit reached")
+	ErrCredentialLocked      = account.ErrCredentialLocked
+	ErrCredentialCorrupt     = account.ErrCredentialCorrupt
 	ErrAuthenticationFailed  = errors.New("amcore: authentication failed")
 	ErrInvalidTwoStepCode    = errors.New("amcore: invalid two-step verification code")
 	ErrTwoFactorRequired     = account.ErrTwoFactorRequired
@@ -81,6 +84,9 @@ func ErrorCategory(err error) string {
 	}
 }
 
+// StorageCodec re-exports [account.StorageCodec].
+type StorageCodec = account.StorageCodec
+
 // SubscriptionStatus re-exports [account.SubscriptionStatus].
 type SubscriptionStatus = account.SubscriptionStatus
 
@@ -97,7 +103,16 @@ type AccountInfo struct {
 	Region  string `json:"region"`
 	DSID    string `json:"dsid,omitempty"`
 	Ready   bool   `json:"ready"`
+	Locked  bool   `json:"locked,omitempty"`
 	Default bool   `json:"default,omitempty"`
+}
+
+// AccountFiles holds standard plaintext credential payloads for single-account
+// export and import across hosts.
+type AccountFiles struct {
+	DeviceJSON   []byte
+	SessionJSON  []byte
+	IdentityJSON []byte
 }
 
 // LoginResult is returned by [Manager.StartLogin] and [Manager.SubmitTwoFactor].

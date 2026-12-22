@@ -313,20 +313,12 @@ func UnmarshalDeviceProfile(raw []byte) (*DeviceProfile, error) {
 
 // LoadProfile reads a Hiro-compatible device.json file from disk.
 func LoadProfile(path string) (*DeviceProfile, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	return UnmarshalDeviceProfile(raw)
+	return LoadProfileWithCodec(path, nil)
 }
 
 // SaveProfile atomically writes a Hiro-compatible device.json file to disk.
 func SaveProfile(path string, p *DeviceProfile) error {
-	raw, err := p.MarshalJSON()
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(path, raw, 0o600)
+	return SaveProfileWithCodec(path, p, nil)
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
@@ -339,21 +331,42 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
 	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		_ = os.Remove(tmpName)
+		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Chmod(perm); err != nil {
-		tmp.Close()
-		_ = os.Remove(tmpName)
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
 		return err
 	}
-	return os.Rename(tmpName, path)
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	syncDir(dir)
+	return nil
+}
+
+func syncDir(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
 }
 
 func decodePlistOrJSON(body []byte) (map[string]any, error) {

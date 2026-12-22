@@ -36,7 +36,7 @@ func (m *Manager) observeStorefront(a *managedAccount) {
 func (m *Manager) discoverStorefronts() {
 	var missing []*managedAccount
 	for _, a := range m.accounts {
-		if a.region != "" {
+		if a.locked || a.client == nil || a.region != "" {
 			continue
 		}
 		m.observeStorefront(a)
