@@ -315,11 +315,7 @@ type StoreSession struct {
 
 // LoadStoreSession loads either Hiro's flat session.json or nested store.json.
 func LoadStoreSession(path string) (*StoreSession, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	return UnmarshalStoreSession(raw)
+	return LoadStoreSessionWithCodec(path, nil)
 }
 
 // UnmarshalStoreSession parses flat session.json or nested store.json.
@@ -389,8 +385,11 @@ func (s *StoreSession) RecordedStorefront(profile *DeviceProfile) string {
 // Serialize the read/modify/write with login replacements in this process.
 var sessionWrites sync.Mutex
 
-// SaveRunSession writes a flat Hiro-compatible session.json file atomically.
-func SaveRunSession(path string, s *StoreSession) error {
+// MarshalRunSession encodes s as flat Hiro-compatible session.json bytes.
+func MarshalRunSession(s *StoreSession) ([]byte, error) {
+	if s == nil {
+		return nil, errors.New("auth: nil store session")
+	}
 	payload := map[string]any{
 		"dsid":          s.DSID,
 		"passwordToken": s.PasswordToken,
@@ -427,29 +426,28 @@ func SaveRunSession(path string, s *StoreSession) error {
 	if s.MediaUserTokenAcquiredAt > 0 {
 		payload["mediaUserTokenAcquiredAt"] = s.MediaUserTokenAcquiredAt
 	}
-	raw, err := json.MarshalIndent(payload, "", "  ")
-	if err != nil {
-		return err
-	}
-	sessionWrites.Lock()
-	defer sessionWrites.Unlock()
-	return writeFileAtomic(path, raw, 0o600)
+	return json.MarshalIndent(payload, "", "  ")
+}
+
+// SaveRunSession writes a flat Hiro-compatible session.json file atomically.
+func SaveRunSession(path string, s *StoreSession) error {
+	return SaveRunSessionWithCodec(path, s, nil)
 }
 
 // UpdateSessionAMPTokens atomically caches AMP token fields into an existing
 // session JSON file while preserving all other fields. Returns nil without
 // creating a file if path does not exist.
 func UpdateSessionAMPTokens(path string, tokens AMPTokens) error {
-	return editSessionTokens(path, nil, tokens)
+	return UpdateSessionAMPTokensWithCodec(path, tokens, nil)
 }
 
 // PersistAMPTokens updates only this login, returning os.ErrClosed when it
 // has been replaced. An empty token set removes this session's rejected MUT.
 func (s *StoreSession) PersistAMPTokens(path string, tokens AMPTokens) error {
-	return editSessionTokens(path, s, tokens)
+	return s.PersistAMPTokensWithCodec(path, tokens, nil)
 }
 
-func editSessionTokens(path string, login *StoreSession, tokens AMPTokens) error {
+func editSessionTokensWithCodec(path string, login *StoreSession, tokens AMPTokens, codec StorageCodec) error {
 	if path == "" {
 		return nil
 	}
@@ -465,17 +463,21 @@ func editSessionTokens(path string, login *StoreSession, tokens AMPTokens) error
 		}
 		return err
 	}
+	plain, err := openCredentialPayload(PurposeSession, raw, codec)
+	if err != nil {
+		return err
+	}
 	var doc map[string]any
-	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec := json.NewDecoder(bytes.NewReader(plain))
 	dec.UseNumber() // Preserve large account identifiers when rewriting legacy files.
 	if err := dec.Decode(&doc); err != nil {
 		return err
 	}
-	if doc == nil || !json.Valid(raw) {
+	if doc == nil || !json.Valid(plain) {
 		return errors.New("auth: invalid session document")
 	}
 	if login != nil {
-		saved, err := UnmarshalStoreSession(raw)
+		saved, err := UnmarshalStoreSession(plain)
 		if err != nil {
 			return err
 		}
@@ -483,10 +485,12 @@ func editSessionTokens(path string, login *StoreSession, tokens AMPTokens) error
 			return os.ErrClosed
 		}
 	}
-	if login != nil && tokens == (AMPTokens{}) {
-		current := firstNonEmpty(stringField(doc, "mediaUserToken"), stringField(doc, "media_user_token"))
-		if strings.TrimSpace(current) != login.MediaUserToken {
-			return nil
+	if tokens == (AMPTokens{}) {
+		if login != nil {
+			current := firstNonEmpty(stringField(doc, "mediaUserToken"), stringField(doc, "media_user_token"))
+			if strings.TrimSpace(current) != strings.TrimSpace(login.MediaUserToken) {
+				return nil
+			}
 		}
 		for _, key := range []string{"mediaUserToken", "media_user_token", "mediaUserTokenAcquiredAt", "media_user_token_acquired_at"} {
 			delete(doc, key)
@@ -508,7 +512,11 @@ func editSessionTokens(path string, login *StoreSession, tokens AMPTokens) error
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(path, out, 0o600)
+	sealed, err := sealCredentialPayload(PurposeSession, out, codec)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, sealed, 0o600)
 }
 
 func positiveFloatField(m map[string]any, keys ...string) float64 {
