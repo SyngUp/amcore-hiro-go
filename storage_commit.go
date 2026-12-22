@@ -54,7 +54,7 @@ func sealWithCodec(purpose string, plaintext []byte, codec StorageCodec) ([]byte
 
 func isSafeCredentialTarget(name string) bool {
 	switch name {
-	case "device.json", "session.json", "store.json", "identity.json":
+	case "device.json", "session.json", "store.json", "identity.json", "IC-Info.sids":
 		return true
 	default:
 		return false
@@ -80,6 +80,7 @@ func isCredentialMarkerTemp(name string) bool {
 		".session.json.",
 		".store.json.",
 		".identity.json.",
+		".IC-Info.sids.",
 		".commit.pending.",
 	} {
 		if strings.HasPrefix(name, prefix) {
@@ -581,10 +582,18 @@ func (m *Manager) ExportAccountFiles(selector string) (AccountFiles, error) {
 		return AccountFiles{}, fmt.Errorf("amcore: export identity.json: %w", err)
 	}
 
+	var sidsBytes []byte
+	if rawSIDS, err := os.ReadFile(filepath.Join(a.dir, "IC-Info.sids")); err == nil {
+		sidsBytes = bytes.Clone(rawSIDS)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return AccountFiles{}, fmt.Errorf("amcore: export IC-Info.sids: %w", err)
+	}
+
 	return AccountFiles{
 		DeviceJSON:   bytes.Clone(devPlain),
 		SessionJSON:  bytes.Clone(sessPlain),
 		IdentityJSON: idBytes,
+		SIDS:         sidsBytes,
 	}, nil
 }
 
@@ -811,6 +820,9 @@ func (m *Manager) ImportAccountFiles(ctx context.Context, files AccountFiles, ov
 	if hasIdentity {
 		staged = append(staged, stagedFile{name: "identity.json", data: identityData})
 	}
+	if len(files.SIDS) > 0 {
+		staged = append(staged, stagedFile{name: "IC-Info.sids", data: bytes.Clone(files.SIDS)})
+	}
 	if err := account.WithSessionWriteLock(func() error {
 		if err := commitAccountFiles(dir, staged); err != nil {
 			return err
@@ -826,6 +838,9 @@ func (m *Manager) ImportAccountFiles(ctx context.Context, files AccountFiles, ov
 
 	sessionPath := filepath.Join(dir, "session.json")
 	cl.stateDir = dir
+	if len(files.SIDS) > 0 {
+		cl.classicSeed = loadClassicSeedContext(dir, profile, nil)
+	}
 	cl.tokMu.Lock()
 	cl.sessionPath = sessionPath
 	cl.tokMu.Unlock()
@@ -870,6 +885,38 @@ func (m *Manager) ImportAccountFiles(ctx context.Context, files AccountFiles, ov
 		_ = writeAtomic(m.defaultStatePath(), []byte(id+"\n"), 0o600)
 	}
 	return m.infoOf(ma, m.defaultAccount), nil
+}
+
+// ImportWrapperDir reads, authenticates, and converts a legacy wrapper data
+// directory, imports its credentials through [Manager.ImportAccountFiles]
+// (sealing them with the active StorageCodec and persisting IC-Info.sids for
+// classic seed derivation), and hot-loads the account into Manager.
+func (m *Manager) ImportWrapperDir(ctx context.Context, srcDir string, overwrite bool) (WrapperImportResult, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return WrapperImportResult{}, err
+		}
+	}
+	bundle, err := account.ConvertWrapperDir(srcDir)
+	if err != nil {
+		return WrapperImportResult{}, err
+	}
+	info, err := m.ImportAccountFiles(ctx, AccountFiles{
+		DeviceJSON:   bundle.DeviceJSON,
+		SessionJSON:  bundle.SessionJSON,
+		IdentityJSON: bundle.IdentityJSON,
+		SIDS:         bundle.SIDS,
+	}, overwrite)
+	if err != nil {
+		return WrapperImportResult{}, err
+	}
+	warnings := make([]string, len(bundle.Warnings))
+	copy(warnings, bundle.Warnings)
+	return WrapperImportResult{
+		Account:     info,
+		CookieCount: bundle.CookieCount,
+		Warnings:    warnings,
+	}, nil
 }
 
 // ResetLockedAccount explicitly removes confirmed credential files for a locked
