@@ -36,8 +36,8 @@ type Client struct {
 	session  *account.StoreSession
 	identity CloudIdentity
 
-	daapMu sync.Mutex
-	daap   DAAPSessionInfo
+	daapGate chan struct{}
+	daap     DAAPSessionInfo
 }
 
 // NewClient constructs a Cloud Library client backed by store and session.
@@ -67,7 +67,7 @@ func NewClient(store StoreRequester, session *account.StoreSession, opts ...Opti
 	hc.Jar = nil
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	cfg.httpClient = &hc
-	return &Client{store: store, session: cloneSession(session), cfg: cfg}, nil
+	return &Client{store: store, session: cloneSession(session), cfg: cfg, daapGate: make(chan struct{}, 1)}, nil
 }
 
 func persistentID() string {
@@ -161,13 +161,14 @@ func decodePlist(op string, status int, hdr http.Header, raw []byte, requireStat
 	if err != nil {
 		return nil, protocolError(op, err.Error())
 	}
+	// Preserve a decoded completion flag for SGCourier even on status errors.
 	if raw, exists := doc["status"]; exists || requireStatus {
 		code, ok := raw.(int64)
 		if !ok {
-			return nil, protocolError(op, "missing or invalid status")
+			return doc, protocolError(op, "missing or invalid status")
 		}
 		if code != 0 {
-			return nil, &ProtocolError{Op: op, HTTPStatus: status, Code: code, Message: str(doc, "message"), Err: ErrUploadRejected}
+			return doc, &ProtocolError{Op: op, HTTPStatus: status, Code: code, Message: str(doc, "message"), Err: ErrUploadRejected}
 		}
 	}
 	return doc, nil

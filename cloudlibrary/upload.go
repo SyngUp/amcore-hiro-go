@@ -17,15 +17,18 @@ import (
 
 type upload struct {
 	*scope
-	req      UploadRequest
-	result   UploadResult
-	audio    []byte
-	governor string
-	checkURL string
+	req       UploadRequest
+	result    UploadResult
+	audio     []byte
+	governor  string
+	checkURL  string
+	completed bool
 }
 
 // Upload uploads one track and optional artwork, then reads back the server's
 // final track identity. Only DAAP phases share a lock with other operations.
+// Failures after committing metadata return a *PartialUploadError. Upload
+// attempts to remove the entry only if SGCourier has not reported completion.
 func (c *Client) Upload(ctx context.Context, req UploadRequest) (*UploadResult, error) {
 	if err := c.normalize(&req); err != nil {
 		return nil, err
@@ -35,7 +38,8 @@ func (c *Client) Upload(ctx context.Context, req UploadRequest) (*UploadResult, 
 	}
 	u := &upload{scope: c.scope(), req: req, audio: req.Audio}
 	u.result.PersistentID = req.Metadata.PersistentID
-	if _, err := u.refresh(ctx); err != nil {
+	initial, err := u.refresh(ctx)
+	if err != nil {
 		return nil, err
 	}
 	if _, err := c.store.EnsureSAP(ctx); err != nil {
@@ -48,23 +52,43 @@ func (c *Client) Upload(ctx context.Context, req UploadRequest) (*UploadResult, 
 	if _, err = u.set(ctx, u.metadataItems(), []uint32{u.result.CloudID}); err != nil {
 		return nil, err
 	}
-	if err = u.courier(ctx, job); err != nil {
-		return nil, err
+	if err = u.courier(ctx, job); err == nil {
+		err = u.readBack(ctx, initial.Revision)
 	}
-	items, rev, err := u.list(ctx)
 	if err != nil {
-		return nil, err
-	}
-	for _, item := range items {
-		if item.CloudID == u.result.CloudID {
-			u.result.UniversalID = item.UniversalID
-			u.result.MatchStatus = item.MatchStatus
-			u.result.Available = item.Available
-			u.result.DAAPRevision = rev
-			return &u.result, nil
+		partial := &PartialUploadError{CloudID: u.result.CloudID, AudioUploaded: u.completed, Err: err}
+		if !u.completed {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer cancel()
+			_, partial.CleanupErr = u.deleteTracks(cleanupCtx, []uint32{u.result.CloudID}, DeleteEverywhere)
+			partial.CleanedUp = partial.CleanupErr == nil
 		}
+		return nil, partial
 	}
-	return nil, protocolError("items", "uploaded track missing from refreshed library")
+	return &u.result, nil
+}
+
+func (u *upload) readBack(ctx context.Context, sinceRevision uint32) error {
+	for {
+		list, err := u.listTracksDelta(ctx, sinceRevision)
+		if err != nil {
+			return err
+		}
+		for _, item := range list.Tracks {
+			if item.CloudID == u.result.CloudID {
+				u.result.UniversalID = item.UniversalID
+				u.result.MatchStatus = item.MatchStatus
+				u.result.Available = item.Available
+				u.result.DAAPRevision = list.Revision
+				return nil
+			}
+		}
+		// Only a missed delta warrants one full fetch.
+		if sinceRevision == 0 || !list.IsDelta {
+			return protocolError("items", "uploaded track missing from refreshed library")
+		}
+		sinceRevision = 0
+	}
 }
 
 // Service-provided URLs receive Store credentials. Limit those to Apple's

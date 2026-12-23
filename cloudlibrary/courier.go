@@ -27,6 +27,9 @@ func (u *upload) courier(ctx context.Context, job dict) error {
 			doc["sequence-id"] = sequence
 		}
 		res, err := u.post(ctx, op, target, doc)
+		// Once completion is reported, even an error in this batch must not
+		// trigger deletion of the uploaded track.
+		u.completed, _ = res["all-work-completed"].(bool)
 		if err != nil {
 			return err
 		}
@@ -64,7 +67,7 @@ func (u *upload) courier(ctx context.Context, job dict) error {
 				payload = append(payload, dict{"cloud-id": u.result.CloudID, "actions": actions})
 			}
 		}
-		if done, _ := res["all-work-completed"].(bool); done {
+		if u.completed {
 			return nil
 		}
 		if len(payload) > 0 {

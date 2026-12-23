@@ -147,3 +147,32 @@ func (f fields) items(op string, visit func(fields) error) error {
 	}
 	return nil
 }
+
+func (f fields) tracks() ([]TrackItem, error) {
+	var tracks []TrackItem
+	err := f.items("items", func(item fields) error {
+		if item.u32("miid") == 0 {
+			return daapError("items", "missing track id", 0)
+		}
+		tracks = append(tracks, item.track())
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return tracks, nil
+}
+
+func (f fields) deletedIDs() ([]uint32, error) {
+	// mudl contains repeated miid tags, so parseFields would keep only the last.
+	var ids []uint32
+	for b := f["mudl"]; len(b) > 0; {
+		tag, p, tail, err := nextTag(b)
+		if err != nil || tag != "miid" || len(p) != 4 {
+			return nil, daapError("items", "invalid mudl item", 0)
+		}
+		ids = append(ids, binary.BigEndian.Uint32(p))
+		b = tail
+	}
+	return ids, nil
+}

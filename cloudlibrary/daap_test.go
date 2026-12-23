@@ -2,13 +2,16 @@ package cloudlibrary_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/account"
 	"github.com/SyngUp/amcore-hiro-go/cloudlibrary"
@@ -155,5 +158,90 @@ func TestDAAPRejectsIncompleteOrFailedResponse(t *testing.T) {
 		if !errors.Is(err, cloudlibrary.ErrDAAPError) || !errors.As(err, &pe) || pe.Code != tc.code {
 			t.Errorf("status %d code %d: %v", tc.status, tc.code, err)
 		}
+	}
+}
+
+func TestTrackDeltaDeletionList(t *testing.T) {
+	t.Parallel()
+	for name, tail := range map[string]string{
+		"valid":         "",
+		"short header":  "mii",
+		"short payload": "miid\x00\x00\x00\x04\x00",
+		"wrong tag":     "mlid\x00\x00\x00\x04\x00\x00\x00\x01",
+		"wrong size":    "miid\x00\x00\x00\x02\x00\x01",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			srv := newMockCloudServer(t, false)
+			c, _, store := newAcceptanceClient(t, srv)
+			var body testDMAPBuf
+			body.container("adbs", func(b *testDMAPBuf) {
+				b.u32("mstt", 200)
+				b.u8("muty", 2)
+				b.container("mlcl", func(l *testDMAPBuf) {
+					l.container("mlit", func(i *testDMAPBuf) { i.u32("miid", 7) })
+				})
+				b.container("mudl", func(l *testDMAPBuf) {
+					l.u32("miid", 0xfedcba98)
+					l.u32("miid", 42)
+					l.u32("miid", 42)
+					l.b.WriteString(tail)
+				})
+			})
+			store.hc = &http.Client{Transport: cloudTestTransport(func(r *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(r.URL.Path, "/items") {
+					return cloudHTTPReply(200, body.bytes()), nil
+				}
+				return srv.server.Client().Transport.RoundTrip(r)
+			})}
+			delta, err := c.ListTracksDelta(t.Context(), 0)
+			if tail == "" {
+				if err != nil || delta.IsDelta || !slices.Equal(delta.DeletedIDs, []uint32{0xfedcba98, 42, 42}) {
+					t.Fatalf("full response: %+v, %v", delta, err)
+				}
+			} else if !errors.Is(err, cloudlibrary.ErrDAAPError) || delta.Revision != 0 || len(delta.Tracks)+len(delta.DeletedIDs) != 0 {
+				t.Fatalf("malformed deletion list: %+v, %v", delta, err)
+			}
+			// Legacy ListTracks only consumes mlcl.
+			tracks, rev, err := c.ListTracks(t.Context())
+			if err != nil || rev != srv.daapRev || len(tracks) != 1 || tracks[0].CloudID != 7 {
+				t.Fatalf("ListTracks: %+v, revision %d, %v", tracks, rev, err)
+			}
+		})
+	}
+}
+
+func TestDeleteDeadlineWhileListInFlight(t *testing.T) {
+	t.Parallel()
+	srv := newMockCloudServer(t, false)
+	c, _, store := newAcceptanceClient(t, srv)
+	started, release := make(chan struct{}), make(chan struct{})
+	store.hc = &http.Client{Transport: cloudTestTransport(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/items") {
+			close(started)
+			select {
+			case <-release:
+			case <-time.After(2 * time.Second):
+				t.Error("delete waited for the in-flight list despite its deadline")
+			}
+		}
+		return srv.server.Client().Transport.RoundTrip(r)
+	})}
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := c.ListTracks(t.Context())
+		done <- err
+	}()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("list did not reach items: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancel()
+	_, err := c.DeleteTracks(ctx, []uint32{7}, cloudlibrary.DeleteEverywhere)
+	close(release)
+	if listErr := <-done; listErr != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("list=%v, delete=%v", listErr, err)
 	}
 }
