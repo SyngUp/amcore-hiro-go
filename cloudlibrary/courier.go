@@ -16,14 +16,21 @@ func (u *upload) courier(ctx context.Context, job dict) error {
 	op, target := download, str(job, "download-requests-url")
 	common := u.common()
 	common["session-id"] = job["session-id"]
+	common["work-in-progress"] = false
+	matchState := 12
+	var sequence any = int64(0)
 	doc := maps.Clone(common)
 	for round := range u.cfg.maxCourierRounds {
+		doc["match-state"] = matchState
+		if op == download {
+			doc["sequence-id"] = sequence
+		}
 		res, err := u.post(ctx, op, target, doc)
 		if err != nil {
 			return err
 		}
 		if seq, ok := res["sequence-id"]; ok {
-			common["sequence-id"] = seq
+			sequence = seq
 		}
 		doc = maps.Clone(common)
 		var payload []any
@@ -38,6 +45,12 @@ func (u *upload) courier(ctx context.Context, job dict) error {
 			var actions []any
 			for _, rawAction := range array(item, "actions") {
 				a, _ := rawAction.(dict)
+				switch str(a, "action") {
+				case "hash-track", "get-fingerprint", "prepare-fingerprint", "upload-fingerprint":
+					matchState = 13
+				case "prepare-track", "upload-track":
+					matchState = 5
+				}
 				response, err := u.action(ctx, a)
 				if err != nil {
 					return err
@@ -71,7 +84,7 @@ func (u *upload) courier(ctx context.Context, job dict) error {
 
 func (u *upload) action(ctx context.Context, a dict) (dict, error) {
 	op := str(a, "action")
-	out := dict{"action": op, "status": 0}
+	out := dict{"action": op}
 	if data, ok := a["response-data"]; ok {
 		out["response-data"] = data
 	}
@@ -126,6 +139,7 @@ func (u *upload) action(ctx context.Context, a dict) (dict, error) {
 }
 
 func prepare(out dict, p []byte, mode string) {
+	out["status"] = 0
 	out["file-size"] = len(p)
 	out["hash-type"] = "md5"
 	out["hash-value"] = fmt.Sprintf("%X", md5.Sum(p))
@@ -133,13 +147,14 @@ func prepare(out dict, p []byte, mode string) {
 }
 
 func (u *upload) asset(ctx context.Context, op, kind string, spec dict) (dict, error) {
-	out := dict{"status": 0}
+	out := dict{}
 	payload := u.req.Artwork
 	if kind == "audio" {
 		payload = u.audio
 	}
 	switch op {
 	case "hash-track":
+		out["status"] = 0
 		if kind == "audio" {
 			payload = u.req.Audio
 			if u.req.Metadata.Format == FormatM4A {

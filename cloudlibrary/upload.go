@@ -21,6 +21,7 @@ type upload struct {
 	result   UploadResult
 	audio    []byte
 	governor string
+	checkURL string
 }
 
 // Upload uploads one track and optional artwork, then reads back the server's
@@ -67,13 +68,13 @@ func (c *Client) Upload(ctx context.Context, req UploadRequest) (*UploadResult, 
 }
 
 // Service-provided URLs receive Store credentials. Limit those to Apple's
-// iTunes hosts or the explicitly selected governor's origin (e.g. test servers).
+// iTunes hosts, the selected governor's origin, or the exact bag polling URL.
 func (u *upload) trusted(target string) bool {
 	t, err := url.Parse(target)
 	if err != nil || t.Host == "" || t.User != nil {
 		return false
 	}
-	if t.Scheme == "https" && strings.HasSuffix(strings.ToLower(t.Hostname()), ".itunes.apple.com") {
+	if target == u.checkURL || (t.Scheme == "https" && strings.HasSuffix(strings.ToLower(t.Hostname()), ".itunes.apple.com")) {
 		return true
 	}
 	g, err := url.Parse(u.governor)
@@ -104,15 +105,16 @@ func (u *upload) post(ctx context.Context, op, target string, doc dict) (dict, e
 	session.Storefront = region + ",42 t:musicstore1"
 	headers := map[string]string{
 		"Content-Type": plistType, "Content-Encoding": "gzip", "User-Agent": DefaultDesktopUserAgent,
-		"X-Apple-Cuid": u.id.CUID, "Date": u.cfg.clock().UTC().Format(http.TimeFormat),
+		"Accept-Encoding": "gzip",
+		"X-Apple-Cuid":    u.id.CUID, "Date": u.cfg.clock().UTC().Format(http.TimeFormat),
 	}
 	// Sign the exact compressed wire bytes. The additional-fields request is unsigned.
 	opts := account.RequestOptions{NoSign: op == "getLibraryUpdateResponse"}
-	status, _, raw, err := u.store.RequestWithOptions(ctx, &session, http.MethodPost, target, headers, buf.Bytes(), opts)
+	status, hdr, raw, err := u.store.RequestWithOptions(ctx, &session, http.MethodPost, target, headers, buf.Bytes(), opts)
 	if err != nil {
 		return nil, err
 	}
-	return decodePlist(op, status, raw, true)
+	return decodePlist(op, status, hdr, raw, true)
 }
 
 func (u *upload) common() dict {
@@ -128,11 +130,17 @@ func (u *upload) common() dict {
 
 func (u *upload) declare(ctx context.Context) (dict, error) {
 	const path = "/WebObjects/UCGovernor.woa/wa/"
+	const check = "checkCloudUpdateStatus"
 	base := strings.TrimRight(cmp.Or(u.cfg.endpoints.UCGovernorBase, DefaultUCGovernorBase), "/") + path
 	u.governor = base + "requestCloudLibraryUpdate"
+	u.checkURL = base + check
 	if u.cfg.endpoints.UCGovernorBase == "" {
 		var err error
 		u.governor, err = u.bagURL(ctx, "cloud-library-update-request", u.governor)
+		if err != nil {
+			return nil, err
+		}
+		u.checkURL, err = u.bagURL(ctx, "cloud-library-update-check", u.checkURL)
 		if err != nil {
 			return nil, err
 		}
@@ -157,23 +165,21 @@ func (u *upload) declare(ctx context.Context) (dict, error) {
 	if err != nil {
 		return nil, err
 	}
-	const check = "checkCloudUpdateStatus"
 	query := u.common()
 	query["update-id"] = updateID
 	for range u.cfg.maxPollAttempts {
 		if err := u.wait(ctx, check, status); err != nil {
 			return nil, err
 		}
-		status, err = u.post(ctx, check, base+check, query)
+		status, err = u.post(ctx, check, u.checkURL, query)
 		if err != nil {
 			return nil, err
 		}
 		if str(status, "download-requests-url") == "" {
 			continue
 		}
-		query["session-id"] = status["session-id"]
 		const response = "getLibraryUpdateResponse"
-		fields, err := u.post(ctx, response, str(status, "additional-fields-url"), query)
+		fields, err := u.post(ctx, response, str(status, "additional-fields-url"), u.common())
 		if err != nil {
 			return nil, err
 		}

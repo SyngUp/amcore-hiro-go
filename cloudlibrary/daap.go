@@ -17,6 +17,7 @@ func (s *scope) daapRequest(ctx context.Context, path, root string, body []byte)
 		"Client-iTunes-Sharing-Version": DefaultSharingVersion,
 		"X-DAAP-Supported-Features":     DefaultDAAPFeatures,
 		"X-Apple-itre":                  "0",
+		"Accept-Encoding":               "gzip",
 		"Content-Type":                  "application/x-www-form-urlencoded",
 	}
 	if s.id.CUID != "" {
@@ -29,14 +30,18 @@ func (s *scope) daapRequest(ctx context.Context, path, root string, body []byte)
 		headers["Content-Type"] = "application/x-dmap-tagged"
 	}
 	target := strings.TrimRight(s.cfg.endpoints.DAAPBase, "/") + "/WebObjects/MZDaap.woa/daap/" + path
-	status, _, raw, err := s.store.Request(ctx, s.session, http.MethodPost, target, headers, body)
+	status, hdr, raw, err := s.store.Request(ctx, s.session, http.MethodPost, target, headers, body)
 	if err != nil {
 		return nil, err
 	}
 	if status != http.StatusOK {
 		return nil, &ProtocolError{Op: path, HTTPStatus: status, Err: ErrDAAPError}
 	}
-	return parseResponse(path, root, raw)
+	decoded, err := maybeGunzip(hdr, raw)
+	if err != nil {
+		return nil, daapError(path, err.Error(), 0)
+	}
+	return parseResponse(path, root, decoded)
 }
 
 // refreshLocked and all accesses to the login/revision pair require daapMu.
@@ -198,7 +203,8 @@ func (s *scope) write(ctx context.Context, command string, payload dmap, ids []u
 	if len(pending) != 0 {
 		return 0, daapError("edit", "missing item acknowledgement", 0)
 	}
-	if rev <= prior {
+	// An acknowledged no-op can retain the current revision.
+	if rev == 0 || rev < prior {
 		return 0, daapError("edit", "missing or stale revision", 0)
 	}
 	return rev, nil

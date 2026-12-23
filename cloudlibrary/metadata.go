@@ -2,6 +2,7 @@ package cloudlibrary
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -95,19 +96,29 @@ func (c *Client) normalize(req *UploadRequest) error {
 
 func (u *upload) track() dict {
 	m := u.req.Metadata
-	return dict{
-		"persistent-id": m.PersistentID, "name": m.Title, "artist": m.Artist, "album": m.Album,
-		"album-artist": m.AlbumArtist, "album-id": m.AlbumID, "genre": m.Genre, "composer": m.Composer,
+	track := dict{
+		"persistent-id": m.PersistentID, "item-name": m.Title, "artist-name": m.Artist,
+		"playlist-name": m.Album, "playlist-artist-name": m.AlbumArtist, "genre-name": m.Genre, "composer": m.Composer,
 		"comment": m.Comment, "year": m.Year, "track-number": m.TrackNumber, "track-count": m.TrackCount,
 		"disc-number": m.DiscNumber, "disc-count": m.DiscCount, "compilation": m.Compilation,
 		"duration": m.DurationMS, "sample-rate": float64(m.SampleRate), "bit-rate": m.BitRateKbps,
-		"file-size": len(u.req.Audio), "filename": m.Filename, "format": string(m.Format),
+		"size": len(u.req.Audio), "filename": m.Filename, "format": string(m.Format),
 		"audio-codec": m.AudioCodec, "audio-codec-sub-type": m.AudioCodecSub,
 		"added-date": m.AddedAt, "modified-date": m.ModifiedAt, "cddb-fingerprint-not-avail": true,
 		"normalized-volume": m.NormalizedVol, "gapless-heuristic": m.GaplessHeuristic,
-		"gapless-delay": m.GaplessDelay, "gapless-drain": m.GaplessDrain, "gapless-duration": m.GaplessDuration,
-		"artwork-size": len(u.req.Artwork), "media-kind": 1,
+		"gapless-encoding-delay": m.GaplessDelay, "gapless-duration": m.GaplessDuration,
+		// Music sends both spellings, including the extra p.
+		"gapless-encoding-drain": m.GaplessDrain, "gappless-encoding-drain": m.GaplessDrain,
+		"artwork-size": len(u.req.Artwork), "kind": "song", "item-checked": true,
+		"valid-fields": 255, "album-rating-status": 32, "is-ams-video": false, "is-playlist-only": false,
+		"bookmarkable": false, "use-work-name-as-display-name": false, "show-composer-as-artist": false,
+		"part-of-gapless-album": false, "cddb-track-number": max(1, m.TrackNumber),
+		"parent-dir": m.Album, "grandparent-dir": cmp.Or(m.AlbumArtist, m.Artist),
 	}
+	if m.AlbumID != 0 {
+		track["album-id"] = m.AlbumID
+	}
+	return track
 }
 
 func (u *upload) metadataItems() dmap {
@@ -125,13 +136,11 @@ func (u *upload) metadataItems() dmap {
 	b.tag("asfm", []byte(m.Format))
 	b.u32("ascd", m.AudioCodec)
 	b.u32("ascs", m.AudioCodecSub)
-	b.u32("assr", uint32(m.SampleRate))
-	b.u16("asbr", uint16(m.BitRateKbps))
 	b.u32("aeGH", m.GaplessHeuristic)
-	b.u32("aeGD", m.GaplessDelay)
+	b.u32("aeGD", m.GaplessDrain)
 	b.u64("aeGU", m.GaplessDuration)
-	b.u32("aeGR", m.GaplessDrain)
-	b.u32("aeGE", 0)
+	b.u64("aeGR", 0)
+	b.u32("aeGE", m.GaplessDelay)
 	b.u32("aeNV", m.NormalizedVol)
 	b.u32("aeMk", 1)
 	b.u32("aeCS", uint32(len(u.req.Artwork)))

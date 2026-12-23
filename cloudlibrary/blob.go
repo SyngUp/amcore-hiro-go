@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const blobOp = "blobstore PUT"
@@ -53,7 +54,7 @@ func (u *upload) put(ctx context.Context, spec, out dict, data []byte) (int, err
 		sent += len(p)
 	}
 	out["response-code"] = code
-	out["upload-seconds"] = u.cfg.clock().Sub(start).Seconds()
+	out["upload-seconds"] = max(int64(1), int64(u.cfg.clock().Sub(start)/time.Second))
 	return sent, nil
 }
 

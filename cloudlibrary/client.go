@@ -1,12 +1,16 @@
 package cloudlibrary
 
 import (
+	"bytes"
 	"cmp"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -131,9 +135,27 @@ func protocolError(op, msg string) error {
 	return &ProtocolError{Op: op, Message: msg, Err: ErrProtocolError}
 }
 
-func decodePlist(op string, status int, body []byte, requireStatus bool) (dict, error) {
+// Explicit Accept-Encoding disables net/http's automatic decompression.
+// Some Apple endpoints also send compressed bytes without Content-Encoding.
+func maybeGunzip(hdr http.Header, raw []byte) ([]byte, error) {
+	if !strings.EqualFold(strings.TrimSpace(hdr.Get("Content-Encoding")), "gzip") && !bytes.HasPrefix(raw, []byte{0x1f, 0x8b}) {
+		return raw, nil
+	}
+	z, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	defer z.Close()
+	return io.ReadAll(z)
+}
+
+func decodePlist(op string, status int, hdr http.Header, raw []byte, requireStatus bool) (dict, error) {
 	if status < 200 || status >= 300 {
 		return nil, &ProtocolError{Op: op, HTTPStatus: status, Err: ErrProtocolError}
+	}
+	body, err := maybeGunzip(hdr, raw)
+	if err != nil {
+		return nil, protocolError(op, err.Error())
 	}
 	doc, err := plist.UnmarshalXMLDict(body)
 	if err != nil {
@@ -178,12 +200,12 @@ func (c *Client) Bootstrap(ctx context.Context) (CloudIdentity, error) {
 		return CloudIdentity{}, err
 	}
 	session := cloneSession(c.session)
-	status, _, raw, err := c.store.RequestWithOptions(ctx, session, http.MethodPost, target,
-		map[string]string{"Content-Type": plistType}, body, account.RequestOptions{NoSign: true})
+	status, hdr, raw, err := c.store.RequestWithOptions(ctx, session, http.MethodPost, target,
+		map[string]string{"Content-Type": plistType, "Accept-Encoding": "gzip"}, body, account.RequestOptions{NoSign: true})
 	if err != nil {
 		return CloudIdentity{}, err
 	}
-	doc, err := decodePlist("enable", status, raw, false)
+	doc, err := decodePlist("enable", status, hdr, raw, false)
 	if err != nil {
 		return CloudIdentity{}, err
 	}
