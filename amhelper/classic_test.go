@@ -7,6 +7,7 @@ import (
 	"crypto/cipher"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,7 @@ import (
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/classic"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
+	"github.com/SyngUp/amcore-hiro-go/wrapper"
 )
 
 func classicTestBox(typ string, payload []byte) []byte {
@@ -363,5 +365,32 @@ func TestFindClassicNilOrEmptyDispatchReturnsNotFound(t *testing.T) {
 				t.Fatalf("status = %d, want 404", resp.StatusCode)
 			}
 		})
+	}
+}
+
+func TestFindClassicRemoteNotFoundMapsTo404(t *testing.T) {
+	t.Parallel()
+
+	remoteNotFound := fmt.Errorf("%w: %w", wrapper.ErrNoClassicAssets, &wrapper.ReplyError{
+		Endpoint:   "/classic",
+		HTTPStatus: http.StatusNotFound,
+		Code:       http.StatusNotFound,
+		Msg:        "No Classic assets",
+	})
+	eng := &classicTestEngine{classicErr: remoteNotFound}
+	srv, err := StartInProcess(Config{Engine: eng})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	client := &http.Client{Transport: srv.RoundTripper()}
+	resp, err := client.Get(srv.BaseURL() + "/find/1436643507?kind=aac-classic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("remote Classic 404 status = %d, want 404 (not 502)", resp.StatusCode)
 	}
 }

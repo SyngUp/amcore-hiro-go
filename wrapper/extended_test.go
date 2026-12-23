@@ -267,8 +267,8 @@ func TestWebPlaybackValidationInflightInvalidationAndFailureTypes(t *testing.T) 
 	}
 	_, err = c.WebPlayback(context.Background(), "3082")
 	var pe82 ampapi.PlaybackError
-	if !errors.As(err, &pe82) || pe82.FailureType != "3082" || pe82.CustomerMessage != "unavailable" || !ampapi.IsRegionUnavailable(err) {
-		t.Fatalf("3082 err = %v (%+v)", err, pe82)
+	if !errors.As(err, &pe82) || pe82.FailureType != "3082" || pe82.CustomerMessage != "unavailable" || ampapi.IsRegionUnavailable(err) {
+		t.Fatalf("3082 err = %v (%+v) regionUnavailable=%v", err, pe82, ampapi.IsRegionUnavailable(err))
 	}
 
 	// Generation-guarded invalidation: invalidating while fetch 1 is in-flight prevents repopulation.
@@ -771,5 +771,473 @@ func TestClassicInflightInvalidationAndMVUnauthorizedNoRetry(t *testing.T) {
 	}
 	if mvUnauthCalls.Load() != 1 {
 		t.Fatalf("MVFairPlayKey(401) retried: calls = %d, want 1", mvUnauthCalls.Load())
+	}
+}
+
+func TestCrossOriginRedirectAndHTTPSDowngradeNeverLeakBearerToken(t *testing.T) {
+	t.Parallel()
+
+	const secretToken = "super-secret-wrapper-token"
+	var leakedAuth atomic.Value
+	var targetHits atomic.Int32
+	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		if auth := r.Header.Get("Authorization"); auth != "" {
+			leakedAuth.Store(auth)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"code":0,"msg":"SUCCESS","data":{"license":"QUFB"}}`))
+	}))
+	defer evil.Close()
+
+	var redirectStatus atomic.Int32
+	redirectStatus.Store(http.StatusFound)
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evil.URL+r.URL.Path, int(redirectStatus.Load()))
+	}))
+	defer origin.Close()
+
+	c, err := NewClient(Config{Address: origin.URL, Token: secretToken})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	// 1. GET cross-origin redirect must be rejected before reaching evil origin.
+	if _, err := c.Status(context.Background()); err == nil {
+		t.Fatal("GET cross-origin redirect succeeded, want error")
+	}
+
+	// 2. POST /license 307 & 308 cross-origin redirects must be rejected without leaking token or body.
+	for _, code := range []int32{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		redirectStatus.Store(code)
+		if _, err := c.AcquireLicense(context.Background(), "123", "wv", "uri", []byte("challenge")); err == nil {
+			t.Fatalf("POST /license %d cross-origin redirect succeeded, want error", code)
+		}
+	}
+	if targetHits.Load() != 0 || leakedAuth.Load() != nil {
+		t.Fatalf("cross-origin redirect reached evil server: hits=%d auth=%v", targetHits.Load(), leakedAuth.Load())
+	}
+
+	// 3. HTTPS -> HTTP downgrade on same host must be rejected.
+	tlsOrigin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		downgraded := "http://" + r.Host + r.URL.Path
+		http.Redirect(w, r, downgraded, http.StatusTemporaryRedirect)
+	}))
+	defer tlsOrigin.Close()
+
+	tlsClient, err := NewClient(
+		Config{Address: tlsOrigin.URL, Token: secretToken},
+		WithHTTPClient(tlsOrigin.Client()),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tlsClient.Close()
+	if _, err := tlsClient.Status(context.Background()); err == nil {
+		t.Fatal("HTTPS->HTTP downgrade redirect succeeded, want error")
+	}
+
+	// 4. tokenTransport itself refuses to attach Authorization for non-origin URLs and strips pre-existing auth.
+	tt := tlsClient.http.Transport.(tokenTransport)
+	var seenAuth string
+	tt.next = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		seenAuth = req.Header.Get("Authorization")
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Header: make(http.Header)}, nil
+	})
+	req, _ := http.NewRequest(http.MethodGet, evil.URL+"/leak", nil)
+	req.Header.Set("Authorization", "Bearer pre-existing")
+	resp, err := tt.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("direct RoundTrip: %v", err)
+	}
+	resp.Body.Close()
+	if seenAuth != "" {
+		t.Fatalf("tokenTransport leaked Authorization %q to non-origin URL", seenAuth)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestFailureType2002UnknownFailureTypeAndParenthesizedMessages(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/webplayback":
+			switch r.URL.Query().Get("adamId") {
+			case "2002":
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 401,
+					"msg":  "Apple Music webPlayback refused the media-user-token (failureType 2002: token (expired))",
+				})
+			case "9999":
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 400,
+					"msg":  "Apple Music webPlayback rejected request (failureType 9999: unknown (code))",
+				})
+			}
+		case "/license":
+			var req struct {
+				AdamID string `json:"adamId"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			w.WriteHeader(http.StatusBadRequest)
+			switch req.AdamID {
+			case "2002":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 401,
+					"msg":  "Apple Music acquireWebPlaybackLicense rejected request (failureType 2002: rejected)",
+				})
+			case "9999":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 400,
+					"msg":  "Apple Music acquireWebPlaybackLicense rejected request (failureType 9999: weird failure)",
+				})
+			case "paren-lic":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 403,
+					"msg":  "Apple Music acquireWebPlaybackLicense rejected com.microsoft.playready (status=-1001 errorCode=-1001: device (revoked))",
+				})
+			case "bare-rejected":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 400,
+					"msg":  "Apple Music acquireWebPlaybackLicense rejected without details",
+				})
+			}
+		}
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(Config{Address: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	// WebPlayback failureType 2002 with nested parens.
+	_, err = c.WebPlayback(context.Background(), "2002")
+	var pe ampapi.PlaybackError
+	if !errors.As(err, &pe) || pe.FailureType != "2002" || pe.CustomerMessage != "token (expired)" || !ampapi.IsUserTokenRejected(err) {
+		t.Fatalf("WebPlayback(2002) err = %v (%+v)", err, pe)
+	}
+
+	// WebPlayback unknown numeric failureType 9999 with nested parens.
+	_, err = c.WebPlayback(context.Background(), "9999")
+	pe = ampapi.PlaybackError{}
+	if !errors.As(err, &pe) || pe.FailureType != "9999" || pe.CustomerMessage != "unknown (code)" {
+		t.Fatalf("WebPlayback(9999) err = %v (%+v)", err, pe)
+	}
+
+	// AcquireLicense failureType 2002 -> PlaybackError (IsUserTokenRejected), NOT LicenseError.
+	_, err = c.AcquireLicense(context.Background(), "2002", "wv", "uri", []byte("c"))
+	var licErr ampapi.LicenseError
+	pe = ampapi.PlaybackError{}
+	if errors.As(err, &licErr) {
+		t.Fatalf("AcquireLicense(2002) misclassified as LicenseError: %+v", licErr)
+	}
+	if !errors.As(err, &pe) || pe.FailureType != "2002" || pe.CustomerMessage != "rejected" || !ampapi.IsUserTokenRejected(err) {
+		t.Fatalf("AcquireLicense(2002) err = %v (%+v)", err, pe)
+	}
+
+	// AcquireLicense unknown numeric failureType 9999 -> PlaybackError, NOT LicenseError.
+	_, err = c.AcquireLicense(context.Background(), "9999", "wv", "uri", []byte("c"))
+	licErr = ampapi.LicenseError{}
+	pe = ampapi.PlaybackError{}
+	if errors.As(err, &licErr) {
+		t.Fatalf("AcquireLicense(9999) misclassified as LicenseError: %+v", licErr)
+	}
+	if !errors.As(err, &pe) || pe.FailureType != "9999" || pe.CustomerMessage != "weird failure" {
+		t.Fatalf("AcquireLicense(9999) err = %v (%+v)", err, pe)
+	}
+
+	// LicenseError preserves parenthesized customer messages.
+	_, err = c.AcquireLicense(context.Background(), "paren-lic", "pr", "uri", []byte("c"))
+	licErr = ampapi.LicenseError{}
+	if !errors.As(err, &licErr) || licErr.Status != -1001 || licErr.ErrorCode != "-1001" || licErr.CustomerMessage != "device (revoked)" {
+		t.Fatalf("AcquireLicense(paren-lic) err = %v (%+v)", err, licErr)
+	}
+
+	// Bare "acquireWebPlaybackLicense rejected" without status= or errorCode= must NOT become LicenseError.
+	_, err = c.AcquireLicense(context.Background(), "bare-rejected", "pr", "uri", []byte("c"))
+	licErr = ampapi.LicenseError{}
+	if errors.As(err, &licErr) {
+		t.Fatalf("bare rejected misclassified as LicenseError: %+v", licErr)
+	}
+	var repErr *ReplyError
+	if !errors.As(err, &repErr) {
+		t.Fatalf("bare rejected err = %v, want *ReplyError", err)
+	}
+}
+
+func TestConcurrentStatusEpochBumpWaitsForClearKeys(t *testing.T) {
+	t.Parallel()
+
+	var epoch atomic.Uint64
+	epoch.Store(1)
+	kBytes := bytes.Repeat([]byte{0x77}, 16)
+	ivBytes := bytes.Repeat([]byte{0x88}, 16)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/status":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0, "msg": "SUCCESS",
+				"data": map[string]any{
+					"ready":    true,
+					"regions":  []string{"jp"},
+					"keyEpoch": epoch.Load(),
+					"capabilities": map[string]any{
+						"key":           true,
+						"keyFormats":    []string{"aes128cbc"},
+						"mvFairPlayKey": true,
+					},
+				},
+			})
+		case "/key":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0, "msg": "SUCCESS",
+				"data": map[string]any{
+					"arch": "aes128cbc",
+					"key":  base64.StdEncoding.EncodeToString(kBytes),
+					"iv":   base64.StdEncoding.EncodeToString(ivBytes),
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(Config{Address: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	if _, err := c.Status(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Key(context.Background(), "1", "skd://itunes.apple.com/a/1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.MVFairPlayKey(context.Background(), "1", "skd://itunes.apple.com/mv/1", MVKeyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bump epoch and hold c.keys.mu so Status #1 blocks inside ClearKeys().
+	// Status #2 observing the same epoch MUST NOT return until ClearKeys() finishes.
+	epoch.Store(2)
+	c.keys.mu.Lock()
+
+	status1Done := make(chan error, 1)
+	go func() {
+		_, err := c.Status(context.Background())
+		status1Done <- err
+	}()
+
+	// Wait until Status #1 has acquired epochMu (and is blocked on c.keys.mu inside ClearKeys).
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if c.epochMu.TryLock() {
+			c.epochMu.Unlock()
+			if time.Now().After(deadline) {
+				c.keys.mu.Unlock()
+				t.Fatal("timed out waiting for Status #1 to enter observeKeyEpochs")
+			}
+			time.Sleep(time.Millisecond)
+			continue
+		}
+		break
+	}
+
+	status2Done := make(chan error, 1)
+	go func() {
+		_, err := c.Status(context.Background())
+		status2Done <- err
+	}()
+
+	select {
+	case err := <-status2Done:
+		c.keys.mu.Unlock()
+		t.Fatalf("Status #2 returned before ClearKeys finished (err=%v)", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	c.keys.mu.Unlock()
+	if err := <-status1Done; err != nil {
+		t.Fatalf("Status #1: %v", err)
+	}
+	if err := <-status2Done; err != nil {
+		t.Fatalf("Status #2: %v", err)
+	}
+
+	c.keys.mu.Lock()
+	audioRemaining := len(c.keys.entries)
+	c.keys.mu.Unlock()
+	c.mvKeys.mu.Lock()
+	mvRemaining := len(c.mvKeys.entries)
+	c.mvKeys.mu.Unlock()
+	if audioRemaining != 0 || mvRemaining != 0 {
+		t.Fatalf("caches not cleared after concurrent Status: audio=%d mv=%d", audioRemaining, mvRemaining)
+	}
+}
+
+func TestMVKeyCacheLastWaiterCancelInvalidatesOrphanedFlight(t *testing.T) {
+	t.Parallel()
+
+	cache := newMVKeyCache(16)
+	key1, err := fairplay.ParseTemplate([]byte(`{"arch":"aes128cbc","key":"` +
+		base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x11}, 16)) + `","iv":"` +
+		base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x22}, 16)) + `"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key2, err := fairplay.ParseTemplate([]byte(`{"arch":"aes128cbc","key":"` +
+		base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x33}, 16)) + `","iv":"` +
+		base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x44}, 16)) + `"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	finished := make(chan struct{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	k := mvKeyCacheKey{adamID: "123", uri: "skd://itunes.apple.com/mv/orphan"}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := cache.get(ctx, context.Background(), k, func(context.Context) (*fairplay.Key, error) {
+			close(started)
+			<-release
+			defer close(finished)
+			return key1, nil
+		})
+		errCh <- err
+	}()
+
+	<-started
+	cancel()
+	if err := <-errCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled get err = %v, want context.Canceled", err)
+	}
+	// Now let the orphaned flight complete returning (key1, nil).
+	close(release)
+	<-finished
+	// Give the goroutine a moment to finish its post-fetch lock section.
+	deadline := time.Now().Add(time.Second)
+	for {
+		cache.mu.Lock()
+		n := len(cache.inflight)
+		entries := len(cache.entries)
+		cache.mu.Unlock()
+		if n == 0 {
+			if entries != 0 {
+				t.Fatalf("orphaned canceled flight repopulated cache: entries=%d", entries)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for orphaned flight cleanup")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	got, err := cache.get(context.Background(), context.Background(), k, func(context.Context) (*fairplay.Key, error) {
+		return key2, nil
+	})
+	if err != nil || !bytes.Equal(got.KeyBytes(), key2.KeyBytes()) {
+		t.Fatalf("subsequent get returned stale orphaned key: err=%v", err)
+	}
+}
+
+func TestMVFairPlayKeyScopedByAdamID(t *testing.T) {
+	t.Parallel()
+
+	keyB := bytes.Repeat([]byte{0x5a}, 16)
+	ivB := bytes.Repeat([]byte{0xa5}, 16)
+	badStarted := make(chan struct{})
+	releaseBad := make(chan struct{})
+	var calls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		switch r.URL.Query().Get("adamId") {
+		case "111":
+			close(badStarted)
+			<-releaseBad
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 400, "msg": "bad adamId 111"})
+		case "222":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0, "msg": "SUCCESS",
+				"data": map[string]any{
+					"arch": "aes128cbc",
+					"key":  base64.StdEncoding.EncodeToString(keyB),
+					"iv":   base64.StdEncoding.EncodeToString(ivB),
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(Config{Address: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	const sharedURI = "skd://itunes.apple.com/mv/shared-uri"
+	err111 := make(chan error, 1)
+	go func() {
+		_, err := c.MVFairPlayKey(context.Background(), "111", sharedURI, MVKeyOptions{})
+		err111 <- err
+	}()
+	<-badStarted
+
+	// Concurrent request for adamID 222 with identical URI & options must NOT coalesce onto 111's failing flight.
+	got222, err := c.MVFairPlayKey(context.Background(), "222", sharedURI, MVKeyOptions{})
+	if err != nil || !bytes.Equal(got222.KeyBytes(), keyB) {
+		t.Fatalf("MVFairPlayKey(222) = %v, want keyB", err)
+	}
+	close(releaseBad)
+	if err := <-err111; err == nil {
+		t.Fatal("MVFairPlayKey(111) succeeded, want 400 error")
+	}
+
+	// InvalidateMVKey evicts all adamIDs sharing that URI.
+	c.InvalidateMVKey(sharedURI)
+	before := calls.Load()
+	if _, err := c.MVFairPlayKey(context.Background(), "222", sharedURI, MVKeyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != before+1 {
+		t.Fatalf("InvalidateMVKey did not evict adamID-scoped entry: calls %d -> %d", before, calls.Load())
+	}
+}
+
+func TestTTLCacheOutOfOrderConcurrentMissDoesNotOverwriteNewer(t *testing.T) {
+	t.Parallel()
+
+	cache := newTTLCache[webPlaybackCacheKey, string](16, time.Minute)
+	key := webPlaybackCacheKey{region: "jp", adamID: "123"}
+
+	tok1 := cache.beginFetch("123")
+	defer cache.endFetch(tok1)
+	tok2 := cache.beginFetch("123")
+	defer cache.endFetch(tok2)
+
+	// Newer fetch #2 finishes first and caches v2.
+	cache.putIfValid(tok2, key, "123", "v2")
+	// Older slower fetch #1 finishes later and must NOT overwrite v2 with v1.
+	cache.putIfValid(tok1, key, "123", "v1")
+
+	got, ok := cache.get(key)
+	if !ok || got != "v2" {
+		t.Fatalf("ttlCache.get = (%q, %v), want (v2, true)", got, ok)
 	}
 }

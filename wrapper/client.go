@@ -427,7 +427,20 @@ func NewClient(cfg Config, options ...ClientOption) (*Client, error) {
 		baseTransport = http.DefaultTransport
 	}
 	c.http = &http.Client{
-		Transport: tokenTransport{token: c.token, next: baseTransport},
+		Transport: tokenTransport{origin: base, token: c.token, next: baseTransport},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if !sameOrigin(base, req.URL) {
+				req.Header.Del("Authorization")
+				return fmt.Errorf("%w: refusing cross-origin redirect to %s", ErrWrapperResponse, RedactAddress(req.URL.String()))
+			}
+			if c.customHTTP != nil && c.customHTTP.CheckRedirect != nil {
+				return c.customHTTP.CheckRedirect(req, via)
+			}
+			return nil
+		},
 	}
 	return c, nil
 }
@@ -585,40 +598,53 @@ func (c *Client) SupportsClassic() bool {
 }
 
 var (
-	reRemoteFailureType    = regexp.MustCompile(`(?i)\bfailureType[\s:=]+(3076|3077|3082)\b(?:\s*:\s*([^)]*))?`)
+	reRemoteFailureType    = regexp.MustCompile(`(?i)\bfailureType[\s:=]+(\d+)\b`)
 	reRemoteLicenseStatus  = regexp.MustCompile(`\bstatus=(-?\d+)\b`)
 	reRemoteLicenseErrCode = regexp.MustCompile(`\berrorCode=([^\s:)]+)`)
 )
 
-type regionPlaybackError struct {
-	ampapi.PlaybackError
+func extractBalancedParenTail(s string, enclosed bool) string {
+	s = strings.TrimSpace(s)
+	if !enclosed {
+		return s
+	}
+	depth := 1
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return strings.TrimSpace(s[:i])
+			}
+		}
+	}
+	return s
 }
 
-func (regionPlaybackError) UnavailableInRegion() bool { return true }
-func (e regionPlaybackError) Unwrap() error           { return e.PlaybackError }
-
-func parseRemotePlaybackError(endpoint string, err error) (error, bool) {
+func parseRemotePlaybackError(endpoint string, err error) (ampapi.PlaybackError, bool) {
 	var re *ReplyError
 	if !errors.As(err, &re) {
-		return nil, false
+		return ampapi.PlaybackError{}, false
 	}
-	m := reRemoteFailureType.FindStringSubmatch(re.Msg)
-	if len(m) < 2 {
-		return nil, false
+	loc := reRemoteFailureType.FindStringSubmatchIndex(re.Msg)
+	if len(loc) < 4 {
+		return ampapi.PlaybackError{}, false
 	}
+	ft := re.Msg[loc[2]:loc[3]]
 	var customerMsg string
-	if len(m) > 2 {
-		customerMsg = strings.TrimSpace(m[2])
+	tail := strings.TrimSpace(re.Msg[loc[1]:])
+	if strings.HasPrefix(tail, ":") {
+		before := re.Msg[:loc[0]]
+		enclosed := strings.Count(before, "(") > strings.Count(before, ")")
+		customerMsg = extractBalancedParenTail(tail[1:], enclosed)
 	}
-	pe := ampapi.PlaybackError{
+	return ampapi.PlaybackError{
 		Endpoint:        endpoint,
-		FailureType:     m[1],
+		FailureType:     ft,
 		CustomerMessage: customerMsg,
-	}
-	if pe.FailureType == "3082" {
-		return regionPlaybackError{PlaybackError: pe}, true
-	}
-	return pe, true
+	}, true
 }
 
 func parseRemoteLicenseError(canonicalKeySystem string, err error) (ampapi.LicenseError, bool) {
@@ -627,31 +653,39 @@ func parseRemoteLicenseError(canonicalKeySystem string, err error) (ampapi.Licen
 		return ampapi.LicenseError{}, false
 	}
 	msg := re.Msg
-	idx := strings.Index(msg, "acquireWebPlaybackLicense rejected")
-	afterRejected := ""
-	if idx >= 0 {
-		afterRejected = msg[idx+len("acquireWebPlaybackLicense rejected"):]
-	} else if strings.Contains(msg, "acquireWebPlaybackLicense") {
-		if ridx := strings.Index(msg, "rejected"); ridx >= 0 {
-			afterRejected = msg[ridx+len("rejected"):]
-		} else {
-			return ampapi.LicenseError{}, false
-		}
-	} else {
+	if !strings.Contains(msg, "acquireWebPlaybackLicense") {
 		return ampapi.LicenseError{}, false
 	}
+	if strings.Contains(strings.ToLower(msg), "failuretype") {
+		return ampapi.LicenseError{}, false
+	}
+	afterRejected := msg
+	hasRejected := false
+	if ridx := strings.Index(msg, "rejected"); ridx >= 0 {
+		afterRejected = msg[ridx+len("rejected"):]
+		hasRejected = true
+	}
 
-	var status int
+	var (
+		status    int
+		hasStatus bool
+		errCode   string
+		hasCode   bool
+	)
 	if m := reRemoteLicenseStatus.FindStringSubmatch(afterRejected); len(m) == 2 {
 		if v, convErr := strconv.Atoi(m[1]); convErr == nil {
 			status = v
+			hasStatus = true
 		}
 	}
-	var errCode string
 	if m := reRemoteLicenseErrCode.FindStringSubmatch(afterRejected); len(m) == 2 {
 		errCode = strings.TrimSpace(m[1])
+		hasCode = errCode != ""
 	}
-	customerMsg := extractLicenseCustomerMessage(afterRejected)
+	if !hasStatus && !hasCode {
+		return ampapi.LicenseError{}, false
+	}
+	customerMsg := extractLicenseCustomerMessage(afterRejected, hasRejected)
 	return ampapi.LicenseError{
 		KeySystem:       canonicalKeySystem,
 		Status:          status,
@@ -660,18 +694,46 @@ func parseRemoteLicenseError(canonicalKeySystem string, err error) (ampapi.Licen
 	}, true
 }
 
-func extractLicenseCustomerMessage(afterRejected string) string {
-	if open := strings.LastIndex(afterRejected, "("); open >= 0 {
-		inner := afterRejected[open+1:]
-		if closeIdx := strings.LastIndex(inner, ")"); closeIdx >= 0 {
-			inner = inner[:closeIdx]
+func extractLicenseCustomerMessage(scope string, hasRejected bool) string {
+	if hasRejected {
+		if open := strings.Index(scope, "("); open >= 0 {
+			inner := scope[open+1:]
+			if closeIdx := strings.LastIndex(inner, ")"); closeIdx >= 0 {
+				inner = inner[:closeIdx]
+			}
+			if _, tail, ok := strings.Cut(inner, ":"); ok {
+				return strings.TrimSpace(tail)
+			}
+			return ""
 		}
-		if _, tail, ok := strings.Cut(inner, ":"); ok {
-			return strings.TrimSpace(tail)
+	} else {
+		// Without "rejected", anchor on the status=/errorCode= match to avoid
+		// an earlier parenthesized keySystem like "(com.widevine.alpha)".
+		anchor := -1
+		if loc := reRemoteLicenseStatus.FindStringIndex(scope); len(loc) == 2 {
+			anchor = loc[0]
 		}
-		return ""
+		if loc := reRemoteLicenseErrCode.FindStringIndex(scope); len(loc) == 2 && (anchor < 0 || loc[0] < anchor) {
+			anchor = loc[0]
+		}
+		if anchor >= 0 {
+			if open := strings.LastIndex(scope[:anchor], "("); open >= 0 {
+				inner := scope[open+1:]
+				if closeIdx := strings.LastIndex(inner, ")"); closeIdx >= 0 {
+					inner = inner[:closeIdx]
+				}
+				if _, tail, ok := strings.Cut(inner, ":"); ok {
+					return strings.TrimSpace(tail)
+				}
+				return ""
+			}
+			if _, tail, ok := strings.Cut(scope[anchor:], ":"); ok {
+				return strings.TrimSpace(tail)
+			}
+			return ""
+		}
 	}
-	if _, tail, ok := strings.Cut(afterRejected, ":"); ok {
+	if _, tail, ok := strings.Cut(scope, ":"); ok {
 		return strings.TrimSpace(tail)
 	}
 	return ""
@@ -841,6 +903,7 @@ func (c *Client) MVFairPlayKey(ctx context.Context, adamID, keyURI string, opts 
 	region := RegionFromContext(ctx)
 
 	cacheKey := mvKeyCacheKey{
+		adamID:    adamID,
 		uri:       keyURI,
 		keyServer: keyServer,
 		keyCert:   keyCert,
@@ -1174,13 +1237,13 @@ func (c *Client) recordStatusCapabilities(seq uint64, body statusBody) {
 }
 
 func (c *Client) observeKeyEpochs(seq uint64, body statusBody) {
-	changed := false
 	c.epochMu.Lock()
+	defer c.epochMu.Unlock()
 	if seq < c.lastEpochSeq {
-		c.epochMu.Unlock()
 		return
 	}
 	c.lastEpochSeq = seq
+	changed := false
 	if body.KeyEpoch != 0 {
 		if c.lastKeyEpoch != 0 && c.lastKeyEpoch != body.KeyEpoch {
 			changed = true
@@ -1211,7 +1274,6 @@ func (c *Client) observeKeyEpochs(seq uint64, body statusBody) {
 			}
 		}
 	}
-	c.epochMu.Unlock()
 	if changed {
 		c.ClearKeys()
 	}
@@ -1815,6 +1877,7 @@ func (c *m3u8Cache) delete(adamID string) {
 // --- Isolated single-flight LRU cache for MV FairPlay keys ---
 
 type mvKeyCacheKey struct {
+	adamID    string
 	uri       string
 	keyServer string
 	keyCert   string
@@ -1914,6 +1977,7 @@ func (c *mvKeyCache) get(
 		c.mu.Lock()
 		fl.waiters--
 		if fl.waiters == 0 {
+			fl.invalidated = true
 			if c.inflight[key] == fl {
 				delete(c.inflight, key)
 			}
@@ -1986,6 +2050,7 @@ type classicCacheKey struct {
 
 type fetchToken struct {
 	group       string
+	seq         uint64
 	invalidated bool
 }
 
@@ -1993,6 +2058,7 @@ type ttlCacheEntry[K comparable, V any] struct {
 	key     K
 	group   string
 	val     V
+	seq     uint64
 	expires time.Time
 }
 
@@ -2001,6 +2067,7 @@ type ttlCache[K comparable, V any] struct {
 	maxSize int
 	ttl     time.Duration
 	now     func() time.Time
+	seq     uint64
 	ll      *list.List
 	items   map[K]*list.Element
 	active  map[string]map[*fetchToken]struct{}
@@ -2045,8 +2112,9 @@ func (c *ttlCache[K, V]) get(key K) (V, bool) {
 }
 
 func (c *ttlCache[K, V]) beginFetch(group string) *fetchToken {
-	tok := &fetchToken{group: group}
 	c.mu.Lock()
+	c.seq++
+	tok := &fetchToken{group: group, seq: c.seq}
 	set := c.active[group]
 	if set == nil {
 		set = make(map[*fetchToken]struct{}, 1)
@@ -2077,11 +2145,19 @@ func (c *ttlCache[K, V]) putIfValid(tok *fetchToken, key K, group string, val V)
 	if tok != nil && tok.invalidated {
 		return
 	}
+	var seq uint64
+	if tok != nil {
+		seq = tok.seq
+	}
 	exp := c.now().Add(c.ttl)
 	if el, ok := c.items[key]; ok {
 		ent := el.Value.(*ttlCacheEntry[K, V])
+		if seq != 0 && seq < ent.seq {
+			return
+		}
 		ent.val = val
 		ent.group = group
+		ent.seq = seq
 		ent.expires = exp
 		c.ll.MoveToFront(el)
 		return
@@ -2090,6 +2166,7 @@ func (c *ttlCache[K, V]) putIfValid(tok *fetchToken, key K, group string, val V)
 		key:     key,
 		group:   group,
 		val:     val,
+		seq:     seq,
 		expires: exp,
 	})
 	c.items[key] = el

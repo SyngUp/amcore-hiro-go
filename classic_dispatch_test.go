@@ -341,4 +341,37 @@ func TestClassicDispatchPreDerivedValidationAndNilSafety(t *testing.T) {
 	if _, err := disp.DeriveKeys(subOnly, false); err == nil {
 		t.Fatal("DeriveKeys(subOnly, false) succeeded, want error")
 	}
+
+	// Clone must deep-copy Metadata, Chunks (+ Hashes), Sinfs (+ Sinf2), and TrackKeys.
+	full := NewClassicDispatch(ClassicDispatchConfig{
+		Assets: []classic.ClassicAsset{{
+			Flavor:        "1080p",
+			URL:           "https://cdn.example/full.m4v",
+			FileExtension: "m4v",
+			Sinfs:         []classic.SinfEntry{{ID: 1, Sinf2: []byte{0x01, 0x02, 0x03}}},
+			TrackKeys:     map[string]classic.TrackKey{"audio": {Key: bytes.Repeat([]byte{0x44}, 16), IV: bytes.Repeat([]byte{0x55}, 16)}},
+			Chunks:        &classic.ChunksInfo{ChunkSize: 1024, Hashes: []string{"aaaa", "bbbb"}},
+			Metadata:      map[string]any{"bitRate": 256},
+		}},
+	})
+	cloned := full.Clone()
+	cloned.Assets[0].Metadata["bitRate"] = 64
+	cloned.Assets[0].Chunks.ChunkSize = 999
+	cloned.Assets[0].Chunks.Hashes[0] = "mutated"
+	cloned.Assets[0].Sinfs[0].Sinf2[0] = 0xff
+	cloned.Assets[0].TrackKeys["audio"].Key[0] ^= 0xff
+
+	orig := full.Assets[0]
+	if orig.Metadata["bitRate"] != 256 {
+		t.Fatalf("Clone mutated Metadata: %v", orig.Metadata)
+	}
+	if orig.Chunks.ChunkSize != 1024 || orig.Chunks.Hashes[0] != "aaaa" {
+		t.Fatalf("Clone mutated Chunks: %+v", orig.Chunks)
+	}
+	if orig.Sinfs[0].Sinf2[0] != 0x01 {
+		t.Fatalf("Clone mutated Sinf2: %x", orig.Sinfs[0].Sinf2)
+	}
+	if !bytes.Equal(orig.TrackKeys["audio"].Key, bytes.Repeat([]byte{0x44}, 16)) {
+		t.Fatalf("Clone mutated TrackKeys: %x", orig.TrackKeys["audio"].Key)
+	}
 }

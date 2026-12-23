@@ -709,7 +709,7 @@ func (s *server) findClassic(ctx context.Context, eng FairPlayEngine, req trackR
 	disp, err := cd.ClassicDispatch(ctx, req.id)
 	tm.M3U8 += time.Since(start).Milliseconds()
 	if err != nil {
-		if errors.Is(err, amcore.ErrNoClassicAssets) {
+		if errors.Is(err, amcore.ErrNoClassicAssets) || ampapi.IsNotFound(err) {
 			return Track{}, hlssource.ErrMissing
 		}
 		return Track{}, err

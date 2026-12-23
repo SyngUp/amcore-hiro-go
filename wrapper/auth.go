@@ -70,13 +70,50 @@ func RedactAddress(raw string) string {
 	return strings.TrimRight(u.String(), "/")
 }
 
+func effectivePort(scheme, port string) string {
+	if port != "" {
+		return port
+	}
+	switch scheme {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	schemeA := strings.ToLower(a.Scheme)
+	schemeB := strings.ToLower(b.Scheme)
+	if schemeA == "" || schemeA != schemeB {
+		return false
+	}
+	hostA := strings.ToLower(a.Hostname())
+	hostB := strings.ToLower(b.Hostname())
+	if hostA == "" || hostA != hostB {
+		return false
+	}
+	return effectivePort(schemeA, a.Port()) == effectivePort(schemeB, b.Port())
+}
+
 type tokenTransport struct {
-	token func() string
-	next  http.RoundTripper
+	origin *url.URL
+	token  func() string
+	next   http.RoundTripper
 }
 
 func (t tokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if t.token != nil {
+	if t.origin != nil && !sameOrigin(t.origin, req.URL) {
+		if req.Header.Get("Authorization") != "" {
+			req = req.Clone(req.Context())
+			req.Header.Del("Authorization")
+		}
+	} else if t.token != nil {
 		if token := strings.TrimSpace(t.token()); token != "" {
 			req = req.Clone(req.Context())
 			req.Header.Set("Authorization", "Bearer "+token)

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -69,6 +70,25 @@ func cloneClassicAssets(assets []classic.ClassicAsset) []classic.ClassicAsset {
 				}
 			}
 			a.TrackKeys = tk
+		}
+		if a.Sinfs != nil {
+			sinfs := make([]classic.SinfEntry, len(a.Sinfs))
+			for j, s := range a.Sinfs {
+				sinfs[j] = classic.SinfEntry{
+					ID:    s.ID,
+					Sinf2: bytes.Clone(s.Sinf2),
+				}
+			}
+			a.Sinfs = sinfs
+		}
+		if a.Chunks != nil {
+			a.Chunks = &classic.ChunksInfo{
+				ChunkSize: a.Chunks.ChunkSize,
+				Hashes:    slices.Clone(a.Chunks.Hashes),
+			}
+		}
+		if a.Metadata != nil {
+			a.Metadata = maps.Clone(a.Metadata)
 		}
 		out[i] = a
 	}
