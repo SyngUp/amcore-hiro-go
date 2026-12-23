@@ -333,3 +333,35 @@ func TestClassicExplicitAndAACFallbackStreaming(t *testing.T) {
 		}
 	}
 }
+
+func TestFindClassicNilOrEmptyDispatchReturnsNotFound(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		disp *amcore.ClassicDispatch
+	}{
+		{name: "nil_dispatch", disp: nil},
+		{name: "empty_assets", disp: amcore.NewClassicDispatch(amcore.ClassicDispatchConfig{Title: "Empty"})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			eng := &classicTestEngine{classicDisp: tc.disp}
+			srv, err := StartInProcess(Config{Engine: eng})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer srv.Close()
+
+			client := &http.Client{Transport: srv.RoundTripper()}
+			resp, err := client.Get(srv.BaseURL() + "/find/1436643507?kind=aac-classic")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusNotFound {
+				t.Fatalf("status = %d, want 404", resp.StatusCode)
+			}
+		})
+	}
+}

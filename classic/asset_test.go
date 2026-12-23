@@ -140,3 +140,45 @@ func TestOrderClassicAudioAssetsAndVerifyReader(t *testing.T) {
 		t.Fatalf("VerifyClassicReader mismatch = %+v err=%v", badRep, err)
 	}
 }
+
+func TestPreDerivedTrackKeysEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	k := TrackKey{Key: bytes.Repeat([]byte{0x01}, 16), IV: bytes.Repeat([]byte{0x02}, 16)}
+
+	// Empty TrackKeys map is not key material.
+	emptyMap := ClassicAsset{
+		Flavor:        "hq",
+		URL:           "https://cdn.example/empty.m4p",
+		FileExtension: "m4p",
+		TrackKeys:     map[string]TrackKey{},
+	}
+	if emptyMap.HasKeyMaterial() {
+		t.Fatal("empty TrackKeys map reported HasKeyMaterial() = true")
+	}
+
+	// DescribeClassicAsset prefers Sinfs when both Sinfs and TrackKeys are present.
+	both := ClassicAsset{
+		Flavor:        "hq",
+		URL:           "https://cdn.example/both.m4p",
+		FileExtension: "m4p",
+		Sinfs:         []SinfEntry{{ID: 1, Sinf2: makeSeedTestSinf2(trackTypeAudio, 6, "mp4a", 1)}},
+		TrackKeys:     map[string]TrackKey{"video": k, "audio": k},
+	}
+	descBoth := DescribeClassicAsset(both)
+	if len(descBoth.Tracks) != 1 || descBoth.Tracks[0] != "audio" {
+		t.Fatalf("DescribeClassicAsset with Sinfs+TrackKeys = %v, want [audio]", descBoth.Tracks)
+	}
+
+	// OrderClassicAudioAssets enforces maxBitRate on pre-derived audio assets.
+	hi := ClassicAsset{
+		Flavor:        "hq",
+		URL:           "https://cdn.example/hi.m4p",
+		FileExtension: "m4p",
+		Metadata:      map[string]any{"bitRate": 256},
+		TrackKeys:     map[string]TrackKey{"audio": k},
+	}
+	if _, err := OrderClassicAudioAssets([]ClassicAsset{hi}, 128000); !errors.Is(err, ErrBitRateLimit) {
+		t.Fatalf("OrderClassicAudioAssets(128k) err = %v, want ErrBitRateLimit", err)
+	}
+}

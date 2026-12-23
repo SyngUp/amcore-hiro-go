@@ -714,6 +714,9 @@ func (s *server) findClassic(ctx context.Context, eng FairPlayEngine, req trackR
 		}
 		return Track{}, err
 	}
+	if disp == nil || len(disp.Assets) == 0 {
+		return Track{}, hlssource.ErrMissing
+	}
 	ordered, err := classic.OrderClassicAudioAssets(disp.Assets, req.maxBitRate)
 	if err != nil {
 		if errors.Is(err, classic.ErrBitRateLimit) {
