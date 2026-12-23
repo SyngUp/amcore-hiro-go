@@ -372,3 +372,51 @@ type TrackItem struct {
 	ArtworkToken  string
 	AlbumCloudID  string
 }
+
+// TrackDelta represents the result of a full or incremental MZDaap items query.
+type TrackDelta struct {
+	Tracks     []TrackItem
+	DeletedIDs []uint32
+	Revision   uint32
+	IsDelta    bool
+}
+
+// PartialUploadError reports an Upload failure that occurred after MZDaap
+// committed a track metadata entry (mebs). When AudioUploaded is false, Upload
+// automatically attempts DeleteTracks([CloudID], DeleteEverywhere); CleanedUp
+// reports whether that cleanup succeeded and CleanupErr records any cleanup
+// failure. Unwrap returns Err so callers matching sentinel errors or
+// *ProtocolError continue to work unchanged.
+type PartialUploadError struct {
+	CloudID       uint32
+	AudioUploaded bool
+	CleanedUp     bool
+	CleanupErr    error
+	Err           error
+}
+
+func (e *PartialUploadError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
+	state := "orphan"
+	switch {
+	case e.AudioUploaded:
+		state = "audio uploaded"
+	case e.CleanedUp:
+		state = "orphan cleaned up"
+	case e.CleanupErr != nil:
+		state = fmt.Sprintf("orphan cleanup failed: %v", e.CleanupErr)
+	}
+	if e.Err != nil {
+		return fmt.Sprintf("cloudlibrary upload (cloud_id=%d, %s): %v", e.CloudID, state, e.Err)
+	}
+	return fmt.Sprintf("cloudlibrary upload (cloud_id=%d, %s)", e.CloudID, state)
+}
+
+func (e *PartialUploadError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}

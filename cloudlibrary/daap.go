@@ -89,6 +89,12 @@ func (c *Client) ListTracks(ctx context.Context) ([]TrackItem, uint32, error) {
 	return c.scope().list(ctx)
 }
 
+// ListTracksDelta fetches music items changed since sinceRevision via MZDaap.
+// Passing sinceRevision == 0 performs a full fetch without a delta parameter.
+func (c *Client) ListTracksDelta(ctx context.Context, sinceRevision uint32) (TrackDelta, error) {
+	return TrackDelta{}, ErrNotImplemented
+}
+
 func (s *scope) list(ctx context.Context) ([]TrackItem, uint32, error) {
 	s.daapMu.Lock()
 	defer s.daapMu.Unlock()
