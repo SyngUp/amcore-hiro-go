@@ -325,6 +325,64 @@ func TestStreamRejectsTruncatedPacket(t *testing.T) {
 	}
 }
 
+func TestStreamDurationRoundingAndTruncation(t *testing.T) {
+	t.Parallel()
+	be := binary.BigEndian
+
+	t.Run("sub-packet mdhd rounding finishes with EOF", func(t *testing.T) {
+		t.Parallel()
+		const prime = 1920
+		const over = 16 // +0.333 ms at 48 kHz (typical ms-rounded HLS EXTINF drift)
+		data := ToneMP4(t, prime, 0)
+		mdhd := bytes.Index(data, []byte("mdhd"))
+		be.PutUint32(data[mdhd+20:], uint32(32*Samples+over))
+
+		s, err := OpenMP4(bytes.NewReader(data), Binaural)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := readAll(t, s)
+		const wantFrames = 32*Samples - prime
+		if int64(len(got)/s.Channels()) != wantFrames {
+			t.Fatalf("decoded %d frames, want %d", len(got)/s.Channels(), wantFrames)
+		}
+		if s.Len() != wantFrames {
+			t.Fatalf("final Len() = %d, want %d", s.Len(), wantFrames)
+		}
+		// Seeking to the slightly overstated pre-EOF frame clamps cleanly to EOF.
+		if err := s.SetPosition(wantFrames + over - 1); err != nil {
+			t.Fatalf("SetPosition near rounded end: %v", err)
+		}
+		if tail := readAll(t, s); len(tail) != 0 {
+			t.Fatalf("expected empty tail past true EOF, got %d samples", len(tail))
+		}
+	})
+
+	t.Run("missing fragment still fails with ErrUnexpectedEOF", func(t *testing.T) {
+		t.Parallel()
+		data := ToneMP4(t, 0, 0)
+		mdhd := bytes.Index(data, []byte("mdhd"))
+		be.PutUint32(data[mdhd+20:], uint32(32*Samples))
+
+		// Truncate cleanly at a moof boundary after the first fragment (4 AUs).
+		first := bytes.Index(data, []byte("moof"))
+		second := first + 4 + bytes.Index(data[first+4:], []byte("moof")) - 4
+		s, err := OpenMP4(bytes.NewReader(data[:second]), Binaural)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dst := make([]float32, Samples*2)
+		for {
+			if _, err := s.Read(dst); err != nil {
+				if !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Fatalf("missing fragments: got %v, want io.ErrUnexpectedEOF", err)
+				}
+				break
+			}
+		}
+	})
+}
+
 func sealPacket(t testing.TB, packet []byte) {
 	t.Helper()
 	var crc uint16

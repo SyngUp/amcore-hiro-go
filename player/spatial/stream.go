@@ -436,10 +436,15 @@ func (s *Stream) fill() error {
 	}
 	f, err := s.decode()
 	if errors.Is(err, io.EOF) {
-		if expected := s.Len(); expected >= 0 && s.core.Len() < expected {
+		// Fragmented streams often carry an approximate mdhd duration patched
+		// from HLS #EXTINF totals or rounded milliseconds; tolerate a
+		// sub-access-unit overstatement (< Samples) while still flagging empty
+		// or genuinely truncated streams missing one or more access units.
+		actual := s.core.Len()
+		if expected := s.Len(); expected > 0 && (actual <= 0 || expected-actual >= Samples) {
 			return io.ErrUnexpectedEOF
 		}
-		s.len.Store(s.core.Len())
+		s.len.Store(actual)
 		s.end = true
 		f = s.dec.Flush()
 	} else if err != nil {
