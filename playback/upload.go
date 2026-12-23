@@ -59,17 +59,17 @@ func durationSeconds(seconds float64) time.Duration {
 	return time.Duration(seconds * float64(time.Second))
 }
 
-func (r *Resolver) resolveUpload(ctx context.Context, id string) (string, error) {
-	var link string
+func (r *Resolver) resolveUpload(ctx context.Context, id string) (ampapi.UploadAssetInfo, error) {
+	var info ampapi.UploadAssetInfo
 	err := r.withUserRetry(ctx, func(tok string) error {
 		var err error
-		link, err = r.api.UploadAsset(ctx, tok, id)
+		info, err = r.api.UploadAssetInfo(ctx, tok, id)
 		return err
 	})
 	if err != nil {
-		return "", wrapError("upload webPlayback", err)
+		return ampapi.UploadAssetInfo{}, wrapError("upload webPlayback", err)
 	}
-	return link, nil
+	return info, nil
 }
 
 func (r *Resolver) materializeUpload(ctx context.Context, plan *streamPlan) (*Stream, error) {
@@ -84,12 +84,27 @@ func (r *Resolver) materializeUpload(ctx context.Context, plan *streamPlan) (*St
 	if err != nil {
 		return nil, err
 	}
+	bitRate := plan.bitRate
+	if bitRate <= 0 {
+		bitRate = aacBitRate
+	}
+	codec := plan.codec
+	if codec == "" {
+		codec = "aac"
+	}
+	typ := "m4a"
+	switch codec {
+	case "flac", "mp3":
+		typ = codec
+	}
 	return &Stream{
-		URL:     base + "/upload/" + plan.id + ".m4a",
-		Type:    "m4a",
-		Codec:   "aac",
-		BitRate: aacBitRate,
-		Quality: "high",
-		Size:    out.Size,
+		URL:        base + "/upload/" + plan.id + "." + typ,
+		Type:       typ,
+		Codec:      codec,
+		Duration:   durationSeconds(plan.seconds),
+		SampleRate: plan.sampleRate,
+		BitRate:    bitRate,
+		Quality:    "high",
+		Size:       out.Size,
 	}, nil
 }

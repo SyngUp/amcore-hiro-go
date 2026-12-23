@@ -34,7 +34,7 @@ const (
 
 var errUnknownStreamSize = errors.New("player: stream size unknown")
 
-// ProbeFile inspects a local MP4 audio or FLAC file via ReadAt without
+// ProbeFile inspects a local MP4 audio, FLAC, or MP3 file via ReadAt without
 // reading audio frames or large artwork blocks into memory. It returns
 // populated StreamInfo metadata (Type, Codec, SampleRate, BitDepth, Size, and
 // Sound Check / ReplayGain loudness) or an error wrapping [audio.ErrFormat]
@@ -43,12 +43,15 @@ func ProbeFile(r io.ReaderAt, size int64) (*StreamInfo, error) {
 	if r == nil || size < 16 {
 		return nil, audio.ErrFormat
 	}
-	var magic [4]byte
+	var magic [10]byte
 	if _, err := r.ReadAt(magic[:], 0); err != nil {
 		return nil, err
 	}
-	if string(magic[:]) == "fLaC" {
+	if string(magic[:4]) == "fLaC" {
 		return probeFLAC(r, size)
+	}
+	if isMP3Header(magic[:]) {
+		return probeMP3(r, size)
 	}
 	header, err := coremp4.ProbePlaybackHeader(r, size)
 	if err != nil {
@@ -363,6 +366,8 @@ func normalizeStreamType(typ string) string {
 	switch strings.ToLower(strings.TrimSpace(typ)) {
 	case "flac", "audio/flac":
 		return "flac"
+	case "mp3", "audio/mpeg":
+		return "mp3"
 	case "", "m4a", "audio/mp4", "audio/x-m4a":
 		return "m4a"
 	default:

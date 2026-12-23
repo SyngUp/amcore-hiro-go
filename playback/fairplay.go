@@ -247,15 +247,44 @@ func (r *Resolver) executePrepare(ctx context.Context, req Request, audio audioI
 			requested: req.Quality, quality: "live", codec: "aac"}, nil
 	}
 	if req.Kind == KindUpload || (req.Kind == KindLibrary && strings.HasPrefix(req.ID, "i.")) {
-		fixed, err := req.Policy.FixedAAC(req.Quality, aacBitRate)
+		// Fail fast on Strict/invalid policies before hitting Apple's webPlayback.
+		if _, err := req.Policy.FixedAAC(req.Quality, aacBitRate); err != nil {
+			// Only fail fast when MaxBitRate isn't the sole reason (actual asset may be lower).
+			if req.Policy.MaxBitRate <= 0 {
+				return nil, err
+			}
+		}
+		info, err := r.resolveUpload(ctx, req.ID)
 		if err != nil {
 			return nil, err
 		}
-		link, err := r.resolveUpload(ctx, req.ID)
+		bitRate := aacBitRate
+		if info.BitRate > 0 {
+			bitRate = info.BitRate
+		}
+		fixed, err := req.Policy.FixedAAC(req.Quality, bitRate)
 		if err != nil {
 			return nil, err
 		}
-		return &streamPlan{id: req.ID, kind: planUpload, uploadURL: link, requested: fixed.RequestedQuality, quality: fixed.ActualQuality, codec: fixed.Codec, bitRate: fixed.BitRate, reason: fixed.FallbackReason}, nil
+		codec := fixed.Codec
+		switch info.FileExtension {
+		case "flac":
+			codec = "flac"
+		case "mp3":
+			codec = "mp3"
+		}
+		return &streamPlan{
+			id:         req.ID,
+			kind:       planUpload,
+			uploadURL:  info.URL,
+			requested:  fixed.RequestedQuality,
+			quality:    fixed.ActualQuality,
+			codec:      codec,
+			bitRate:    bitRate,
+			sampleRate: info.SampleRate,
+			seconds:    float64(info.DurationMS) / 1000.0,
+			reason:     fixed.FallbackReason,
+		}, nil
 	}
 	if req.Policy.Mode == Strict && req.Quality == "live" {
 		return nil, unavailableQuality()

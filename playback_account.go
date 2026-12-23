@@ -12,6 +12,7 @@ import (
 
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
+	"github.com/SyngUp/amcore-hiro-go/internal/tokenctx"
 	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
 
@@ -139,6 +140,33 @@ func (b *PlaybackAccount) RadioKeyWithOptions(ctx context.Context, _, uri, cert 
 		return nil, err
 	}
 	return b.manager.radioKeyWithOptions(ctx, b.account.id, uri, cert, opts, b.keys, b.account)
+}
+
+// UploadAsset resolves the unencrypted blobstore asset URL and authoritative
+// Apple metadata for an uploaded library song (i.*) on the bound account,
+// refreshing the media-user-token once if Apple rejects it.
+func (b *PlaybackAccount) UploadAsset(ctx context.Context, libraryID string) (ampapi.UploadAssetInfo, error) {
+	if _, err := b.Info(); err != nil {
+		return ampapi.UploadAssetInfo{}, err
+	}
+	libraryID = strings.TrimSpace(libraryID)
+	if !ampapi.IsLibrarySongID(libraryID) {
+		return ampapi.UploadAssetInfo{}, errors.New("amcore: invalid library song ID")
+	}
+	api := b.manager.AMPClient()
+	tok, err := b.MediaUserToken(ctx, b.account.id, false)
+	if err != nil {
+		return ampapi.UploadAssetInfo{}, err
+	}
+	info, err := api.UploadAssetInfo(ctx, tok.MusicToken, libraryID)
+	if err == nil || !ampapi.IsUserTokenRejected(err) {
+		return info, err
+	}
+	fresh, ferr := b.MediaUserToken(tokenctx.WithRejection(ctx, tok.MusicToken), b.account.id, true)
+	if ferr != nil || fresh.MusicToken == "" || fresh.MusicToken == tok.MusicToken {
+		return ampapi.UploadAssetInfo{}, err
+	}
+	return api.UploadAssetInfo(ctx, fresh.MusicToken, libraryID)
 }
 
 // WebPlaybackMusicVideo resolves the enhanced-HLS music-video manifest for the

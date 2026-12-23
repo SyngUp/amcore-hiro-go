@@ -462,3 +462,78 @@ func TestItemsMusicVideosIncludesCatalog(t *testing.T) {
 		t.Fatalf("unexpected page: %+v", page)
 	}
 }
+
+func TestSongAndAlbumLibraryReads(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/me/library/songs/i.up1":
+			_, _ = w.Write([]byte(`{
+				"data":[{
+					"id":"i.up1","type":"library-songs",
+					"attributes":{
+						"name":"Uploaded One","artistName":"Indie Artist","albumName":"Custom Album",
+						"genreNames":["Electronic"],"durationInMillis":16000,"trackNumber":1,"discNumber":1,
+						"playParams":{"id":"i.up1","isLibrary":true,"kind":"song","reporting":false}
+					},
+					"relationships":{"albums":{"data":[{"id":"l.alb1","type":"library-albums","attributes":{"name":"Custom Album","artistName":"Album Artist","artwork":{"url":"https://store-035.blobstore.apple.com/art/image"}}}]}}
+				}]
+			}`))
+		case "/v1/me/library/albums/l.alb1":
+			_, _ = w.Write([]byte(`{
+				"data":[{
+					"id":"l.alb1","type":"library-albums",
+					"attributes":{"name":"Custom Album","artistName":"Album Artist","trackCount":2,"genreNames":["Electronic"]},
+					"relationships":{"tracks":{
+						"next":"/v1/me/library/albums/l.alb1/tracks?offset=1",
+						"data":[{
+							"id":"i.up1","type":"library-songs",
+							"attributes":{"name":"Uploaded One","artistName":"Indie Artist","durationInMillis":16000,"trackNumber":1,"playParams":{"id":"i.up1","isLibrary":true,"kind":"song"}}
+						}]
+					}}
+				}]
+			}`))
+		case "/v1/me/library/albums/l.alb1/tracks":
+			_, _ = w.Write([]byte(`{
+				"meta":{"total":2},
+				"data":[{
+					"id":"i.gone","type":"library-songs",
+					"attributes":{"name":"Withdrawn Track","artistName":"Indie Artist","durationInMillis":12000,"trackNumber":2}
+				}]
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := New(ampapi.NewClient(ampapi.Config{
+		APIBase: srv.URL, AllowInsecureHTTP: true,
+		DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) {
+			return "dev-token", time.Now().Add(time.Hour), nil
+		},
+	}))
+
+	song, err := c.Song(t.Context(), "mut", "i.up1")
+	if err != nil {
+		t.Fatalf("Song: %v", err)
+	}
+	if song.ID != "i.up1" || !song.Uploaded || song.CatalogID != "" || song.LibraryAlbumID != "l.alb1" || song.AlbumArtist != "Album Artist" || song.Genre != "Electronic" || song.ArtworkURL == "" {
+		t.Fatalf("Song = %+v", song)
+	}
+
+	album, err := c.Album(t.Context(), "mut", "l.alb1")
+	if err != nil {
+		t.Fatalf("Album: %v", err)
+	}
+	if album.ID != "l.alb1" || album.Name != "Custom Album" || len(album.Tracks) != 2 {
+		t.Fatalf("Album = %+v", album)
+	}
+	if !album.Tracks[0].Uploaded || album.Tracks[0].ID != "i.up1" {
+		t.Fatalf("track[0] = %+v", album.Tracks[0])
+	}
+	if album.Tracks[1].Uploaded || album.Tracks[1].CatalogID != "" || album.Tracks[1].ID != "i.gone" {
+		t.Fatalf("track[1] = %+v", album.Tracks[1])
+	}
+}

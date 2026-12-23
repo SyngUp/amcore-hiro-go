@@ -334,10 +334,31 @@ func TestUploadAssetFailureTypeSemantics(t *testing.T) {
 	}
 
 	// Unencrypted m4a blobstore asset succeeds.
-	responseBody = `{"songList":[{"assets":[{"URL":"https://aod-blobstore.apple.com/track.m4a","metadata":{"fileExtension":"m4a"}}]}]}`
+	responseBody = `{"songList":[{"artworkURL":"https://store-035.blobstore.apple.com/art/image","assets":[{"URL":"https://aod-blobstore.apple.com/drm.m4p","metadata":{"fileExtension":"m4p"}},{"URL":"https://aod-blobstore.apple.com/track.m4a","metadata":{"fileExtension":"m4a","itemName":"Track 1","artistName":"Artist","playlistName":"Album","playlistArtistName":"Album Artist","genre":"Electronic","trackNumber":1,"trackCount":7,"discNumber":1,"discCount":1,"year":2026,"duration":16000,"bitRate":256,"sampleRate":44100}}]}]}`
 	got, err := c.UploadAsset(context.Background(), "mut", "i.111")
 	if err != nil || got != "https://aod-blobstore.apple.com/track.m4a" {
 		t.Fatalf("UploadAsset = %q, %v", got, err)
+	}
+	info, err := c.UploadAssetInfo(context.Background(), "mut", "i.111")
+	if err != nil {
+		t.Fatalf("UploadAssetInfo: %v", err)
+	}
+	if info.URL != "https://aod-blobstore.apple.com/track.m4a" || info.FileExtension != "m4a" ||
+		info.ArtworkURL != "https://store-035.blobstore.apple.com/art/image" ||
+		info.Name != "Track 1" || info.AlbumName != "Album" || info.AlbumArtist != "Album Artist" ||
+		info.DurationMS != 16000 || info.BitRate != 256000 || info.SampleRate != 44100 || info.Year != 2026 {
+		t.Fatalf("UploadAssetInfo = %+v", info)
+	}
+
+	// Non-m4p uploaded asset (e.g. mp3) is also accepted while m4p is skipped.
+	responseBody = `{"songList":[{"assets":[{"URL":"https://store-035.blobstore.apple.com/track.mp3","metadata":{"fileExtension":"mp3","bitRate":320,"sampleRate":44100}}]}]}`
+	info, err = c.UploadAssetInfo(context.Background(), "mut", "i.222")
+	if err != nil || info.FileExtension != "mp3" || info.BitRate != 320000 {
+		t.Fatalf("UploadAssetInfo(mp3) = %+v, %v", info, err)
+	}
+
+	if !IsLibraryAlbumID("l.abc123") || IsLibraryAlbumID("l.") || IsLibraryAlbumID("12345") {
+		t.Fatal("IsLibraryAlbumID mismatch")
 	}
 }
 

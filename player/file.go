@@ -51,10 +51,16 @@ func (e *Engine) OpenFile(ctx context.Context, file FileRequest) (*TrackHandle, 
 		}
 		return nil, ErrStreamChanged
 	}
-	var magic [4]byte
+	var magic [10]byte
 	var st *StreamInfo
-	if n, _ := f.ReadAt(magic[:], 0); n == 4 && string(magic[:]) == "fLaC" {
+	if n, _ := f.ReadAt(magic[:], 0); n >= 4 && string(magic[:4]) == "fLaC" {
 		st, err = probeFLAC(f, info.Size())
+		if err != nil {
+			f.Close()
+			return nil, err
+		}
+	} else if n >= 4 && isMP3Header(magic[:n]) {
+		st, err = probeMP3(f, info.Size())
 		if err != nil {
 			f.Close()
 			return nil, err

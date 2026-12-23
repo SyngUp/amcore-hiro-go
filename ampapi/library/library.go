@@ -161,11 +161,19 @@ type Song struct {
 	LibraryAlbumID string
 	AlbumName      string
 	AlbumArtist    string
+	Genre          string
+	ReleaseDate    string
 	DurationMS     int64
 	TrackNumber    int
 	DiscNumber     int
 	ArtworkURL     string
 	Uploaded       bool
+}
+
+// AlbumDetail holds a library album's metadata and its tracks in track order.
+type AlbumDetail struct {
+	Item
+	Tracks []Item
 }
 
 // PersonalState holds the user's membership and favorite flags for a catalog resource.

@@ -230,7 +230,7 @@ func mp4CodecName(entry string) string {
 	return ""
 }
 
-// openAudioStream dispatches dl to the live, FLAC, or MP4 decoder based on
+// openAudioStream dispatches dl to the live, FLAC, MP3, or MP4 decoder based on
 // stream metadata and container magic.
 func openAudioStream(dl *Download, st *StreamInfo, measure bool, active *atomic.Bool, layout spatial.Layout, binaural spatial.BinauralOptions) (*DecodedStream, error) {
 	if dl.live != nil {
@@ -238,6 +238,9 @@ func openAudioStream(dl *Download, st *StreamInfo, measure bool, active *atomic.
 	}
 	if isFLACStream(dl, st) {
 		return openFLACStream(dl, measure, active)
+	}
+	if isMP3Stream(dl, st) {
+		return openMP3Stream(dl, measure, active)
 	}
 	return openMP4Stream(dl, measure, active, layout, binaural)
 }

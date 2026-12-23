@@ -62,6 +62,8 @@ type Song struct {
 	PlainLyricsOnly           bool
 	AppleDigitalMaster        bool
 	ArtworkURL                string
+	Uploaded                  bool
+	Unavailable               bool
 	AlbumArtworkURL           string
 	ArtistArtworkURL          string
 	ArtworkColors             ArtworkColors
