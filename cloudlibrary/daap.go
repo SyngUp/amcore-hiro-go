@@ -45,7 +45,19 @@ func (s *scope) daapRequest(ctx context.Context, path, root string, body []byte)
 	return parseResponse(path, root, decoded)
 }
 
-// refreshLocked and all accesses to the login/revision pair require daapMu.
+// Serialize access to the login/revision pair. The cleanup deadline must
+// include time spent waiting for another DAAP request to finish.
+func (c *Client) lockDAAP(ctx context.Context) error {
+	select {
+	case c.daapGate <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *Client) unlockDAAP() { <-c.daapGate }
+
 func (s *scope) refreshLocked(ctx context.Context) error {
 	if s.daap.SessionID == 0 {
 		f, err := s.daapRequest(ctx, "login", "mlog", []byte("login-reason=1"))
@@ -76,8 +88,10 @@ func (c *Client) DAAPSession(ctx context.Context) (DAAPSessionInfo, error) {
 }
 
 func (s *scope) refresh(ctx context.Context) (DAAPSessionInfo, error) {
-	s.daapMu.Lock()
-	defer s.daapMu.Unlock()
+	if err := s.lockDAAP(ctx); err != nil {
+		return DAAPSessionInfo{}, err
+	}
+	defer s.unlockDAAP()
 	if err := s.refreshLocked(ctx); err != nil {
 		return DAAPSessionInfo{}, err
 	}
@@ -86,32 +100,56 @@ func (s *scope) refresh(ctx context.Context) (DAAPSessionInfo, error) {
 
 // ListTracks fetches all music items at the latest MZDaap revision.
 func (c *Client) ListTracks(ctx context.Context) ([]TrackItem, uint32, error) {
-	return c.scope().list(ctx)
+	f, rev, err := c.scope().fetchItems(ctx, 0)
+	if err != nil {
+		return nil, 0, err
+	}
+	tracks, err := f.tracks()
+	if err != nil {
+		return nil, 0, err
+	}
+	return tracks, rev, nil
 }
 
-func (s *scope) list(ctx context.Context) ([]TrackItem, uint32, error) {
-	s.daapMu.Lock()
-	defer s.daapMu.Unlock()
+// ListTracksDelta requests changes after sinceRevision, or a full list for zero.
+// Check IsDelta before merging: the server can return a full list either way.
+func (c *Client) ListTracksDelta(ctx context.Context, sinceRevision uint32) (TrackDelta, error) {
+	return c.scope().listTracksDelta(ctx, sinceRevision)
+}
+
+func (s *scope) listTracksDelta(ctx context.Context, sinceRevision uint32) (TrackDelta, error) {
+	f, rev, err := s.fetchItems(ctx, sinceRevision)
+	if err != nil {
+		return TrackDelta{}, err
+	}
+	tracks, err := f.tracks()
+	if err != nil {
+		return TrackDelta{}, err
+	}
+	deleted, err := f.deletedIDs()
+	if err != nil {
+		return TrackDelta{}, err
+	}
+	return TrackDelta{Tracks: tracks, DeletedIDs: deleted, Revision: rev, IsDelta: f.u8("muty") == 1}, nil
+}
+
+func (s *scope) fetchItems(ctx context.Context, sinceRevision uint32) (fields, uint32, error) {
+	if err := s.lockDAAP(ctx); err != nil {
+		return nil, 0, err
+	}
+	defer s.unlockDAAP()
 	if err := s.refreshLocked(ctx); err != nil {
 		return nil, 0, err
 	}
 	body := fmt.Appendf(nil, "session-id=%d&revision-number=%d&type=music&meta=all", s.daap.SessionID, s.daap.Revision)
+	if sinceRevision != 0 {
+		body = fmt.Appendf(body, "&delta=%d", sinceRevision)
+	}
 	f, err := s.daapRequest(ctx, "databases/1/items", "adbs", body)
 	if err != nil {
 		return nil, 0, err
 	}
-	var tracks []TrackItem
-	err = f.items("items", func(item fields) error {
-		if item.u32("miid") == 0 {
-			return daapError("items", "missing track id", 0)
-		}
-		tracks = append(tracks, item.track())
-		return nil
-	})
-	if err != nil {
-		return nil, 0, err
-	}
-	return tracks, s.daap.Revision, nil
+	return f, s.daap.Revision, nil
 }
 
 // EditTracks applies bulk partial metadata updates. Nil fields are not sent.
@@ -141,6 +179,10 @@ func (s *scope) set(ctx context.Context, items dmap, ids []uint32) (uint32, erro
 
 // DeleteTracks removes tracks using the explicitly selected cloud delete mode.
 func (c *Client) DeleteTracks(ctx context.Context, cloudIDs []uint32, mode DeleteMode) (uint32, error) {
+	return c.scope().deleteTracks(ctx, cloudIDs, mode)
+}
+
+func (s *scope) deleteTracks(ctx context.Context, cloudIDs []uint32, mode DeleteMode) (uint32, error) {
 	wire, ok := mode.WireValue()
 	if !ok || len(cloudIDs) == 0 {
 		return 0, ErrInvalidRequest
@@ -155,12 +197,14 @@ func (c *Client) DeleteTracks(ctx context.Context, cloudIDs []uint32, mode Delet
 	payload.u32("ajDM", wire)
 	payload.tag("mida", ids)
 	payload.u32("aeMk", 1)
-	return c.scope().write(ctx, "mebr", payload, cloudIDs)
+	return s.write(ctx, "mebr", payload, cloudIDs)
 }
 
 func (s *scope) write(ctx context.Context, command string, payload dmap, ids []uint32) (uint32, error) {
-	s.daapMu.Lock()
-	defer s.daapMu.Unlock()
+	if err := s.lockDAAP(ctx); err != nil {
+		return 0, err
+	}
+	defer s.unlockDAAP()
 	if s.daap.Revision == 0 {
 		if err := s.refreshLocked(ctx); err != nil {
 			return 0, err

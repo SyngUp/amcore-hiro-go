@@ -271,6 +271,169 @@ func TestUploadBoundsAndCancellation(t *testing.T) {
 					t.Errorf("complete: %v, rounds %d", err, rounds)
 				}
 			}
+			var partial *cloudlibrary.PartialUploadError
+			if rounds == 0 {
+				if errors.As(err, &partial) || len(srv.lastDeleteDMAP) > 0 {
+					t.Fatalf("cleanup before metadata commit: %v", err)
+				}
+			} else if !errors.As(err, &partial) || partial.AudioUploaded || !partial.CleanedUp || len(srv.lastDeleteDMAP) == 0 {
+				t.Fatalf("missing cleanup on courier failure: %v", err)
+			}
+		})
+	}
+}
+
+func TestUploadCompletionPreventsCleanupOnCourierError(t *testing.T) {
+	t.Parallel()
+	for name, reply := range map[string]map[string]any{
+		"status": {"status": 4020, "all-work-completed": true},
+		"action": {
+			"status": 0, "all-work-completed": true,
+			"payload": []any{map[string]any{"actions": []any{map[string]any{"action": "complete", "error": 4020}}}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			srv := newMockCloudServer(t, false)
+			c, _, store := newAcceptanceClient(t, srv)
+			store.hc = &http.Client{Transport: cloudTestTransport(func(r *http.Request) (*http.Response, error) {
+				if strings.Contains(r.URL.Path, "SGCourier") {
+					return plistReply(t, reply), nil
+				}
+				return srv.server.Client().Transport.RoundTrip(r)
+			})}
+			_, err := c.Upload(t.Context(), cloudlibrary.UploadRequest{Audio: []byte("ID3"), Metadata: cloudlibrary.UploadMetadata{Title: "test"}})
+			var partial *cloudlibrary.PartialUploadError
+			if !errors.Is(err, cloudlibrary.ErrUploadRejected) || !errors.As(err, &partial) || !partial.AudioUploaded || len(srv.lastDeleteDMAP) != 0 {
+				t.Fatalf("expected rejection without cleanup, got %v", err)
+			}
+		})
+	}
+}
+
+func TestUploadRejectedMetadataIsNotDeleted(t *testing.T) {
+	t.Parallel()
+	srv := newMockCloudServer(t, false)
+	c, _, store := newAcceptanceClient(t, srv)
+	var edits int
+	store.hc = &http.Client{Transport: cloudTestTransport(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/edit") {
+			edits++
+			return cloudHTTPReply(403, nil), nil
+		}
+		return srv.server.Client().Transport.RoundTrip(r)
+	})}
+	_, err := c.Upload(t.Context(), cloudlibrary.UploadRequest{Audio: []byte("ID3"), Metadata: cloudlibrary.UploadMetadata{Title: "test"}})
+	var partial *cloudlibrary.PartialUploadError
+	if edits != 1 || !errors.Is(err, cloudlibrary.ErrDAAPError) || errors.As(err, &partial) {
+		t.Fatalf("edits=%d, error=%T %v", edits, err, err)
+	}
+}
+
+func TestUploadCleanupAfterPrepareFailure(t *testing.T) {
+	t.Parallel()
+	transcodeErr := errors.New("transcode failed")
+	for _, tc := range []struct {
+		name        string
+		cause       error
+		failCleanup bool
+	}{
+		{"canceled", context.Canceled, false},
+		{"transcode and cleanup failed", transcodeErr, true},
+		{"invalid transcoded MP4", cloudlibrary.ErrInvalidRequest, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := newMockCloudServer(t, true)
+			c, _, store := newAcceptanceClient(t, srv)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var edits int
+			store.hc = &http.Client{Transport: cloudTestTransport(func(r *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(r.URL.Path, "/edit") {
+					edits++
+					if edits == 2 {
+						if _, ok := r.Context().Deadline(); !ok || r.Context().Err() != nil {
+							t.Error("cleanup needs its own live, bounded context")
+						}
+						if !strings.Contains(r.Header.Get("Cookie"), "dcloc=MR22") {
+							t.Error("cleanup lost the upload's routing cookie")
+						}
+						if tc.failCleanup {
+							return cloudHTTPReply(503, nil), nil
+						}
+					}
+				}
+				return srv.server.Client().Transport.RoundTrip(r)
+			})}
+			_, err := c.Upload(ctx, cloudlibrary.UploadRequest{
+				Audio:    buildSyntheticM4A(t, []byte("original"), "alac", true),
+				Metadata: cloudlibrary.UploadMetadata{Title: "test"}, StrictAppleMP4Padding: true,
+				Transcode: func(ctx context.Context, _ cloudlibrary.TranscodeRequest) ([]byte, error) {
+					switch tc.cause {
+					case context.Canceled:
+						cancel()
+						return nil, ctx.Err()
+					case transcodeErr:
+						return nil, transcodeErr
+					default:
+						return []byte("invalid"), nil
+					}
+				},
+			})
+			var partial *cloudlibrary.PartialUploadError
+			if !errors.As(err, &partial) || !errors.Is(err, tc.cause) || edits != 2 || partial.CloudID != srv.cloudID || partial.AudioUploaded {
+				t.Fatalf("edits=%d, error=%T %v", edits, err, err)
+			}
+			if tc.failCleanup {
+				if partial.CleanedUp || !errors.Is(partial.CleanupErr, cloudlibrary.ErrDAAPError) || errors.Is(err, cloudlibrary.ErrDAAPError) {
+					t.Fatalf("cleanup error must be separate from upload cause: %v", partial)
+				}
+			} else if !partial.CleanedUp || partial.CleanupErr != nil {
+				t.Fatalf("cleanup failed: %v", partial)
+			}
+		})
+	}
+}
+
+func TestUploadMissingAfterCompletion(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		muty      uint8
+		wantReads int
+	}{
+		{"server sent full list", 0, 1},
+		{"delta then one fallback", 1, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := newMockCloudServer(t, false)
+			c, _, store := newAcceptanceClient(t, srv)
+			var reads int
+			store.hc = &http.Client{Transport: cloudTestTransport(func(r *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(r.URL.Path, "/items") {
+					reads++
+					if reads > tc.wantReads {
+						return cloudHTTPReply(500, nil), nil
+					}
+					var body testDMAPBuf
+					body.container("adbs", func(b *testDMAPBuf) {
+						b.u32("mstt", 200)
+						b.u8("muty", tc.muty)
+					})
+					return cloudHTTPReply(200, body.bytes()), nil
+				}
+				return srv.server.Client().Transport.RoundTrip(r)
+			})}
+			_, err := c.Upload(t.Context(), cloudlibrary.UploadRequest{Audio: []byte("ID3"), Metadata: cloudlibrary.UploadMetadata{Title: "test"}})
+			var partial *cloudlibrary.PartialUploadError
+			if !errors.As(err, &partial) || !errors.Is(err, cloudlibrary.ErrProtocolError) || !partial.AudioUploaded || partial.CleanedUp || partial.CleanupErr != nil {
+				t.Fatalf("error=%T %v", err, err)
+			}
+			if reads != tc.wantReads || len(srv.lastDeleteDMAP) != 0 {
+				t.Fatalf("reads=%d, delete=%x", reads, srv.lastDeleteDMAP)
+			}
 		})
 	}
 }
