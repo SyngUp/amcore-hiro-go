@@ -344,10 +344,15 @@ type Client struct {
 
 	statusSeq atomic.Uint64
 
-	capMu         sync.RWMutex
-	lastStatusSeq uint64
-	statusReady   bool
-	caps          Capabilities
+	capMu               sync.RWMutex
+	lastStatusSeq       uint64
+	statusReady         bool
+	hasCaps             bool
+	caps                Capabilities
+	webPlaybackExplicit bool
+	licenseExplicit     bool
+	webPlaybackDemoted  bool
+	licenseDemoted      bool
 
 	epochMu        sync.Mutex
 	lastEpochSeq   uint64
@@ -544,15 +549,120 @@ func snippet(raw []byte) string {
 	return string(raw)
 }
 
+type statusCapabilitiesBody struct {
+	Key             *bool    `json:"key"`
+	DecryptSample   *bool    `json:"decryptSample"`
+	KeyFormats      []string `json:"keyFormats"`
+	WebPlayback     *bool    `json:"webPlayback"`
+	License         *bool    `json:"license"`
+	LicenseDRMTypes []string `json:"licenseDrmTypes"`
+	MVFairPlayKey   *bool    `json:"mvFairPlayKey"`
+	Classic         *bool    `json:"classic"`
+}
+
+func (b *statusCapabilitiesBody) toCapabilities() Capabilities {
+	if b == nil {
+		return Capabilities{}
+	}
+	var c Capabilities
+	if b.Key != nil {
+		c.Key = *b.Key
+	}
+	if b.DecryptSample != nil {
+		c.DecryptSample = *b.DecryptSample
+	}
+	c.KeyFormats = slices.Clone(b.KeyFormats)
+	if b.WebPlayback != nil {
+		c.WebPlayback = *b.WebPlayback
+	}
+	if b.License != nil {
+		c.License = *b.License
+	}
+	c.LicenseDRMTypes = slices.Clone(b.LicenseDRMTypes)
+	if b.MVFairPlayKey != nil {
+		c.MVFairPlayKey = *b.MVFairPlayKey
+	}
+	if b.Classic != nil {
+		c.Classic = *b.Classic
+	}
+	return c
+}
+
+func (b *statusCapabilitiesBody) toCapabilitiesPtr() *Capabilities {
+	if b == nil {
+		return nil
+	}
+	c := b.toCapabilities()
+	return &c
+}
+
 type statusBody struct {
-	Regions      []string      `json:"regions"`
-	ClientCount  *int          `json:"clientCount"`
-	Degraded     int           `json:"degraded"`
-	Ready        *bool         `json:"ready"`
-	Instances    *[]Instance   `json:"instances"`
-	Capabilities *Capabilities `json:"capabilities"`
-	KeyEpoch     uint64        `json:"keyEpoch"`
-	Name         string        `json:"name"`
+	Regions      []string                `json:"regions"`
+	ClientCount  *int                    `json:"clientCount"`
+	Degraded     int                     `json:"degraded"`
+	Ready        *bool                   `json:"ready"`
+	Instances    *[]Instance             `json:"instances"`
+	Capabilities *statusCapabilitiesBody `json:"capabilities"`
+	KeyEpoch     uint64                  `json:"keyEpoch"`
+	Name         string                  `json:"name"`
+}
+
+func isRouteUnsupportedReply(err error) bool {
+	var re *ReplyError
+	if !errors.As(err, &re) {
+		return false
+	}
+	if re.HTTPStatus == http.StatusMethodNotAllowed || re.HTTPStatus == http.StatusNotImplemented {
+		return true
+	}
+	if re.HTTPStatus != http.StatusNotFound {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(re.Msg))
+	for _, itemHint := range []string{
+		"apple music",
+		"failuretype",
+		"webplayback not available",
+		"track",
+		"song",
+		"video",
+		"item",
+		"catalog",
+		"region",
+	} {
+		if strings.Contains(lower, itemHint) {
+			return false
+		}
+	}
+	return lower == "" ||
+		lower == "not found" ||
+		strings.Contains(lower, "404 page not found") ||
+		strings.Contains(lower, "endpoint not found") ||
+		strings.Contains(lower, "endpoint not available") ||
+		strings.Contains(lower, "route not found") ||
+		strings.Contains(lower, "unknown endpoint") ||
+		strings.Contains(lower, "no such endpoint")
+}
+
+func (c *Client) demoteInferredWebPlayback() {
+	c.capMu.Lock()
+	defer c.capMu.Unlock()
+	if c.webPlaybackExplicit {
+		return
+	}
+	c.webPlaybackDemoted = true
+	c.caps.WebPlayback = false
+}
+
+func (c *Client) demoteInferredLicense() {
+	c.capMu.Lock()
+	defer c.capMu.Unlock()
+	if c.licenseExplicit {
+		return
+	}
+	c.licenseDemoted = true
+	c.caps.License = false
+	c.caps.LicenseDRMTypes = nil
 }
 
 // SupportsCompactKey reports whether the remote wrapper advertised "aes128cbc"
@@ -791,6 +901,9 @@ func (c *Client) WebPlayback(ctx context.Context, adamID string) (ampapi.WebPlay
 		if pe, ok := parseRemotePlaybackError("webPlayback", err); ok {
 			return ampapi.WebPlaybackVideo{}, pe
 		}
+		if isRouteUnsupportedReply(err) {
+			c.demoteInferredWebPlayback()
+		}
 		return ampapi.WebPlaybackVideo{}, err
 	}
 	video := ampapi.WebPlaybackVideo{
@@ -864,6 +977,9 @@ func (c *Client) AcquireLicense(ctx context.Context, adamID, keySystem, keyURI s
 		}
 		if le, ok := parseRemoteLicenseError(canonicalKeySystem, err); ok {
 			return nil, le
+		}
+		if isRouteUnsupportedReply(err) {
+			c.demoteInferredLicense()
 		}
 		return nil, err
 	}
@@ -1197,25 +1313,85 @@ func (c *Client) InvalidateClassic(adamID string) {
 	}
 }
 
-func (c *Client) recordStatusCapabilities(seq uint64, body statusBody) {
-	ready := body.Ready == nil || *body.Ready
+func (c *Client) recordStatusCapabilities(seq uint64, ready bool, body statusBody) *Capabilities {
 	c.capMu.Lock()
 	defer c.capMu.Unlock()
 	if seq < c.lastStatusSeq {
-		return
+		if !c.hasCaps {
+			return nil
+		}
+		cp := c.caps.Clone()
+		return &cp
 	}
 	c.lastStatusSeq = seq
 	c.statusReady = ready
-	if body.Capabilities != nil {
-		cloned := body.Capabilities.Clone()
-		c.caps = cloned
-		c.compactKey.Store(ready && cloned.SupportsCompactKey())
-		return
+	if !ready {
+		c.webPlaybackDemoted = false
+		c.licenseDemoted = false
+		c.webPlaybackExplicit = false
+		c.licenseExplicit = false
+		c.compactKey.Store(false)
+		if body.Capabilities != nil {
+			c.caps = body.Capabilities.toCapabilities()
+			c.hasCaps = true
+			cp := c.caps.Clone()
+			return &cp
+		}
+		c.caps = Capabilities{}
+		c.hasCaps = false
+		return nil
 	}
-	c.caps = Capabilities{}
+
+	explicitWP := body.Capabilities != nil && body.Capabilities.WebPlayback != nil
+	explicitLic := body.Capabilities != nil && body.Capabilities.License != nil
+	if explicitWP {
+		c.webPlaybackDemoted = false
+	}
+	if explicitLic {
+		c.licenseDemoted = false
+	}
+	c.webPlaybackExplicit = explicitWP
+	c.licenseExplicit = explicitLic
+
+	var caps Capabilities
+	if body.Capabilities != nil {
+		caps = body.Capabilities.toCapabilities()
+	} else {
+		caps.Key = true
+	}
+	// Legacy wrapper-lite, wrapper-manager, and native-lite servers implement
+	// GET /webplayback and POST /license (wv/pr) as baseline endpoints without
+	// declaring them in /status capabilities. Only explicit false declarations
+	// (e.g. hiro-manager with license disabled) or observed route-missing
+	// 404/405 responses disable these baseline endpoints.
+	if !explicitWP && !c.webPlaybackDemoted {
+		caps.WebPlayback = true
+	}
+	if !explicitLic && !c.licenseDemoted {
+		caps.License = true
+		if len(caps.LicenseDRMTypes) == 0 {
+			caps.LicenseDRMTypes = []string{"wv", "pr"}
+		}
+	}
+
+	var out *Capabilities
+	if body.Capabilities != nil || caps.WebPlayback || caps.License {
+		c.caps = caps.Clone()
+		c.hasCaps = true
+		cp := c.caps.Clone()
+		out = &cp
+	} else {
+		c.caps = Capabilities{}
+		c.hasCaps = false
+	}
+
+	if body.Capabilities != nil {
+		c.compactKey.Store(ready && c.caps.SupportsCompactKey())
+		return out
+	}
 	if body.Instances == nil {
 		c.compactKey.Store(false)
-		return
+		return out
 	}
 	readyWithCaps := 0
 	allCompact := true
@@ -1234,6 +1410,7 @@ func (c *Client) recordStatusCapabilities(seq uint64, body statusBody) {
 	} else {
 		c.compactKey.Store(false)
 	}
+	return out
 }
 
 func (c *Client) observeKeyEpochs(seq uint64, body statusBody) {
@@ -1301,19 +1478,20 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 	if err := c.get(ctx, "/status", nil, &body); err != nil {
 		return Status{}, err
 	}
-	c.recordStatusCapabilities(seq, body)
+	ready := body.Ready == nil || *body.Ready
+	statusCaps := c.recordStatusCapabilities(seq, ready, body)
 	c.observeKeyEpochs(seq, body)
 	regions := body.Regions
 	if regions == nil {
 		regions = []string{}
 	}
 	status := Status{
-		Ready:          true,
+		Ready:          ready,
 		LoggedIn:       len(regions) > 0,
 		Regions:        regions,
 		LoginSupported: body.Instances != nil,
 		Listed:         body.Instances != nil,
-		Capabilities:   body.Capabilities,
+		Capabilities:   statusCaps,
 		KeyEpoch:       body.KeyEpoch,
 		Degraded:       body.Degraded,
 		Name:           body.Name,
@@ -1328,9 +1506,6 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 				status.Instances = append(status.Instances, in)
 			}
 		}
-	}
-	if body.Ready != nil {
-		status.Ready = *body.Ready
 	}
 	return status, nil
 }

@@ -202,12 +202,14 @@ func TestStatusOutOfOrderRepliesAndInstancesFallback(t *testing.T) {
 		t.Fatal("SupportsCompactKey = false, want true from reply #2")
 	}
 
-	// Verify Instances fallback retains CompactKey while resetting extended caps.
+	// Verify Instances fallback retains CompactKey and baseline webPlayback+license
+	// while resetting Hiro-only extended caps (mvFairPlayKey, classic).
 	mode.Store(1)
 	if _, err := c.Status(context.Background()); err != nil {
 		t.Fatalf("instances fallback Status: %v", err)
 	}
-	if !c.SupportsCompactKey() || c.SupportsWebPlayback() || c.SupportsClassic() {
+	if !c.SupportsCompactKey() || !c.SupportsWebPlayback() || !c.SupportsLicense("wv") || !c.SupportsLicense("pr") ||
+		c.SupportsMVFairPlayKey() || c.SupportsClassic() {
 		t.Fatalf("instances fallback unexpected caps: compact=%v caps=%+v", c.SupportsCompactKey(), c.Capabilities())
 	}
 }
@@ -1287,4 +1289,311 @@ func TestClassicMultiRegionCacheIsolation(t *testing.T) {
 	if calls.Load() != 2 {
 		t.Fatalf("calls = %d, want 2", calls.Load())
 	}
+}
+
+func TestLegacyBackendsBaselineCapabilitiesAndLazyDemotion(t *testing.T) {
+	t.Parallel()
+
+	t.Run("SyngUp wrapper-lite without capabilities unlocks webPlayback and wv/pr license in one /status call", func(t *testing.T) {
+		t.Parallel()
+		var statusCalls, wpCalls, licCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/status":
+				statusCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0, "msg": "SUCCESS",
+					"data": map[string]any{"regions": []string{"jp"}},
+				})
+			case "/webplayback":
+				wpCalls.Add(1)
+				id := r.URL.Query().Get("adamId")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0, "msg": "SUCCESS",
+					"data": map[string]any{"adamId": id, "m3u8": "https://cdn.example/mv/" + id + ".m3u8"},
+				})
+			case "/license":
+				licCalls.Add(1)
+				var req struct {
+					AdamID  string `json:"adamId"`
+					DRMType string `json:"drm-type"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0, "msg": "SUCCESS",
+					"data": map[string]any{
+						"adamId":  req.AdamID,
+						"license": base64.StdEncoding.EncodeToString([]byte("legacy-lic-" + req.DRMType)),
+						"renew":   0,
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c, err := NewClient(Config{Address: srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		st, err := c.Status(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if statusCalls.Load() != 1 || wpCalls.Load() != 0 || licCalls.Load() != 0 {
+			t.Fatalf("Status must send exactly 1 /status request with 0 probes; got status=%d wp=%d lic=%d",
+				statusCalls.Load(), wpCalls.Load(), licCalls.Load())
+		}
+		if st.Capabilities == nil || !st.Capabilities.Key || !st.Capabilities.WebPlayback || !st.Capabilities.License ||
+			!slices.Equal(st.Capabilities.LicenseDRMTypes, []string{"wv", "pr"}) ||
+			st.Capabilities.MVFairPlayKey || st.Capabilities.Classic {
+			t.Fatalf("unexpected legacy wrapper-lite Status.Capabilities: %+v", st.Capabilities)
+		}
+		if c.SupportsCompactKey() || c.SupportsMVFairPlayKey() || c.SupportsClassic() {
+			t.Fatalf("legacy wrapper-lite unexpectedly enabled Hiro-only caps: %+v", c.Capabilities())
+		}
+		if !c.SupportsWebPlayback() || !c.SupportsLicense("") || !c.SupportsLicense("wv") || !c.SupportsLicense("pr") {
+			t.Fatalf("legacy wrapper-lite did not unlock baseline webPlayback+license: %+v", c.Capabilities())
+		}
+
+		// Real PR/WV MV calls work against legacy wire format (omitting keyServerUrl/keyCertUrl).
+		vid, err := c.WebPlayback(WithRegion(context.Background(), "jp"), "1800123456")
+		if err != nil || vid.HLSPlaylistURL != "https://cdn.example/mv/1800123456.m3u8" || vid.KeyServerURL != "" {
+			t.Fatalf("WebPlayback = (%+v, %v)", vid, err)
+		}
+		licPR, err := c.AcquireLicense(WithRegion(context.Background(), "jp"), "1800123456", ampapi.KeySystemPlayReady, "data:pr", []byte("ch"))
+		if err != nil || string(licPR) != "legacy-lic-pr" {
+			t.Fatalf("AcquireLicense(PR) = (%q, %v)", licPR, err)
+		}
+		licWV, err := c.AcquireLicense(WithRegion(context.Background(), "jp"), "1800123456", ampapi.KeySystemWidevine, "data:wv", []byte("ch"))
+		if err != nil || string(licWV) != "legacy-lic-wv" {
+			t.Fatalf("AcquireLicense(WV) = (%q, %v)", licWV, err)
+		}
+	})
+
+	t.Run("AMDL-Web wrapper manager without capabilities unlocks baseline and keeps LoginSupported", func(t *testing.T) {
+		t.Parallel()
+		var totalReqs atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			totalReqs.Add(1)
+			if r.URL.Path != "/status" {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0, "msg": "SUCCESS",
+				"data": map[string]any{
+					"regions":     []string{"jp"},
+					"clientCount": 1,
+					"ready":       true,
+					"instances": []map[string]any{
+						{"id": "acc-1", "region": "jp", "name": "test@example.com", "ready": true},
+					},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		c, err := NewClient(Config{Address: srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		st, err := c.Status(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if totalReqs.Load() != 1 {
+			t.Fatalf("totalReqs = %d, want 1", totalReqs.Load())
+		}
+		if !st.LoginSupported || st.Capabilities == nil || !st.Capabilities.WebPlayback || !st.Capabilities.License ||
+			!slices.Equal(st.Capabilities.LicenseDRMTypes, []string{"wv", "pr"}) {
+			t.Fatalf("wrapper-manager status mismatch: %+v", st)
+		}
+		if !c.SupportsWebPlayback() || !c.SupportsLicense("wv") || !c.SupportsLicense("pr") || c.SupportsCompactKey() {
+			t.Fatalf("wrapper-manager caps mismatch: %+v", c.Capabilities())
+		}
+	})
+
+	t.Run("AMDL-Web native-lite partial capabilities preserves compactKey and unlocks baseline webPlayback+license", func(t *testing.T) {
+		t.Parallel()
+		var totalReqs atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			totalReqs.Add(1)
+			if r.URL.Path != "/status" {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0, "msg": "SUCCESS",
+				"data": map[string]any{
+					"regions":  []string{"jp"},
+					"keyEpoch": 3,
+					"capabilities": map[string]any{
+						"key":        true,
+						"keyFormats": []string{"aes128cbc", "x86"},
+					},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		c, err := NewClient(Config{Address: srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		st, err := c.Status(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if totalReqs.Load() != 1 {
+			t.Fatalf("totalReqs = %d, want 1", totalReqs.Load())
+		}
+		if st.Capabilities == nil || !st.Capabilities.SupportsCompactKey() ||
+			!st.Capabilities.WebPlayback || !st.Capabilities.License ||
+			!slices.Equal(st.Capabilities.LicenseDRMTypes, []string{"wv", "pr"}) ||
+			st.Capabilities.MVFairPlayKey || st.Capabilities.Classic {
+			t.Fatalf("native-lite Status.Capabilities mismatch: %+v", st.Capabilities)
+		}
+		if !c.SupportsCompactKey() || !c.SupportsWebPlayback() || !c.SupportsLicense("pr") || !c.SupportsLicense("wv") ||
+			c.SupportsMVFairPlayKey() || c.SupportsClassic() {
+			t.Fatalf("native-lite client caps mismatch: %+v", c.Capabilities())
+		}
+	})
+
+	t.Run("explicit hiro-manager license=false and webPlayback=false stay strictly locked", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0, "msg": "SUCCESS",
+				"data": map[string]any{
+					"ready":   true,
+					"regions": []string{"jp"},
+					"capabilities": map[string]any{
+						"key":             true,
+						"keyFormats":      []string{"aes128cbc"},
+						"webPlayback":     true,
+						"license":         false,
+						"licenseDrmTypes": []string{},
+						"mvFairPlayKey":   true,
+						"classic":         true,
+					},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		c, err := NewClient(Config{Address: srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		st, err := c.Status(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Capabilities == nil || st.Capabilities.License || len(st.Capabilities.LicenseDRMTypes) != 0 {
+			t.Fatalf("explicit license=false was overridden: %+v", st.Capabilities)
+		}
+		if !c.SupportsWebPlayback() || c.SupportsLicense("") || !c.SupportsMVFairPlayKey() || !c.SupportsClassic() {
+			t.Fatalf("explicit license=false caps mismatch: %+v", c.Capabilities())
+		}
+	})
+
+	t.Run("lazy route-404/405 demotes missing endpoints on deprecated relays without false-demoting per-track 404s", func(t *testing.T) {
+		t.Parallel()
+		var mode atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/status":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0, "msg": "SUCCESS",
+					"data": map[string]any{
+						"ready":   mode.Load() != 2,
+						"regions": []string{"jp"},
+						"capabilities": map[string]any{
+							"key":        true,
+							"keyFormats": []string{"aes128cbc"},
+						},
+					},
+				})
+			case "/webplayback":
+				if mode.Load() == 0 {
+					// Per-track Apple miss (like wrapper-lite): must NOT demote webPlayback.
+					_ = json.NewEncoder(w).Encode(map[string]any{"code": 404, "msg": "webplayback not available"})
+					return
+				}
+				// Deprecated relay route-missing 404: MUST demote inferred webPlayback.
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 404, "msg": "Endpoint not found"})
+			case "/license":
+				// Deprecated relay 405 Method Not Allowed: MUST demote inferred license.
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 405, "msg": "Method not allowed"})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c, err := NewClient(Config{Address: srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		if _, err := c.Status(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if !c.SupportsWebPlayback() || !c.SupportsLicense("wv") {
+			t.Fatalf("expected inferred baseline webPlayback+license: %+v", c.Capabilities())
+		}
+
+		// Per-track miss must NOT demote webPlayback.
+		if _, err := c.WebPlayback(context.Background(), "111"); err == nil {
+			t.Fatal("expected error for missing track")
+		}
+		if !c.SupportsWebPlayback() {
+			t.Fatal("per-track 404 falsely demoted inferred webPlayback")
+		}
+
+		// Route-missing 404 / 405 lazily demotes inferred capabilities and persists across /status.
+		mode.Store(1)
+		if _, err := c.WebPlayback(context.Background(), "222"); err == nil {
+			t.Fatal("expected 404 from deprecated relay /webplayback")
+		}
+		if _, err := c.AcquireLicense(context.Background(), "222", ampapi.KeySystemWidevine, "skd://k", []byte("ch")); err == nil {
+			t.Fatal("expected 405 from deprecated relay /license")
+		}
+		if c.SupportsWebPlayback() || c.SupportsLicense("") {
+			t.Fatalf("route-missing 404/405 did not demote inferred capabilities: %+v", c.Capabilities())
+		}
+		st, err := c.Status(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Capabilities == nil || st.Capabilities.WebPlayback || st.Capabilities.License || !c.SupportsCompactKey() {
+			t.Fatalf("demoted capabilities resurrected on next /status: %+v", st.Capabilities)
+		}
+
+		// ready:false resets demotion latch so an upgraded backend gets a clean slate.
+		mode.Store(2)
+		if _, err := c.Status(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		mode.Store(0)
+		if _, err := c.Status(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if !c.SupportsWebPlayback() || !c.SupportsLicense("pr") {
+			t.Fatalf("ready:false->true did not reset demotion latch: %+v", c.Capabilities())
+		}
+	})
 }
