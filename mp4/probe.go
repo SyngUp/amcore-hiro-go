@@ -213,6 +213,8 @@ func readTrakVideoEntriesAt(r io.ReaderAt, start, end int64) ([]videoEntryMeta, 
 	)
 	if stszStart, stszEnd, stszHdr, hasStsz, err := findMP4ChildBoxAt(r, stblStart+stblHdr, stblEnd, "stsz"); err == nil && hasStsz {
 		sampleCount, videoBytes = readStszSummaryAt(r, stszStart+stszHdr, stszEnd)
+	} else if stz2Start, stz2End, stz2Hdr, hasStz2, err := findMP4ChildBoxAt(r, stblStart+stblHdr, stblEnd, "stz2"); err == nil && hasStz2 {
+		sampleCount, videoBytes = readStz2SummaryAt(r, stz2Start+stz2Hdr, stz2End)
 	}
 	stsdStart, stsdEnd, stsdHdr, ok, err := findMP4ChildBoxAt(r, stblStart+stblHdr, stblEnd, "stsd")
 	if err != nil || !ok {
@@ -440,6 +442,75 @@ func readStszSummaryAt(r io.ReaderAt, body, end int64) (sampleCount uint32, tota
 		}
 		for i := int64(0); i+4 <= n; i += 4 {
 			sum += uint64(binary.BigEndian.Uint32(buf[i : i+4]))
+		}
+		off += n
+		rem -= n
+	}
+	return count, sum
+}
+
+// readStz2SummaryAt reads sample_count and total video sample bytes from a
+// compact stz2 FullBox body (ISO/IEC 14496-12 §8.7.3.3) using bounded chunks.
+func readStz2SummaryAt(r io.ReaderAt, body, end int64) (sampleCount uint32, totalBytes uint64) {
+	if body+12 > end {
+		return 0, 0
+	}
+	var hdr [12]byte
+	if _, err := r.ReadAt(hdr[:], body); err != nil {
+		return 0, 0
+	}
+	fieldSize := hdr[7]
+	count := binary.BigEndian.Uint32(hdr[8:12])
+	if count == 0 || (fieldSize != 4 && fieldSize != 8 && fieldSize != 16) {
+		return 0, 0
+	}
+	var tableBytes int64
+	switch fieldSize {
+	case 4:
+		tableBytes = (int64(count) + 1) / 2
+	case 8:
+		tableBytes = int64(count)
+	case 16:
+		tableBytes = int64(count) * 2
+	}
+	avail := end - (body + 12)
+	if avail < tableBytes || tableBytes > maxProbeStszBytes {
+		return count, 0
+	}
+	const chunkSize = 16 * 1024
+	var buf [chunkSize]byte
+	off := body + 12
+	rem := tableBytes
+	var sum uint64
+	var seen uint64
+	total := uint64(count)
+	for rem > 0 {
+		n := min(rem, int64(len(buf)))
+		if fieldSize == 16 && n%2 != 0 {
+			n--
+		}
+		if _, err := r.ReadAt(buf[:n], off); err != nil {
+			return count, 0
+		}
+		switch fieldSize {
+		case 16:
+			for i := int64(0); i+2 <= n; i += 2 {
+				sum += uint64(binary.BigEndian.Uint16(buf[i : i+2]))
+			}
+		case 8:
+			for i := int64(0); i < n; i++ {
+				sum += uint64(buf[i])
+			}
+		case 4:
+			for i := int64(0); i < n && seen < total; i++ {
+				b := buf[i]
+				sum += uint64(b >> 4)
+				seen++
+				if seen < total {
+					sum += uint64(b & 0x0f)
+					seen++
+				}
+			}
 		}
 		off += n
 		rem -= n

@@ -520,3 +520,207 @@ func TestPatchClassicCodecBoxesPreservesFrmaHEVC(t *testing.T) {
 		t.Fatalf("expected drmi and sinf to be rewritten")
 	}
 }
+
+func buildStz2ClassicAudioMP4(t *testing.T, fieldSize uint8, audSamples [][]byte, ak, aiv []byte) []byte {
+	t.Helper()
+	encryptAudio := func(s []byte) []byte {
+		out := bytes.Clone(s)
+		nblk := (len(out) / 16) * 16
+		if nblk > 0 {
+			blk, _ := aes.NewCipher(ak)
+			cipher.NewCBCEncrypter(blk, aiv).CryptBlocks(out[:nblk], out[:nblk])
+		}
+		return out
+	}
+	ftypPayload := append([]byte("M4P "), 0, 0, 0, 0)
+	ftypPayload = append(ftypPayload, []byte("M4P mp42isom")...)
+	ftyp := makeTestBox("ftyp", ftypPayload)
+
+	var mdatPayload []byte
+	var encSamples [][]byte
+	for _, s := range audSamples {
+		enc := encryptAudio(s)
+		encSamples = append(encSamples, enc)
+		mdatPayload = append(mdatPayload, enc...)
+	}
+
+	buildMoov := func(baseOffset uint32) []byte {
+		hdlrP := make([]byte, 16)
+		copy(hdlrP[8:12], "soun")
+		hdlr := makeTestBox("hdlr", hdlrP)
+		sinf := makeTestBox("sinf", makeTestBox("frma", []byte("mp4a")))
+		entryBody := append(make([]byte, 28), sinf...)
+		entry := makeTestBox("drms", entryBody)
+		stsdP := make([]byte, 8)
+		binary.BigEndian.PutUint32(stsdP[4:8], 1)
+		stsd := makeTestBox("stsd", append(stsdP, entry...))
+
+		stz2P := make([]byte, 12)
+		stz2P[7] = fieldSize
+		binary.BigEndian.PutUint32(stz2P[8:12], uint32(len(encSamples)))
+		switch fieldSize {
+		case 16:
+			for _, s := range encSamples {
+				var b [2]byte
+				binary.BigEndian.PutUint16(b[:], uint16(len(s)))
+				stz2P = append(stz2P, b[:]...)
+			}
+		case 8:
+			for _, s := range encSamples {
+				stz2P = append(stz2P, byte(len(s)))
+			}
+		case 4:
+			for i := 0; i < len(encSamples); i += 2 {
+				hi := byte(len(encSamples[i])) & 0x0f
+				var lo byte
+				if i+1 < len(encSamples) {
+					lo = byte(len(encSamples[i+1])) & 0x0f
+				}
+				stz2P = append(stz2P, (hi<<4)|lo)
+			}
+		default:
+			t.Fatalf("unsupported test fieldSize %d", fieldSize)
+		}
+		stz2 := makeTestBox("stz2", stz2P)
+
+		stscP := make([]byte, 20)
+		binary.BigEndian.PutUint32(stscP[4:8], 1)
+		binary.BigEndian.PutUint32(stscP[8:12], 1)
+		binary.BigEndian.PutUint32(stscP[12:16], uint32(len(encSamples)))
+		binary.BigEndian.PutUint32(stscP[16:20], 1)
+		stsc := makeTestBox("stsc", stscP)
+
+		stcoP := make([]byte, 12)
+		binary.BigEndian.PutUint32(stcoP[4:8], 1)
+		binary.BigEndian.PutUint32(stcoP[8:12], baseOffset)
+		stco := makeTestBox("stco", stcoP)
+
+		stbl := makeTestBox("stbl", append(append(append(stsd, stz2...), stsc...), stco...))
+		mdia := makeTestBox("mdia", append(hdlr, makeTestBox("minf", stbl)...))
+		return makeTestBox("moov", makeTestBox("trak", mdia))
+	}
+
+	probeMoov := buildMoov(0)
+	mdatDataOff := uint32(len(ftyp) + len(probeMoov) + 8)
+	moov := buildMoov(mdatDataOff)
+	mdat := makeTestBox("mdat", mdatPayload)
+	out := append([]byte(nil), ftyp...)
+	out = append(out, moov...)
+	out = append(out, mdat...)
+	return out
+}
+
+func TestDecryptClassicMP4Stz2FieldSizesAndErrors(t *testing.T) {
+	t.Parallel()
+	ka := bytes.Repeat([]byte{0x12}, 16)
+	iva := bytes.Repeat([]byte{0x34}, 16)
+	keys := map[string]TrackKey{"audio": {Key: ka, IV: iva}}
+
+	cases := []struct {
+		name      string
+		fieldSize uint8
+		samples   [][]byte
+	}{
+		{
+			name:      "16bit_lwhq",
+			fieldSize: 16,
+			samples:   [][]byte{bytes.Repeat([]byte("LWHQ_FRAME_0____"), 20), append(bytes.Repeat([]byte("LWHQ_FRAME_1____"), 18), "END"...)},
+		},
+		{
+			name:      "8bit_lw",
+			fieldSize: 8,
+			samples:   [][]byte{bytes.Repeat([]byte("LW_SAMPLE_0_____"), 4), []byte("SHORT7B"), bytes.Repeat([]byte("LW_SAMPLE_2_____"), 2)},
+		},
+		{
+			name:      "4bit_odd_count",
+			fieldSize: 4,
+			samples:   [][]byte{[]byte("123456789012345"), []byte("ABCDEF"), []byte("123456789")},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			enc := buildStz2ClassicAudioMP4(t, tc.fieldSize, tc.samples, ka, iva)
+			if bytes.Contains(enc, []byte("stsz")) || !bytes.Contains(enc, []byte("stz2")) {
+				t.Fatalf("expected synthetic container to use stz2 only")
+			}
+
+			dec, stats, err := DecryptMP4(enc, keys, true)
+			if err != nil {
+				t.Fatalf("DecryptMP4(stz2/%d): %v", tc.fieldSize, err)
+			}
+			if stats.BoxesPatched["mp4a"] != 1 || stats.BoxesPatched["free"] != 1 {
+				t.Fatalf("unexpected patch stats: %+v", stats)
+			}
+			spans, err := listTrackSamples(dec, "soun")
+			if err != nil {
+				t.Fatalf("listTrackSamples: %v", err)
+			}
+			if len(spans) != len(tc.samples) {
+				t.Fatalf("sample count = %d, want %d", len(spans), len(tc.samples))
+			}
+			for i, sp := range spans {
+				got := dec[sp.Offset : sp.Offset+sp.Size]
+				if !bytes.Equal(got, tc.samples[i]) {
+					t.Fatalf("sample[%d] mismatch: got %q, want %q", i, got, tc.samples[i])
+				}
+			}
+
+			// DecryptMP4Stream and OpenRandomAccess must produce bit-identical output.
+			var streamOut bytes.Buffer
+			if _, err := DecryptMP4Stream(context.Background(), struct{ io.Reader }{bytes.NewReader(enc)}, &streamOut, keys, DecryptStreamOptions{}); err != nil {
+				t.Fatalf("DecryptMP4Stream(stz2/%d): %v", tc.fieldSize, err)
+			}
+			if !bytes.Equal(streamOut.Bytes(), dec) {
+				t.Fatalf("DecryptMP4Stream(stz2/%d) mismatch vs DecryptMP4", tc.fieldSize)
+			}
+			ra, err := OpenRandomAccess(context.Background(), ReaderAtSource(bytes.NewReader(enc)), int64(len(enc)), keys, RandomAccessOptions{})
+			if err != nil {
+				t.Fatalf("OpenRandomAccess(stz2/%d): %v", tc.fieldSize, err)
+			}
+			raBuf := make([]byte, len(dec))
+			if _, err := io.ReadFull(io.NewSectionReader(ra, 0, int64(len(dec))), raBuf); err != nil {
+				t.Fatalf("RandomAccessReader ReadFull: %v", err)
+			}
+			if !bytes.Equal(raBuf, dec) {
+				t.Fatalf("RandomAccessReader(stz2/%d) mismatch vs DecryptMP4", tc.fieldSize)
+			}
+		})
+	}
+
+	// Error cases: unsupported field_size and truncated / crafted OOM sample_count.
+	base := buildStz2ClassicAudioMP4(t, 16, [][]byte{bytes.Repeat([]byte{0xAA}, 32)}, ka, iva)
+	idx := bytes.Index(base, []byte("stz2"))
+	if idx < 0 {
+		t.Fatal("missing stz2 in base test fixture")
+	}
+
+	badField := bytes.Clone(base)
+	badField[idx+4+7] = 12
+	if _, _, err := DecryptMP4(badField, keys, true); err == nil {
+		t.Fatal("expected error for unsupported stz2 field_size=12")
+	}
+
+	trunc := bytes.Clone(base)
+	binary.BigEndian.PutUint32(trunc[idx+4+8:idx+4+12], 0xFFFFFFFF)
+	if _, _, err := DecryptMP4(trunc, keys, true); err == nil {
+		t.Fatal("expected error for truncated/crafted stz2 sample_count=0xFFFFFFFF")
+	}
+
+	// Over-mapped stsc (stz2.sample_count=1 while stsc maps 2) and declared-0 with mapped samples must fail.
+	twoSamples := buildStz2ClassicAudioMP4(t, 16, [][]byte{bytes.Repeat([]byte{0xAA}, 32), bytes.Repeat([]byte{0xBB}, 32)}, ka, iva)
+	twoIdx := bytes.Index(twoSamples, []byte("stz2"))
+	if twoIdx < 0 {
+		t.Fatal("missing stz2 in two-sample fixture")
+	}
+	overMapped := bytes.Clone(twoSamples)
+	binary.BigEndian.PutUint32(overMapped[twoIdx+4+8:twoIdx+4+12], 1)
+	if _, _, err := DecryptMP4(overMapped, keys, true); err == nil {
+		t.Fatal("expected error when stz2.sample_count=1 < stsc mapped=2")
+	}
+	zeroMapped := bytes.Clone(twoSamples)
+	binary.BigEndian.PutUint32(zeroMapped[twoIdx+4+8:twoIdx+4+12], 0)
+	if _, _, err := DecryptMP4(zeroMapped, keys, true); err == nil {
+		t.Fatal("expected error when stz2.sample_count=0 while stsc maps 2 samples")
+	}
+}
