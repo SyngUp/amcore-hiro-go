@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
@@ -15,11 +16,12 @@ concurrency:
 jobs:
   changes:
     name: Changes
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.detect.outputs.code }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 2
           persist-credentials: false
@@ -76,12 +78,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - uses: ./.github/actions/gstreamer
+        with:
+          phase: start
       - uses: ./.github/actions/go
         with:
           scope: build
+          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/gstreamer
+        with:
+          phase: wait
           save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Run format, vet, tags & cross-platform build checks
         run: bash scripts/ci-check.sh --job lint-build
@@ -93,7 +102,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 2
           persist-credentials: false
@@ -118,7 +127,8 @@ jobs:
         if: steps.contracts.outputs.run == 'true'
         with:
           scope: contracts
-          save: false
+          mod-scope: contracts
+          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Test candidate modules against downstream main branches
         if: steps.contracts.outputs.run == 'true'
         env:
@@ -128,14 +138,27 @@ jobs:
           set -euo pipefail
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
-          git clone --depth=1 --branch main https://github.com/LYJW131/ringo.git "$tmp/ringo"
-          git clone --depth=1 --branch main https://github.com/AMDL-Web/apple-music-downloader.git "$tmp/amdl"
-          # The rehearsal uses only file proxies. Prime all four modules on cold runners.
+          git clone --depth=1 --branch main https://github.com/LYJW131/ringo.git "$tmp/ringo" &
+          pid_ringo=$!
+          git clone --depth=1 --branch main https://github.com/AMDL-Web/apple-music-downloader.git "$tmp/amdl" &
+          pid_amdl=$!
+          wait "$pid_ringo"
+          wait "$pid_amdl"
+
+          # The rehearsal uses only file proxies. Prime all four modules plus the
+          # upstream mygo module (which a fresh consumer does not inherit via replace).
+          mygo_mod=$(go -C player list -m -f '{{.Path}}@{{.Version}}' github.com/egoist/mygo)
+          dl_pids=()
           for dir in . player "$tmp/ringo" "$tmp/amdl"; do
-            go -C "$dir" mod download
+            go -C "$dir" mod download &
+            dl_pids+=("$!")
           done
-          # A fresh consumer does not inherit the player's MyGo replacement.
-          go mod download "$(go -C player list -m -f '{{.Path}}@{{.Version}}' github.com/egoist/mygo)"
+          go mod download "$mygo_mod" &
+          dl_pids+=("$!")
+          for pid in "${dl_pids[@]}"; do
+            wait "$pid"
+          done
+
           bash scripts/check-candidate.sh --test v1.99.0-ci v1.99.0-ci "$tmp/ringo" "$tmp/amdl"
 
   race:
@@ -145,13 +168,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - uses: ./.github/actions/gstreamer
+        with:
+          phase: start
       - uses: ./.github/actions/go
         with:
           scope: race
           save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/gstreamer
+        with:
+          phase: wait
+          save: 'false'
       - name: Test all modules with -race in parallel (workspace)
         env:
           CI_RERUN_FAILS: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '1' || '0' }}

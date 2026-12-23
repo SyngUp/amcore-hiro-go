@@ -161,6 +161,8 @@ for version in ${COMPAT_PLAYERS:-}; do
   [[ $(go -C "$dest" list -mod=readonly -m -f '{{.Version}}' "$module/player") == "$version" ]]
 done
 
+consumer_dirs=()
+consumer_labels=()
 for consumer in "$@"; do
   dest=$(mktemp -d "$tmp/consumer.XXXXXX")
   top=$(git -C "$consumer" rev-parse --show-toplevel)
@@ -179,8 +181,38 @@ for consumer in "$@"; do
       echo "warning: consumer $consumer HEAD ($commit) does not contain origin/main (allowed by ALLOW_STALE_CONSUMER=1)" >&2
     fi
   fi
-  echo "Checking $consumer ($commit)"
   # Archive from the repository root so a nested module keeps its prefix.
   git -C "$top" archive "$commit" | tar -xf - -C "$dest"
-  check_consumer "$dest/$(git -C "$consumer" rev-parse --show-prefix)"
+  consumer_dirs+=("$dest/$(git -C "$consumer" rev-parse --show-prefix)")
+  consumer_labels+=("$consumer ($commit)")
 done
+
+if (( ${#consumer_dirs[@]} <= 1 )); then
+  for i in "${!consumer_dirs[@]}"; do
+    echo "Checking ${consumer_labels[$i]}"
+    check_consumer "${consumer_dirs[$i]}"
+  done
+else
+  pids=()
+  logs=()
+  for i in "${!consumer_dirs[@]}"; do
+    log="$tmp/consumer-${i}.log"
+    logs+=("$log")
+    (
+      export GOMODCACHE="$tmp/modules-${i}"
+      echo "Checking ${consumer_labels[$i]}"
+      check_consumer "${consumer_dirs[$i]}"
+    ) >"$log" 2>&1 &
+    pids+=("$!")
+  done
+  failed=0
+  for i in "${!pids[@]}"; do
+    if wait "${pids[$i]}"; then
+      cat "${logs[$i]}"
+    else
+      cat "${logs[$i]}" >&2
+      failed=1
+    fi
+  done
+  exit "$failed"
+fi

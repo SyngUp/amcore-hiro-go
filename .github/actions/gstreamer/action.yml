@@ -1,0 +1,155 @@
+name: Set up GStreamer AAC plugins with weekly .deb cache
+description: >-
+  Installs gstreamer1.0-plugins-base and gstreamer1.0-libav on Linux runners
+  for native player AAC tests. `start` restores a weekly cache of verified
+  Ubuntu .deb archives (never dpkg state, so apt still verifies every package
+  against the signed Ubuntu index) and runs apt-get in the background while Go
+  sets up; `wait` blocks until ready and saves the .deb cache when enabled.
+
+inputs:
+  phase:
+    description: start or wait
+    required: true
+  save:
+    description: >-
+      Whether the `wait` phase should save downloaded .deb packages to the
+      weekly cache ('true' or 'false').
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve Ubuntu cache key
+      id: os
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        codename=$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-ubuntu}")
+        week=$(date -u +%G-W%V)
+        {
+          echo "codename=$codename"
+          echo "week=$week"
+          echo "deb_dir=$RUNNER_TEMP/gstreamer-debs"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Restore cached GStreamer .deb archives
+      id: restore
+      if: runner.os == 'Linux' && inputs.phase == 'start'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: ${{ steps.os.outputs.deb_dir }}
+        key: apt-gstreamer-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.os.outputs.codename }}-${{ steps.os.outputs.week }}
+        restore-keys: |
+          apt-gstreamer-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.os.outputs.codename }}-
+
+    - name: Install GStreamer plugins in the background
+      if: runner.os == 'Linux' && inputs.phase == 'start'
+      shell: bash
+      env:
+        DEB_DIR: ${{ steps.os.outputs.deb_dir }}
+        CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
+      run: |
+        set -euo pipefail
+        rm -f "$RUNNER_TEMP/gstreamer.rc" "$RUNNER_TEMP/gstreamer.cache-hit"
+        if [ "$CACHE_HIT" = "true" ]; then
+          touch "$RUNNER_TEMP/gstreamer.cache-hit"
+        fi
+        mkdir -p "$DEB_DIR/partial"
+        nohup setsid bash -c '
+          set -u
+          export DEBIAN_FRONTEND=noninteractive
+          deb_dir="$DEB_DIR"
+          src_dir="$RUNNER_TEMP/gstreamer-apt-sources"
+          rm -rf "$src_dir"
+          mkdir -p "$src_dir" "$deb_dir/partial"
+          apt_opts=(
+            -o Acquire::http::Timeout=15
+            -o Acquire::https::Timeout=15
+            -o Acquire::Retries=2
+            -o Acquire::ForceIPv4=true
+            -o Acquire::Languages=none
+            -o Dpkg::Lock::Timeout=60
+            -o Dir::Cache::archives="$deb_dir"
+            -o APT::Keep-Downloaded-Packages=true
+          )
+
+          rc=1
+          for attempt in 1 2 3; do
+            echo "=== gstreamer install attempt $attempt ($(date -u +%H:%M:%SZ)) ==="
+            if [ "$attempt" -gt 1 ]; then
+              sudo dpkg --configure -a || true
+            fi
+
+            fallback_uri=""
+            update_timeout=45
+            install_timeout=90
+            if [ "$attempt" -eq 2 ]; then
+              fallback_uri="http://archive.ubuntu.com/ubuntu/"
+              update_timeout=60
+              install_timeout=120
+            elif [ "$attempt" -eq 3 ]; then
+              fallback_uri="http://us.archive.ubuntu.com/ubuntu/"
+              update_timeout=90
+              install_timeout=150
+            fi
+
+            src_args=()
+            if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+              rm -f "$src_dir"/*
+              cp /etc/apt/sources.list.d/ubuntu.sources "$src_dir/ubuntu.sources"
+              if [ -n "$fallback_uri" ]; then
+                sed -i "/security\.ubuntu\.com/!s|^URIs:.*|URIs: ${fallback_uri}|" "$src_dir/ubuntu.sources"
+              fi
+              src_args=(-o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts="$src_dir")
+            elif [ -f /etc/apt/sources.list ]; then
+              rm -f "$src_dir"/*
+              cp /etc/apt/sources.list "$src_dir/sources.list"
+              if [ -n "$fallback_uri" ]; then
+                sed -i "/security\.ubuntu\.com/!s|https\?://[^ ]*/ubuntu/\?|${fallback_uri}|g" "$src_dir/sources.list"
+              fi
+              src_args=(-o Dir::Etc::sourcelist="$src_dir/sources.list" -o Dir::Etc::sourceparts="-")
+            fi
+
+            if timeout --kill-after=10 "$update_timeout" sudo -E apt-get "${apt_opts[@]}" "${src_args[@]}" update -q &&
+              timeout --kill-after=10 "$install_timeout" sudo -E apt-get "${apt_opts[@]}" "${src_args[@]}" install -y -q --no-install-recommends --fix-missing gstreamer1.0-plugins-base gstreamer1.0-libav; then
+              rc=0
+              break
+            fi
+            echo "gstreamer install attempt $attempt failed" >&2
+            sleep 3
+          done
+          rm -rf "$src_dir"
+          echo "$rc" >"$RUNNER_TEMP/gstreamer.rc"' >"$RUNNER_TEMP/gstreamer.log" 2>&1 &
+
+    - name: Wait for GStreamer plugins
+      id: wait
+      if: runner.os == 'Linux' && inputs.phase == 'wait'
+      shell: bash
+      env:
+        DEB_DIR: ${{ steps.os.outputs.deb_dir }}
+      run: |
+        set -euo pipefail
+        for _ in $(seq 600); do
+          [ -f "$RUNNER_TEMP/gstreamer.rc" ] && break
+          sleep 1
+        done
+        if [ "$(cat "$RUNNER_TEMP/gstreamer.rc" 2>/dev/null || true)" != "0" ]; then
+          echo "::error::GStreamer plugins did not install within ten minutes (three attempts), or failed"
+          tail -40 "$RUNNER_TEMP/gstreamer.log" || true
+          exit 1
+        fi
+        sudo rm -rf "$DEB_DIR/partial" "$DEB_DIR/lock" || true
+        if [ -f "$RUNNER_TEMP/gstreamer.cache-hit" ]; then
+          echo "need_save=false" >> "$GITHUB_OUTPUT"
+        else
+          echo "need_save=true" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Save GStreamer .deb cache
+      if: runner.os == 'Linux' && inputs.phase == 'wait' && inputs.save == 'true' && steps.wait.outputs.need_save == 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      continue-on-error: true
+      with:
+        path: ${{ steps.os.outputs.deb_dir }}
+        key: apt-gstreamer-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.os.outputs.codename }}-${{ steps.os.outputs.week }}
