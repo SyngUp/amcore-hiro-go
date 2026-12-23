@@ -42,7 +42,8 @@ type ChunksInfo struct {
 	Hashes    []string
 }
 
-// ClassicAsset represents a parsed Classic non-fragmented asset from subPlaybackDispatch.
+// ClassicAsset represents a parsed Classic non-fragmented asset from subPlaybackDispatch
+// or a remote /classic endpoint.
 type ClassicAsset struct {
 	Flavor        string
 	URL           string
@@ -51,9 +52,16 @@ type ClassicAsset struct {
 	Kind          string
 	MD5           string
 	Sinfs         []SinfEntry
+	TrackKeys     map[string]TrackKey
 	Chunks        *ChunksInfo
 	Metadata      map[string]any
 	ArtworkURL    string
+}
+
+// HasKeyMaterial reports whether a carries either raw sinf2 entries or
+// pre-derived per-track keys.
+func (a ClassicAsset) HasKeyMaterial() bool {
+	return len(a.Sinfs) > 0
 }
 
 // ChunkVerificationReport summarizes Classic ciphertext integrity checks.

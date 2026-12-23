@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/classic"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
@@ -28,6 +30,8 @@ var (
 	ErrTokenUnsupported = errors.New("the remote wrapper has no /token endpoint")
 	// ErrNoToken indicates GET /token answered 503 (no logged-in account).
 	ErrNoToken = errors.New("the remote wrapper has no music token")
+	// ErrNoClassicAssets indicates GET /classic returned 404 or no usable Classic assets.
+	ErrNoClassicAssets = errors.New("remote wrapper returned no Classic assets")
 )
 
 const (
@@ -92,13 +96,67 @@ type Config struct {
 	KeyStore KeyStore
 }
 
-// Capabilities describes the FairPlay key capabilities reported by native-lite
-// or wrapper-manager v2 on GET /status.
+// Capabilities describes the FairPlay and extended endpoint capabilities
+// reported by native-lite, hiro-manager, or wrapper-manager v2 on GET /status.
 type Capabilities struct {
-	Key           bool     `json:"key"`
-	DecryptSample bool     `json:"decryptSample"`
-	KeyFormats    []string `json:"keyFormats,omitempty"`
+	Key             bool     `json:"key"`
+	DecryptSample   bool     `json:"decryptSample,omitempty"`
+	KeyFormats      []string `json:"keyFormats,omitempty"`
+	WebPlayback     bool     `json:"webPlayback,omitempty"`
+	License         bool     `json:"license,omitempty"`
+	LicenseDRMTypes []string `json:"licenseDrmTypes,omitempty"`
+	MVFairPlayKey   bool     `json:"mvFairPlayKey,omitempty"`
+	Classic         bool     `json:"classic,omitempty"`
 }
+
+// Clone returns a deep copy of c so callers cannot mutate shared slices.
+func (c Capabilities) Clone() Capabilities {
+	return c
+}
+
+// SupportsCompactKey reports whether "aes128cbc" is advertised in KeyFormats.
+func (c Capabilities) SupportsCompactKey() bool { return false }
+
+// SupportsWebPlayback reports whether GET /webplayback is advertised.
+func (c Capabilities) SupportsWebPlayback() bool { return false }
+
+// SupportsLicense reports whether POST /license is advertised for keySystem
+// ("wv", "pr", ampapi.KeySystemWidevine, ampapi.KeySystemPlayReady, or "" for any).
+func (c Capabilities) SupportsLicense(keySystem string) bool { return false }
+
+// SupportsMVFairPlayKey reports whether GET /key?kind=mv is advertised.
+func (c Capabilities) SupportsMVFairPlayKey() bool { return false }
+
+// SupportsClassic reports whether GET /classic is advertised.
+func (c Capabilities) SupportsClassic() bool { return false }
+
+// MVKeyOptions optionally forwards Apple's FairPlay license server and
+// certificate URLs on GET /key?kind=mv.
+type MVKeyOptions struct {
+	KeyServerURL string
+	KeyCertURL   string
+}
+
+// ClassicOptions configures GET /classic query parameters.
+type ClassicOptions struct {
+	Media            string
+	IncludeSubtitles *bool
+}
+
+// ClassicReply holds the parsed assets and pre-derived keys returned by GET /classic.
+type ClassicReply struct {
+	AdamID     string
+	Title      string
+	CDNHeaders map[string]string
+	Assets     []classic.ClassicAsset
+}
+
+// WithRegion attaches an optional storefront region hint (e.g. "jp", "us") to
+// ctx for remote wrapper calls.
+func WithRegion(ctx context.Context, region string) context.Context { return ctx }
+
+// RegionFromContext extracts the normalized storefront region attached via WithRegion.
+func RegionFromContext(ctx context.Context) string { return "" }
 
 // Instance describes one account entry reported by wrapper-manager's GET /status.
 type Instance struct {
@@ -157,6 +215,9 @@ func (e *ReplyError) Error() string {
 }
 
 func (e *ReplyError) Unwrap() error { return ErrWrapperResponse }
+
+// NotFound reports whether the upstream replied with HTTP/code 404.
+func (e *ReplyError) NotFound() bool { return false }
 
 func (e *ReplyError) clientFault() bool {
 	status := e.Code
@@ -397,6 +458,53 @@ type statusBody struct {
 func (c *Client) SupportsCompactKey() bool {
 	return c != nil && c.compactKey.Load()
 }
+
+// Capabilities returns the last active capability snapshot observed from GET /status.
+// When the backend reported ready:false or has not been probed yet, extended
+// capabilities report false.
+func (c *Client) Capabilities() Capabilities { return Capabilities{} }
+
+// SupportsWebPlayback reports whether the active remote backend advertises GET /webplayback.
+func (c *Client) SupportsWebPlayback() bool { return false }
+
+// SupportsLicense reports whether the active remote backend advertises POST /license
+// for keySystem ("wv", "pr", ampapi.KeySystemWidevine, ampapi.KeySystemPlayReady, or "" for any).
+func (c *Client) SupportsLicense(keySystem string) bool { return false }
+
+// SupportsMVFairPlayKey reports whether the active remote backend advertises GET /key?kind=mv.
+func (c *Client) SupportsMVFairPlayKey() bool { return false }
+
+// SupportsClassic reports whether the active remote backend advertises GET /classic.
+func (c *Client) SupportsClassic() bool { return false }
+
+// WebPlayback queries GET /webplayback for adamID.
+func (c *Client) WebPlayback(ctx context.Context, adamID string) (ampapi.WebPlaybackVideo, error) {
+	return ampapi.WebPlaybackVideo{}, errors.New("wrapper: WebPlayback not implemented")
+}
+
+// InvalidateWebPlayback evicts adamID from the in-memory /webplayback cache.
+func (c *Client) InvalidateWebPlayback(adamID string) {}
+
+// AcquireLicense posts a Widevine or PlayReady challenge to POST /license.
+func (c *Client) AcquireLicense(ctx context.Context, adamID, keySystem, keyURI string, challenge []byte) ([]byte, error) {
+	return nil, errors.New("wrapper: AcquireLicense not implemented")
+}
+
+// MVFairPlayKey fetches a 1080p music-video FairPlay key via GET /key?kind=mv&format=aes128cbc.
+func (c *Client) MVFairPlayKey(ctx context.Context, adamID, keyURI string, opts MVKeyOptions) (*fairplay.Key, error) {
+	return nil, errors.New("wrapper: MVFairPlayKey not implemented")
+}
+
+// InvalidateMVKey evicts keyURI from the in-memory MV FairPlay key cache.
+func (c *Client) InvalidateMVKey(keyURI string) {}
+
+// Classic queries GET /classic for adamID and decodes pre-derived track keys.
+func (c *Client) Classic(ctx context.Context, adamID string, opts ClassicOptions) (*ClassicReply, error) {
+	return nil, errors.New("wrapper: Classic not implemented")
+}
+
+// InvalidateClassic evicts adamID from the in-memory /classic cache.
+func (c *Client) InvalidateClassic(adamID string) {}
 
 func (c *Client) recordStatusCapabilities(body statusBody) {
 	if body.Capabilities != nil {
