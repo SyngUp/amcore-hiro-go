@@ -92,6 +92,20 @@ func (l Library) AlbumURLs(ctx context.Context, libraryIDs []string) (map[string
 	})
 }
 
+// Song fetches one library song (i.*) together with its parent library album.
+func (l Library) Song(ctx context.Context, librarySongID string) (library.Song, error) {
+	return call(ctx, l.d, personal, func(ctx context.Context, token string) (library.Song, error) {
+		return l.api.Song(ctx, token, librarySongID)
+	})
+}
+
+// Album fetches one library album (l.*) together with all of its tracks.
+func (l Library) Album(ctx context.Context, libraryAlbumID string) (library.AlbumDetail, error) {
+	return call(ctx, l.d, personal, func(ctx context.Context, token string) (library.AlbumDetail, error) {
+		return l.api.Album(ctx, token, libraryAlbumID)
+	})
+}
+
 // Add returns the new library ID when the server supplies it.
 func (l Library) Add(ctx context.Context, song Song) (string, error) {
 	if !song.valid() || song.CatalogID == "" {

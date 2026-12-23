@@ -198,18 +198,59 @@ func (c *Client) PostWebPlayback(ctx context.Context, endpoint, mediaUserToken s
 	}, out)
 }
 
-// UploadAsset requests the unencrypted M4A asset URL of an uploaded library
-// song by its universalLibraryId. Apple answers a presigned blobstore URL,
-// normally valid for a day; matched DRM-protected M4P assets are ignored.
-func (c *Client) UploadAsset(ctx context.Context, mediaUserToken, libraryID string) (string, error) {
+// UploadAssetInfo describes an unencrypted blobstore asset and its
+// authoritative Apple metadata returned by webPlayback for an uploaded
+// library song (universalLibraryId).
+type UploadAssetInfo struct {
+	URL           string
+	FileExtension string
+	ArtworkURL    string
+	Name          string
+	ArtistName    string
+	AlbumName     string
+	AlbumArtist   string
+	ComposerName  string
+	Genre         string
+	TrackNumber   int
+	TrackCount    int
+	DiscNumber    int
+	DiscCount     int
+	Year          int
+	Explicit      int
+	DurationMS    int
+	BitRate       int // bits per second
+	SampleRate    int // Hz
+}
+
+// UploadAssetInfo requests the unencrypted blobstore asset URL and metadata of
+// an uploaded library song by its universalLibraryId. Apple answers a presigned
+// blobstore URL, normally valid for a day; matched DRM-protected M4P/M4V assets
+// are ignored.
+func (c *Client) UploadAssetInfo(ctx context.Context, mediaUserToken, libraryID string) (UploadAssetInfo, error) {
 	var out struct {
 		FailureType     json.RawMessage `json:"failureType"`
 		CustomerMessage string          `json:"customerMessage"`
 		SongList        []struct {
-			Assets []struct {
+			ArtworkURL string `json:"artworkURL"`
+			Assets     []struct {
 				URL      string `json:"URL"`
 				Metadata struct {
-					FileExtension string `json:"fileExtension"`
+					FileExtension      string `json:"fileExtension"`
+					ItemName           string `json:"itemName"`
+					ArtistName         string `json:"artistName"`
+					PlaylistName       string `json:"playlistName"`
+					PlaylistArtistName string `json:"playlistArtistName"`
+					ComposerName       string `json:"composerName"`
+					Genre              string `json:"genre"`
+					TrackNumber        int    `json:"trackNumber"`
+					TrackCount         int    `json:"trackCount"`
+					DiscNumber         int    `json:"discNumber"`
+					DiscCount          int    `json:"discCount"`
+					Year               int    `json:"year"`
+					Explicit           int    `json:"explicit"`
+					Duration           int    `json:"duration"`
+					BitRate            int    `json:"bitRate"`
+					SampleRate         int    `json:"sampleRate"`
 				} `json:"metadata"`
 			} `json:"assets"`
 		} `json:"songList"`
@@ -222,22 +263,57 @@ func (c *Client) UploadAsset(ctx context.Context, mediaUserToken, libraryID stri
 		payload["language"] = c.language
 	}
 	if err := c.PostWebPlayback(ctx, c.webPlaybackURL, mediaUserToken, payload, &out); err != nil {
-		return "", fmt.Errorf("webPlayback upload: %w", err)
+		return UploadAssetInfo{}, fmt.Errorf("webPlayback upload: %w", err)
 	}
 	if err := CheckPlaybackError(out.FailureType, out.CustomerMessage); err != nil {
-		return "", err
+		return UploadAssetInfo{}, err
 	}
 	for _, song := range out.SongList {
 		for _, asset := range song.Assets {
-			if asset.Metadata.FileExtension != "m4a" || asset.URL == "" {
+			ext := strings.ToLower(strings.TrimSpace(asset.Metadata.FileExtension))
+			if asset.URL == "" || ext == "" || ext == "m4p" || ext == "m4v" {
 				continue
 			}
 			if u, err := url.Parse(asset.URL); err == nil && u.Scheme == "https" && (strings.HasSuffix(u.Hostname(), ".blobstore.apple.com") || strings.HasSuffix(u.Hostname(), "-blobstore.apple.com")) {
-				return asset.URL, nil
+				br := asset.Metadata.BitRate
+				if br > 0 && br < 10000 {
+					br *= 1000
+				}
+				return UploadAssetInfo{
+					URL:           asset.URL,
+					FileExtension: ext,
+					ArtworkURL:    strings.TrimSpace(song.ArtworkURL),
+					Name:          strings.TrimSpace(asset.Metadata.ItemName),
+					ArtistName:    strings.TrimSpace(asset.Metadata.ArtistName),
+					AlbumName:     strings.TrimSpace(asset.Metadata.PlaylistName),
+					AlbumArtist:   strings.TrimSpace(asset.Metadata.PlaylistArtistName),
+					ComposerName:  strings.TrimSpace(asset.Metadata.ComposerName),
+					Genre:         strings.TrimSpace(asset.Metadata.Genre),
+					TrackNumber:   asset.Metadata.TrackNumber,
+					TrackCount:    asset.Metadata.TrackCount,
+					DiscNumber:    asset.Metadata.DiscNumber,
+					DiscCount:     asset.Metadata.DiscCount,
+					Year:          asset.Metadata.Year,
+					Explicit:      asset.Metadata.Explicit,
+					DurationMS:    asset.Metadata.Duration,
+					BitRate:       br,
+					SampleRate:    asset.Metadata.SampleRate,
+				}, nil
 			}
 		}
 	}
-	return "", NonRetryableError("Apple Music webPlayback returned no unencrypted upload asset")
+	return UploadAssetInfo{}, NonRetryableError("Apple Music webPlayback returned no unencrypted upload asset")
+}
+
+// UploadAsset requests the unencrypted asset URL of an uploaded library song by
+// its universalLibraryId. Apple answers a presigned blobstore URL, normally
+// valid for a day; matched DRM-protected M4P assets are ignored.
+func (c *Client) UploadAsset(ctx context.Context, mediaUserToken, libraryID string) (string, error) {
+	info, err := c.UploadAssetInfo(ctx, mediaUserToken, libraryID)
+	if err != nil {
+		return "", err
+	}
+	return info.URL, nil
 }
 
 func isWebPlaybackHLSURL(raw string) bool {

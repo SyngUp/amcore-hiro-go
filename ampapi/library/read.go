@@ -122,6 +122,180 @@ func (c *Client) SongsNewestFirst(ctx context.Context, mediaUserToken string, of
 	return songs, strings.TrimSpace(doc.Next) != "", nil
 }
 
+// Song fetches a single library song (i.*) together with its parent library
+// album via GET /v1/me/library/songs/{id}?include=albums,artists.
+func (c *Client) Song(ctx context.Context, mediaUserToken, librarySongID string) (Song, error) {
+	if err := c.requireClientAndToken(mediaUserToken); err != nil {
+		return Song{}, err
+	}
+	id := strings.TrimSpace(librarySongID)
+	if id == "" {
+		return Song{}, ampapi.NonRetryableError("library: song id is required")
+	}
+	params := url.Values{
+		"include": {"albums,artists"},
+	}
+	if lang := c.api.Language(); lang != "" {
+		params.Set("l", lang)
+	}
+	path := fmt.Sprintf("/v1/me/library/songs/%s", url.PathEscape(id))
+	var doc ampapi.Document
+	if err := c.api.DoJSON(ctx, ampapi.RequestOptions{
+		Method:         http.MethodGet,
+		PathOrURL:      path,
+		Query:          params,
+		MediaUserToken: mediaUserToken,
+	}, &doc); err != nil {
+		return Song{}, err
+	}
+	if len(doc.Data) == 0 || doc.Data[0] == nil {
+		return Song{}, &ampapi.RequestError{StatusCode: http.StatusNotFound, Path: path}
+	}
+	r := doc.Resolve(doc.Data[0])
+	if r == nil {
+		r = doc.Data[0]
+	}
+	a := r.Attrs()
+	s := Song{
+		ID:          r.ID,
+		CatalogID:   ampapi.ResolveSongID(r),
+		Name:        a.Name,
+		ArtistName:  a.ArtistName,
+		AlbumName:   a.AlbumName,
+		Genre:       ampapi.PrimaryGenre(a.GenreNames),
+		ReleaseDate: a.ReleaseDate,
+		DurationMS:  a.DurationInMillis,
+		TrackNumber: a.TrackNumber,
+		DiscNumber:  a.DiscNumber,
+		Uploaded:    ampapi.IsUploadedLibrarySong(r),
+	}
+	if !ampapi.IsCatalogID(s.CatalogID) {
+		s.CatalogID = ""
+	}
+	if a.Artwork != nil {
+		s.ArtworkURL = a.Artwork.URL
+	}
+	if albums := r.Related("albums").Data; len(albums) > 0 {
+		al := doc.Resolve(albums[0])
+		if al == nil {
+			al = albums[0]
+		}
+		if al != nil {
+			s.LibraryAlbumID = al.ID
+			s.AlbumName = firstNonEmpty(al.Attrs().Name, s.AlbumName)
+			s.AlbumArtist = al.Attrs().ArtistName
+			if s.ArtworkURL == "" && al.Attrs().Artwork != nil {
+				s.ArtworkURL = al.Attrs().Artwork.URL
+			}
+			if s.Genre == "" {
+				s.Genre = ampapi.PrimaryGenre(al.Attrs().GenreNames)
+			}
+		}
+	}
+	return s, nil
+}
+
+// Album fetches a library album (l.*) and all pages of its tracks via
+// GET /v1/me/library/albums/{id}?include=tracks,artists,catalog.
+func (c *Client) Album(ctx context.Context, mediaUserToken, libraryAlbumID string) (AlbumDetail, error) {
+	if err := c.requireClientAndToken(mediaUserToken); err != nil {
+		return AlbumDetail{}, err
+	}
+	id := strings.TrimSpace(libraryAlbumID)
+	if id == "" {
+		return AlbumDetail{}, ampapi.NonRetryableError("library: album id is required")
+	}
+	params := url.Values{
+		"include": {"tracks,artists,catalog"},
+	}
+	if lang := c.api.Language(); lang != "" {
+		params.Set("l", lang)
+	}
+	path := fmt.Sprintf("/v1/me/library/albums/%s", url.PathEscape(id))
+	var doc ampapi.Document
+	if err := c.api.DoJSON(ctx, ampapi.RequestOptions{
+		Method:         http.MethodGet,
+		PathOrURL:      path,
+		Query:          params,
+		MediaUserToken: mediaUserToken,
+	}, &doc); err != nil {
+		return AlbumDetail{}, err
+	}
+	if len(doc.Data) == 0 || doc.Data[0] == nil {
+		return AlbumDetail{}, &ampapi.RequestError{StatusCode: http.StatusNotFound, Path: path}
+	}
+	albumRes := doc.Resolve(doc.Data[0])
+	if albumRes == nil {
+		albumRes = doc.Data[0]
+	}
+	detail := AlbumDetail{
+		Item: ItemFromResource(&doc, albumRes),
+	}
+	tracksRel := albumRes.Related("tracks")
+	tracks := make([]Item, 0, max(len(tracksRel.Data), detail.TrackCount))
+	for _, ref := range tracksRel.Data {
+		r := doc.Resolve(ref)
+		if r == nil || strings.TrimSpace(r.ID) == "" {
+			return AlbumDetail{}, ErrUnstablePage
+		}
+		tracks = append(tracks, ItemFromResource(&doc, r))
+	}
+	next := strings.TrimSpace(tracksRel.Next)
+	if next != "" {
+		tracksPath := fmt.Sprintf("/v1/me/library/albums/%s/tracks", url.PathEscape(id))
+		base := url.Values{
+			"limit":   {strconv.Itoa(maxLibraryPageLimit)},
+			"include": {"catalog,artists"},
+		}
+		if lang := c.api.Language(); lang != "" {
+			base.Set("l", lang)
+		}
+		seen := make(map[string]struct{})
+		const maxPages = 50
+		for pageNum := 0; next != ""; pageNum++ {
+			if pageNum >= maxPages {
+				return AlbumDetail{}, ErrUnstablePage
+			}
+			target := ampapi.ContinueNextURL(next, base)
+			u, uerr := url.Parse(target)
+			if uerr != nil || u.EscapedPath() != tracksPath {
+				return AlbumDetail{}, ErrUnstablePage
+			}
+			if _, dup := seen[u.RawQuery]; dup {
+				return AlbumDetail{}, ErrUnstablePage
+			}
+			seen[u.RawQuery] = struct{}{}
+			var pageDoc ampapi.Document
+			if err := c.api.DoJSON(ctx, ampapi.RequestOptions{
+				Method:         http.MethodGet,
+				PathOrURL:      target,
+				MediaUserToken: mediaUserToken,
+			}, &pageDoc); err != nil {
+				if ampapi.IsNotFound(err) {
+					return AlbumDetail{}, ErrUnstablePage
+				}
+				return AlbumDetail{}, err
+			}
+			next = strings.TrimSpace(pageDoc.Next)
+			if pageDoc.Data == nil || (len(pageDoc.Data) == 0 && next != "") {
+				return AlbumDetail{}, ErrUnstablePage
+			}
+			for _, ref := range pageDoc.Data {
+				r := pageDoc.Resolve(ref)
+				if r == nil || strings.TrimSpace(r.ID) == "" {
+					return AlbumDetail{}, ErrUnstablePage
+				}
+				tracks = append(tracks, ItemFromResource(&pageDoc, r))
+			}
+		}
+	}
+	detail.Tracks = tracks
+	if detail.TrackCount == 0 {
+		detail.TrackCount = len(tracks)
+	}
+	return detail, nil
+}
+
 // AlbumTracks reads one page of tracks for libraryAlbumID. An HTTP 404 when
 // offset > 0 is normalized to an empty page with nil error.
 func (c *Client) AlbumTracks(ctx context.Context, mediaUserToken, libraryAlbumID string, offset, limit int) (Page, error) {

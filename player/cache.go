@@ -55,7 +55,7 @@ func cacheKey(id, quality string) string {
 }
 
 // songTypes are the types of song the engine knows, which name their files.
-var songTypes = []string{"m4a", "flac"}
+var songTypes = []string{"m4a", "flac", "mp3"}
 
 // keepable reports whether a song of quality and type ext may be kept: they
 // name its file, so only those known, which keep it in the cache's folder.

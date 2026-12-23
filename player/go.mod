@@ -8,6 +8,7 @@ require (
 	github.com/ebitengine/purego v0.11.1
 	github.com/egoist/mygo v1.0.0-beta.14.0.20261218055436-803ebeeab94e
 	github.com/tphakala/go-flac v1.5.0
+	github.com/tphakala/go-mp3 v0.4.0
 )
 
 // Native and browser HE-AAC support. Hosts must select the same fork (see docs/migration.md).
