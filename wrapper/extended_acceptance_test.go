@@ -116,13 +116,17 @@ func TestExtendedStatusCapabilitiesNegotiationAndLegacyReset(t *testing.T) {
 		t.Fatalf("unexpected pr/mvFairPlayKey/classic on wv-only relay: %+v", c.Capabilities())
 	}
 
-	// Mode 2: legacy wrapper-lite resets extended capabilities cleanly
+	// Mode 2: legacy wrapper-lite resets Hiro-only extended caps (compactKey,
+	// mvFairPlayKey, classic) while retaining baseline webPlayback + wv/pr license.
 	mode.Store(2)
 	if _, err := c.Status(context.Background()); err != nil {
 		t.Fatalf("Status(legacy): %v", err)
 	}
-	if c.SupportsCompactKey() || c.SupportsWebPlayback() || c.SupportsLicense("") || c.SupportsMVFairPlayKey() || c.SupportsClassic() {
-		t.Fatalf("legacy wrapper-lite must reset all extended caps, got %+v", c.Capabilities())
+	if c.SupportsCompactKey() || c.SupportsMVFairPlayKey() || c.SupportsClassic() {
+		t.Fatalf("legacy wrapper-lite must reset Hiro-only extended caps, got %+v", c.Capabilities())
+	}
+	if !c.SupportsWebPlayback() || !c.SupportsLicense("wv") || !c.SupportsLicense("pr") {
+		t.Fatalf("legacy wrapper-lite must retain baseline webPlayback + wv/pr license, got %+v", c.Capabilities())
 	}
 
 	// Mode 3: ready:false fails closed on Client.Capabilities / Supports*
