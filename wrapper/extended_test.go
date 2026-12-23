@@ -1241,3 +1241,50 @@ func TestTTLCacheOutOfOrderConcurrentMissDoesNotOverwriteNewer(t *testing.T) {
 		t.Fatalf("ttlCache.get = (%q, %v), want (v2, true)", got, ok)
 	}
 }
+
+func TestClassicMultiRegionCacheIsolation(t *testing.T) {
+	t.Parallel()
+
+	goodKeyHex := hex.EncodeToString(bytes.Repeat([]byte{0x77}, 16))
+	goodIVHex := hex.EncodeToString(bytes.Repeat([]byte{0x88}, 16))
+	var calls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		reg := r.URL.Query().Get("region")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": 0, "msg": "SUCCESS",
+			"data": map[string]any{
+				"adamId": r.URL.Query().Get("adamId"),
+				"assets": []map[string]any{
+					{
+						"flavor": "hq", "fileExtension": "m4p", "kind": "song",
+						"url": "https://cdn.example/" + reg + "/song.m4p",
+						"keys": map[string]any{
+							"audio": map[string]any{"trackId": 1, "key": goodKeyHex, "iv": goodIVHex},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(Config{Address: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	clsJP, err := c.Classic(WithRegion(context.Background(), "jp"), "600", ClassicOptions{Media: "audio"})
+	if err != nil || len(clsJP.Assets) != 1 || clsJP.Assets[0].URL != "https://cdn.example/jp/song.m4p" {
+		t.Fatalf("clsJP = %+v, %v", clsJP, err)
+	}
+	clsUS, err := c.Classic(WithRegion(context.Background(), "us"), "600", ClassicOptions{Media: "audio"})
+	if err != nil || len(clsUS.Assets) != 1 || clsUS.Assets[0].URL != "https://cdn.example/us/song.m4p" {
+		t.Fatalf("clsUS collided with clsJP: %+v, %v", clsUS, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls = %d, want 2", calls.Load())
+	}
+}
