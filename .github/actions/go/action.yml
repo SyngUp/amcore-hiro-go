@@ -1,13 +1,18 @@
 name: Set up Go with split module and build caches
 description: >-
-  Installs the newest Go toolchain declared across amcore-go modules and splits
-  immutable GOMODCACHE (hashed across all module go.sum files) from scoped
-  daily GOCACHE, saving only from main-branch pushes.
+  Installs the newest Go toolchain declared across amcore-hiro-go modules and
+  splits GOMODCACHE from weekly-generation GOCACHE, saving only from designated
+  main-branch pushes so repository cache usage stays well below the 10 GB limit.
 
 inputs:
   scope:
-    description: Build cache scope (for example, build or race).
+    description: Build cache scope (for example, build, race, or contracts).
     default: build
+  mod-scope:
+    description: >-
+      Module cache scope: 'root' hashes repo go.sum files; 'contracts' rotates
+      weekly/daily to retain downstream consumer modules as well.
+    default: root
   save:
     description: Whether to save caches on completion ('true' or 'false').
     default: 'false'
@@ -15,15 +20,8 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Install native AAC test dependencies
-      if: runner.os == 'Linux'
-      shell: bash
-      run: |
-        sudo apt-get -o Acquire::Retries=3 update
-        sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends gstreamer1.0-plugins-base gstreamer1.0-libav
-
     - name: Set up Go
-      uses: actions/setup-go@v7
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
       with:
         go-version-file: go.mod
         cache: false
@@ -31,53 +29,82 @@ runs:
     - name: Compute Go cache paths and keys
       id: meta
       shell: bash
+      env:
+        BUILD_SCOPE: ${{ inputs.scope }}
+        MOD_SCOPE: ${{ inputs.mod-scope }}
+        SAVE_CACHE: ${{ inputs.save }}
       run: |
         set -euo pipefail
         gomodcache=$(go env GOMODCACHE)
         gocache=$(go env GOCACHE)
         goversion=$(go env GOVERSION)
-        day=$(date -u +%Y-%m-%d)
+        read -r day week <<< "$(date -u '+%Y-%m-%d %G-W%V')"
         mod_hash=$(find . -maxdepth 2 -name 'go.sum' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')
+
+        mod_prefix="gomod-v2-${MOD_SCOPE}-${RUNNER_OS}-${RUNNER_ARCH}-${goversion}-"
+        if [ "$MOD_SCOPE" = "contracts" ]; then
+          mod_key="${mod_prefix}${week}-${day}"
+          mod_restore="${mod_prefix}${week}-"
+          if [ "$SAVE_CACHE" != "true" ]; then
+            mod_restore="${mod_restore}"$'\n'"${mod_prefix}"$'\n'"gomod-v2-root-${RUNNER_OS}-${RUNNER_ARCH}-${goversion}-"
+          fi
+        else
+          mod_key="${mod_prefix}${mod_hash}"
+          mod_restore="${mod_prefix}"
+        fi
+
+        # Weekly generation prevents daily GOCACHE keys from inheriting stale
+        # build objects indefinitely. Readers (PRs) may still fall back to the
+        # prior week until the first main push populates the new week.
+        build_family="gobuild-v2-${BUILD_SCOPE}-${RUNNER_OS}-${RUNNER_ARCH}-${goversion}-"
+        build_gen="${build_family}${week}-"
+        build_key="${build_gen}${day}"
+        build_restore="${build_gen}"
+        if [ "$SAVE_CACHE" != "true" ]; then
+          build_restore="${build_restore}"$'\n'"${build_family}"
+        fi
+
         {
           echo "gomodcache=$gomodcache"
           echo "gocache=$gocache"
-          echo "goversion=$goversion"
-          echo "day=$day"
-          echo "mod_hash=$mod_hash"
+          echo "mod_key=$mod_key"
+          echo "build_key=$build_key"
+          echo "mod_restore_keys<<EOF"
+          printf '%s\n' "$mod_restore"
+          echo "EOF"
+          echo "build_restore_keys<<EOF"
+          printf '%s\n' "$build_restore"
+          echo "EOF"
         } >> "$GITHUB_OUTPUT"
 
     - name: Cache Go modules
       if: inputs.save == 'true'
-      uses: actions/cache@v6
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: ${{ steps.meta.outputs.gomodcache }}
-        key: gomod-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.goversion }}-${{ steps.meta.outputs.mod_hash }}
-        restore-keys: |
-          gomod-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.goversion }}-
+        key: ${{ steps.meta.outputs.mod_key }}
+        restore-keys: ${{ steps.meta.outputs.mod_restore_keys }}
 
     - name: Restore Go modules
       if: inputs.save != 'true'
-      uses: actions/cache/restore@v6
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: ${{ steps.meta.outputs.gomodcache }}
-        key: gomod-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.goversion }}-${{ steps.meta.outputs.mod_hash }}
-        restore-keys: |
-          gomod-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.goversion }}-
+        key: ${{ steps.meta.outputs.mod_key }}
+        restore-keys: ${{ steps.meta.outputs.mod_restore_keys }}
 
     - name: Cache Go build
       if: inputs.save == 'true'
-      uses: actions/cache@v6
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: ${{ steps.meta.outputs.gocache }}
-        key: gobuild-v1-${{ inputs.scope }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.goversion }}-${{ steps.meta.outputs.day }}
-        restore-keys: |
-          gobuild-v1-${{ inputs.scope }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.goversion }}-
+        key: ${{ steps.meta.outputs.build_key }}
+        restore-keys: ${{ steps.meta.outputs.build_restore_keys }}
 
     - name: Restore Go build
       if: inputs.save != 'true'
-      uses: actions/cache/restore@v6
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: ${{ steps.meta.outputs.gocache }}
-        key: gobuild-v1-${{ inputs.scope }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.goversion }}-${{ steps.meta.outputs.day }}
-        restore-keys: |
-          gobuild-v1-${{ inputs.scope }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.goversion }}-
+        key: ${{ steps.meta.outputs.build_key }}
+        restore-keys: ${{ steps.meta.outputs.build_restore_keys }}

@@ -104,16 +104,73 @@ run_lint_build() {
   echo "=== Cross-platform build check ==="
   (
     export GOWORK="$GOWORK_FILE"
-    echo "--- player Web Audio (js/wasm) ---"
-    (cd "$ROOT/player" && GOOS=js GOARCH=wasm go vet . ./audio && GOOS=js GOARCH=wasm go build . ./audio)
-    for target in linux/amd64 linux/arm64 darwin/arm64 darwin/amd64 windows/amd64 windows/arm64; do
-      os="${target%/*}"
-      arch="${target#*/}"
-      echo "--- cross-build $target ---"
-      for mod in . player; do
-        (cd "$ROOT/$mod" && CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build ./...)
-      done
+    local targets=(
+      js/wasm
+      linux/amd64
+      linux/arm64
+      darwin/arm64
+      darwin/amd64
+      windows/amd64
+      windows/arm64
+    )
+    local max_jobs="${CI_CROSS_BUILD_JOBS:-3}"
+    local pids=()
+    local logs=()
+    local running=0
+    local idx=0
+    local has_wait_n=0
+    if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3) )); then
+      has_wait_n=1
+    fi
+    local batch_pids=()
+    local target os arch log i
+
+    for target in "${targets[@]}"; do
+      log="$TMP_DIR/xbuild-${idx}.log"
+      logs+=("$log")
+      idx=$((idx + 1))
+      if [ "$target" = "js/wasm" ]; then
+        (
+          echo "--- player Web Audio (js/wasm) ---"
+          cd "$ROOT/player" && GOOS=js GOARCH=wasm go vet . ./audio && GOOS=js GOARCH=wasm go build . ./audio
+        ) >"$log" 2>&1 &
+      else
+        os="${target%/*}"
+        arch="${target#*/}"
+        (
+          echo "--- cross-build $target ---"
+          for mod in . player; do
+            (cd "$ROOT/$mod" && CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build ./...)
+          done
+        ) >"$log" 2>&1 &
+      fi
+      pids+=("$!")
+      batch_pids+=("$!")
+      running=$((running + 1))
+      if (( running >= max_jobs )); then
+        if (( has_wait_n )); then
+          wait -n || true
+          running=$((running - 1))
+        else
+          for i in "${batch_pids[@]}"; do
+            wait "$i" || true
+          done
+          batch_pids=()
+          running=0
+        fi
+      fi
     done
+
+    local failed=0
+    for i in "${!pids[@]}"; do
+      if wait "${pids[$i]}"; then
+        cat "${logs[$i]}"
+      else
+        cat "${logs[$i]}" >&2
+        failed=1
+      fi
+    done
+    return "$failed"
   )
 }
 

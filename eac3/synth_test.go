@@ -211,10 +211,9 @@ func synth(t testing.TB, fscod, frmsizecod uint8, spec bsiSpec) []byte {
 //
 // crc2 sits at the end of the region it covers, so it is just the running CRC
 // of everything before it: shifting a CRC's own value back into the register
-// clears it. crc1 sits at the *start* of its region, which the spec handles by
-// pre-multiplying it at encode time. Tests do not need that machinery: the
-// search space is 16 bits and the region is short, so trying every value is
-// simpler and provably right.
+// clears it. crc1 sits at the *start* of its region; because crcPoly has its
+// low bit set, each bit step is invertible, so reversing the CRC from zero
+// across frame[4:split] and then 16 zero bits solves crc1 in O(split) time.
 func fixCRC(t testing.TB, frame []byte) {
 	t.Helper()
 	split := crcSplit(len(frame))
@@ -222,13 +221,28 @@ func fixCRC(t testing.TB, frame []byte) {
 	// crc2 over frame[split:len-2], stored in the last two bytes.
 	binary.BigEndian.PutUint16(frame[len(frame)-2:], crc16(0, frame[split:len(frame)-2]))
 
-	for v := range 1 << 16 {
-		binary.BigEndian.PutUint16(frame[2:], uint16(v))
-		if crc16(0, frame[2:split]) == 0 {
-			return
+	var crc uint16
+	for i := split - 1; i >= 4; i-- {
+		b := frame[i]
+		for bit := range 8 {
+			top := crc & 1
+			if top != 0 {
+				crc ^= crcPoly
+			}
+			crc = (crc >> 1) | ((top ^ uint16((b>>bit)&1)) << 15)
 		}
 	}
-	t.Fatal("fixCRC: no crc1 value satisfies the frame")
+	for range 16 {
+		top := crc & 1
+		if top != 0 {
+			crc ^= crcPoly
+		}
+		crc = (crc >> 1) | (top << 15)
+	}
+	binary.BigEndian.PutUint16(frame[2:], crc)
+	if crc16(0, frame[2:split]) != 0 {
+		t.Fatalf("fixCRC: solved crc1 0x%04x did not clear crc16 for %d-byte frame", crc, len(frame))
+	}
 }
 
 func TestSynthFramesValidate(t *testing.T) {
