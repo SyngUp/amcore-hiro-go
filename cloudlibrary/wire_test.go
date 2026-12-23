@@ -14,9 +14,78 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SyngUp/amcore-hiro-go/account"
 	"github.com/SyngUp/amcore-hiro-go/cloudlibrary"
 	"github.com/SyngUp/amcore-hiro-go/internal/plist"
 )
+
+type coldDAAPStore struct {
+	*mockStoreRequester
+	ready bool
+}
+
+func (s *coldDAAPStore) EnsureSAP(context.Context) (*account.SAPSession, error) {
+	s.ready = true
+	return nil, nil
+}
+
+func TestColdDAAPRequiresSAP(t *testing.T) {
+	srv := newMockCloudServer(t, false)
+	_, sess, store := newAcceptanceClient(t, srv)
+	cold := &coldDAAPStore{mockStoreRequester: store}
+	store.hc = &http.Client{Transport: cloudTestTransport(func(r *http.Request) (*http.Response, error) {
+		if !cold.ready {
+			t.Errorf("missing SAP before %s", r.URL.Path)
+		}
+		cold.ready = false // require readiness again for the next request
+		return srv.server.Client().Transport.RoundTrip(r)
+	})}
+	c, err := cloudlibrary.NewClient(cold, sess, cloudlibrary.WithEndpoints(cloudlibrary.Endpoints{DAAPBase: srv.server.URL}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.ListTracks(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.EditTracks(t.Context(), []cloudlibrary.TrackEdit{{CloudID: 42, Title: new("song")}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPrepareTrackStringBitRate(t *testing.T) {
+	srv := newMockCloudServer(t, true)
+	c, _, store := newAcceptanceClient(t, srv)
+	store.hc = &http.Client{Transport: cloudTestTransport(func(r *http.Request) (*http.Response, error) {
+		resp, err := srv.server.Client().Transport.RoundTrip(r)
+		if err != nil || !strings.Contains(r.URL.Path, "uploadResponses") {
+			return resp, err
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return nil, err
+		}
+		// Use a distinct value so the unmodified integer fixture cannot pass.
+		body = bytes.Replace(body, []byte("<integer>256</integer>"), []byte("<string>192</string>"), 1)
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		resp.ContentLength = int64(len(body))
+		return resp, nil
+	})}
+	var hookRate int
+	res, err := c.Upload(t.Context(), cloudlibrary.UploadRequest{
+		Audio: []byte("ID3"), Metadata: cloudlibrary.UploadMetadata{Title: "bitrate"},
+		Transcode: func(_ context.Context, req cloudlibrary.TranscodeRequest) ([]byte, error) {
+			hookRate = req.BitRateKbps
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ServerTargetBR != 192 || hookRate != 192 {
+		t.Fatalf("result rate %d, transcode rate %d; want 192", res.ServerTargetBR, hookRate)
+	}
+}
 
 func TestCloudGzipResponses(t *testing.T) {
 	srv := newMockCloudServer(t, false)

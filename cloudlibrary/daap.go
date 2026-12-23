@@ -11,6 +11,10 @@ func (s *scope) daapRequest(ctx context.Context, path, root string, body []byte)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// Cold sessions need SAP for reads as well as edits.
+	if _, err := s.store.EnsureSAP(ctx); err != nil {
+		return nil, err
+	}
 	headers := map[string]string{
 		"Client-Cloud-DAAP-Version":     DefaultDAAPCloudVersion,
 		"Client-DAAP-Version":           DefaultDAAPVersion,
@@ -24,9 +28,6 @@ func (s *scope) daapRequest(ctx context.Context, path, root string, body []byte)
 		headers["X-Apple-Cuid"] = s.id.CUID
 	}
 	if root == "mebp" {
-		if _, err := s.store.EnsureSAP(ctx); err != nil {
-			return nil, err
-		}
 		headers["Content-Type"] = "application/x-dmap-tagged"
 	}
 	target := strings.TrimRight(s.cfg.endpoints.DAAPBase, "/") + "/WebObjects/MZDaap.woa/daap/" + path

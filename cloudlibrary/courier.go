@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"maps"
+	"strconv"
 )
 
 // uploadResponses may return the next batch directly. Only go back to
@@ -194,8 +195,18 @@ func (u *upload) prepareAudio(ctx context.Context, mode string, spec dict) error
 	r := &u.result
 	r.ServerUploadType = mode
 	r.ServerTargetCodec = str(spec, "codec")
-	br, _ := spec["bit-rate"].(int64)
-	r.ServerTargetBR = int(br)
+	switch br := spec["bit-rate"].(type) {
+	case int64:
+		r.ServerTargetBR = int(br)
+	case string:
+		rate, err := strconv.Atoi(br)
+		if err != nil {
+			return protocolError("prepare-track", "invalid bit-rate")
+		}
+		r.ServerTargetBR = rate
+	default:
+		r.ServerTargetBR = 0
+	}
 	audio, m := u.req.Audio, u.req.Metadata
 	if mode == "transcode" && u.req.Transcode != nil {
 		p, err := u.req.Transcode(ctx, TranscodeRequest{
