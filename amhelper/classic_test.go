@@ -7,6 +7,7 @@ import (
 	"crypto/cipher"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,7 @@ import (
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/classic"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
+	"github.com/SyngUp/amcore-hiro-go/wrapper"
 )
 
 func classicTestBox(typ string, payload []byte) []byte {
@@ -331,5 +333,100 @@ func TestClassicExplicitAndAACFallbackStreaming(t *testing.T) {
 		if err := json.Unmarshal(raw, &kept); err == nil && len(kept) != 0 {
 			t.Fatalf("expected tracks.json to omit Classic entries, got %+v", kept)
 		}
+	}
+}
+
+func TestFindClassicNilOrEmptyDispatchReturnsNotFound(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		disp *amcore.ClassicDispatch
+	}{
+		{name: "nil_dispatch", disp: nil},
+		{name: "empty_assets", disp: amcore.NewClassicDispatch(amcore.ClassicDispatchConfig{Title: "Empty"})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			eng := &classicTestEngine{classicDisp: tc.disp}
+			srv, err := StartInProcess(Config{Engine: eng})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer srv.Close()
+
+			client := &http.Client{Transport: srv.RoundTripper()}
+			resp, err := client.Get(srv.BaseURL() + "/find/1436643507?kind=aac-classic")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusNotFound {
+				t.Fatalf("status = %d, want 404", resp.StatusCode)
+			}
+		})
+	}
+}
+
+func TestFindClassicRemoteNotFoundMapsTo404(t *testing.T) {
+	t.Parallel()
+
+	remoteNotFound := fmt.Errorf("%w: %w", wrapper.ErrNoClassicAssets, &wrapper.ReplyError{
+		Endpoint:   "/classic",
+		HTTPStatus: http.StatusNotFound,
+		Code:       http.StatusNotFound,
+		Msg:        "No Classic assets",
+	})
+	eng := &classicTestEngine{classicErr: remoteNotFound}
+	srv, err := StartInProcess(Config{Engine: eng})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	client := &http.Client{Transport: srv.RoundTripper()}
+	resp, err := client.Get(srv.BaseURL() + "/find/1436643507?kind=aac-classic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("remote Classic 404 status = %d, want 404 (not 502)", resp.StatusCode)
+	}
+}
+
+func TestFindClassicPreDerivedTrackKeysWithoutSinfs(t *testing.T) {
+	t.Parallel()
+
+	audioKey := classic.TrackKey{
+		Key: bytes.Repeat([]byte{0x42}, 16),
+		IV:  bytes.Repeat([]byte{0x24}, 16),
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	asset := classic.ClassicAsset{
+		Flavor:        "hq",
+		URL:           srv.URL + "/track.m4p",
+		FileExtension: "m4p",
+		Kind:          "song",
+		Metadata:      map[string]any{"bitRate": 256, "sampleRate": 44100},
+		TrackKeys:     map[string]classic.TrackKey{"audio": audioKey},
+	}
+	eng := &classicTestEngine{
+		classicDisp: amcore.NewClassicDispatch(amcore.ClassicDispatchConfig{
+			Title:  "PreDerived Song",
+			Assets: []classic.ClassicAsset{asset},
+		}),
+	}
+	s := &server{classicCDN: srv.Client()}
+	tr, err := s.findClassic(context.Background(), eng, trackRequest{id: "1002"}, &resolveCall{}, false)
+	if err != nil {
+		t.Fatalf("findClassic(TrackKeys): %v", err)
+	}
+	if !tr.Classic || tr.MediaURL != asset.URL || !bytes.Equal(tr.ClassicKey.Key, audioKey.Key) || !bytes.Equal(tr.ClassicKey.IV, audioKey.IV) {
+		t.Fatalf("resolved track mismatch: %+v", tr)
 	}
 }

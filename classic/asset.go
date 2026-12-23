@@ -42,7 +42,8 @@ type ChunksInfo struct {
 	Hashes    []string
 }
 
-// ClassicAsset represents a parsed Classic non-fragmented asset from subPlaybackDispatch.
+// ClassicAsset represents a parsed Classic non-fragmented asset from subPlaybackDispatch
+// or a remote /classic endpoint.
 type ClassicAsset struct {
 	Flavor        string
 	URL           string
@@ -51,9 +52,16 @@ type ClassicAsset struct {
 	Kind          string
 	MD5           string
 	Sinfs         []SinfEntry
+	TrackKeys     map[string]TrackKey
 	Chunks        *ChunksInfo
 	Metadata      map[string]any
 	ArtworkURL    string
+}
+
+// HasKeyMaterial reports whether a carries either raw sinf2 entries or
+// pre-derived per-track keys.
+func (a ClassicAsset) HasKeyMaterial() bool {
+	return len(a.Sinfs) > 0 || len(a.TrackKeys) > 0
 }
 
 // ChunkVerificationReport summarizes Classic ciphertext integrity checks.
@@ -450,7 +458,7 @@ func selectClassicAsset(assets []ClassicAsset, videoQuality string, preferVideo 
 func OrderClassicAudioAssets(assets []ClassicAsset, maxBitRate int) ([]ClassicAsset, error) {
 	var audio []ClassicAsset
 	for _, a := range assets {
-		if a.IsAudio() && strings.TrimSpace(a.URL) != "" && len(a.Sinfs) > 0 {
+		if a.IsAudio() && strings.TrimSpace(a.URL) != "" && a.HasKeyMaterial() {
 			audio = append(audio, a)
 		}
 	}
@@ -685,22 +693,39 @@ func DescribeClassicAsset(asset ClassicAsset) AssetDescription {
 		tier = mapped
 	}
 	res := metadataResolution(asset.Metadata)
-	resolved := resolveSinfTracks(asset.Sinfs, asset.IsVideo())
-	rank := map[string]int{"video": 0, "audio": 1, "subtitle": 2}
-	sort.SliceStable(resolved, func(i, j int) bool {
-		ri, ok := rank[resolved[i].track]
-		if !ok {
-			ri = 99
+	var tracks []string
+	if len(asset.Sinfs) == 0 && len(asset.TrackKeys) > 0 {
+		for _, canonical := range []string{"video", "audio", "subtitle"} {
+			if _, ok := asset.TrackKeys[canonical]; ok {
+				tracks = append(tracks, canonical)
+			}
 		}
-		rj, ok := rank[resolved[j].track]
-		if !ok {
-			rj = 99
+		var extras []string
+		for k := range asset.TrackKeys {
+			if k != "video" && k != "audio" && k != "subtitle" && k != "" {
+				extras = append(extras, k)
+			}
 		}
-		return ri < rj
-	})
-	tracks := make([]string, len(resolved))
-	for i, r := range resolved {
-		tracks[i] = r.track
+		sort.Strings(extras)
+		tracks = append(tracks, extras...)
+	} else {
+		resolved := resolveSinfTracks(asset.Sinfs, asset.IsVideo())
+		rank := map[string]int{"video": 0, "audio": 1, "subtitle": 2}
+		sort.SliceStable(resolved, func(i, j int) bool {
+			ri, ok := rank[resolved[i].track]
+			if !ok {
+				ri = 99
+			}
+			rj, ok := rank[resolved[j].track]
+			if !ok {
+				rj = 99
+			}
+			return ri < rj
+		})
+		tracks = make([]string, len(resolved))
+		for i, r := range resolved {
+			tracks[i] = r.track
+		}
 	}
 	ext := asset.FileExtension
 	if ext == "" {

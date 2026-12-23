@@ -5,18 +5,25 @@ import (
 	"container/list"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/classic"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
@@ -28,6 +35,8 @@ var (
 	ErrTokenUnsupported = errors.New("the remote wrapper has no /token endpoint")
 	// ErrNoToken indicates GET /token answered 503 (no logged-in account).
 	ErrNoToken = errors.New("the remote wrapper has no music token")
+	// ErrNoClassicAssets indicates GET /classic returned 404 or no usable Classic assets.
+	ErrNoClassicAssets = errors.New("remote wrapper returned no Classic assets")
 )
 
 const (
@@ -92,12 +101,134 @@ type Config struct {
 	KeyStore KeyStore
 }
 
-// Capabilities describes the FairPlay key capabilities reported by native-lite
-// or wrapper-manager v2 on GET /status.
+// Capabilities describes the FairPlay and extended endpoint capabilities
+// reported by native-lite, hiro-manager, or wrapper-manager v2 on GET /status.
 type Capabilities struct {
-	Key           bool     `json:"key"`
-	DecryptSample bool     `json:"decryptSample"`
-	KeyFormats    []string `json:"keyFormats,omitempty"`
+	Key             bool     `json:"key"`
+	DecryptSample   bool     `json:"decryptSample,omitempty"`
+	KeyFormats      []string `json:"keyFormats,omitempty"`
+	WebPlayback     bool     `json:"webPlayback,omitempty"`
+	License         bool     `json:"license,omitempty"`
+	LicenseDRMTypes []string `json:"licenseDrmTypes,omitempty"`
+	MVFairPlayKey   bool     `json:"mvFairPlayKey,omitempty"`
+	Classic         bool     `json:"classic,omitempty"`
+}
+
+// Clone returns a deep copy of c so callers cannot mutate shared slices.
+func (c Capabilities) Clone() Capabilities {
+	c.KeyFormats = slices.Clone(c.KeyFormats)
+	c.LicenseDRMTypes = slices.Clone(c.LicenseDRMTypes)
+	return c
+}
+
+// SupportsCompactKey reports whether "aes128cbc" is advertised in KeyFormats.
+func (c Capabilities) SupportsCompactKey() bool {
+	return slices.Contains(c.KeyFormats, "aes128cbc")
+}
+
+// SupportsWebPlayback reports whether GET /webplayback is advertised.
+func (c Capabilities) SupportsWebPlayback() bool { return c.WebPlayback }
+
+// SupportsLicense reports whether POST /license is advertised for keySystem
+// ("wv", "pr", ampapi.KeySystemWidevine, ampapi.KeySystemPlayReady, or "" for any).
+func (c Capabilities) SupportsLicense(keySystem string) bool {
+	if !c.License {
+		return false
+	}
+	trimmed := strings.TrimSpace(keySystem)
+	if trimmed == "" {
+		for _, dt := range c.LicenseDRMTypes {
+			if norm, _, ok := normalizeLicenseDRMType(dt); ok && (norm == "wv" || norm == "pr") {
+				return true
+			}
+		}
+		return false
+	}
+	want, _, ok := normalizeLicenseDRMType(trimmed)
+	if !ok {
+		return false
+	}
+	for _, dt := range c.LicenseDRMTypes {
+		if norm, _, ok := normalizeLicenseDRMType(dt); ok && norm == want {
+			return true
+		}
+	}
+	return false
+}
+
+// SupportsMVFairPlayKey reports whether GET /key?kind=mv is advertised.
+func (c Capabilities) SupportsMVFairPlayKey() bool { return c.MVFairPlayKey }
+
+// SupportsClassic reports whether GET /classic is advertised.
+func (c Capabilities) SupportsClassic() bool { return c.Classic }
+
+func normalizeLicenseDRMType(raw string) (drmType string, canonical string, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "pr", ampapi.KeySystemPlayReady:
+		return "pr", ampapi.KeySystemPlayReady, true
+	case "wv", ampapi.KeySystemWidevine:
+		return "wv", ampapi.KeySystemWidevine, true
+	default:
+		return "", "", false
+	}
+}
+
+// MVKeyOptions optionally forwards Apple's FairPlay license server and
+// certificate URLs on GET /key?kind=mv.
+type MVKeyOptions struct {
+	KeyServerURL string
+	KeyCertURL   string
+}
+
+// ClassicOptions configures GET /classic query parameters.
+type ClassicOptions struct {
+	Media            string
+	IncludeSubtitles *bool
+}
+
+// ClassicReply holds the parsed assets and pre-derived keys returned by GET /classic.
+type ClassicReply struct {
+	AdamID     string
+	Title      string
+	CDNHeaders map[string]string
+	Assets     []classic.ClassicAsset
+}
+
+type regionContextKey struct{}
+
+func normalizeRegion(region string) string {
+	s := strings.ToLower(strings.TrimSpace(region))
+	if len(s) < 2 || len(s) > 3 {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 'a' || s[i] > 'z' {
+			return ""
+		}
+	}
+	return s
+}
+
+// WithRegion attaches an optional storefront region hint (e.g. "jp", "us") to
+// ctx for remote wrapper calls.
+func WithRegion(ctx context.Context, region string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	norm := normalizeRegion(region)
+	if norm == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, regionContextKey{}, norm)
+}
+
+// RegionFromContext extracts the normalized storefront region attached via WithRegion.
+func RegionFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	r, _ := ctx.Value(regionContextKey{}).(string)
+	return normalizeRegion(r)
 }
 
 // Instance describes one account entry reported by wrapper-manager's GET /status.
@@ -158,6 +289,11 @@ func (e *ReplyError) Error() string {
 
 func (e *ReplyError) Unwrap() error { return ErrWrapperResponse }
 
+// NotFound reports whether the upstream replied with HTTP/code 404.
+func (e *ReplyError) NotFound() bool {
+	return e != nil && (e.HTTPStatus == http.StatusNotFound || e.Code == http.StatusNotFound)
+}
+
 func (e *ReplyError) clientFault() bool {
 	status := e.Code
 	if status == 0 {
@@ -196,14 +332,25 @@ type Client struct {
 	playbackLimit *schedule.Semaphore
 	manifestLimit *schedule.Semaphore
 
-	store       KeyStore
-	keys        *keyCache
-	m3u8s       *m3u8Cache
-	retryDelays []time.Duration
-	compactKey  atomic.Bool
-	tokenState  atomic.Int32 // 0=unknown, 1=supported, 2=unsupported
+	store        KeyStore
+	keys         *keyCache
+	mvKeys       *mvKeyCache
+	m3u8s        *m3u8Cache
+	webPlaybacks *ttlCache[webPlaybackCacheKey, ampapi.WebPlaybackVideo]
+	classics     *ttlCache[classicCacheKey, *ClassicReply]
+	retryDelays  []time.Duration
+	compactKey   atomic.Bool
+	tokenState   atomic.Int32 // 0=unknown, 1=supported, 2=unsupported
+
+	statusSeq atomic.Uint64
+
+	capMu         sync.RWMutex
+	lastStatusSeq uint64
+	statusReady   bool
+	caps          Capabilities
 
 	epochMu        sync.Mutex
+	lastEpochSeq   uint64
 	lastKeyEpoch   uint64
 	instanceEpochs map[string]uint64
 
@@ -247,7 +394,10 @@ func NewClient(cfg Config, options ...ClientOption) (*Client, error) {
 		manifestLimit: schedule.NewSemaphore(DefaultManifestLimit),
 		store:         cfg.KeyStore,
 		keys:          newKeyCache(DefaultKeyCacheSize),
+		mvKeys:        newMVKeyCache(DefaultKeyCacheSize),
 		m3u8s:         newM3U8Cache(DefaultM3U8CacheSize, DefaultM3U8CacheTTL),
+		webPlaybacks:  newTTLCache[webPlaybackCacheKey, ampapi.WebPlaybackVideo](DefaultM3U8CacheSize, DefaultM3U8CacheTTL),
+		classics:      newTTLCache[classicCacheKey, *ClassicReply](DefaultM3U8CacheSize, DefaultM3U8CacheTTL),
 		retryDelays:   append([]time.Duration(nil), defaultKeyRetryDelays...),
 		life:          life,
 		shutdown:      shutdown,
@@ -277,7 +427,20 @@ func NewClient(cfg Config, options ...ClientOption) (*Client, error) {
 		baseTransport = http.DefaultTransport
 	}
 	c.http = &http.Client{
-		Transport: tokenTransport{token: c.token, next: baseTransport},
+		Transport: tokenTransport{origin: base, token: c.token, next: baseTransport},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if !sameOrigin(base, req.URL) {
+				req.Header.Del("Authorization")
+				return fmt.Errorf("%w: refusing cross-origin redirect to %s", ErrWrapperResponse, RedactAddress(req.URL.String()))
+			}
+			if c.customHTTP != nil && c.customHTTP.CheckRedirect != nil {
+				return c.customHTTP.CheckRedirect(req, via)
+			}
+			return nil
+		},
 	}
 	return c, nil
 }
@@ -398,12 +561,660 @@ func (c *Client) SupportsCompactKey() bool {
 	return c != nil && c.compactKey.Load()
 }
 
-func (c *Client) recordStatusCapabilities(body statusBody) {
-	if body.Capabilities != nil {
-		c.compactKey.Store(slices.Contains(body.Capabilities.KeyFormats, "aes128cbc"))
+// Capabilities returns the last active capability snapshot observed from GET /status.
+// When the backend reported ready:false or has not been probed yet, extended
+// capabilities report false.
+func (c *Client) Capabilities() Capabilities {
+	if c == nil {
+		return Capabilities{}
+	}
+	c.capMu.RLock()
+	defer c.capMu.RUnlock()
+	if !c.statusReady {
+		return Capabilities{}
+	}
+	return c.caps.Clone()
+}
+
+// SupportsWebPlayback reports whether the active remote backend advertises GET /webplayback.
+func (c *Client) SupportsWebPlayback() bool {
+	return c.Capabilities().SupportsWebPlayback()
+}
+
+// SupportsLicense reports whether the active remote backend advertises POST /license
+// for keySystem ("wv", "pr", ampapi.KeySystemWidevine, ampapi.KeySystemPlayReady, or "" for any).
+func (c *Client) SupportsLicense(keySystem string) bool {
+	return c.Capabilities().SupportsLicense(keySystem)
+}
+
+// SupportsMVFairPlayKey reports whether the active remote backend advertises GET /key?kind=mv.
+func (c *Client) SupportsMVFairPlayKey() bool {
+	return c.Capabilities().SupportsMVFairPlayKey()
+}
+
+// SupportsClassic reports whether the active remote backend advertises GET /classic.
+func (c *Client) SupportsClassic() bool {
+	return c.Capabilities().SupportsClassic()
+}
+
+var (
+	reRemoteFailureType    = regexp.MustCompile(`(?i)\bfailureType[\s:=]+(\d+)\b`)
+	reRemoteLicenseStatus  = regexp.MustCompile(`\bstatus=(-?\d+)\b`)
+	reRemoteLicenseErrCode = regexp.MustCompile(`\berrorCode=([^\s:)]+)`)
+)
+
+func extractBalancedParenTail(s string, enclosed bool) string {
+	s = strings.TrimSpace(s)
+	if !enclosed {
+		return s
+	}
+	depth := 1
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return strings.TrimSpace(s[:i])
+			}
+		}
+	}
+	return s
+}
+
+func parseRemotePlaybackError(endpoint string, err error) (ampapi.PlaybackError, bool) {
+	var re *ReplyError
+	if !errors.As(err, &re) {
+		return ampapi.PlaybackError{}, false
+	}
+	loc := reRemoteFailureType.FindStringSubmatchIndex(re.Msg)
+	if len(loc) < 4 {
+		return ampapi.PlaybackError{}, false
+	}
+	ft := re.Msg[loc[2]:loc[3]]
+	var customerMsg string
+	tail := strings.TrimSpace(re.Msg[loc[1]:])
+	if strings.HasPrefix(tail, ":") {
+		before := re.Msg[:loc[0]]
+		enclosed := strings.Count(before, "(") > strings.Count(before, ")")
+		customerMsg = extractBalancedParenTail(tail[1:], enclosed)
+	}
+	return ampapi.PlaybackError{
+		Endpoint:        endpoint,
+		FailureType:     ft,
+		CustomerMessage: customerMsg,
+	}, true
+}
+
+func parseRemoteLicenseError(canonicalKeySystem string, err error) (ampapi.LicenseError, bool) {
+	var re *ReplyError
+	if !errors.As(err, &re) {
+		return ampapi.LicenseError{}, false
+	}
+	msg := re.Msg
+	if !strings.Contains(msg, "acquireWebPlaybackLicense") {
+		return ampapi.LicenseError{}, false
+	}
+	if strings.Contains(strings.ToLower(msg), "failuretype") {
+		return ampapi.LicenseError{}, false
+	}
+	afterRejected := msg
+	hasRejected := false
+	if ridx := strings.Index(msg, "rejected"); ridx >= 0 {
+		afterRejected = msg[ridx+len("rejected"):]
+		hasRejected = true
+	}
+
+	var (
+		status    int
+		hasStatus bool
+		errCode   string
+		hasCode   bool
+	)
+	if m := reRemoteLicenseStatus.FindStringSubmatch(afterRejected); len(m) == 2 {
+		if v, convErr := strconv.Atoi(m[1]); convErr == nil {
+			status = v
+			hasStatus = true
+		}
+	}
+	if m := reRemoteLicenseErrCode.FindStringSubmatch(afterRejected); len(m) == 2 {
+		errCode = strings.TrimSpace(m[1])
+		hasCode = errCode != ""
+	}
+	if !hasStatus && !hasCode {
+		return ampapi.LicenseError{}, false
+	}
+	customerMsg := extractLicenseCustomerMessage(afterRejected, hasRejected)
+	return ampapi.LicenseError{
+		KeySystem:       canonicalKeySystem,
+		Status:          status,
+		ErrorCode:       errCode,
+		CustomerMessage: customerMsg,
+	}, true
+}
+
+func extractLicenseCustomerMessage(scope string, hasRejected bool) string {
+	if hasRejected {
+		if open := strings.Index(scope, "("); open >= 0 {
+			inner := scope[open+1:]
+			if closeIdx := strings.LastIndex(inner, ")"); closeIdx >= 0 {
+				inner = inner[:closeIdx]
+			}
+			if _, tail, ok := strings.Cut(inner, ":"); ok {
+				return strings.TrimSpace(tail)
+			}
+			return ""
+		}
+	} else {
+		// Without "rejected", anchor on the status=/errorCode= match to avoid
+		// an earlier parenthesized keySystem like "(com.widevine.alpha)".
+		anchor := -1
+		if loc := reRemoteLicenseStatus.FindStringIndex(scope); len(loc) == 2 {
+			anchor = loc[0]
+		}
+		if loc := reRemoteLicenseErrCode.FindStringIndex(scope); len(loc) == 2 && (anchor < 0 || loc[0] < anchor) {
+			anchor = loc[0]
+		}
+		if anchor >= 0 {
+			if open := strings.LastIndex(scope[:anchor], "("); open >= 0 {
+				inner := scope[open+1:]
+				if closeIdx := strings.LastIndex(inner, ")"); closeIdx >= 0 {
+					inner = inner[:closeIdx]
+				}
+				if _, tail, ok := strings.Cut(inner, ":"); ok {
+					return strings.TrimSpace(tail)
+				}
+				return ""
+			}
+			if _, tail, ok := strings.Cut(scope[anchor:], ":"); ok {
+				return strings.TrimSpace(tail)
+			}
+			return ""
+		}
+	}
+	if _, tail, ok := strings.Cut(scope, ":"); ok {
+		return strings.TrimSpace(tail)
+	}
+	return ""
+}
+
+func decodeBase64Tolerant(s string) ([]byte, error) {
+	s = strings.TrimSpace(s)
+	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
+		return b, nil
+	} else if strings.Contains(s, "=") {
+		return nil, err
+	}
+	return base64.RawStdEncoding.DecodeString(s)
+}
+
+func validateExtendedAdamID(endpoint, raw string) (string, error) {
+	id := strings.TrimSpace(raw)
+	if id == "" || id == "0" {
+		return "", fmt.Errorf("remote wrapper %s: invalid adamId %q", endpoint, raw)
+	}
+	return id, nil
+}
+
+// WebPlayback queries GET /webplayback for adamID.
+func (c *Client) WebPlayback(ctx context.Context, adamID string) (ampapi.WebPlaybackVideo, error) {
+	if c == nil {
+		return ampapi.WebPlaybackVideo{}, errors.New("remote wrapper /webplayback: nil client")
+	}
+	adamID, err := validateExtendedAdamID("/webplayback", adamID)
+	if err != nil {
+		return ampapi.WebPlaybackVideo{}, err
+	}
+	region := RegionFromContext(ctx)
+	cacheKey := webPlaybackCacheKey{region: region, adamID: adamID}
+	if v, ok := c.webPlaybacks.get(cacheKey); ok {
+		return v, nil
+	}
+
+	tok := c.webPlaybacks.beginFetch(adamID)
+	defer c.webPlaybacks.endFetch(tok)
+
+	params := url.Values{"adamId": {adamID}}
+	if region != "" {
+		params.Set("region", region)
+	}
+	var body struct {
+		M3U8         string `json:"m3u8"`
+		KeyServerURL string `json:"keyServerUrl"`
+		KeyCertURL   string `json:"keyCertUrl"`
+	}
+	err = c.withPermit(ctx, c.dataLimit, func() error {
+		return c.get(ctx, "/webplayback", params, &body)
+	})
+	if err != nil {
+		if pe, ok := parseRemotePlaybackError("webPlayback", err); ok {
+			return ampapi.WebPlaybackVideo{}, pe
+		}
+		return ampapi.WebPlaybackVideo{}, err
+	}
+	video := ampapi.WebPlaybackVideo{
+		HLSPlaylistURL: strings.TrimSpace(body.M3U8),
+		KeyServerURL:   strings.TrimSpace(body.KeyServerURL),
+		KeyCertURL:     strings.TrimSpace(body.KeyCertURL),
+	}
+	if video.HLSPlaylistURL == "" {
+		return ampapi.WebPlaybackVideo{}, fmt.Errorf("%w: remote wrapper /webplayback returned empty m3u8", ErrWrapperResponse)
+	}
+	c.webPlaybacks.putIfValid(tok, cacheKey, adamID, video)
+	return video, nil
+}
+
+// InvalidateWebPlayback evicts adamID from the in-memory /webplayback cache.
+func (c *Client) InvalidateWebPlayback(adamID string) {
+	if c == nil || c.webPlaybacks == nil {
 		return
 	}
+	if id := strings.TrimSpace(adamID); id != "" {
+		c.webPlaybacks.invalidateGroup(id)
+	}
+}
+
+// AcquireLicense posts a Widevine or PlayReady challenge to POST /license.
+func (c *Client) AcquireLicense(ctx context.Context, adamID, keySystem, keyURI string, challenge []byte) ([]byte, error) {
+	if c == nil {
+		return nil, errors.New("remote wrapper /license: nil client")
+	}
+	adamID, err := validateExtendedAdamID("/license", adamID)
+	if err != nil {
+		return nil, err
+	}
+	keyURI = strings.TrimSpace(keyURI)
+	if keyURI == "" {
+		return nil, errors.New("remote wrapper /license: empty keyURI")
+	}
+	if len(challenge) == 0 {
+		return nil, errors.New("remote wrapper /license: empty challenge")
+	}
+	drmType, canonicalKeySystem, ok := normalizeLicenseDRMType(keySystem)
+	if !ok {
+		return nil, fmt.Errorf("remote wrapper /license: unsupported keySystem %q", keySystem)
+	}
+
+	var params url.Values
+	if region := RegionFromContext(ctx); region != "" {
+		params = url.Values{"region": {region}}
+	}
+	payload := struct {
+		AdamID    string `json:"adamId"`
+		Challenge string `json:"challenge"`
+		URI       string `json:"uri"`
+		DRMType   string `json:"drm-type"`
+	}{
+		AdamID:    adamID,
+		Challenge: base64.StdEncoding.EncodeToString(challenge),
+		URI:       keyURI,
+		DRMType:   drmType,
+	}
+
+	var raw json.RawMessage
+	err = c.withPermit(ctx, c.dataLimit, func() error {
+		var callErr error
+		raw, callErr = c.call(ctx, http.MethodPost, "/license", params, payload)
+		return callErr
+	})
+	if err != nil {
+		if pe, ok := parseRemotePlaybackError("acquireWebPlaybackLicense", err); ok {
+			return nil, pe
+		}
+		if le, ok := parseRemoteLicenseError(canonicalKeySystem, err); ok {
+			return nil, le
+		}
+		return nil, err
+	}
+
+	var body struct {
+		License string `json:"license"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return nil, fmt.Errorf("%w: remote wrapper /license data: %v", ErrWrapperResponse, err)
+	}
+	licStr := strings.TrimSpace(body.License)
+	if licStr == "" {
+		return nil, fmt.Errorf("%w: remote wrapper /license returned empty license", ErrWrapperResponse)
+	}
+	licBytes, err := decodeBase64Tolerant(licStr)
+	if err != nil || len(licBytes) == 0 {
+		return nil, fmt.Errorf("%w: remote wrapper /license invalid base64: %v", ErrWrapperResponse, err)
+	}
+	return licBytes, nil
+}
+
+// MVFairPlayKey fetches a 1080p music-video FairPlay key via GET /key?kind=mv&format=aes128cbc.
+func (c *Client) MVFairPlayKey(ctx context.Context, adamID, keyURI string, opts MVKeyOptions) (*fairplay.Key, error) {
+	if c == nil {
+		return nil, errors.New("remote wrapper /key?kind=mv: nil client")
+	}
+	adamID, err := validateExtendedAdamID("/key", adamID)
+	if err != nil {
+		return nil, err
+	}
+	keyURI = strings.TrimSpace(keyURI)
+	if !strings.HasPrefix(keyURI, "skd://") || len(keyURI) <= len("skd://") {
+		return nil, fmt.Errorf("remote wrapper /key: invalid MV keyURI %q", keyURI)
+	}
+	keyServer := strings.TrimSpace(opts.KeyServerURL)
+	keyCert := strings.TrimSpace(opts.KeyCertURL)
+	region := RegionFromContext(ctx)
+
+	cacheKey := mvKeyCacheKey{
+		adamID:    adamID,
+		uri:       keyURI,
+		keyServer: keyServer,
+		keyCert:   keyCert,
+	}
+	return c.mvKeys.get(ctx, c.life, cacheKey, func(fetchCtx context.Context) (*fairplay.Key, error) {
+		return c.fetchMVKey(fetchCtx, adamID, keyURI, keyServer, keyCert, region)
+	})
+}
+
+func (c *Client) fetchMVKey(ctx context.Context, adamID, keyURI, keyServer, keyCert, region string) (*fairplay.Key, error) {
+	for attempt := 0; ; attempt++ {
+		k, err := c.fetchMVKeyOnce(ctx, adamID, keyURI, keyServer, keyCert, region)
+		if err == nil {
+			return k, nil
+		}
+		if attempt >= len(c.retryDelays) || !keyRetryable(err) || ctx.Err() != nil {
+			return nil, fmt.Errorf("fetch remote MV key for %s (attempt %d): %w", keyURI, attempt+1, err)
+		}
+		timer := time.NewTimer(c.retryDelays[attempt])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, fmt.Errorf("fetch remote MV key for %s (attempt %d): %w", keyURI, attempt+1, err)
+		case <-timer.C:
+		}
+	}
+}
+
+func (c *Client) fetchMVKeyOnce(ctx context.Context, adamID, keyURI, keyServer, keyCert, region string) (*fairplay.Key, error) {
+	var parsed *fairplay.Key
+	err := c.withPermit(ctx, c.dataLimit, func() error {
+		params := url.Values{
+			"adamId": {adamID},
+			"uri":    {keyURI},
+			"kind":   {"mv"},
+			"format": {"aes128cbc"},
+		}
+		if keyServer != "" {
+			params.Set("keyServer", keyServer)
+		}
+		if keyCert != "" {
+			params.Set("keyCert", keyCert)
+		}
+		if region != "" {
+			params.Set("region", region)
+		}
+		data, err := c.call(ctx, http.MethodGet, "/key", params, nil)
+		if err != nil {
+			return err
+		}
+		k, err := fairplay.ParseTemplate(data)
+		if err != nil {
+			return fmt.Errorf("parse remote MV key template: %w", err)
+		}
+		parsed = k
+		return nil
+	})
+	return parsed, err
+}
+
+// InvalidateMVKey evicts keyURI from the in-memory MV FairPlay key cache.
+func (c *Client) InvalidateMVKey(keyURI string) {
+	if c == nil || c.mvKeys == nil {
+		return
+	}
+	if uri := strings.TrimSpace(keyURI); uri != "" {
+		c.mvKeys.invalidateURI(uri)
+	}
+}
+
+func normalizeClassicMedia(raw string) (string, error) {
+	switch s := strings.ToLower(strings.TrimSpace(raw)); s {
+	case "", "all":
+		return "", nil
+	case "audio", "video":
+		return s, nil
+	default:
+		return "", fmt.Errorf("remote wrapper /classic: invalid media filter %q", raw)
+	}
+}
+
+func cloneClassicReply(r *ClassicReply) *ClassicReply {
+	if r == nil {
+		return nil
+	}
+	out := &ClassicReply{
+		AdamID:     r.AdamID,
+		Title:      r.Title,
+		CDNHeaders: maps.Clone(r.CDNHeaders),
+	}
+	if r.Assets != nil {
+		out.Assets = make([]classic.ClassicAsset, len(r.Assets))
+		for i, a := range r.Assets {
+			if a.TrackKeys != nil {
+				tk := make(map[string]classic.TrackKey, len(a.TrackKeys))
+				for name, k := range a.TrackKeys {
+					tk[name] = classic.TrackKey{
+						Key: bytes.Clone(k.Key),
+						IV:  bytes.Clone(k.IV),
+					}
+				}
+				a.TrackKeys = tk
+			}
+			if a.Sinfs != nil {
+				sinfs := make([]classic.SinfEntry, len(a.Sinfs))
+				for j, s := range a.Sinfs {
+					sinfs[j] = classic.SinfEntry{ID: s.ID, Sinf2: bytes.Clone(s.Sinf2)}
+				}
+				a.Sinfs = sinfs
+			}
+			if a.Chunks != nil {
+				a.Chunks = &classic.ChunksInfo{
+					ChunkSize: a.Chunks.ChunkSize,
+					Hashes:    slices.Clone(a.Chunks.Hashes),
+				}
+			}
+			if a.Metadata != nil {
+				a.Metadata = maps.Clone(a.Metadata)
+			}
+			out.Assets[i] = a
+		}
+	}
+	return out
+}
+
+type classicWireTrackKey struct {
+	TrackID int    `json:"trackId"`
+	Key     string `json:"key"`
+	IV      string `json:"iv"`
+}
+
+type classicWireChunks struct {
+	ChunkSize int      `json:"chunkSize"`
+	Hashes    []string `json:"hashes"`
+}
+
+type classicWireAsset struct {
+	Flavor        string                         `json:"flavor"`
+	Kind          string                         `json:"kind"`
+	IsVideo       bool                           `json:"isVideo"`
+	FileExtension string                         `json:"fileExtension"`
+	URL           string                         `json:"url"`
+	FileSize      int64                          `json:"fileSize"`
+	MD5           string                         `json:"md5"`
+	Chunks        *classicWireChunks             `json:"chunks"`
+	ArtworkURL    string                         `json:"artworkUrl"`
+	Metadata      map[string]any                 `json:"metadata"`
+	Keys          map[string]classicWireTrackKey `json:"keys"`
+}
+
+type classicWireBody struct {
+	AdamID     string             `json:"adamId"`
+	Title      string             `json:"title"`
+	CDNHeaders map[string]string  `json:"cdnHeaders"`
+	Assets     []classicWireAsset `json:"assets"`
+}
+
+// Classic queries GET /classic for adamID and decodes pre-derived track keys.
+func (c *Client) Classic(ctx context.Context, adamID string, opts ClassicOptions) (*ClassicReply, error) {
+	if c == nil {
+		return nil, errors.New("remote wrapper /classic: nil client")
+	}
+	adamID, err := validateExtendedAdamID("/classic", adamID)
+	if err != nil {
+		return nil, err
+	}
+	media, err := normalizeClassicMedia(opts.Media)
+	if err != nil {
+		return nil, err
+	}
+	includeSubtitles := opts.IncludeSubtitles == nil || *opts.IncludeSubtitles
+	region := RegionFromContext(ctx)
+
+	cacheKey := classicCacheKey{
+		region:           region,
+		media:            media,
+		includeSubtitles: includeSubtitles,
+		adamID:           adamID,
+	}
+	if cached, ok := c.classics.get(cacheKey); ok {
+		return cloneClassicReply(cached), nil
+	}
+
+	tok := c.classics.beginFetch(adamID)
+	defer c.classics.endFetch(tok)
+
+	params := url.Values{"adamId": {adamID}}
+	if media != "" {
+		params.Set("media", media)
+	}
+	if !includeSubtitles {
+		params.Set("includeSubtitles", "0")
+	}
+	if region != "" {
+		params.Set("region", region)
+	}
+
+	var body classicWireBody
+	err = c.withPermit(ctx, c.dataLimit, func() error {
+		return c.get(ctx, "/classic", params, &body)
+	})
+	if err != nil {
+		var re *ReplyError
+		if errors.As(err, &re) && re.NotFound() {
+			return nil, fmt.Errorf("%w: %w", ErrNoClassicAssets, re)
+		}
+		return nil, err
+	}
+
+	assets := make([]classic.ClassicAsset, 0, len(body.Assets))
+	for _, wa := range body.Assets {
+		urlStr := strings.TrimSpace(wa.URL)
+		if urlStr == "" {
+			continue
+		}
+		trackKeys := make(map[string]classic.TrackKey, len(wa.Keys))
+		for rawName, wk := range wa.Keys {
+			name := strings.ToLower(strings.TrimSpace(rawName))
+			if name == "" {
+				continue
+			}
+			kb, kerr := hex.DecodeString(strings.TrimSpace(wk.Key))
+			ivb, iverr := hex.DecodeString(strings.TrimSpace(wk.IV))
+			if kerr != nil || iverr != nil || len(kb) != 16 || len(ivb) != 16 {
+				continue
+			}
+			trackKeys[name] = classic.TrackKey{Key: kb, IV: ivb}
+		}
+		if len(trackKeys) == 0 {
+			continue
+		}
+		ext := strings.TrimSpace(wa.FileExtension)
+		kind := strings.TrimSpace(wa.Kind)
+		if wa.IsVideo && ext == "" && kind == "" {
+			ext = "m4v"
+		}
+		var chunks *classic.ChunksInfo
+		if wa.Chunks != nil && wa.Chunks.ChunkSize > 0 && len(wa.Chunks.Hashes) > 0 {
+			chunks = &classic.ChunksInfo{
+				ChunkSize: wa.Chunks.ChunkSize,
+				Hashes:    slices.Clone(wa.Chunks.Hashes),
+			}
+		}
+		asset := classic.ClassicAsset{
+			Flavor:        strings.TrimSpace(wa.Flavor),
+			URL:           urlStr,
+			FileSize:      wa.FileSize,
+			FileExtension: ext,
+			Kind:          kind,
+			MD5:           strings.ToLower(strings.TrimSpace(wa.MD5)),
+			TrackKeys:     trackKeys,
+			Chunks:        chunks,
+			Metadata:      maps.Clone(wa.Metadata),
+			ArtworkURL:    strings.TrimSpace(wa.ArtworkURL),
+		}
+		if !asset.HasKeyMaterial() {
+			continue
+		}
+		assets = append(assets, asset)
+	}
+	if len(assets) == 0 {
+		return nil, fmt.Errorf("%w: %w", ErrNoClassicAssets, &ReplyError{
+			Endpoint:   "/classic",
+			HTTPStatus: http.StatusNotFound,
+			Code:       http.StatusNotFound,
+			Msg:        "no usable Classic assets",
+		})
+	}
+
+	replyID := strings.TrimSpace(body.AdamID)
+	if replyID == "" {
+		replyID = adamID
+	}
+	reply := &ClassicReply{
+		AdamID:     replyID,
+		Title:      body.Title,
+		CDNHeaders: maps.Clone(body.CDNHeaders),
+		Assets:     assets,
+	}
+	c.classics.putIfValid(tok, cacheKey, adamID, cloneClassicReply(reply))
+	return reply, nil
+}
+
+// InvalidateClassic evicts adamID from the in-memory /classic cache.
+func (c *Client) InvalidateClassic(adamID string) {
+	if c == nil || c.classics == nil {
+		return
+	}
+	if id := strings.TrimSpace(adamID); id != "" {
+		c.classics.invalidateGroup(id)
+	}
+}
+
+func (c *Client) recordStatusCapabilities(seq uint64, body statusBody) {
+	ready := body.Ready == nil || *body.Ready
+	c.capMu.Lock()
+	defer c.capMu.Unlock()
+	if seq < c.lastStatusSeq {
+		return
+	}
+	c.lastStatusSeq = seq
+	c.statusReady = ready
+	if body.Capabilities != nil {
+		cloned := body.Capabilities.Clone()
+		c.caps = cloned
+		c.compactKey.Store(ready && cloned.SupportsCompactKey())
+		return
+	}
+	c.caps = Capabilities{}
 	if body.Instances == nil {
+		c.compactKey.Store(false)
 		return
 	}
 	readyWithCaps := 0
@@ -412,20 +1223,27 @@ func (c *Client) recordStatusCapabilities(body statusBody) {
 		if !inst.Ready {
 			continue
 		}
-		if inst.Capabilities == nil || !slices.Contains(inst.Capabilities.KeyFormats, "aes128cbc") {
+		if inst.Capabilities == nil || !inst.Capabilities.SupportsCompactKey() {
 			allCompact = false
 			break
 		}
 		readyWithCaps++
 	}
 	if readyWithCaps > 0 {
-		c.compactKey.Store(allCompact)
+		c.compactKey.Store(ready && allCompact)
+	} else {
+		c.compactKey.Store(false)
 	}
 }
 
-func (c *Client) observeKeyEpochs(body statusBody) {
-	changed := false
+func (c *Client) observeKeyEpochs(seq uint64, body statusBody) {
 	c.epochMu.Lock()
+	defer c.epochMu.Unlock()
+	if seq < c.lastEpochSeq {
+		return
+	}
+	c.lastEpochSeq = seq
+	changed := false
 	if body.KeyEpoch != 0 {
 		if c.lastKeyEpoch != 0 && c.lastKeyEpoch != body.KeyEpoch {
 			changed = true
@@ -456,28 +1274,35 @@ func (c *Client) observeKeyEpochs(body statusBody) {
 			}
 		}
 	}
-	c.epochMu.Unlock()
 	if changed {
 		c.ClearKeys()
 	}
 }
 
-// ClearKeys drops all in-memory cached keys (including the pinned prefetch key).
+// ClearKeys drops all in-memory cached keys (including the pinned prefetch key
+// and cached MV FairPlay keys).
 func (c *Client) ClearKeys() {
-	if c != nil && c.keys != nil {
+	if c == nil {
+		return
+	}
+	if c.keys != nil {
 		c.keys.clear()
+	}
+	if c.mvKeys != nil {
+		c.mvKeys.clear()
 	}
 }
 
 // Status queries GET /status and returns regions, readiness, capabilities, and
 // any listed account instances.
 func (c *Client) Status(ctx context.Context) (Status, error) {
+	seq := c.statusSeq.Add(1)
 	var body statusBody
 	if err := c.get(ctx, "/status", nil, &body); err != nil {
 		return Status{}, err
 	}
-	c.recordStatusCapabilities(body)
-	c.observeKeyEpochs(body)
+	c.recordStatusCapabilities(seq, body)
+	c.observeKeyEpochs(seq, body)
 	regions := body.Regions
 	if regions == nil {
 		regions = []string{}
@@ -1045,6 +1870,329 @@ func (c *m3u8Cache) delete(adamID string) {
 	if el, ok := c.items[adamID]; ok {
 		c.ll.Remove(el)
 		delete(c.items, adamID)
+	}
+	c.mu.Unlock()
+}
+
+// --- Isolated single-flight LRU cache for MV FairPlay keys ---
+
+type mvKeyCacheKey struct {
+	adamID    string
+	uri       string
+	keyServer string
+	keyCert   string
+}
+
+type mvKeyEntry struct {
+	key mvKeyCacheKey
+	val *fairplay.Key
+}
+
+type mvKeyFlight struct {
+	done        chan struct{}
+	cancel      context.CancelFunc
+	waiters     int
+	invalidated bool
+	val         *fairplay.Key
+	err         error
+}
+
+type mvKeyCache struct {
+	mu       sync.Mutex
+	maxSize  int
+	entries  map[mvKeyCacheKey]*list.Element
+	lru      *list.List
+	inflight map[mvKeyCacheKey]*mvKeyFlight
+}
+
+func newMVKeyCache(maxSize int) *mvKeyCache {
+	if maxSize <= 0 {
+		maxSize = DefaultKeyCacheSize
+	}
+	return &mvKeyCache{
+		maxSize:  maxSize,
+		entries:  make(map[mvKeyCacheKey]*list.Element),
+		lru:      list.New(),
+		inflight: make(map[mvKeyCacheKey]*mvKeyFlight),
+	}
+}
+
+func (c *mvKeyCache) get(
+	ctx context.Context,
+	life context.Context,
+	key mvKeyCacheKey,
+	fetch func(ctx context.Context) (*fairplay.Key, error),
+) (*fairplay.Key, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	if el, ok := c.entries[key]; ok {
+		c.lru.MoveToFront(el)
+		val := el.Value.(*mvKeyEntry).val
+		c.mu.Unlock()
+		return val, nil
+	}
+	fl, ok := c.inflight[key]
+	if ok {
+		fl.waiters++
+		c.mu.Unlock()
+	} else {
+		fetchCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		var stopLife func() bool
+		if life != nil {
+			stopLife = context.AfterFunc(life, cancel)
+		}
+		fl = &mvKeyFlight{
+			done:    make(chan struct{}),
+			cancel:  cancel,
+			waiters: 1,
+		}
+		c.inflight[key] = fl
+		c.mu.Unlock()
+
+		go func() {
+			k, err := fetch(fetchCtx)
+			if stopLife != nil {
+				stopLife()
+			}
+			cancel()
+			c.mu.Lock()
+			fl.val, fl.err = k, err
+			if c.inflight[key] == fl {
+				delete(c.inflight, key)
+			}
+			if err == nil && k != nil && !fl.invalidated {
+				c.putLocked(key, k)
+			}
+			close(fl.done)
+			c.mu.Unlock()
+		}()
+	}
+
+	select {
+	case <-fl.done:
+		return fl.val, fl.err
+	case <-ctx.Done():
+		c.mu.Lock()
+		fl.waiters--
+		if fl.waiters == 0 {
+			fl.invalidated = true
+			if c.inflight[key] == fl {
+				delete(c.inflight, key)
+			}
+			fl.cancel()
+		}
+		c.mu.Unlock()
+		return nil, ctx.Err()
+	}
+}
+
+func (c *mvKeyCache) putLocked(key mvKeyCacheKey, val *fairplay.Key) {
+	if el, ok := c.entries[key]; ok {
+		el.Value.(*mvKeyEntry).val = val
+		c.lru.MoveToFront(el)
+		return
+	}
+	el := c.lru.PushFront(&mvKeyEntry{key: key, val: val})
+	c.entries[key] = el
+	for c.lru.Len() > c.maxSize {
+		back := c.lru.Back()
+		if back == nil {
+			break
+		}
+		c.lru.Remove(back)
+		delete(c.entries, back.Value.(*mvKeyEntry).key)
+	}
+}
+
+func (c *mvKeyCache) invalidateURI(uri string) {
+	c.mu.Lock()
+	for k, el := range c.entries {
+		if k.uri == uri {
+			c.lru.Remove(el)
+			delete(c.entries, k)
+		}
+	}
+	for k, fl := range c.inflight {
+		if k.uri == uri {
+			fl.invalidated = true
+			delete(c.inflight, k)
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *mvKeyCache) clear() {
+	c.mu.Lock()
+	clear(c.entries)
+	c.lru.Init()
+	for _, fl := range c.inflight {
+		fl.invalidated = true
+	}
+	clear(c.inflight)
+	c.mu.Unlock()
+}
+
+// --- Generation-guarded bounded TTL LRU cache ---
+
+type webPlaybackCacheKey struct {
+	region string
+	adamID string
+}
+
+type classicCacheKey struct {
+	region           string
+	media            string
+	includeSubtitles bool
+	adamID           string
+}
+
+type fetchToken struct {
+	group       string
+	seq         uint64
+	invalidated bool
+}
+
+type ttlCacheEntry[K comparable, V any] struct {
+	key     K
+	group   string
+	val     V
+	seq     uint64
+	expires time.Time
+}
+
+type ttlCache[K comparable, V any] struct {
+	mu      sync.Mutex
+	maxSize int
+	ttl     time.Duration
+	now     func() time.Time
+	seq     uint64
+	ll      *list.List
+	items   map[K]*list.Element
+	active  map[string]map[*fetchToken]struct{}
+}
+
+func newTTLCache[K comparable, V any](maxSize int, ttl time.Duration) *ttlCache[K, V] {
+	if maxSize <= 0 {
+		maxSize = DefaultM3U8CacheSize
+	}
+	if ttl <= 0 {
+		ttl = DefaultM3U8CacheTTL
+	}
+	return &ttlCache[K, V]{
+		maxSize: maxSize,
+		ttl:     ttl,
+		now:     time.Now,
+		ll:      list.New(),
+		items:   make(map[K]*list.Element, 32),
+		active:  make(map[string]map[*fetchToken]struct{}),
+	}
+}
+
+func (c *ttlCache[K, V]) get(key K) (V, bool) {
+	var zero V
+	if c == nil {
+		return zero, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el, ok := c.items[key]
+	if !ok {
+		return zero, false
+	}
+	ent := el.Value.(*ttlCacheEntry[K, V])
+	if !c.now().Before(ent.expires) {
+		c.ll.Remove(el)
+		delete(c.items, key)
+		return zero, false
+	}
+	c.ll.MoveToFront(el)
+	return ent.val, true
+}
+
+func (c *ttlCache[K, V]) beginFetch(group string) *fetchToken {
+	c.mu.Lock()
+	c.seq++
+	tok := &fetchToken{group: group, seq: c.seq}
+	set := c.active[group]
+	if set == nil {
+		set = make(map[*fetchToken]struct{}, 1)
+		c.active[group] = set
+	}
+	set[tok] = struct{}{}
+	c.mu.Unlock()
+	return tok
+}
+
+func (c *ttlCache[K, V]) endFetch(tok *fetchToken) {
+	if tok == nil {
+		return
+	}
+	c.mu.Lock()
+	if set := c.active[tok.group]; set != nil {
+		delete(set, tok)
+		if len(set) == 0 {
+			delete(c.active, tok.group)
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *ttlCache[K, V]) putIfValid(tok *fetchToken, key K, group string, val V) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if tok != nil && tok.invalidated {
+		return
+	}
+	var seq uint64
+	if tok != nil {
+		seq = tok.seq
+	}
+	exp := c.now().Add(c.ttl)
+	if el, ok := c.items[key]; ok {
+		ent := el.Value.(*ttlCacheEntry[K, V])
+		if seq != 0 && seq < ent.seq {
+			return
+		}
+		ent.val = val
+		ent.group = group
+		ent.seq = seq
+		ent.expires = exp
+		c.ll.MoveToFront(el)
+		return
+	}
+	el := c.ll.PushFront(&ttlCacheEntry[K, V]{
+		key:     key,
+		group:   group,
+		val:     val,
+		seq:     seq,
+		expires: exp,
+	})
+	c.items[key] = el
+	for c.ll.Len() > c.maxSize {
+		back := c.ll.Back()
+		if back == nil {
+			break
+		}
+		c.ll.Remove(back)
+		delete(c.items, back.Value.(*ttlCacheEntry[K, V]).key)
+	}
+}
+
+func (c *ttlCache[K, V]) invalidateGroup(group string) {
+	if group == "" {
+		return
+	}
+	c.mu.Lock()
+	for k, el := range c.items {
+		if el.Value.(*ttlCacheEntry[K, V]).group == group {
+			c.ll.Remove(el)
+			delete(c.items, k)
+		}
+	}
+	for tok := range c.active[group] {
+		tok.invalidated = true
 	}
 	c.mu.Unlock()
 }

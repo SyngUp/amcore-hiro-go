@@ -276,3 +276,102 @@ func TestManagerAndPlaybackAccountClassicDispatchCachingAndEviction(t *testing.T
 		t.Fatalf("hits after ClearCache = %d, want 4", hits.Load())
 	}
 }
+
+func TestClassicDispatchPreDerivedValidationAndNilSafety(t *testing.T) {
+	t.Parallel()
+
+	var nilDisp *ClassicDispatch
+	if nilDisp.HasSeedMaterial() {
+		t.Fatal("nil ClassicDispatch.HasSeedMaterial() = true")
+	}
+
+	emptyDisp := NewClassicDispatch(ClassicDispatchConfig{
+		Assets: []classic.ClassicAsset{{Flavor: "hq", URL: "https://cdn.example/a.m4p"}},
+	})
+	if emptyDisp.HasSeedMaterial() {
+		t.Fatal("ClassicDispatch without seed/hook/TrackKeys reported HasSeedMaterial() = true")
+	}
+
+	// Malformed lengths are filtered out; valid sibling track remains.
+	goodKey := bytes.Repeat([]byte{0x11}, 16)
+	goodIV := bytes.Repeat([]byte{0x22}, 16)
+	mixedAsset := classic.ClassicAsset{
+		Flavor:        "1080p",
+		URL:           "https://cdn.example/mv.m4v",
+		FileExtension: "m4v",
+		TrackKeys: map[string]classic.TrackKey{
+			"video":    {Key: []byte{1, 2, 3}, IV: goodIV},
+			"audio":    {Key: goodKey, IV: goodIV},
+			"subtitle": {Key: goodKey, IV: []byte{9}},
+		},
+	}
+	disp := NewClassicDispatch(ClassicDispatchConfig{Assets: []classic.ClassicAsset{mixedAsset}})
+	// Mutating caller's original slice after NewClassicDispatch must not affect disp.
+	goodKey[0] ^= 0xff
+	keys, err := disp.DeriveKeys(disp.Assets[0], true)
+	if err != nil {
+		t.Fatalf("DeriveKeys(mixed): %v", err)
+	}
+	if len(keys) != 1 || !bytes.Equal(keys["audio"].Key, bytes.Repeat([]byte{0x11}, 16)) {
+		t.Fatalf("DeriveKeys(mixed) = %+v, want only valid audio key", keys)
+	}
+
+	// Only invalid keys -> error.
+	badOnly := classic.ClassicAsset{
+		Flavor:        "hq",
+		URL:           "https://cdn.example/bad.m4p",
+		FileExtension: "m4p",
+		TrackKeys: map[string]classic.TrackKey{
+			"audio": {Key: []byte{1, 2}, IV: goodIV},
+		},
+	}
+	if _, err := disp.DeriveKeys(badOnly, true); err == nil {
+		t.Fatal("DeriveKeys with only malformed keys succeeded, want error")
+	}
+
+	// Subtitle-only with includeSubtitles=false -> error.
+	subOnly := classic.ClassicAsset{
+		Flavor:        "1080p",
+		URL:           "https://cdn.example/sub.m4v",
+		FileExtension: "m4v",
+		TrackKeys: map[string]classic.TrackKey{
+			"subtitle": {Key: bytes.Repeat([]byte{0x33}, 16), IV: goodIV},
+		},
+	}
+	if _, err := disp.DeriveKeys(subOnly, false); err == nil {
+		t.Fatal("DeriveKeys(subOnly, false) succeeded, want error")
+	}
+
+	// Clone must deep-copy Metadata, Chunks (+ Hashes), Sinfs (+ Sinf2), and TrackKeys.
+	full := NewClassicDispatch(ClassicDispatchConfig{
+		Assets: []classic.ClassicAsset{{
+			Flavor:        "1080p",
+			URL:           "https://cdn.example/full.m4v",
+			FileExtension: "m4v",
+			Sinfs:         []classic.SinfEntry{{ID: 1, Sinf2: []byte{0x01, 0x02, 0x03}}},
+			TrackKeys:     map[string]classic.TrackKey{"audio": {Key: bytes.Repeat([]byte{0x44}, 16), IV: bytes.Repeat([]byte{0x55}, 16)}},
+			Chunks:        &classic.ChunksInfo{ChunkSize: 1024, Hashes: []string{"aaaa", "bbbb"}},
+			Metadata:      map[string]any{"bitRate": 256},
+		}},
+	})
+	cloned := full.Clone()
+	cloned.Assets[0].Metadata["bitRate"] = 64
+	cloned.Assets[0].Chunks.ChunkSize = 999
+	cloned.Assets[0].Chunks.Hashes[0] = "mutated"
+	cloned.Assets[0].Sinfs[0].Sinf2[0] = 0xff
+	cloned.Assets[0].TrackKeys["audio"].Key[0] ^= 0xff
+
+	orig := full.Assets[0]
+	if orig.Metadata["bitRate"] != 256 {
+		t.Fatalf("Clone mutated Metadata: %v", orig.Metadata)
+	}
+	if orig.Chunks.ChunkSize != 1024 || orig.Chunks.Hashes[0] != "aaaa" {
+		t.Fatalf("Clone mutated Chunks: %+v", orig.Chunks)
+	}
+	if orig.Sinfs[0].Sinf2[0] != 0x01 {
+		t.Fatalf("Clone mutated Sinf2: %x", orig.Sinfs[0].Sinf2)
+	}
+	if !bytes.Equal(orig.TrackKeys["audio"].Key, bytes.Repeat([]byte{0x44}, 16)) {
+		t.Fatalf("Clone mutated TrackKeys: %x", orig.TrackKeys["audio"].Key)
+	}
+}

@@ -1,6 +1,7 @@
 package amcore
 
 import (
+	"bytes"
 	"container/list"
 	"context"
 	"errors"
@@ -48,10 +49,50 @@ func NewClassicDispatch(cfg ClassicDispatchConfig) *ClassicDispatch {
 		Title:      cfg.Title,
 		AccountID:  cfg.AccountID,
 		CDNHeaders: maps.Clone(cfg.CDNHeaders),
-		Assets:     slices.Clone(cfg.Assets),
+		Assets:     cloneClassicAssets(cfg.Assets),
 		seedCtx:    cfg.SeedCtx,
 		deriveKeys: cfg.DeriveKeys,
 	}
+}
+
+func cloneClassicAssets(assets []classic.ClassicAsset) []classic.ClassicAsset {
+	if assets == nil {
+		return nil
+	}
+	out := make([]classic.ClassicAsset, len(assets))
+	for i, a := range assets {
+		if a.TrackKeys != nil {
+			tk := make(map[string]classic.TrackKey, len(a.TrackKeys))
+			for name, k := range a.TrackKeys {
+				tk[name] = classic.TrackKey{
+					Key: bytes.Clone(k.Key),
+					IV:  bytes.Clone(k.IV),
+				}
+			}
+			a.TrackKeys = tk
+		}
+		if a.Sinfs != nil {
+			sinfs := make([]classic.SinfEntry, len(a.Sinfs))
+			for j, s := range a.Sinfs {
+				sinfs[j] = classic.SinfEntry{
+					ID:    s.ID,
+					Sinf2: bytes.Clone(s.Sinf2),
+				}
+			}
+			a.Sinfs = sinfs
+		}
+		if a.Chunks != nil {
+			a.Chunks = &classic.ChunksInfo{
+				ChunkSize: a.Chunks.ChunkSize,
+				Hashes:    slices.Clone(a.Chunks.Hashes),
+			}
+		}
+		if a.Metadata != nil {
+			a.Metadata = maps.Clone(a.Metadata)
+		}
+		out[i] = a
+	}
+	return out
 }
 
 func newClassicDispatchFromClient(c *Client, accountID string, res *DispatchResult) *ClassicDispatch {
@@ -63,13 +104,14 @@ func newClassicDispatchFromClient(c *Client, accountID string, res *DispatchResu
 		Title:      res.Title,
 		AccountID:  accountID,
 		CDNHeaders: c.CDNHeaders(),
-		Assets:     slices.Clone(res.ClassicAssets),
+		Assets:     cloneClassicAssets(res.ClassicAssets),
 		seedCtx:    c.classicSeed,
 	}
 }
 
-// Clone returns a shallow copy whose Assets slice and CDNHeaders map are safe
-// for callers to mutate independently while sharing the thread-safe seed context.
+// Clone returns a copy whose Assets slice, per-asset TrackKeys, and CDNHeaders
+// map are safe for callers to mutate independently while sharing the
+// thread-safe seed context.
 func (d *ClassicDispatch) Clone() *ClassicDispatch {
 	if d == nil {
 		return nil
@@ -79,15 +121,15 @@ func (d *ClassicDispatch) Clone() *ClassicDispatch {
 		Title:      d.Title,
 		AccountID:  d.AccountID,
 		CDNHeaders: maps.Clone(d.CDNHeaders),
-		Assets:     slices.Clone(d.Assets),
+		Assets:     cloneClassicAssets(d.Assets),
 		seedCtx:    d.seedCtx,
 		deriveKeys: d.deriveKeys,
 	}
 }
 
 // HasSeedMaterial reports whether the dispatching account's seed context holds
-// bound account fields/material, an explicit fallback seed, or a custom key
-// derivation hook.
+// bound account fields/material, an explicit fallback seed, a custom key
+// derivation hook, or any asset with pre-derived TrackKeys.
 func (d *ClassicDispatch) HasSeedMaterial() bool {
 	if d == nil {
 		return false
@@ -95,20 +137,45 @@ func (d *ClassicDispatch) HasSeedMaterial() bool {
 	if d.deriveKeys != nil {
 		return true
 	}
-	if d.seedCtx == nil {
-		return false
+	if d.seedCtx != nil && (d.seedCtx.HasAccountMaterial() || d.seedCtx.FallbackSeed() != nil) {
+		return true
 	}
-	return d.seedCtx.HasAccountMaterial() || d.seedCtx.FallbackSeed() != nil
+	for _, a := range d.Assets {
+		if len(a.TrackKeys) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
-// DeriveKeys derives per-track AES-128 keys/IVs for asset using the exact
-// dispatching account's ClassicSeedContext.
+// DeriveKeys derives per-track AES-128 keys/IVs for asset using the custom
+// hook, pre-derived TrackKeys, or the exact dispatching account's
+// ClassicSeedContext.
 func (d *ClassicDispatch) DeriveKeys(asset classic.ClassicAsset, includeSubtitles bool) (map[string]classic.TrackKey, error) {
 	if d == nil {
 		return nil, errors.New("amcore: nil classic dispatch")
 	}
 	if d.deriveKeys != nil {
 		return d.deriveKeys(asset, includeSubtitles)
+	}
+	if len(asset.TrackKeys) > 0 {
+		out := make(map[string]classic.TrackKey, len(asset.TrackKeys))
+		for name, tk := range asset.TrackKeys {
+			if name == "subtitle" && !includeSubtitles {
+				continue
+			}
+			if len(tk.Key) != 16 || len(tk.IV) != 16 {
+				continue
+			}
+			out[name] = classic.TrackKey{
+				Key: bytes.Clone(tk.Key),
+				IV:  bytes.Clone(tk.IV),
+			}
+		}
+		if len(out) == 0 {
+			return nil, errors.New("amcore: classic asset has no valid pre-derived track keys")
+		}
+		return out, nil
 	}
 	derived, err := classic.DeriveAssetKeysWithContext(asset.Sinfs, asset.IsVideo(), includeSubtitles, d.seedCtx)
 	if err != nil {
