@@ -159,36 +159,111 @@ func extractTrackSamples(data []byte, stbl rawBox) ([]sampleSpan, error) {
 	return extractTrackSamplesBounded(data, stbl, uint64(len(data)))
 }
 
+type sampleSizeTable struct {
+	box       rawBox
+	isStz2    bool
+	fieldSize uint8
+	fixedSize uint64
+	count     uint64
+}
+
+func parseSampleSizeTable(data []byte, stbl rawBox, containerSize uint64) (sampleSizeTable, bool, error) {
+	if stsz, ok := findRawBox(data, stbl.payload, stbl.end, "stsz"); ok {
+		if stsz.payload+12 > stsz.end {
+			return sampleSizeTable{}, true, errors.New("classic: truncated stsz box")
+		}
+		fixedSize := uint64(binary.BigEndian.Uint32(data[stsz.payload+4 : stsz.payload+8]))
+		count := uint64(binary.BigEndian.Uint32(data[stsz.payload+8 : stsz.payload+12]))
+		if count > 0 {
+			if fixedSize == 0 {
+				if count > uint64(stsz.end-stsz.payload-12)/4 {
+					return sampleSizeTable{}, true, errors.New("classic: truncated stsz table")
+				}
+			} else if containerSize > 0 && count > containerSize/fixedSize {
+				return sampleSizeTable{}, true, fmt.Errorf("classic: stsz fixed sample count %d exceeds container size %d", count, containerSize)
+			} else if count > 10_000_000 {
+				return sampleSizeTable{}, true, fmt.Errorf("classic: stsz fixed sample count %d exceeds streaming safety limit", count)
+			}
+		}
+		return sampleSizeTable{box: stsz, fixedSize: fixedSize, count: count}, true, nil
+	}
+
+	stz2, ok := findRawBox(data, stbl.payload, stbl.end, "stz2")
+	if !ok {
+		return sampleSizeTable{}, false, nil
+	}
+	if stz2.payload+12 > stz2.end {
+		return sampleSizeTable{}, true, errors.New("classic: truncated stz2 box")
+	}
+	fieldSize := data[stz2.payload+7]
+	if fieldSize != 4 && fieldSize != 8 && fieldSize != 16 {
+		return sampleSizeTable{}, true, fmt.Errorf("classic: unsupported stz2 field size %d", fieldSize)
+	}
+	count := uint64(binary.BigEndian.Uint32(data[stz2.payload+8 : stz2.payload+12]))
+	if count > 10_000_000 {
+		return sampleSizeTable{}, true, fmt.Errorf("classic: stz2 sample count %d exceeds safety limit", count)
+	}
+	avail := uint64(stz2.end - (stz2.payload + 12))
+	switch fieldSize {
+	case 4:
+		if (count+1)/2 > avail {
+			return sampleSizeTable{}, true, errors.New("classic: truncated stz2 table")
+		}
+	case 8:
+		if count > avail {
+			return sampleSizeTable{}, true, errors.New("classic: truncated stz2 table")
+		}
+	case 16:
+		if count > avail/2 {
+			return sampleSizeTable{}, true, errors.New("classic: truncated stz2 table")
+		}
+	}
+	return sampleSizeTable{box: stz2, isStz2: true, fieldSize: fieldSize, count: count}, true, nil
+}
+
+func (t sampleSizeTable) sampleSize(data []byte, i int) int64 {
+	if !t.isStz2 {
+		if t.fixedSize != 0 {
+			return int64(t.fixedSize)
+		}
+		off := t.box.payload + 12 + i*4
+		return int64(binary.BigEndian.Uint32(data[off : off+4]))
+	}
+	switch t.fieldSize {
+	case 16:
+		off := t.box.payload + 12 + i*2
+		return int64(binary.BigEndian.Uint16(data[off : off+2]))
+	case 8:
+		return int64(data[t.box.payload+12+i])
+	default: // 4-bit packed high nibble first (ISO/IEC 14496-12 §8.7.3.3)
+		b := data[t.box.payload+12+i/2]
+		if i%2 == 0 {
+			return int64(b >> 4)
+		}
+		return int64(b & 0x0f)
+	}
+}
+
 // extractTrackSamplesBounded parses sample spans from stbl. When containerSize
 // is > 0, chunk offsets and fixed sample counts are checked against it; when 0
 // (streaming head-moov where total file size is not yet known), chunk offsets
 // are checked only against math.MaxInt64 and per-sample bounds are enforced as
 // bytes stream past.
 func extractTrackSamplesBounded(data []byte, stbl rawBox, containerSize uint64) ([]sampleSpan, error) {
-	stsz, hasStsz := findRawBox(data, stbl.payload, stbl.end, "stsz")
+	sizeTbl, hasSizeTbl, err := parseSampleSizeTable(data, stbl, containerSize)
+	if err != nil {
+		return nil, err
+	}
 	stsc, hasStsc := findRawBox(data, stbl.payload, stbl.end, "stsc")
 	stco, hasStco := findRawBox(data, stbl.payload, stbl.end, "stco")
 	co64, hasCo64 := findRawBox(data, stbl.payload, stbl.end, "co64")
-	if !hasStsz || !hasStsc || (!hasStco && !hasCo64) {
-		return nil, errors.New("classic: missing required sample table boxes (stsz/stsc/stco/co64)")
+	if !hasSizeTbl || !hasStsc || (!hasStco && !hasCo64) {
+		return nil, errors.New("classic: missing required sample table boxes (stsz/stz2/stsc/stco/co64)")
 	}
-	if stsz.payload+12 > stsz.end || stsc.payload+8 > stsc.end {
-		return nil, errors.New("classic: truncated stsz/stsc box")
+	if stsc.payload+8 > stsc.end {
+		return nil, errors.New("classic: truncated stsc box")
 	}
-	fixedSize := uint64(binary.BigEndian.Uint32(data[stsz.payload+4 : stsz.payload+8]))
-	sampleCountU64 := uint64(binary.BigEndian.Uint32(data[stsz.payload+8 : stsz.payload+12]))
-	if sampleCountU64 == 0 {
-		return nil, nil
-	}
-	if fixedSize == 0 {
-		if sampleCountU64 > uint64(stsz.end-stsz.payload-12)/4 {
-			return nil, errors.New("classic: truncated stsz table")
-		}
-	} else if containerSize > 0 && sampleCountU64 > containerSize/fixedSize {
-		return nil, fmt.Errorf("classic: stsz fixed sample count %d exceeds container size %d", sampleCountU64, containerSize)
-	} else if sampleCountU64 > 10_000_000 {
-		return nil, fmt.Errorf("classic: stsz fixed sample count %d exceeds streaming safety limit", sampleCountU64)
-	}
+	sampleCountU64 := sizeTbl.count
 
 	var chunks []int64
 	if hasStco {
@@ -225,11 +300,14 @@ func extractTrackSamplesBounded(data []byte, stbl rawBox, containerSize uint64) 
 		}
 	}
 	stscCountU64 := uint64(binary.BigEndian.Uint32(data[stsc.payload+4 : stsc.payload+8]))
-	if stscCountU64 == 0 {
-		return nil, errors.New("classic: empty stsc table for non-empty track")
-	}
 	if stscCountU64 > uint64(stsc.end-stsc.payload-8)/12 {
 		return nil, errors.New("classic: truncated stsc table")
+	}
+	if stscCountU64 == 0 {
+		if sampleCountU64 == 0 {
+			return nil, nil
+		}
+		return nil, errors.New("classic: empty stsc table for non-empty track")
 	}
 	stscCount := int(stscCountU64)
 	type stscEntry struct{ firstChunk, samplesPerChunk uint64 }
@@ -241,9 +319,10 @@ func extractTrackSamplesBounded(data []byte, stbl rawBox, containerSize uint64) 
 			samplesPerChunk: uint64(binary.BigEndian.Uint32(data[off+4 : off+8])),
 		}
 	}
-	// Pre-check that stsc + chunk table actually map sampleCountU64 samples before
-	// allocating sample tables, guarding against OOM from crafted stsz headers.
-	var mapped uint64
+	// Pre-check that raw stsc + chunk table mapping equals sampleCountU64 exactly
+	// (rejecting both under-mapping and over-mapping, including sampleCount==0 with
+	// non-zero mapped samples) before allocating sample spans.
+	var rawMapped uint64
 	entIdx := 0
 	for chunkIdx := range chunks {
 		chunkNum := uint64(chunkIdx + 1)
@@ -251,31 +330,19 @@ func extractTrackSamplesBounded(data []byte, stbl rawBox, containerSize uint64) 
 			entIdx++
 		}
 		spc := entries[entIdx].samplesPerChunk
-		rem := sampleCountU64 - mapped
-		if spc > rem {
-			spc = rem
+		if spc > math.MaxUint64-rawMapped {
+			return nil, fmt.Errorf("classic: sample table mapping overflows uint64 for %d samples", sampleCountU64)
 		}
-		mapped += spc
-		if mapped >= sampleCountU64 {
-			break
-		}
+		rawMapped += spc
 	}
-	if mapped != sampleCountU64 {
-		return nil, fmt.Errorf("classic: sample table maps %d of %d samples", mapped, sampleCountU64)
+	if rawMapped != sampleCountU64 {
+		return nil, fmt.Errorf("classic: sample table maps %d of %d samples", rawMapped, sampleCountU64)
+	}
+	if sampleCountU64 == 0 {
+		return nil, nil
 	}
 
 	sampleCount := int(sampleCountU64)
-	sizes := make([]int64, sampleCount)
-	if fixedSize != 0 {
-		for i := range sampleCount {
-			sizes[i] = int64(fixedSize)
-		}
-	} else {
-		for i := range sampleCount {
-			off := stsz.payload + 12 + i*4
-			sizes[i] = int64(binary.BigEndian.Uint32(data[off : off+4]))
-		}
-	}
 	samples := make([]sampleSpan, 0, sampleCount)
 	sampleIdx := 0
 	entIdx = 0
@@ -287,10 +354,7 @@ func extractTrackSamplesBounded(data []byte, stbl rawBox, containerSize uint64) 
 		spc := entries[entIdx].samplesPerChunk
 		off := chunkOff
 		for range spc {
-			if sampleIdx >= sampleCount {
-				break
-			}
-			sz := sizes[sampleIdx]
+			sz := sizeTbl.sampleSize(data, sampleIdx)
 			if off < 0 || sz < 0 || off > math.MaxInt64-sz {
 				return nil, fmt.Errorf("classic: sample offset overflow (offset=%d size=%d)", off, sz)
 			}

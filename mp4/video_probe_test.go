@@ -478,3 +478,53 @@ func TestProbeVideoInfoOverflowGuards(t *testing.T) {
 		t.Fatalf("32-bit DisplayWidth = %d, want coded fallback 65535 on pasp overflow", got.DisplayWidth)
 	}
 }
+
+func TestProbeVideoInfoSupportsCompactStz2(t *testing.T) {
+	t.Parallel()
+	hdlrPayload := make([]byte, 16)
+	copy(hdlrPayload[8:12], "vide")
+	hdlr := buildTestBox("hdlr", hdlrPayload)
+
+	entryPayload := make([]byte, 78)
+	binary.BigEndian.PutUint16(entryPayload[24:26], 1920)
+	binary.BigEndian.PutUint16(entryPayload[26:28], 1080)
+	stsdPayload := make([]byte, 8)
+	binary.BigEndian.PutUint32(stsdPayload[4:8], 1)
+	stsdPayload = append(stsdPayload, buildTestBox("avc1", entryPayload)...)
+
+	// 30 frames in 1s, each 1000 bytes -> FPS=30, Bitrate=240000 bps.
+	const frames = 30
+	stz2Payload := make([]byte, 12+frames*2)
+	stz2Payload[7] = 16
+	binary.BigEndian.PutUint32(stz2Payload[8:12], frames)
+	for i := range frames {
+		binary.BigEndian.PutUint16(stz2Payload[12+i*2:14+i*2], 1000)
+	}
+	stbl := buildTestBox("stbl", append(buildTestBox("stsd", stsdPayload), buildTestBox("stz2", stz2Payload)...))
+	minf := buildTestBox("minf", stbl)
+
+	mdhdV0 := make([]byte, 24)
+	binary.BigEndian.PutUint32(mdhdV0[12:16], 1000)
+	binary.BigEndian.PutUint32(mdhdV0[16:20], 1000) // 1s
+	mdia := buildTestBox("mdia", bytes.Join([][]byte{buildTestBox("mdhd", mdhdV0), hdlr, minf}, nil))
+	trak := buildTestBox("trak", mdia)
+
+	mvhdV0 := make([]byte, 24)
+	binary.BigEndian.PutUint32(mvhdV0[12:16], 1000)
+	binary.BigEndian.PutUint32(mvhdV0[16:20], 1000)
+	moov := buildTestBox("moov", append(buildTestBox("mvhd", mvhdV0), trak...))
+	ftyp := buildTestBox("ftyp", []byte("mp42\x00\x00\x00\x00mp42isom"))
+	mdat := buildTestBox("mdat", make([]byte, 100_000)) // larger than videoBytes to prove stz2 sum is used
+	data := bytes.Join([][]byte{ftyp, moov, mdat}, nil)
+
+	got, err := ProbeVideoInfo(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatalf("ProbeVideoInfo(stz2): %v", err)
+	}
+	if got.FrameRate != 30 {
+		t.Fatalf("FrameRate = %v, want 30", got.FrameRate)
+	}
+	if got.Bitrate != 240000 {
+		t.Fatalf("Bitrate = %d, want 240000", got.Bitrate)
+	}
+}

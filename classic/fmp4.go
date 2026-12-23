@@ -203,14 +203,16 @@ func OpenFMP4Segmenter(ctx context.Context, src RangeSource, fileSize int64, key
 		if aerr != nil {
 			return nil, fmt.Errorf("classic: audio sample table: %w", aerr)
 		}
-		if aerr := validateSampleSpans(audioSpans, fileSize); aerr != nil {
-			return nil, fmt.Errorf("classic: audio sample bounds: %w", aerr)
+		if len(audioSpans) > 0 {
+			if aerr := validateSampleSpans(audioSpans, fileSize); aerr != nil {
+				return nil, fmt.Errorf("classic: audio sample bounds: %w", aerr)
+			}
+			ap, _, _, aerr := buildFMP4TrackPlan(audioTrak, audioSpans, audioCipher, false, moovBox.Mvhd)
+			if aerr != nil {
+				return nil, fmt.Errorf("classic: build audio fmp4 plan: %w", aerr)
+			}
+			audioPlan = &ap
 		}
-		ap, _, _, aerr := buildFMP4TrackPlan(audioTrak, audioSpans, audioCipher, false, moovBox.Mvhd)
-		if aerr != nil {
-			return nil, fmt.Errorf("classic: build audio fmp4 plan: %w", aerr)
-		}
-		audioPlan = &ap
 	}
 
 	targetDur := opts.TargetSegmentDur
