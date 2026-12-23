@@ -3,6 +3,7 @@ package player
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -714,5 +715,89 @@ func TestPlayerPlayAtPausedDuringLoad(t *testing.T) {
 	p.Close()
 	if !slices.Equal(log, []string{"resume 1", "end 1"}) {
 		t.Fatalf("activity after Resume: %v", log)
+	}
+}
+
+func TestPlayerResolveRetriesTransientForegroundAndAutoNext(t *testing.T) {
+	origDelay := resolveRetryBaseDelay
+	resolveRetryBaseDelay = time.Millisecond
+	t.Cleanup(func() { resolveRetryBaseDelay = origDelay })
+
+	var (
+		mu            sync.Mutex
+		callsBySong   = map[string]int{}
+		prefetchCalls int
+		observedRetry atomic.Int32
+		nonRetryCalls atomic.Int32
+	)
+	s := newSongSession(t)
+	s.resolve = func(_ context.Context, r playback.Request) error {
+		mu.Lock()
+		callsBySong[r.ID]++
+		n := callsBySong[r.ID]
+		if r.Ahead {
+			prefetchCalls++
+		}
+		mu.Unlock()
+
+		switch r.ID {
+		case "1":
+			// First foreground attempt hits a transient half-open EOF; retry succeeds.
+			if n == 1 {
+				return io.ErrUnexpectedEOF
+			}
+		case "2":
+			// Speculative prefetch fails once and must NOT retry; natural auto-next
+			// hits a transient timeout on its first attempt and succeeds on retry.
+			if r.Ahead {
+				return playback.HTTPFailure(&http.Response{StatusCode: http.StatusServiceUnavailable})
+			}
+			if n == 2 {
+				return context.DeadlineExceeded
+			}
+		case "3":
+			nonRetryCalls.Add(1)
+			return playback.ErrQualityUnavailable
+		}
+		return nil
+	}
+
+	p := newTestPlayer(t, s, WithRetry(2, func(ev RetryEvent) {
+		observedRetry.Add(1)
+	}))
+	songs := []amsdk.Song{{CatalogID: "1"}, {CatalogID: "2"}}
+	if err := p.Play(t.Context(), songs...); err != nil {
+		t.Fatalf("foreground Play after transient resolve EOF: %v", err)
+	}
+	// Wait for speculative prefetch of track 2 to fail once without retrying.
+	waitFor(t, "prefetch failure", 3*time.Second, func() bool {
+		return p.State().AheadErr != nil
+	})
+	mu.Lock()
+	gotPrefetch := prefetchCalls
+	mu.Unlock()
+	if gotPrefetch != 1 {
+		t.Fatalf("speculative prefetch resolve calls = %d, want 1 (zero extra retries)", gotPrefetch)
+	}
+
+	// Seek near the end of track 1 so natural auto-next resolves track 2 and retries past timeout.
+	first := p.State()
+	if err := p.Seek(first.Duration - 100*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "auto-next track 2 playing", 5*time.Second, func() bool {
+		st := p.State()
+		return st.Index == 1 && st.Playing && !st.Failed
+	})
+	if observedRetry.Load() < 2 {
+		t.Fatalf("observed resolve retries = %d, want >= 2", observedRetry.Load())
+	}
+
+	// Non-retryable errors must fail immediately on the first attempt.
+	if err := p.Play(t.Context(), amsdk.Song{CatalogID: "3"}); !errors.Is(err, playback.ErrQualityUnavailable) {
+		t.Fatalf("Play(non-retryable) err = %v, want ErrQualityUnavailable", err)
+	}
+	if got := nonRetryCalls.Load(); got != 1 {
+		t.Fatalf("non-retryable resolve calls = %d, want 1", got)
 	}
 }

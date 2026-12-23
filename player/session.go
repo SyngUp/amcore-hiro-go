@@ -3,12 +3,16 @@ package player
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/amsdk"
 	"github.com/SyngUp/amcore-hiro-go/playback"
 )
+
+var resolveRetryBaseDelay = 150 * time.Millisecond
 
 // Session is the playback-only part of an [amsdk.Session]. It must stay
 // bound to one login and storefront; Done closes when that binding expires.
@@ -54,7 +58,7 @@ func (e *Engine) prepareSong(ctx, lifetime context.Context, s Session, key strin
 	}
 	h, err := e.PrepareTrack(ctx, lifetime, probe)
 	if errors.Is(err, ErrCacheMiss) {
-		st, resolveErr := s.Resolve(ctx, req)
+		st, resolveErr := resolveWithRetry(ctx, s, req, recovery)
 		if resolveErr != nil {
 			return nil, resolveErr
 		}
@@ -84,4 +88,50 @@ func (e *Engine) prepareSong(ctx, lifetime context.Context, s Session, key strin
 		return nil, amsdk.ErrStaleAccount
 	}
 	return h, nil
+}
+
+// resolveWithRetry retries transient network/timeout resolution errors for
+// foreground and natural auto-next starts when recovery retries are enabled.
+// Speculative prefetch (req.Ahead) never retries so background work stays zero-extra-retry.
+func resolveWithRetry(ctx context.Context, s Session, req playback.Request, recovery Recovery) (*playback.Stream, error) {
+	retries := 0
+	if !req.Ahead && recovery.Retries > 0 {
+		retries = min(recovery.Retries, 2)
+	}
+	for attempt := 0; ; attempt++ {
+		st, err := s.Resolve(ctx, req)
+		if err == nil {
+			return st, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !s.Ready() {
+			return nil, amsdk.ErrStaleAccount
+		}
+		if attempt >= retries {
+			return nil, err
+		}
+		cause := playback.Diagnose(err)
+		if !cause.Retryable && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrClosedPipe) {
+			return nil, err
+		}
+		delay := max(cause.RetryAfter, resolveRetryBaseDelay<<attempt)
+		if delay > 15*time.Second {
+			return nil, err
+		}
+		if fn := recovery.OnRetry; fn != nil {
+			fn(RetryEvent{Attempt: attempt + 1, Offset: 0, Cause: cause, Refresh: false, Delay: delay})
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-s.Done():
+			timer.Stop()
+			return nil, amsdk.ErrStaleAccount
+		case <-timer.C:
+		}
+	}
 }
