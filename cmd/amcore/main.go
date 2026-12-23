@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -90,6 +91,7 @@ For playback and audio devices use amplay. Slots are registered account devices.
 Account and native tools:
   amcore identity --username <email> | --android-id <16hex>
   amcore device verify --state <dir>
+  amcore device migrate-wrapper <src> --state <dir> [--overwrite] [--json]
   amcore accounts --state <dir>
   amcore login --state <dir> --username <email> --password <pass>
   amcore check --state <dir> [--account <id|email|region>]
@@ -129,25 +131,60 @@ func cmdIdentity(args []string) error {
 }
 
 func cmdDevice(args []string) error {
-	if len(args) < 1 || args[0] != "verify" {
-		return errors.New("usage: amcore device verify --state <dir>")
+	if len(args) < 1 {
+		return errors.New("usage: amcore device <verify|migrate-wrapper> ...")
 	}
-	fs := flag.NewFlagSet("device verify", flag.ExitOnError)
-	stateDir := fs.String("state", defaultStateDir(), "state directory")
-	_ = fs.Parse(args[1:])
-	prof, err := account.LoadProfile(filepath.Join(*stateDir, "device.json"))
+	switch args[0] {
+	case "verify":
+		fs := flag.NewFlagSet("device verify", flag.ExitOnError)
+		stateDir := fs.String("state", defaultStateDir(), "state directory")
+		_ = fs.Parse(args[1:])
+		prof, err := account.LoadProfile(filepath.Join(*stateDir, "device.json"))
+		if err != nil {
+			return err
+		}
+		otp, err := prof.OTPHeader(time.Now().Unix())
+		if err != nil {
+			return err
+		}
+		fmt.Printf("GUID:       %s\n", prof.GUID)
+		fmt.Printf("AndroidID:  %s\n", prof.AndroidID)
+		fmt.Printf("Storefront: %s\n", prof.Storefront)
+		fmt.Printf("MID:        %s\n", prof.MachineIDHeader())
+		fmt.Printf("OTP:        %s\n", otp)
+		return nil
+	case "migrate-wrapper":
+		return cmdDeviceMigrateWrapper(args[1:], os.Stdout, os.Stderr)
+	default:
+		return errors.New("usage: amcore device <verify|migrate-wrapper> ...")
+	}
+}
+
+func cmdDeviceMigrateWrapper(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("device migrate-wrapper", flag.ContinueOnError)
+	stateDir := fs.String("state", defaultStateDir(), "target state directory")
+	overwrite := fs.Bool("overwrite", false, "replace an existing target state directory")
+	asJSON := fs.Bool("json", false, "emit JSON result")
+	srcDir, err := parseFlags(fs, args, true)
 	if err != nil {
 		return err
 	}
-	otp, err := prof.OTPHeader(time.Now().Unix())
+	res, err := account.MigrateWrapper(srcDir, *stateDir, account.WrapperMigrateOptions{
+		Overwrite: *overwrite,
+	})
 	if err != nil {
 		return err
 	}
-	fmt.Printf("GUID:       %s\n", prof.GUID)
-	fmt.Printf("AndroidID:  %s\n", prof.AndroidID)
-	fmt.Printf("Storefront: %s\n", prof.Storefront)
-	fmt.Printf("MID:        %s\n", prof.MachineIDHeader())
-	fmt.Printf("OTP:        %s\n", otp)
+	for _, w := range res.Warnings {
+		fmt.Fprintf(stderr, "warning: %s\n", w)
+	}
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(res)
+	}
+	fmt.Fprintf(stdout, "device migrate-wrapper: verified=yes | precheck=%s (source=%s) | subscriptionStatus=inferred\n",
+		res.Precheck.State, res.Precheck.Source)
 	return nil
 }
 

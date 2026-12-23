@@ -113,6 +113,15 @@ type AccountFiles struct {
 	DeviceJSON   []byte
 	SessionJSON  []byte
 	IdentityJSON []byte
+	SIDS         []byte
+}
+
+// WrapperImportResult summarizes an account imported into [Manager] from a
+// legacy wrapper data directory.
+type WrapperImportResult struct {
+	Account     AccountInfo `json:"account"`
+	CookieCount int         `json:"cookie_count"`
+	Warnings    []string    `json:"warnings"`
 }
 
 // LoginResult is returned by [Manager.StartLogin] and [Manager.SubmitTwoFactor].
