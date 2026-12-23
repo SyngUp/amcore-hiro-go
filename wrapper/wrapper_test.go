@@ -76,8 +76,6 @@ func TestWMRelayProtocolAndUserinfoAuth(t *testing.T) {
 		switch r.URL.Path {
 		case "/status":
 			_, _ = w.Write([]byte(`{"code":0,"msg":"SUCCESS","data":{"clientCount":28,"degraded":5,"ready":true,"regions":["us","jp","gb"],"status":true}}`))
-		case "/token":
-			http.NotFound(w, r)
 		case "/m3u8":
 			// Rinha-updated SyngUp/wrapper includes additive assets[].sinfs[]
 			_, _ = w.Write([]byte(`{"code":0,"msg":"SUCCESS","data":{"adamId":"1720704575","m3u8":"https://cdn.example/master.m3u8","assets":[{"url":"https://cdn.example/a.m4a","sinfs":[{"id":1,"sinf2Len":4,"sinf2":"AAAA"}]}]}}`))
@@ -133,10 +131,6 @@ func TestWMRelayProtocolAndUserinfoAuth(t *testing.T) {
 	}
 	if c.SupportsCompactKey() {
 		t.Fatal("SupportsCompactKey() = true for white-box relay, want false")
-	}
-
-	if _, err := c.Token(context.Background(), "", ""); !errors.Is(err, ErrTokenUnsupported) {
-		t.Fatalf("Token err = %v, want ErrTokenUnsupported", err)
 	}
 
 	u, err := c.M3U8(context.Background(), "1720704575")

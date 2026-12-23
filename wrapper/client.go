@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -26,15 +27,12 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/classic"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/schedule"
+	"golang.org/x/time/rate"
 )
 
 var (
 	// ErrWrapperResponse indicates an unexpected or malformed upstream reply.
 	ErrWrapperResponse = errors.New("remote wrapper returned an unexpected response")
-	// ErrTokenUnsupported indicates GET /token answered 404.
-	ErrTokenUnsupported = errors.New("the remote wrapper has no /token endpoint")
-	// ErrNoToken indicates GET /token answered 503 (no logged-in account).
-	ErrNoToken = errors.New("the remote wrapper has no music token")
 	// ErrNoClassicAssets indicates GET /classic returned 404 or no usable Classic assets.
 	ErrNoClassicAssets = errors.New("remote wrapper returned no Classic assets")
 )
@@ -67,7 +65,6 @@ const (
 	PrefetchAdamID = "0"
 
 	maxReplyBytes        = 16 << 20
-	maxTokenReply        = 64 << 10
 	playbackWaitTimeouts = 10
 	prefetchSubpriority  = 1 << 40
 )
@@ -97,6 +94,10 @@ type Config struct {
 	Timeout time.Duration
 	// DataLimit bounds concurrent /lyrics requests (defaults to [DefaultDataLimit]).
 	DataLimit int
+	// RateLimit caps total outgoing HTTP requests per second across all remote
+	// endpoints (/status, /m3u8, /key, /lyrics, /webplayback, /license, /classic).
+	// Values <= 0 disable rate limiting.
+	RateLimit float64
 	// KeyStore optionally persists extracted 32-byte keys across restarts.
 	KeyStore KeyStore
 }
@@ -264,14 +265,6 @@ type LyricsRequestOptions struct {
 	Script   string
 }
 
-// TokenReply is the data object returned by optional GET /token.
-type TokenReply struct {
-	Region        string `json:"region"`
-	MusicToken    string `json:"music_token"`
-	RefreshedAt   int64  `json:"refreshed_at"`
-	NextRefreshAt int64  `json:"next_refresh_at"`
-}
-
 // ReplyError is a non-success response from the remote wrapper.
 type ReplyError struct {
 	Endpoint   string
@@ -331,6 +324,12 @@ type Client struct {
 	dataLimit     *schedule.Semaphore
 	playbackLimit *schedule.Semaphore
 	manifestLimit *schedule.Semaphore
+	rateSem       *schedule.Semaphore
+
+	rateMu   sync.Mutex
+	limiter  *rate.Limiter
+	rateRPS  float64
+	rateWake chan struct{}
 
 	store        KeyStore
 	keys         *keyCache
@@ -340,7 +339,6 @@ type Client struct {
 	classics     *ttlCache[classicCacheKey, *ClassicReply]
 	retryDelays  []time.Duration
 	compactKey   atomic.Bool
-	tokenState   atomic.Int32 // 0=unknown, 1=supported, 2=unsupported
 
 	statusSeq atomic.Uint64
 
@@ -363,12 +361,6 @@ type Client struct {
 	life     context.Context
 	shutdown context.CancelFunc
 }
-
-const (
-	tokenSupportUnknown int32 = iota
-	tokenSupported
-	tokenUnsupported
-)
 
 // NewClient creates a [Client] for cfg.Address without making network calls.
 func NewClient(cfg Config, options ...ClientOption) (*Client, error) {
@@ -397,6 +389,8 @@ func NewClient(cfg Config, options ...ClientOption) (*Client, error) {
 		dataLimit:     schedule.NewSemaphore(dataLimit),
 		playbackLimit: schedule.NewSemaphore(DefaultPlaybackLimit),
 		manifestLimit: schedule.NewSemaphore(DefaultManifestLimit),
+		rateSem:       schedule.NewSemaphore(1),
+		rateWake:      make(chan struct{}),
 		store:         cfg.KeyStore,
 		keys:          newKeyCache(DefaultKeyCacheSize),
 		mvKeys:        newMVKeyCache(DefaultKeyCacheSize),
@@ -407,6 +401,7 @@ func NewClient(cfg Config, options ...ClientOption) (*Client, error) {
 		life:          life,
 		shutdown:      shutdown,
 	}
+	c.SetRateLimit(cfg.RateLimit)
 	staticTok := strings.TrimSpace(cfg.Token)
 	if staticTok == "" {
 		staticTok = embeddedTok
@@ -456,6 +451,47 @@ func (c *Client) Address() string {
 		return ""
 	}
 	return c.base.String()
+}
+
+// SetRateLimit updates the client-wide outgoing request rate limit (requests
+// per second across all endpoints) in place without discarding caches. Values
+// <= 0, NaN, or Inf disable rate limiting. Any goroutine currently sleeping
+// for a rate token wakes immediately to re-evaluate against the new limit.
+func (c *Client) SetRateLimit(rps float64) {
+	if c == nil {
+		return
+	}
+	if math.IsNaN(rps) || math.IsInf(rps, 0) || rps <= 0 {
+		rps = 0
+	}
+	c.rateMu.Lock()
+	if rps <= 0 {
+		c.limiter = nil
+		c.rateRPS = 0
+	} else if c.limiter == nil {
+		c.limiter = rate.NewLimiter(rate.Limit(rps), 1)
+		c.rateRPS = rps
+	} else {
+		c.limiter.SetLimit(rate.Limit(rps))
+		c.rateRPS = rps
+	}
+	if c.rateWake != nil {
+		close(c.rateWake)
+		c.rateWake = make(chan struct{})
+	}
+	c.rateMu.Unlock()
+}
+
+// RateLimit returns the configured client-wide rate limit in requests per
+// second, or 0 when rate limiting is disabled.
+func (c *Client) RateLimit() float64 {
+	if c == nil {
+		return 0
+	}
+	c.rateMu.Lock()
+	rps := c.rateRPS
+	c.rateMu.Unlock()
+	return rps
 }
 
 // Close cancels background key fetches and closes idle connections.
@@ -1473,6 +1509,12 @@ func (c *Client) ClearKeys() {
 // Status queries GET /status and returns regions, readiness, capabilities, and
 // any listed account instances.
 func (c *Client) Status(ctx context.Context) (Status, error) {
+	release, err := c.acquirePaced(ctx, nil)
+	if err != nil {
+		return Status{}, err
+	}
+	defer release()
+
 	seq := c.statusSeq.Add(1)
 	var body statusBody
 	if err := c.get(ctx, "/status", nil, &body); err != nil {
@@ -1559,59 +1601,6 @@ func (c *Client) Lyrics(ctx context.Context, adamID string, opts LyricsRequestOp
 		return c.get(ctx, "/lyrics", query, &body)
 	})
 	return body.Lyrics, err
-}
-
-// Token calls optional GET /token on wrappers that expose it.
-func (c *Client) Token(ctx context.Context, instance, region string) (TokenReply, error) {
-	if c.tokenState.Load() == tokenUnsupported {
-		return TokenReply{}, ErrTokenUnsupported
-	}
-	const endpoint = "/token"
-	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
-	defer cancel()
-	target := c.base.JoinPath(endpoint)
-	params := url.Values{}
-	if id := strings.TrimSpace(instance); id != "" {
-		params.Set("instance", id)
-	}
-	if reg := strings.TrimSpace(region); reg != "" {
-		params.Set("region", reg)
-	}
-	target.RawQuery = params.Encode()
-
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, target.String(), nil)
-	if err != nil {
-		return TokenReply{}, fmt.Errorf("build remote wrapper %s request: %w", endpoint, err)
-	}
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return TokenReply{}, formatRequestError(ctx, endpoint, c.timeout, err)
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxTokenReply))
-	if err != nil {
-		return TokenReply{}, fmt.Errorf("read remote wrapper %s reply: %w", endpoint, err)
-	}
-	if resp.StatusCode == http.StatusNotFound {
-		c.tokenState.Store(tokenUnsupported)
-		return TokenReply{}, ErrTokenUnsupported
-	}
-	var env envelope
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return TokenReply{}, fmt.Errorf("%w: remote wrapper %s: HTTP %d non-JSON reply", ErrWrapperResponse, endpoint, resp.StatusCode)
-	}
-	if resp.StatusCode == http.StatusServiceUnavailable && env.Code == http.StatusServiceUnavailable {
-		return TokenReply{}, ErrNoToken
-	}
-	if resp.StatusCode != http.StatusOK || env.Code != 0 {
-		return TokenReply{}, &ReplyError{Endpoint: endpoint, HTTPStatus: resp.StatusCode, Code: env.Code, Msg: env.Msg}
-	}
-	var out TokenReply
-	if err := json.Unmarshal(env.Data, &out); err != nil {
-		return TokenReply{}, fmt.Errorf("%w: remote wrapper %s data malformed", ErrWrapperResponse, endpoint)
-	}
-	c.tokenState.Store(tokenSupported)
-	return out, nil
 }
 
 // Key returns keyURI's hardware-accelerated [*fairplay.Key] from cache or GET /key.
@@ -1724,33 +1713,135 @@ func (c *Client) fetchKeyOnce(ctx context.Context, adamID, keyURI string, needed
 	return parsed, err
 }
 
+func (c *Client) hasRateLimit() bool {
+	c.rateMu.Lock()
+	on := c.limiter != nil
+	c.rateMu.Unlock()
+	return on
+}
+
+func (c *Client) reserveRateToken() (delay time.Duration, wake <-chan struct{}) {
+	c.rateMu.Lock()
+	defer c.rateMu.Unlock()
+	if c.limiter == nil {
+		return 0, nil
+	}
+	now := time.Now()
+	res := c.limiter.ReserveN(now, 1)
+	if !res.OK() {
+		return 0, nil
+	}
+	delay = res.DelayFrom(now)
+	if delay <= 0 {
+		return 0, nil
+	}
+	res.CancelAt(now)
+	return delay, c.rateWake
+}
+
+// acquirePaced acquires any endpoint concurrency permits together with a token
+// from the client-wide priority-ordered rate limiter. Endpoint permits are
+// released while sleeping for a rate token so other endpoints and higher-
+// priority foreground calls are never starved behind a rate-limit wait, and
+// rate-limit sleeps happen before per-request HTTP timeouts start.
+func (c *Client) acquirePaced(ctx context.Context, acquireSems func(context.Context) (func(), error)) (func(), error) {
+	for {
+		var releaseSems func()
+		if acquireSems != nil {
+			var err error
+			releaseSems, err = acquireSems(ctx)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if !c.hasRateLimit() {
+			if releaseSems == nil {
+				return func() {}, nil
+			}
+			return releaseSems, nil
+		}
+		releaseRate, err := c.rateSem.Acquire(ctx)
+		if err != nil {
+			if releaseSems != nil {
+				releaseSems()
+			}
+			return nil, err
+		}
+		delay, wake := c.reserveRateToken()
+		if delay <= 0 {
+			releaseRate()
+			if releaseSems == nil {
+				return func() {}, nil
+			}
+			return releaseSems, nil
+		}
+		if releaseSems != nil {
+			releaseSems()
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+			releaseRate()
+		case <-wake:
+			timer.Stop()
+			releaseRate()
+		case <-c.life.Done():
+			timer.Stop()
+			releaseRate()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, c.life.Err()
+		case <-ctx.Done():
+			timer.Stop()
+			releaseRate()
+			return nil, ctx.Err()
+		}
+	}
+}
+
 func (c *Client) withKeyPermits(ctx context.Context, needed <-chan struct{}, run func() error) error {
 	wait := playbackWaitTimeouts * c.timeout
 	waitCtx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
-	select {
-	case <-needed:
-	default:
-		sub, _ := SubpriorityFromContext(waitCtx)
-		laneCtx, leaveLane := context.WithCancel(WithSubpriority(waitCtx, prefetchSubpriority+sub))
-		stop := make(chan struct{})
-		go func() {
-			select {
-			case <-needed:
-				leaveLane()
-			case <-stop:
+	release, err := c.acquirePaced(waitCtx, func(acqCtx context.Context) (func(), error) {
+		var relManifest func()
+		select {
+		case <-needed:
+		default:
+			sub, _ := SubpriorityFromContext(acqCtx)
+			laneCtx, leaveLane := context.WithCancel(WithSubpriority(acqCtx, prefetchSubpriority+sub))
+			stop := make(chan struct{})
+			go func() {
+				select {
+				case <-needed:
+					leaveLane()
+				case <-stop:
+				}
+			}()
+			rel, err := c.manifestLimit.Acquire(laneCtx)
+			close(stop)
+			leaveLane()
+			if err == nil {
+				relManifest = rel
+			} else if acqCtx.Err() != nil || !isClosed(needed) {
+				return nil, err
 			}
-		}()
-		release, err := c.manifestLimit.Acquire(laneCtx)
-		close(stop)
-		leaveLane()
-		if err == nil {
-			defer release()
-		} else if waitCtx.Err() != nil || !isClosed(needed) {
-			return playbackWaitError(ctx, "/key", wait, err)
 		}
-	}
-	release, err := c.playbackLimit.Acquire(waitCtx)
+		relPlayback, err := c.playbackLimit.Acquire(acqCtx)
+		if err != nil {
+			if relManifest != nil {
+				relManifest()
+			}
+			return nil, err
+		}
+		return func() {
+			relPlayback()
+			if relManifest != nil {
+				relManifest()
+			}
+		}, nil
+	})
 	if err != nil {
 		return playbackWaitError(ctx, "/key", wait, err)
 	}
@@ -1762,18 +1853,33 @@ func (c *Client) withPlaybackPermits(ctx context.Context, endpoint string, sems 
 	wait := playbackWaitTimeouts * c.timeout
 	waitCtx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
-	for _, sem := range sems {
-		release, err := sem.Acquire(waitCtx)
-		if err != nil {
-			return playbackWaitError(ctx, endpoint, wait, err)
+	release, err := c.acquirePaced(waitCtx, func(acqCtx context.Context) (func(), error) {
+		releases := make([]func(), 0, len(sems))
+		for _, sem := range sems {
+			rel, err := sem.Acquire(acqCtx)
+			if err != nil {
+				for i := len(releases) - 1; i >= 0; i-- {
+					releases[i]()
+				}
+				return nil, err
+			}
+			releases = append(releases, rel)
 		}
-		defer release()
+		return func() {
+			for i := len(releases) - 1; i >= 0; i-- {
+				releases[i]()
+			}
+		}, nil
+	})
+	if err != nil {
+		return playbackWaitError(ctx, endpoint, wait, err)
 	}
+	defer release()
 	return run()
 }
 
 func (c *Client) withPermit(ctx context.Context, limit *schedule.Semaphore, run func() error) error {
-	release, err := limit.Acquire(ctx)
+	release, err := c.acquirePaced(ctx, limit.Acquire)
 	if err != nil {
 		return err
 	}
