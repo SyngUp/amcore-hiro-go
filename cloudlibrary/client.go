@@ -1,9 +1,17 @@
 package cloudlibrary
 
 import (
+	"cmp"
 	"context"
+	"crypto/rand"
+	"fmt"
+	"maps"
+	"net/http"
+	"sync"
+	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/account"
+	"github.com/SyngUp/amcore-hiro-go/internal/plist"
 )
 
 // Client operates Apple Music's iCloud Music Library upload and MZDaap protocols.
@@ -17,9 +25,15 @@ import (
 //     serialize internally so server revision (musr) advances monotonically.
 //   - All exported methods are safe for concurrent use across goroutines.
 type Client struct {
-	store   StoreRequester
-	session *account.StoreSession
-	cfg     clientConfig
+	store StoreRequester
+	cfg   clientConfig
+
+	mu       sync.Mutex
+	session  *account.StoreSession
+	identity CloudIdentity
+
+	daapMu sync.Mutex
+	daap   DAAPSessionInfo
 }
 
 // NewClient constructs a Cloud Library client backed by store and session.
@@ -27,63 +41,158 @@ func NewClient(store StoreRequester, session *account.StoreSession, opts ...Opti
 	if store == nil || session == nil {
 		return nil, ErrInvalidRequest
 	}
-	var cfg clientConfig
+	cfg := clientConfig{
+		clock: store.ServerNow, sleepFunc: sleep, httpClient: http.DefaultClient,
+		libraryName: DefaultLibraryName, machineName: DefaultMachineName,
+		maxPollAttempts: 20, maxCourierRounds: 30,
+	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
 		}
 	}
-	return &Client{store: store, session: session, cfg: cfg}, nil
+	if cfg.clock == nil || cfg.sleepFunc == nil || cfg.httpClient == nil || cfg.maxPollAttempts <= 0 || cfg.maxCourierRounds <= 0 {
+		return nil, ErrInvalidRequest
+	}
+	if cfg.persistentLibraryID == "" {
+		cfg.persistentLibraryID = persistentID()
+	}
+	cfg.endpoints.DAAPBase = cmp.Or(cfg.endpoints.DAAPBase, DefaultDAAPBase)
+	// A presigned PUT must not acquire cookies or follow a redirect with its body.
+	hc := *cfg.httpClient
+	hc.Jar = nil
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	cfg.httpClient = &hc
+	return &Client{store: store, session: cloneSession(session), cfg: cfg}, nil
+}
+
+func persistentID() string {
+	var b [8]byte
+	rand.Read(b[:])
+	return fmt.Sprintf("%X", b)
+}
+
+func sleep(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+type dict = map[string]any
+
+func str(d dict, k string) string  { v, _ := d[k].(string); return v }
+func object(d dict, k string) dict { v, _ := d[k].(dict); return v }
+func array(d dict, k string) []any { v, _ := d[k].([]any); return v }
+
+func cloneSession(src *account.StoreSession) *account.StoreSession {
+	s := *src
+	s.Account = maps.Clone(src.Account)
+	s.Cookies = &account.CookieJar{}
+	for _, c := range src.Cookies.All() {
+		entry := dict{"value": c.Value, "domain": c.Domain, "path": c.Path}
+		if c.Expires != nil {
+			entry["expires"] = *c.Expires
+		}
+		s.Cookies.MergeBodyCookies("", dict{c.Name: entry})
+	}
+	return &s
+}
+
+// A scope is owned by one operation. Desktop and native requests use different
+// Storefront values but share this scope's jar for the duration of the operation.
+type scope struct {
+	*Client
+	session *account.StoreSession
+	id      CloudIdentity
+}
+
+func (c *Client) scope() *scope {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return &scope{c, cloneSession(c.session), c.identity}
+}
+
+func (c *Client) bagURL(ctx context.Context, key, fallback string) (string, error) {
+	bag, err := c.store.LoadBag(ctx)
+	if err != nil {
+		return "", err
+	}
+	return cmp.Or(str(bag, key), fallback), nil
+}
+
+const plistType = "application/x-apple-plist"
+
+func protocolError(op, msg string) error {
+	return &ProtocolError{Op: op, Message: msg, Err: ErrProtocolError}
+}
+
+func decodePlist(op string, status int, body []byte, requireStatus bool) (dict, error) {
+	if status < 200 || status >= 300 {
+		return nil, &ProtocolError{Op: op, HTTPStatus: status, Err: ErrProtocolError}
+	}
+	doc, err := plist.UnmarshalXMLDict(body)
+	if err != nil {
+		return nil, protocolError(op, err.Error())
+	}
+	if raw, exists := doc["status"]; exists || requireStatus {
+		code, ok := raw.(int64)
+		if !ok {
+			return nil, protocolError(op, "missing or invalid status")
+		}
+		if code != 0 {
+			return nil, &ProtocolError{Op: op, HTTPStatus: status, Code: code, Message: str(doc, "message"), Err: ErrUploadRejected}
+		}
+	}
+	return doc, nil
 }
 
 // Bootstrap calls cloudLibrary/enable to obtain and cache the account's CUID and TroveID.
 func (c *Client) Bootstrap(ctx context.Context) (CloudIdentity, error) {
-	return CloudIdentity{}, ErrNotImplemented
-}
-
-// Upload uploads a single audio track (and optional PNG artwork) to iCloud Music Library.
-func (c *Client) Upload(ctx context.Context, req UploadRequest) (*UploadResult, error) {
-	return nil, ErrNotImplemented
-}
-
-// DAAPSession ensures an active MZDaap login session and refreshes the server revision.
-func (c *Client) DAAPSession(ctx context.Context) (DAAPSessionInfo, error) {
-	return DAAPSessionInfo{}, ErrNotImplemented
-}
-
-// ListTracks fetches all music items from MZDaap /databases/1/items.
-func (c *Client) ListTracks(ctx context.Context) ([]TrackItem, uint32, error) {
-	return nil, 0, ErrNotImplemented
-}
-
-// EditTracks applies bulk partial metadata updates via MZDaap mebs on /databases/1/edit.
-func (c *Client) EditTracks(ctx context.Context, edits []TrackEdit) (uint32, error) {
-	return 0, ErrNotImplemented
-}
-
-// DeleteTracks removes cloud library tracks via MZDaap mebr (mida + aeMk + ajDM) on /databases/1/edit.
-func (c *Client) DeleteTracks(ctx context.Context, cloudIDs []uint32, mode DeleteMode) (uint32, error) {
-	return 0, ErrNotImplemented
-}
-
-// BuildMinimalShazamSignature constructs a valid 132-byte Apple Shazam signature container
-// (12-byte Apple wrapper + 48-byte RawSignatureHeader at fixed 44.1 kHz / 5<<27 +
-// 0x40000000 outer TLV + 4 sub-band TLVs) with valid IEEE CRC32 that passes container
-// validation without matching catalog tracks.
-func BuildMinimalShazamSignature(durationMS int) []byte {
-	return nil
-}
-
-// ExtractMP4MdatPayload extracts the raw payload bytes of the first top-level MP4 mdat box
-// (excluding the 8-byte or 16-byte largesize box header).
-func ExtractMP4MdatPayload(mp4Bytes []byte) ([]byte, error) {
-	return nil, ErrNotImplemented
-}
-
-// PadAppleStrictMP4 rewrites an M4A container so moov/udta/meta contains only hdlr,
-// ilst (©too + com.apple.iTunes:iTunSMPB), and free padding totaling exactly
-// AppleStrictMetaSize (524,288 bytes), updating stco/co64 offsets while leaving
-// mdat bytes unchanged.
-func PadAppleStrictMP4(mp4Bytes []byte, delay, drain uint32, totalPCM uint64) ([]byte, error) {
-	return nil, ErrNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return CloudIdentity{}, err
+	}
+	if c.identity.CUID != "" {
+		return c.identity, nil
+	}
+	target := c.cfg.endpoints.EnableURL
+	if target == "" {
+		var err error
+		target, err = c.bagURL(ctx, "cloud-add-computer", DefaultEnableURL)
+		if err != nil {
+			return CloudIdentity{}, err
+		}
+	}
+	profile := c.store.Profile()
+	if profile == nil {
+		return CloudIdentity{}, ErrInvalidRequest
+	}
+	body, err := plist.MarshalXML(dict{"guid": cmp.Or(profile.StoreGUID, profile.GUID)})
+	if err != nil {
+		return CloudIdentity{}, err
+	}
+	session := cloneSession(c.session)
+	status, _, raw, err := c.store.RequestWithOptions(ctx, session, http.MethodPost, target,
+		map[string]string{"Content-Type": plistType}, body, account.RequestOptions{NoSign: true})
+	if err != nil {
+		return CloudIdentity{}, err
+	}
+	doc, err := decodePlist("enable", status, raw, false)
+	if err != nil {
+		return CloudIdentity{}, err
+	}
+	info := object(doc, "cloud-info")
+	id := CloudIdentity{CUID: str(info, "cuid"), TroveID: str(info, "troveid")}
+	if id.CUID == "" || id.TroveID == "" {
+		return CloudIdentity{}, protocolError("enable", "missing cloud identity")
+	}
+	session.Cookies.MergeBodyCookies(target, doc["cookies"])
+	c.session, c.identity = session, id
+	return id, nil
 }
