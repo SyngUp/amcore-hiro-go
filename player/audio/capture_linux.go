@@ -1,0 +1,138 @@
+//go:build linux && (amd64 || arm64)
+
+package audio
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"unsafe"
+
+	"github.com/SyngUp/amcore-hiro-go/recognize"
+	"github.com/ebitengine/purego"
+)
+
+const (
+	paSampleS16LE  int32 = 3
+	paStreamRecord int32 = 2
+)
+
+var (
+	capPulseOnce sync.Once
+	capPulseErr  error
+
+	paCapNew      func(server, name *byte, dir int32, dev, streamName *byte, ss *paSampleSpec, cmap, attr unsafe.Pointer, errCode *int32) uintptr
+	paCapRead     func(s uintptr, data unsafe.Pointer, n uintptr, errCode *int32) int32
+	paCapFree     func(s uintptr)
+	paCapStrerror func(code int32) string
+)
+
+func loadPulseCapture() error {
+	capPulseOnce.Do(func() {
+		lib, err := purego.Dlopen("libpulse-simple.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+		if err != nil {
+			capPulseErr = fmt.Errorf("audio: capture unavailable (libpulse-simple.so.0 not found): %w", err)
+			return
+		}
+		purego.RegisterLibFunc(&paCapNew, lib, "pa_simple_new")
+		purego.RegisterLibFunc(&paCapRead, lib, "pa_simple_read")
+		purego.RegisterLibFunc(&paCapFree, lib, "pa_simple_free")
+		purego.RegisterLibFunc(&paCapStrerror, lib, "pa_strerror")
+	})
+	return capPulseErr
+}
+
+func canCaptureSystemAudio() bool {
+	return loadPulseCapture() == nil
+}
+
+func systemAudioIsTabOnly() bool { return false }
+
+func startCapture(opts CaptureOptions) (func(), error) {
+	if err := loadPulseCapture(); err != nil {
+		return nil, err
+	}
+	const chunkSamples = recognize.TargetSampleRate / 20 // 50 ms = 800 samples
+	const chunkBytes = chunkSamples * 2
+
+	spec := paSampleSpec{
+		format:   paSampleS16LE,
+		rate:     recognize.TargetSampleRate,
+		channels: 1,
+	}
+	attr := paBufferAttr{
+		maxLength: ^uint32(0),
+		tLength:   ^uint32(0),
+		preBuf:    ^uint32(0),
+		minReq:    ^uint32(0),
+		fragSize:  chunkBytes,
+	}
+	var (
+		devPtr     *byte
+		streamName = "Audio Capture"
+	)
+	if opts.Source == CaptureSystem {
+		// PipeWire and PulseAudio 15+ route @DEFAULT_MONITOR@ to the active
+		// default output sink's loopback monitor without extra permissions.
+		devPtr = cstr("@DEFAULT_MONITOR@")
+		streamName = "System Audio Capture"
+	}
+
+	var errCode int32
+	appC := cstr(opts.appName())
+	streamC := cstr(streamName)
+	handle := paCapNew(nil, appC, paStreamRecord, devPtr, streamC, &spec, nil, unsafe.Pointer(&attr), &errCode)
+	if handle == 0 {
+		msg := paCapStrerror(errCode)
+		if msg == "" {
+			msg = fmt.Sprintf("pulse error %d", errCode)
+		}
+		if opts.Source == CaptureSystem {
+			return nil, errors.New("system audio capture failed: " + msg)
+		}
+		return nil, errors.New("microphone open failed: " + msg)
+	}
+
+	var stopped atomic.Bool
+	done := make(chan struct{})
+	var closeOnce sync.Once
+	stop := func() {
+		closeOnce.Do(func() {
+			stopped.Store(true)
+			<-done
+		})
+	}
+
+	go func() {
+		defer close(done)
+		defer paCapFree(handle)
+		raw := make([]byte, chunkBytes)
+		for !stopped.Load() {
+			var code int32
+			if rc := paCapRead(handle, unsafe.Pointer(&raw[0]), uintptr(len(raw)), &code); rc < 0 {
+				if !stopped.Load() && opts.OnError != nil {
+					msg := paCapStrerror(code)
+					if msg == "" {
+						msg = fmt.Sprintf("pulse read error %d", code)
+					}
+					opts.OnError(errors.New(msg))
+				}
+				return
+			}
+			if stopped.Load() {
+				return
+			}
+			pcm := make([]int16, chunkSamples)
+			for i := range chunkSamples {
+				pcm[i] = int16(binary.LittleEndian.Uint16(raw[i*2 : i*2+2]))
+			}
+			if opts.OnChunk != nil {
+				opts.OnChunk(pcm, recognize.PCMLevel(pcm))
+			}
+		}
+	}()
+
+	return stop, nil
+}
