@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -252,6 +251,7 @@ type Status struct {
 	Instances      []Instance    `json:"instances,omitempty"`
 	Listed         bool          `json:"-"`
 	Capabilities   *Capabilities `json:"capabilities,omitempty"`
+	Limits         *Limits       `json:"limits,omitempty"`
 	KeyEpoch       uint64        `json:"keyEpoch,omitempty"`
 	ClientCount    int           `json:"client_count,omitempty"`
 	Degraded       int           `json:"degraded,omitempty"`
@@ -321,15 +321,24 @@ type Client struct {
 	http          *http.Client
 	customHTTP    *http.Client
 	timeout       time.Duration
+	baseDataLimit int
+	totalLimit    *schedule.Semaphore
 	dataLimit     *schedule.Semaphore
 	playbackLimit *schedule.Semaphore
 	manifestLimit *schedule.Semaphore
 	rateSem       *schedule.Semaphore
 
-	rateMu   sync.Mutex
-	limiter  *rate.Limiter
-	rateRPS  float64
-	rateWake chan struct{}
+	rateMu       sync.Mutex
+	limiter      *rate.Limiter
+	userRateRPS  float64
+	serverMaxRPS float64
+	effectiveRPS float64
+	rateWake     chan struct{}
+
+	limitsMu             sync.RWMutex
+	lastLimitsSeq        uint64
+	limits               *Limits
+	serverMaxConcurrency int
 
 	store        KeyStore
 	keys         *keyCache
@@ -380,12 +389,14 @@ func NewClient(cfg Config, options ...ClientOption) (*Client, error) {
 	if dataLimit <= 0 {
 		dataLimit = DefaultDataLimit
 	}
-	connLimit := dataLimit + DefaultPlaybackLimit + 1
+	connLimit := max(dataLimit+DefaultPlaybackLimit+1, defaultIdleConnHeadroom)
 
 	life, shutdown := context.WithCancel(context.Background())
 	c := &Client{
 		base:          base,
 		timeout:       timeout,
+		baseDataLimit: dataLimit,
+		totalLimit:    schedule.NewSemaphore(unboundedConcurrency),
 		dataLimit:     schedule.NewSemaphore(dataLimit),
 		playbackLimit: schedule.NewSemaphore(DefaultPlaybackLimit),
 		manifestLimit: schedule.NewSemaphore(DefaultManifestLimit),
@@ -419,7 +430,10 @@ func NewClient(cfg Config, options ...ClientOption) (*Client, error) {
 	} else if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		tr := base.Clone()
 		tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-		tr.MaxConnsPerHost = connLimit
+		// Leave MaxConnsPerHost uncapped at the transport layer so dynamic
+		// data.limits.maxConcurrency increases are never choked by a fixed pool;
+		// totalLimit and lane semaphores enforce exact in-flight concurrency.
+		tr.MaxConnsPerHost = 0
 		tr.MaxIdleConnsPerHost = connLimit
 		tr.IdleConnTimeout = DefaultIdleConnTimeout
 		baseTransport = tr
@@ -453,43 +467,31 @@ func (c *Client) Address() string {
 	return c.base.String()
 }
 
-// SetRateLimit updates the client-wide outgoing request rate limit (requests
+// SetRateLimit updates the client's local outgoing request rate limit (requests
 // per second across all endpoints) in place without discarding caches. Values
-// <= 0, NaN, or Inf disable rate limiting. Any goroutine currently sleeping
-// for a rate token wakes immediately to re-evaluate against the new limit.
+// <= 0, NaN, or Inf remove the local cap. When the server advertises a hard
+// data.limits.maxRequestsPerSecond ceiling via GET /status, the active limiter
+// enforces min(local, server) (or server when local <= 0). Any goroutine
+// currently sleeping for a rate token wakes immediately to re-evaluate.
 func (c *Client) SetRateLimit(rps float64) {
 	if c == nil {
 		return
 	}
-	if math.IsNaN(rps) || math.IsInf(rps, 0) || rps <= 0 {
-		rps = 0
-	}
 	c.rateMu.Lock()
-	if rps <= 0 {
-		c.limiter = nil
-		c.rateRPS = 0
-	} else if c.limiter == nil {
-		c.limiter = rate.NewLimiter(rate.Limit(rps), 1)
-		c.rateRPS = rps
-	} else {
-		c.limiter.SetLimit(rate.Limit(rps))
-		c.rateRPS = rps
-	}
-	if c.rateWake != nil {
-		close(c.rateWake)
-		c.rateWake = make(chan struct{})
-	}
+	c.userRateRPS = sanitizeRPS(rps)
+	c.recomputeRateLimiterLocked()
 	c.rateMu.Unlock()
 }
 
-// RateLimit returns the configured client-wide rate limit in requests per
-// second, or 0 when rate limiting is disabled.
+// RateLimit returns the active client-wide rate limit in requests per second
+// (after applying any server data.limits.maxRequestsPerSecond ceiling), or 0
+// when rate limiting is disabled.
 func (c *Client) RateLimit() float64 {
 	if c == nil {
 		return 0
 	}
 	c.rateMu.Lock()
-	rps := c.rateRPS
+	rps := c.effectiveRPS
 	c.rateMu.Unlock()
 	return rps
 }
@@ -639,6 +641,7 @@ type statusBody struct {
 	Ready        *bool                   `json:"ready"`
 	Instances    *[]Instance             `json:"instances"`
 	Capabilities *statusCapabilitiesBody `json:"capabilities"`
+	Limits       *Limits                 `json:"limits"`
 	KeyEpoch     uint64                  `json:"keyEpoch"`
 	Name         string                  `json:"name"`
 }
@@ -1522,6 +1525,7 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 	}
 	ready := body.Ready == nil || *body.Ready
 	statusCaps := c.recordStatusCapabilities(seq, ready, body)
+	statusLimits := c.applyStatusLimits(seq, body.Limits)
 	c.observeKeyEpochs(seq, body)
 	regions := body.Regions
 	if regions == nil {
@@ -1534,6 +1538,7 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 		LoginSupported: body.Instances != nil,
 		Listed:         body.Instances != nil,
 		Capabilities:   statusCaps,
+		Limits:         statusLimits,
 		KeyEpoch:       body.KeyEpoch,
 		Degraded:       body.Degraded,
 		Name:           body.Name,
@@ -1739,11 +1744,12 @@ func (c *Client) reserveRateToken() (delay time.Duration, wake <-chan struct{}) 
 	return delay, c.rateWake
 }
 
-// acquirePaced acquires any endpoint concurrency permits together with a token
-// from the client-wide priority-ordered rate limiter. Endpoint permits are
-// released while sleeping for a rate token so other endpoints and higher-
-// priority foreground calls are never starved behind a rate-limit wait, and
-// rate-limit sleeps happen before per-request HTTP timeouts start.
+// acquirePaced acquires any endpoint lane permits, the client-wide hard
+// concurrency permit (totalLimit), and a token from the client-wide
+// priority-ordered rate limiter. All concurrency permits are released while
+// sleeping for a rate token so other endpoints and higher-priority foreground
+// calls are never starved behind a rate-limit wait, and rate-limit sleeps
+// happen before per-request HTTP timeouts start.
 func (c *Client) acquirePaced(ctx context.Context, acquireSems func(context.Context) (func(), error)) (func(), error) {
 	for {
 		var releaseSems func()
@@ -1754,30 +1760,39 @@ func (c *Client) acquirePaced(ctx context.Context, acquireSems func(context.Cont
 				return nil, err
 			}
 		}
-		if !c.hasRateLimit() {
-			if releaseSems == nil {
-				return func() {}, nil
+		var releaseTotal func()
+		if c.totalLimit != nil {
+			var err error
+			releaseTotal, err = c.totalLimit.Acquire(ctx)
+			if err != nil {
+				if releaseSems != nil {
+					releaseSems()
+				}
+				return nil, err
 			}
-			return releaseSems, nil
 		}
-		releaseRate, err := c.rateSem.Acquire(ctx)
-		if err != nil {
+		releaseAll := func() {
+			if releaseTotal != nil {
+				releaseTotal()
+			}
 			if releaseSems != nil {
 				releaseSems()
 			}
+		}
+		if !c.hasRateLimit() {
+			return releaseAll, nil
+		}
+		releaseRate, err := c.rateSem.Acquire(ctx)
+		if err != nil {
+			releaseAll()
 			return nil, err
 		}
 		delay, wake := c.reserveRateToken()
 		if delay <= 0 {
 			releaseRate()
-			if releaseSems == nil {
-				return func() {}, nil
-			}
-			return releaseSems, nil
+			return releaseAll, nil
 		}
-		if releaseSems != nil {
-			releaseSems()
-		}
+		releaseAll()
 		timer := time.NewTimer(delay)
 		select {
 		case <-timer.C:

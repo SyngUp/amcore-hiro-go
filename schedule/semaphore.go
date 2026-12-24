@@ -247,7 +247,31 @@ func (s *Semaphore) Limit() int {
 	if s == nil {
 		return 0
 	}
-	return s.limit
+	s.mu.Lock()
+	n := s.limit
+	s.mu.Unlock()
+	return n
+}
+
+// SetLimit dynamically updates the maximum number of concurrent permits
+// allowed by s. Non-positive limits default to 1. Increasing the limit wakes
+// queued waiters in priority order; decreasing it holds back new acquisitions
+// until in-flight holders drop below the new limit.
+func (s *Semaphore) SetLimit(limit int) {
+	if s == nil {
+		return
+	}
+	if limit <= 0 {
+		limit = 1
+	}
+	s.mu.Lock()
+	s.limit = limit
+	for s.inUse < s.limit && s.waiters.Len() > 0 {
+		w := heap.Pop(&s.waiters).(*semaphoreWaiter)
+		s.inUse++
+		close(w.ready)
+	}
+	s.mu.Unlock()
 }
 
 // Load returns the current number of active permits plus queued waiters.
@@ -348,10 +372,9 @@ func (s *Semaphore) releaseFunc() func() {
 
 func (s *Semaphore) releaseLocked() {
 	s.inUse--
-	if s.waiters.Len() == 0 {
-		return
+	for s.inUse < s.limit && s.waiters.Len() > 0 {
+		w := heap.Pop(&s.waiters).(*semaphoreWaiter)
+		s.inUse++
+		close(w.ready)
 	}
-	w := heap.Pop(&s.waiters).(*semaphoreWaiter)
-	s.inUse++
-	close(w.ready)
 }
