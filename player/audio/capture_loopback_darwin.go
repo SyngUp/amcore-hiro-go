@@ -9,6 +9,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/SyngUp/amcore-hiro-go/recognize"
@@ -24,16 +25,21 @@ import (
 const (
 	caTapSystemObject uint32 = 1
 	caTapScopeGlobal  uint32 = 0x676c6f62 // 'glob'
+	caTapScopeInput   uint32 = 0x696e7074 // 'inpt'
 	caTapElementMain  uint32 = 0
 
 	caTapPropDefaultOutputDevice       uint32 = 0x644f7574 // 'dOut'
 	caTapPropDefaultSystemOutputDevice uint32 = 0x734f7574 // 'sOut'
 	caTapPropTranslatePIDToProcessObj  uint32 = 0x69643270 // 'id2p'
 	caTapPropDeviceUID                 uint32 = 0x75696420 // 'uid '
+	caTapPropNominalSampleRate         uint32 = 0x6e737274 // 'nsrt'
+	caTapPropStreamConfiguration       uint32 = 0x736c6179 // 'slay'
 	caTapPropTapFormat                 uint32 = 0x74666d74 // 'tfmt'
 
 	caTapFormatFlagIsFloat          uint32 = 1 << 0
 	caTapFormatFlagIsNonInterleaved uint32 = 1 << 5
+
+	caTapRateRefreshInterval = 150 * time.Millisecond
 )
 
 type caTapPropAddress struct {
@@ -66,6 +72,7 @@ var (
 	caDeviceStart            func(deviceID uint32, procID uintptr) int32
 	caDeviceStop             func(deviceID uint32, procID uintptr) int32
 	caTapGetPropertyData     func(objectID uint32, addr *caTapPropAddress, qualSize uint32, qual unsafe.Pointer, dataSize *uint32, outData unsafe.Pointer) int32
+	caTapGetPropertyDataSize func(objectID uint32, addr *caTapPropAddress, qualSize uint32, qual unsafe.Pointer, outSize *uint32) int32
 
 	clsCATapDescription    objc.Class
 	clsNSUUID              objc.Class
@@ -79,12 +86,13 @@ var (
 )
 
 type caTapSession struct {
-	aggDevID uint32
-	procID   uintptr
-	tapID    uint32
-	asbd     audioStreamBasicDescription
-	stopped  atomic.Bool
-	framesCh chan []float32
+	aggDevID      uint32
+	procID        uintptr
+	tapID         uint32
+	asbd          audioStreamBasicDescription
+	skipInputBufs int
+	stopped       atomic.Bool
+	framesCh      chan []float32
 }
 
 func loadDarwinSystemTap() error {
@@ -127,6 +135,7 @@ func loadDarwinSystemTap() error {
 		purego.RegisterLibFunc(&caDeviceStart, caLib, "AudioDeviceStart")
 		purego.RegisterLibFunc(&caDeviceStop, caLib, "AudioDeviceStop")
 		purego.RegisterLibFunc(&caTapGetPropertyData, caLib, "AudioObjectGetPropertyData")
+		purego.RegisterLibFunc(&caTapGetPropertyDataSize, caLib, "AudioObjectGetPropertyDataSize")
 
 		// Real-time Core Audio I/O callback: copy float32 mono samples without
 		// blocking, locking, or making Objective-C calls.
@@ -142,7 +151,7 @@ func loadDarwinSystemTap() error {
 			}
 			baseBufPtr := unsafe.Add(*(*unsafe.Pointer)(unsafe.Pointer(&inInputData)), unsafe.Sizeof(caTapAudioBufferListHeader{}))
 			bufs := unsafe.Slice((*caTapAudioBuffer)(baseBufPtr), nBufs)
-			mono := extractTapMonoFloat32(bufs, sess.asbd)
+			mono := extractTapMonoFloat32(bufs, sess.asbd, sess.skipInputBufs)
 			if len(mono) > 0 {
 				select {
 				case sess.framesCh <- mono:
@@ -155,14 +164,21 @@ func loadDarwinSystemTap() error {
 	return caTapErr
 }
 
-func extractTapMonoFloat32(bufs []caTapAudioBuffer, asbd audioStreamBasicDescription) []float32 {
+func extractTapMonoFloat32(bufs []caTapAudioBuffer, asbd audioStreamBasicDescription, skipInputBufs int) []float32 {
+	if skipInputBufs > 0 && len(bufs) > skipInputBufs {
+		bufs = bufs[skipInputBufs:]
+	}
 	if len(bufs) == 0 {
 		return nil
 	}
 	isFloat := asbd.formatFlags&caTapFormatFlagIsFloat != 0
 	nonInterleaved := asbd.formatFlags&caTapFormatFlagIsNonInterleaved != 0
 
-	if nonInterleaved && len(bufs) >= 1 {
+	// Only treat the buffer list as non-interleaved when Core Audio actually
+	// delivered separate single-channel buffers. If a single buffer carries
+	// multiple interleaved channels, fall through to the interleaved downmix
+	// path so stereo frames are never misread at half speed as mono.
+	if nonInterleaved && len(bufs) >= 1 && (len(bufs) > 1 || bufs[0].numberChannels <= 1) {
 		b0 := bufs[0]
 		if b0.data == nil || b0.dataByteSize < 4 {
 			return nil
@@ -266,7 +282,7 @@ func nsMutableDictSet(dict objc.ID, key string, val objc.ID) {
 	k.Send(objc.RegisterName("release"))
 }
 
-func caReadDefaultOutputUID() (objc.ID, error) {
+func caReadDefaultOutputDevice() (uint32, objc.ID, error) {
 	var devID uint32
 	size := uint32(unsafe.Sizeof(devID))
 	for _, sel := range []uint32{caTapPropDefaultOutputDevice, caTapPropDefaultSystemOutputDevice} {
@@ -276,15 +292,44 @@ func caReadDefaultOutputUID() (objc.ID, error) {
 		}
 	}
 	if devID == 0 {
-		return 0, errors.New("no default macOS audio output device found")
+		return 0, 0, errors.New("no default macOS audio output device found")
 	}
 	var uidCF uintptr
 	uidSize := uint32(unsafe.Sizeof(uidCF))
 	addr := caTapPropAddress{selector: caTapPropDeviceUID, scope: caTapScopeGlobal, element: caTapElementMain}
 	if st := caTapGetPropertyData(devID, &addr, 0, nil, &uidSize, unsafe.Pointer(&uidCF)); st != 0 || uidCF == 0 {
-		return 0, fmt.Errorf("failed to read default output UID (status %d)", st)
+		return 0, 0, fmt.Errorf("failed to read default output UID (status %d)", st)
 	}
-	return objc.ID(uidCF), nil
+	return devID, objc.ID(uidCF), nil
+}
+
+func caReadNominalSampleRate(devID uint32) int {
+	if devID == 0 {
+		return 0
+	}
+	var rate float64
+	size := uint32(unsafe.Sizeof(rate))
+	addr := caTapPropAddress{selector: caTapPropNominalSampleRate, scope: caTapScopeGlobal, element: caTapElementMain}
+	if st := caTapGetPropertyData(devID, &addr, 0, nil, &size, unsafe.Pointer(&rate)); st != 0 || rate <= 0 {
+		return 0
+	}
+	return int(math.Round(rate))
+}
+
+func caReadInputBufferCount(devID uint32) int {
+	if devID == 0 {
+		return 0
+	}
+	addr := caTapPropAddress{selector: caTapPropStreamConfiguration, scope: caTapScopeInput, element: caTapElementMain}
+	var size uint32
+	if st := caTapGetPropertyDataSize(devID, &addr, 0, nil, &size); st != 0 || size < uint32(unsafe.Sizeof(uint32(0))) {
+		return 0
+	}
+	raw := make([]byte, size)
+	if st := caTapGetPropertyData(devID, &addr, 0, nil, &size, unsafe.Pointer(&raw[0])); st != 0 {
+		return 0
+	}
+	return int(*(*uint32)(unsafe.Pointer(&raw[0])))
 }
 
 func caSelfProcessObjectID() (uint32, bool) {
@@ -307,11 +352,12 @@ func startDarwinSystemAudioTap(opts CaptureOptions) (func(), error) {
 		return nil, err
 	}
 
-	outputUID, err := caReadDefaultOutputUID()
+	outputDevID, outputUID, err := caReadDefaultOutputDevice()
 	if err != nil {
 		return nil, err
 	}
 	defer cfRelease(uintptr(outputUID))
+	outDevInBufs := caReadInputBufferCount(outputDevID)
 
 	// Build exclude list containing our own process AudioObjectID (if known)
 	// so the host never captures its own playback audio.
@@ -405,11 +451,13 @@ func startDarwinSystemAudioTap(opts CaptureOptions) (func(), error) {
 		return nil, fmt.Errorf("failed to create system audio aggregate device (status %d)", st)
 	}
 
+	skipInputBufs := selectTapBufferOffset(outDevInBufs, caReadInputBufferCount(aggDevID))
 	sess := &caTapSession{
-		aggDevID: aggDevID,
-		tapID:    tapID,
-		asbd:     asbd,
-		framesCh: make(chan []float32, 64),
+		aggDevID:      aggDevID,
+		tapID:         tapID,
+		asbd:          asbd,
+		skipInputBufs: skipInputBufs,
+		framesCh:      make(chan []float32, 64),
 	}
 
 	var procID uintptr
@@ -422,31 +470,41 @@ func startDarwinSystemAudioTap(opts CaptureOptions) (func(), error) {
 
 	workerDone := make(chan struct{})
 	stopCh := make(chan struct{})
-	srcRate := int(math.Round(asbd.sampleRate))
-	if srcRate <= 0 {
-		srcRate = 48000
-	}
-	chunkTarget := max(srcRate/20, 512) // ~50 ms batches before resampling
+	srcRate := resolveTapSampleRate(caReadNominalSampleRate(aggDevID), caReadNominalSampleRate(outputDevID), asbd.sampleRate)
+	resampler := newTapResampler(srcRate)
+	const outChunkTarget = recognize.TargetSampleRate / 20 // 50 ms batches at 16 kHz
 
 	go func() {
 		defer close(workerDone)
-		var accum []float32
+		var (
+			outAccum      []int16
+			lastRateCheck time.Time
+		)
 		for {
 			select {
 			case <-stopCh:
 				return
 			case buf := <-sess.framesCh:
-				accum = append(accum, buf...)
-				if len(accum) < chunkTarget {
-					continue
+				if lastRateCheck.IsZero() || time.Since(lastRateCheck) >= caTapRateRefreshInterval {
+					lastRateCheck = time.Now()
+					if liveRate := caReadNominalSampleRate(aggDevID); liveRate > 0 && liveRate != srcRate {
+						srcRate = liveRate
+						resampler.SetRate(srcRate)
+					}
 				}
-				pcm := recognize.ResampleMonoTo16k(accum, srcRate)
-				accum = accum[:0]
+				pcm := resampler.Push(buf)
 				if len(pcm) == 0 {
 					continue
 				}
+				outAccum = append(outAccum, pcm...)
+				if len(outAccum) < outChunkTarget {
+					continue
+				}
+				emit := make([]int16, len(outAccum))
+				copy(emit, outAccum)
+				outAccum = outAccum[:0]
 				if !sess.stopped.Load() && opts.OnChunk != nil {
-					opts.OnChunk(pcm, recognize.PCMLevel(pcm))
+					opts.OnChunk(emit, recognize.PCMLevel(emit))
 				}
 			}
 		}
@@ -470,11 +528,11 @@ func startDarwinSystemAudioTap(opts CaptureOptions) (func(), error) {
 			sess.stopped.Store(true)
 			caTapActive.CompareAndSwap(sess, nil)
 			caDeviceStop(aggDevID, procID)
+			close(stopCh)
+			<-workerDone
 			caDeviceDestroyIOProcID(aggDevID, procID)
 			caDestroyAggregateDevice(aggDevID)
 			caDestroyProcessTap(tapID)
-			close(stopCh)
-			<-workerDone
 		})
 	}
 	return stop, nil
