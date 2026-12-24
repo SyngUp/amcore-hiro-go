@@ -131,7 +131,8 @@ run_lint_build() {
       idx=$((idx + 1))
       if [ "$target" = "js/wasm" ]; then
         (
-          echo "--- player Web Audio (js/wasm) ---"
+          echo "--- recognize + player Web Audio (js/wasm) ---"
+          cd "$ROOT" && GOOS=js GOARCH=wasm go vet ./recognize && GOOS=js GOARCH=wasm go build ./recognize
           cd "$ROOT/player" && GOOS=js GOARCH=wasm go vet . ./audio && GOOS=js GOARCH=wasm go build . ./audio
         ) >"$log" 2>&1 &
       else

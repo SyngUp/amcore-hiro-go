@@ -9,9 +9,9 @@
   - `amcore` (root): multi-account `Manager`, single-account `Client`, memory+disk LRU `KeyStore`
   - `account`: Store provisioning, ADI/OTP, SAP signing, native Apple ID + 2FA login, signed-actions `/apiToken` -> `createMusicToken` exchange & `session.json` token cache, session expiry classification, subscription checks, remote device slots
   - `fairplay`: device identity/GUID, SPC v2, CKC unwrap, `sbsync`/`subPlaybackDispatch`, and hardware-accelerated AES-128-CBC kernels
-  - `hls`, `lyrics`, `ampapi`, `mp4`, `amhelper`, `playback`, `activity`, `internal/plist`, `cmd/amcore`, `cmd/amhelper`
+  - `hls`, `lyrics`, `ampapi`, `mp4`, `recognize`, `amhelper`, `playback`, `activity`, `internal/plist`, `cmd/amcore`, `cmd/amhelper`
 - **Nested module (`github.com/SyngUp/amcore-hiro-go/player`)**:
-  - `player`, `player/audio`, `player/cmd/amplay` (isolates `purego`/`mygo`/`go-aac`/`simd` from root consumers). MyGo owns AAC decoding for both files and radio.
+  - `player`, `player/audio` (output + 4-platform zero-CGO mic/system capture), `player/cmd/amplay` (isolates `purego`/`mygo`/`go-aac`/`simd` from root consumers). MyGo owns AAC decoding for both files and radio; `player.DecodeClipTo16k` provides pure-Go + browser Web Audio clip decoding for song recognition.
 
 ## Ownership Boundary
 
