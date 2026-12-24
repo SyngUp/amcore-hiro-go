@@ -357,9 +357,15 @@ type TrackItem struct {
 	Album         string
 	AlbumArtist   string
 	Genre         string
+	Composer      string
+	Comment       string
 	Year          uint16
 	TrackNumber   uint16
 	TrackCount    uint16
+	DiscNumber    uint16
+	DiscCount     uint16
+	Compilation   bool
+	Rating        uint8
 	DurationMS    uint32
 	FileSize      uint32
 	Format        string
