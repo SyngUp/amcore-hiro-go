@@ -245,3 +245,69 @@ func TestDeleteDeadlineWhileListInFlight(t *testing.T) {
 		t.Fatalf("list=%v, delete=%v", listErr, err)
 	}
 }
+
+func TestListTracksParsesEditableMetadataFields(t *testing.T) {
+	t.Parallel()
+	srv := newMockCloudServer(t, false)
+	c, _, store := newAcceptanceClient(t, srv)
+	var body testDMAPBuf
+	body.container("adbs", func(b *testDMAPBuf) {
+		b.u32("mstt", 200)
+		b.u8("muty", 2)
+		b.container("mlcl", func(l *testDMAPBuf) {
+			l.container("mlit", func(i *testDMAPBuf) {
+				i.u32("miid", 99)
+				i.str("ulid", "i.TEST99")
+				i.str("minm", "Sweet Escape")
+				i.str("asar", "sumimi")
+				i.str("asal", "Here, the world!")
+				i.str("asaa", "sumimi")
+				i.str("asgn", "Anime")
+				i.str("ascp", "Deguchi Ryo")
+				i.str("ascm", "Live verified comment")
+				i.u16("asyr", 2025)
+				i.u16("astn", 2)
+				i.u16("astc", 4)
+				i.u16("asdn", 1)
+				i.u16("asdc", 2)
+				i.u8("asco", 1)
+				i.u8("asur", 80)
+			})
+		})
+	})
+	store.hc = &http.Client{Transport: cloudTestTransport(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/items") {
+			return cloudHTTPReply(200, body.bytes()), nil
+		}
+		return srv.server.Client().Transport.RoundTrip(r)
+	})}
+	tracks, _, err := c.ListTracks(t.Context())
+	if err != nil {
+		t.Fatalf("ListTracks: %v", err)
+	}
+	if len(tracks) != 1 {
+		t.Fatalf("len(tracks) = %d, want 1", len(tracks))
+	}
+	got := tracks[0]
+	want := cloudlibrary.TrackItem{
+		CloudID:     99,
+		UniversalID: "i.TEST99",
+		Title:       "Sweet Escape",
+		Artist:      "sumimi",
+		Album:       "Here, the world!",
+		AlbumArtist: "sumimi",
+		Genre:       "Anime",
+		Composer:    "Deguchi Ryo",
+		Comment:     "Live verified comment",
+		Year:        2025,
+		TrackNumber: 2,
+		TrackCount:  4,
+		DiscNumber:  1,
+		DiscCount:   2,
+		Compilation: true,
+		Rating:      80,
+	}
+	if got != want {
+		t.Fatalf("TrackItem = %+v, want %+v", got, want)
+	}
+}

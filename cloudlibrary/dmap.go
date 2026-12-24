@@ -103,7 +103,10 @@ func (f fields) track() TrackItem {
 	return TrackItem{
 		CloudID: f.u32("miid"), UniversalID: string(f["ulid"]), Title: string(f["minm"]),
 		Artist: string(f["asar"]), Album: string(f["asal"]), AlbumArtist: string(f["asaa"]),
-		Genre: string(f["asgn"]), Year: f.u16("asyr"), TrackNumber: f.u16("astn"), TrackCount: f.u16("astc"),
+		Genre: string(f["asgn"]), Composer: string(f["ascp"]), Comment: string(f["ascm"]),
+		Year: f.u16("asyr"), TrackNumber: f.u16("astn"), TrackCount: f.u16("astc"),
+		DiscNumber: f.u16("asdn"), DiscCount: f.u16("asdc"),
+		Compilation: f.u8("asco") != 0, Rating: f.u8("asur"),
 		DurationMS: f.u32("astm"), FileSize: f.u32("assz"), Format: string(f["asfm"]),
 		AudioCodec: f.u32("ascd"), AudioCodecSub: f.u32("ascs"), SampleRate: f.u32("assr"),
 		BitRateKbps: f.u16("asbr"), MatchStatus: f.u8("aeCM"), Available: f.u8("mavl"),
