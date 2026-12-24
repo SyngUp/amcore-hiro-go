@@ -2,6 +2,7 @@ package audio
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ type delayedSeekDecoder struct {
 	length    int64
 	pos       int64
 	seekDelay time.Duration
+	seekErr   error
 	seeks     atomic.Int32
 }
 
@@ -38,6 +40,9 @@ func (d *delayedSeekDecoder) SetPosition(frame int64) error {
 		time.Sleep(d.seekDelay)
 	}
 	d.seeks.Add(1)
+	if d.seekErr != nil {
+		return d.seekErr
+	}
 	d.pos = frame
 	return nil
 }
@@ -76,5 +81,23 @@ func TestPlayerWaitReadyAfterSeekAndCancel(t *testing.T) {
 	defer ccancel()
 	if err := pSlow.WaitReady(cctx); err != context.DeadlineExceeded {
 		t.Fatalf("WaitReady cancel err = %v, want DeadlineExceeded", err)
+	}
+
+	// Verify a failing seek wakes WaitReady promptly with the error instead of hanging.
+	wantErr := errors.New("seek io error")
+	failing := &delayedSeekDecoder{
+		rate:      96000,
+		ch:        2,
+		length:    96000 * 10,
+		seekDelay: 20 * time.Millisecond,
+		seekErr:   wantErr,
+	}
+	pFail := NewPlayerWithBuffer(failing, 0, 0)
+	t.Cleanup(pFail.Close)
+	pFail.Seek(time.Second)
+	fctx, fcancel := context.WithTimeout(t.Context(), time.Second)
+	defer fcancel()
+	if err := pFail.WaitReady(fctx); !errors.Is(err, wantErr) {
+		t.Fatalf("WaitReady fail err = %v, want %v", err, wantErr)
 	}
 }

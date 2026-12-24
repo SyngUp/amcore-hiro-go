@@ -771,12 +771,34 @@ func primeSyncedPosition(ctx context.Context, h *TrackHandle, anchor SyncAnchor)
 		return d
 	}
 	const (
-		maxPasses       = 3
-		refineThreshold = 20 * time.Millisecond
+		maxPasses       = 5
+		refineThreshold = 15 * time.Millisecond
+		maxLead         = 8 * time.Second
+		endMargin       = 250 * time.Millisecond
 	)
+	lead := 250 * time.Millisecond
+	if h.cached {
+		lead = 30 * time.Millisecond
+	}
 	var lastPos time.Duration
 	for pass := range maxPasses {
-		target := clamp(anchor.PositionAt(time.Now()))
+		passStart := time.Now()
+		baseNow := anchor.PositionAt(passStart)
+		if dur > 0 && baseNow >= dur {
+			if pass > 0 && lastPos == 0 {
+				return 0, true, nil
+			}
+			h.Player.Seek(0)
+			if err := h.Player.WaitReady(ctx); err != nil {
+				return 0, false, err
+			}
+			return 0, true, nil
+		}
+		useLead := lead
+		if dur > 0 && baseNow+useLead >= dur-endMargin {
+			useLead = max(0, dur-endMargin-baseNow)
+		}
+		target := clamp(baseNow + useLead)
 		if pass > 0 && target == 0 && lastPos == 0 {
 			return 0, true, nil
 		}
@@ -784,14 +806,41 @@ func primeSyncedPosition(ctx context.Context, h *TrackHandle, anchor SyncAnchor)
 		if err := h.Player.WaitReady(ctx); err != nil {
 			return 0, false, err
 		}
+		readyAt := time.Now()
+		passDur := readyAt.Sub(passStart)
 		lastPos = target
-		nowPos := clamp(anchor.PositionAt(time.Now()))
-		drift := nowPos - target
-		if drift < 0 {
-			drift = -drift
-		}
-		if nowPos == 0 || drift <= refineThreshold {
+		nowPos := clamp(anchor.PositionAt(readyAt))
+		if nowPos == 0 {
 			return target, true, nil
+		}
+		if target >= nowPos {
+			wait := target - nowPos
+			if wait <= refineThreshold {
+				return target, true, nil
+			}
+			if wait <= maxLead+time.Second {
+				timer := time.NewTimer(wait)
+				select {
+				case <-timer.C:
+					return target, true, nil
+				case <-ctx.Done():
+					timer.Stop()
+					return 0, false, ctx.Err()
+				}
+			}
+		}
+		behind := nowPos - target
+		if behind <= refineThreshold {
+			return target, true, nil
+		}
+		// Lead ahead of the observed seek + decode latency so the next pass
+		// lands ahead of live and waits cleanly to the exact millisecond.
+		if pass == 0 && passDur > 600*time.Millisecond {
+			// On pass 1, prefer a moderate lead in case the refinement hits
+			// the already-open seek window (same HLS segment).
+			lead = min(max(passDur/2, 400*time.Millisecond), 1500*time.Millisecond)
+		} else {
+			lead = min(max(passDur*13/10+300*time.Millisecond, 300*time.Millisecond), maxLead)
 		}
 	}
 	return lastPos, true, nil

@@ -182,3 +182,20 @@ func TestIsLikelyDirtyISRCCollision(t *testing.T) {
 		t.Fatal("cross-script localized artist/title must not be filtered")
 	}
 }
+
+func TestParseShazamResponsePreservesNegativeOffset(t *testing.T) {
+	t.Parallel()
+	// When leading silence precedes track 0:00 inside the capture window,
+	// Shazam returns a negative offset relative to signature start.
+	raw := []byte(`{
+		"matches": [{"id": "999", "offset": -3.53}],
+		"track": {"key": "999", "title": "Idol", "subtitle": "YOASOBI"}
+	}`)
+	m, err := parseShazamResponse(raw)
+	if err != nil {
+		t.Fatalf("parseShazamResponse: %v", err)
+	}
+	if !m.Matched || math.Abs(m.OffsetSec-(-3.53)) > 1e-6 {
+		t.Fatalf("OffsetSec = %v, want -3.53", m.OffsetSec)
+	}
+}

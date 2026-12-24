@@ -16,6 +16,7 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/activity"
 	"github.com/SyngUp/amcore-hiro-go/amsdk"
 	"github.com/SyngUp/amcore-hiro-go/playback"
+	"github.com/SyngUp/amcore-hiro-go/player/audio"
 )
 
 type songSession struct {
@@ -846,5 +847,69 @@ func TestPlayerPlaySyncedCompensatesStartupLatency(t *testing.T) {
 	}
 	if got := p.State().Position; got < 200*time.Millisecond || got > 400*time.Millisecond {
 		t.Fatalf("static PlaySynced position = %v, want ~250ms", got)
+	}
+}
+
+type slowSeekSyncDecoder struct {
+	rate      int
+	ch        int
+	length    int64
+	pos       int64
+	seekDelay time.Duration
+}
+
+func (d *slowSeekSyncDecoder) SampleRate() int { return d.rate }
+func (d *slowSeekSyncDecoder) Channels() int   { return d.ch }
+func (d *slowSeekSyncDecoder) Len() int64      { return d.length }
+func (d *slowSeekSyncDecoder) Read(dst []float32) (int, error) {
+	if d.pos >= d.length {
+		return 0, io.EOF
+	}
+	frames := min(int64(len(dst)/d.ch), d.length-d.pos)
+	n := int(frames) * d.ch
+	for i := range n {
+		dst[i] = 0.02
+	}
+	d.pos += frames
+	return n, nil
+}
+func (d *slowSeekSyncDecoder) SetPosition(frame int64) error {
+	time.Sleep(d.seekDelay)
+	d.pos = frame
+	return nil
+}
+
+func TestPrimeSyncedPositionLeadsSlowSeek(t *testing.T) {
+	t.Parallel()
+	// Simulate a slow Hi-Res segment seek (450ms per seek). Lead-and-wait
+	// must land ahead of live and sleep to the exact millisecond instead of
+	// running out of passes with 450ms of stale lag.
+	dec := &slowSeekSyncDecoder{
+		rate:      96000,
+		ch:        2,
+		length:    96000 * 60,
+		seekDelay: 450 * time.Millisecond,
+	}
+	ap := audio.NewPlayerWithBuffer(dec, 0, 0)
+	t.Cleanup(ap.Close)
+	h := &TrackHandle{Player: ap, Duration: 60 * time.Second}
+
+	anchor := SyncAnchor{Offset: 10 * time.Second, At: time.Now()}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	pos, preseeked, err := primeSyncedPosition(ctx, h, anchor)
+	if err != nil {
+		t.Fatalf("primeSyncedPosition: %v", err)
+	}
+	if !preseeked {
+		t.Fatal("expected preseeked=true")
+	}
+	want := anchor.PositionAt(time.Now())
+	diff := pos - want
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > 40*time.Millisecond {
+		t.Fatalf("primeSyncedPosition landed at %v, want within 40ms of %v (diff=%v)", pos, want, diff)
 	}
 }

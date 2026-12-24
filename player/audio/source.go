@@ -276,6 +276,9 @@ func (s *stream) decode() {
 				s.err = err
 				s.loop = s.loop && err == nil
 				s.pos = to
+				if s.atEOF {
+					s.broadcastReadyLocked()
+				}
 			}
 			continue
 		}
@@ -359,7 +362,11 @@ func (s *stream) waitReady(ctx context.Context) error {
 			s.mu.Unlock()
 			return context.Canceled
 		}
-		want := max(s.threshold(s.prebuffer), s.threshold(lowLatencyBlockFrames*s.keep))
+		// Ensure at least ~333 ms of decoded PCM (1/3 of the 1-second ring) is
+		// buffered before reporting ready so high-sample-rate streams (96/192 kHz)
+		// do not immediately starve after Start(). Short tracks satisfy s.atEOF.
+		minReady := max(lowLatencyBlockFrames, len(s.ring)/s.keep/3) * s.keep
+		want := max(s.threshold(s.prebuffer), s.threshold(minReady))
 		if s.seekTo < 0 && (s.n >= want || s.atEOF) {
 			err := s.err
 			s.mu.Unlock()

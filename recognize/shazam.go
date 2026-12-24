@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 	"strings"
@@ -311,8 +312,10 @@ func parseShazamResponse(raw []byte) (Match, error) {
 	if m.CoverURL == "" {
 		m.CoverURL = strings.TrimSpace(tr.Images.CoverArt)
 	}
-	if len(resp.Matches) > 0 && resp.Matches[0].Offset > 0 {
-		m.OffsetSec = resp.Matches[0].Offset
+	if len(resp.Matches) > 0 {
+		if off := resp.Matches[0].Offset; !math.IsNaN(off) && !math.IsInf(off, 0) {
+			m.OffsetSec = off
+		}
 	}
 	for _, sec := range tr.Sections {
 		if sec.Type != "SONG" {

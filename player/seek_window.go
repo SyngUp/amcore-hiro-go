@@ -250,9 +250,11 @@ func (s *DecodedStream) readAudio(dst []float32) (int, error) {
 	return s.Decoder.Read(dst)
 }
 
-// A lossless segment can exceed 3 MiB. Allocate pages only as needed and
-// recycle them in place, without a growing buffer's transient second copy.
-const windowBytes = 4 << 20
+// A Hi-Res 192 kHz / 24-bit ALAC HLS segment can reach ~10 MiB. Allocate
+// 256 KiB pages lazily on demand and recycle them in place so smaller AAC and
+// 44.1/48 kHz lossless streams pay no extra memory while Hi-Res seeks stay
+// reusable within the landing segment.
+const windowBytes = 12 << 20
 
 // MyGo reads the next fragment header before the last packet of the
 // previous fragment. Retain a bounded lookbehind and pull only on demand.
