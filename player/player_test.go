@@ -801,3 +801,50 @@ func TestPlayerResolveRetriesTransientForegroundAndAutoNext(t *testing.T) {
 		t.Fatalf("non-retryable resolve calls = %d, want 1", got)
 	}
 }
+
+func TestPlayerPlaySyncedCompensatesStartupLatency(t *testing.T) {
+	sess := newSongSession(t)
+	sess.resolve = func(ctx context.Context, _ playback.Request) error {
+		select {
+		case <-time.After(220 * time.Millisecond):
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	p := newTestPlayer(t, sess)
+
+	anchor := SyncAnchor{Offset: 100 * time.Millisecond, At: time.Now()}
+	if err := p.PlaySynced(t.Context(), anchor, amsdk.Song{CatalogID: "1"}); err != nil {
+		t.Fatalf("PlaySynced: %v", err)
+	}
+	st := p.State()
+	want := anchor.PositionAt(time.Now())
+	if !st.Playing || st.Failed {
+		t.Fatalf("expected active playback, got %+v", st)
+	}
+	diff := st.Position - want
+	if diff < 0 {
+		diff = -diff
+	}
+	if st.Position < 280*time.Millisecond || diff > 100*time.Millisecond {
+		t.Fatalf("PlaySynced position = %v, want within 100ms of %v (diff=%v)", st.Position, want, diff)
+	}
+
+	// Overshooting the track duration cleanly falls back to 0.
+	overshoot := SyncAnchor{Offset: st.Duration + time.Second, At: time.Now()}
+	if err := p.PlaySynced(t.Context(), overshoot, amsdk.Song{CatalogID: "1"}); err != nil {
+		t.Fatalf("PlaySynced overshoot: %v", err)
+	}
+	if got := p.State().Position; got > 150*time.Millisecond {
+		t.Fatalf("overshoot position = %v, want fallback near 0", got)
+	}
+
+	// Zero At behaves like static PlayAt.
+	if err := p.PlaySynced(t.Context(), SyncAnchor{Offset: 250 * time.Millisecond}, amsdk.Song{CatalogID: "1"}); err != nil {
+		t.Fatalf("PlaySynced static: %v", err)
+	}
+	if got := p.State().Position; got < 200*time.Millisecond || got > 400*time.Millisecond {
+		t.Fatalf("static PlaySynced position = %v, want ~250ms", got)
+	}
+}

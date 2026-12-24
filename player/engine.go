@@ -172,6 +172,9 @@ type ActivationRequest struct {
 	Position   time.Duration
 	Generation int64
 	Paused     bool
+	// Preseeked reports that the handle's audio.Player was already positioned
+	// and buffered at Position before Activate, avoiding a redundant Seek.
+	Preseeked bool
 }
 
 // Activation is what changing the active track did, including where the track
@@ -1306,7 +1309,7 @@ func (e *Engine) Activate(h *TrackHandle, req ActivationRequest) (Activation, er
 	stopHandle(old)
 
 	e.applyGain(h)
-	if req.Position > 0 {
+	if req.Position > 0 && !req.Preseeked {
 		h.Player.Seek(req.Position)
 	}
 	if !req.Paused {

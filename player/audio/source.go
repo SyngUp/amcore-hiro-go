@@ -88,6 +88,7 @@ type stream struct {
 	seekTo    int64              // where to seek d next, or -1
 	gen       int                // counts seeks, to drop what was decoded before one
 	cancel    context.CancelFunc // wakes an in-flight read or seek in this generation
+	readyCh   chan struct{}      // closed when ring advances, hits EOF, or closes
 	closed    bool
 }
 
@@ -337,6 +338,44 @@ func (s *stream) decode() {
 				s.loop = false
 			}
 		}
+		s.broadcastReadyLocked()
+	}
+}
+
+func (s *stream) broadcastReadyLocked() {
+	if s.readyCh != nil {
+		close(s.readyCh)
+		s.readyCh = nil
+	}
+}
+
+func (s *stream) waitReady(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return context.Canceled
+		}
+		want := max(s.threshold(s.prebuffer), s.threshold(lowLatencyBlockFrames*s.keep))
+		if s.seekTo < 0 && (s.n >= want || s.atEOF) {
+			err := s.err
+			s.mu.Unlock()
+			return err
+		}
+		ch := s.readyCh
+		if ch == nil {
+			ch = make(chan struct{})
+			s.readyCh = ch
+		}
+		s.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 }
 
@@ -419,5 +458,6 @@ func (s *stream) close() {
 	if s.cancel != nil {
 		s.cancel()
 	}
+	s.broadcastReadyLocked()
 	s.cond.Signal()
 }

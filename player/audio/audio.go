@@ -25,6 +25,7 @@ package audio
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"math"
@@ -527,6 +528,24 @@ func (p *Player) Seek(t time.Duration) {
 		return
 	}
 	v.seek(t)
+}
+
+// WaitReady blocks until any pending Seek finishes and the stream holds enough
+// decoded PCM frames to start without an initial stall, or until ctx ends.
+// In-memory players return nil immediately.
+func (p *Player) WaitReady(ctx context.Context) error {
+	mu.Lock()
+	v := p.v
+	if v.closed {
+		mu.Unlock()
+		return context.Canceled
+	}
+	s, ok := v.src.(*stream)
+	mu.Unlock()
+	if !ok {
+		return nil
+	}
+	return s.waitReady(ctx)
 }
 
 // SeekAtOnce starts decoding the new position while the output retires the

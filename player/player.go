@@ -292,6 +292,29 @@ func (p *Player) queueLocked() []amsdk.Song {
 	return songs
 }
 
+// SyncAnchor anchors a live playback position to a monotonic wall-clock moment.
+// At any later time now, the live target position is Offset + now.Sub(At).
+// A zero At represents a static position equal to Offset.
+type SyncAnchor struct {
+	Offset time.Duration
+	At     time.Time
+}
+
+// IsLive reports whether the anchor advances with wall-clock time.
+func (a SyncAnchor) IsLive() bool { return !a.At.IsZero() }
+
+// PositionAt returns the anchored playback position at now, clamped >= 0.
+func (a SyncAnchor) PositionAt(now time.Time) time.Duration {
+	pos := a.Offset
+	if !a.At.IsZero() {
+		pos += now.Sub(a.At)
+	}
+	if pos < 0 {
+		return 0
+	}
+	return pos
+}
+
 // Play replaces the queue and starts its first song. The context bounds
 // startup only. A newer play, skip, Stop or Close cancels a pending start.
 func (p *Player) Play(ctx context.Context, songs ...amsdk.Song) error {
@@ -302,6 +325,14 @@ func (p *Player) Play(ctx context.Context, songs ...amsdk.Song) error {
 // A non-positive position behaves like Play; a position at or beyond the
 // opened track's duration starts from the beginning.
 func (p *Player) PlayAt(ctx context.Context, position time.Duration, songs ...amsdk.Song) error {
+	return p.PlaySynced(ctx, SyncAnchor{Offset: position}, songs...)
+}
+
+// PlaySynced replaces the queue and starts its first song synchronized to
+// anchor, compensating for stream resolution, range/segment fetch, and initial
+// decode latency right up to the moment audio output begins. When anchor.At is
+// zero it behaves like PlayAt(ctx, anchor.Offset, songs...).
+func (p *Player) PlaySynced(ctx context.Context, anchor SyncAnchor, songs ...amsdk.Song) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.checkLocked(); err != nil {
@@ -313,12 +344,12 @@ func (p *Player) PlayAt(ctx context.Context, position time.Duration, songs ...am
 	if len(songs) == 0 {
 		return ErrQueueBoundary
 	}
-	if position < 0 {
-		position = 0
+	if anchor.Offset < 0 && !anchor.IsLive() {
+		anchor.Offset = 0
 	}
 	p.freezeLocked()
 	p.queue.reset(songs)
-	return p.startAtLocked(ctx, 0, position, activity.EndChangedItem)
+	return p.startSyncedLocked(ctx, 0, anchor, activity.EndChangedItem)
 }
 
 // Next starts the following song. At a boundary playback is unchanged.
@@ -363,10 +394,10 @@ func (p *Player) prepare(ctx context.Context, key string, song amsdk.Song, ahead
 
 // startLocked temporarily releases mu while opening the selected occurrence.
 func (p *Player) startLocked(parent context.Context, pos, reason int) error {
-	return p.startAtLocked(parent, pos, 0, reason)
+	return p.startSyncedLocked(parent, pos, SyncAnchor{}, reason)
 }
 
-func (p *Player) startAtLocked(parent context.Context, pos int, position time.Duration, reason int) error {
+func (p *Player) startSyncedLocked(parent context.Context, pos int, anchor SyncAnchor, reason int) error {
 	p.cancelSwitchLocked()
 	if p.loading != nil {
 		p.loading()
@@ -386,7 +417,8 @@ func (p *Player) startAtLocked(parent context.Context, pos int, position time.Du
 	defer cancel()
 	// Pause may have reached the output after EOF but before our callback.
 	p.paused = p.paused && reason == activity.EndNaturalEnd
-	p.loading, p.startPos, p.token, p.next = cancel, position, 0, nil
+	initialPos := anchor.PositionAt(time.Now())
+	p.loading, p.startPos, p.token, p.next = cancel, initialPos, 0, nil
 	p.finished = false
 	p.err, p.aheadErr, p.queue.pos = nil, nil, pos
 	song := p.queue.song(pos)
@@ -400,6 +432,14 @@ func (p *Player) startAtLocked(parent context.Context, pos int, position time.Du
 	}
 	if h == nil && ctx.Err() == nil {
 		h, err = p.prepare(ctx, strconv.FormatUint(serial, 10), song, false)
+	}
+
+	var (
+		startPos  time.Duration
+		preseeked bool
+	)
+	if err == nil && ctx.Err() == nil {
+		startPos, preseeked, err = primeSyncedPosition(ctx, h, anchor)
 	}
 
 	p.mu.Lock()
@@ -417,12 +457,14 @@ func (p *Player) startAtLocked(parent context.Context, pos int, position time.Du
 		err = ctx.Err()
 	}
 	if err == nil {
-		startPos := position
-		if dur := durationOf(h); startPos > 0 && dur > 0 && startPos >= dur {
-			startPos = 0
+		if !preseeked {
+			startPos = max(0, anchor.Offset)
+			if dur := durationOf(h); startPos > 0 && dur > 0 && startPos >= dur {
+				startPos = 0
+			}
 		}
 		var act Activation
-		act, err = p.engine.Activate(h, ActivationRequest{Position: startPos, Paused: p.paused})
+		act, err = p.engine.Activate(h, ActivationRequest{Position: startPos, Paused: p.paused, Preseeked: preseeked})
 		if err == nil {
 			p.token = act.Token
 			if !p.paused {
@@ -715,6 +757,44 @@ func (p *Player) Stop() {
 	p.endActivityLocked(st.Position, activity.EndExited)
 	p.engine.ClearAhead()
 	p.notifyLocked()
+}
+
+func primeSyncedPosition(ctx context.Context, h *TrackHandle, anchor SyncAnchor) (time.Duration, bool, error) {
+	if !anchor.IsLive() || h == nil || h.Player == nil || h.liveStream() {
+		return max(0, anchor.Offset), false, nil
+	}
+	dur := durationOf(h)
+	clamp := func(d time.Duration) time.Duration {
+		if d < 0 || (dur > 0 && d >= dur) {
+			return 0
+		}
+		return d
+	}
+	const (
+		maxPasses       = 3
+		refineThreshold = 20 * time.Millisecond
+	)
+	var lastPos time.Duration
+	for pass := range maxPasses {
+		target := clamp(anchor.PositionAt(time.Now()))
+		if pass > 0 && target == 0 && lastPos == 0 {
+			return 0, true, nil
+		}
+		h.Player.Seek(target)
+		if err := h.Player.WaitReady(ctx); err != nil {
+			return 0, false, err
+		}
+		lastPos = target
+		nowPos := clamp(anchor.PositionAt(time.Now()))
+		drift := nowPos - target
+		if drift < 0 {
+			drift = -drift
+		}
+		if nowPos == 0 || drift <= refineThreshold {
+			return target, true, nil
+		}
+	}
+	return lastPos, true, nil
 }
 
 // Close releases the engine and closes Changes. The caller owns the session.
