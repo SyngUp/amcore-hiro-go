@@ -360,6 +360,9 @@ func TestUploadAssetFailureTypeSemantics(t *testing.T) {
 	if !IsLibraryAlbumID("l.abc123") || IsLibraryAlbumID("l.") || IsLibraryAlbumID("12345") {
 		t.Fatal("IsLibraryAlbumID mismatch")
 	}
+	if !IsLibraryPlaylistID("p.abc123") || IsLibraryPlaylistID("p.") || IsLibraryPlaylistID("pl.u-abc123") {
+		t.Fatal("IsLibraryPlaylistID mismatch")
+	}
 }
 
 func TestSongLyricsSyllableFallbackAndConfigurableScript(t *testing.T) {

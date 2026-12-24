@@ -319,6 +319,106 @@ func (c *Client) AlbumTracks(ctx context.Context, mediaUserToken, libraryAlbumID
 	return page, err
 }
 
+// Playlist fetches a library playlist (p.*) and all pages of its tracks via
+// GET /v1/me/library/playlists/{id}?include=tracks,catalog.
+func (c *Client) Playlist(ctx context.Context, mediaUserToken, libraryPlaylistID string) (PlaylistDetail, error) {
+	if err := c.requireClientAndToken(mediaUserToken); err != nil {
+		return PlaylistDetail{}, err
+	}
+	id := strings.TrimSpace(libraryPlaylistID)
+	if id == "" {
+		return PlaylistDetail{}, ampapi.NonRetryableError("library: playlist id is required")
+	}
+	params := url.Values{
+		"include": {"tracks,catalog"},
+	}
+	if lang := c.api.Language(); lang != "" {
+		params.Set("l", lang)
+	}
+	path := fmt.Sprintf("/v1/me/library/playlists/%s", url.PathEscape(id))
+	var doc ampapi.Document
+	if err := c.api.DoJSON(ctx, ampapi.RequestOptions{
+		Method:         http.MethodGet,
+		PathOrURL:      path,
+		Query:          params,
+		MediaUserToken: mediaUserToken,
+	}, &doc); err != nil {
+		return PlaylistDetail{}, err
+	}
+	if len(doc.Data) == 0 || doc.Data[0] == nil {
+		return PlaylistDetail{}, &ampapi.RequestError{StatusCode: http.StatusNotFound, Path: path}
+	}
+	playlistRes := doc.Resolve(doc.Data[0])
+	if playlistRes == nil {
+		playlistRes = doc.Data[0]
+	}
+	detail := PlaylistDetail{
+		Item: ItemFromResource(&doc, playlistRes),
+	}
+	tracksRel := playlistRes.Related("tracks")
+	tracks := make([]Item, 0, max(len(tracksRel.Data), detail.TrackCount))
+	for _, ref := range tracksRel.Data {
+		r := doc.Resolve(ref)
+		if r == nil || strings.TrimSpace(r.ID) == "" {
+			return PlaylistDetail{}, ErrUnstablePage
+		}
+		tracks = append(tracks, ItemFromResource(&doc, r))
+	}
+	next := strings.TrimSpace(tracksRel.Next)
+	if next != "" {
+		tracksPath := fmt.Sprintf("/v1/me/library/playlists/%s/tracks", url.PathEscape(id))
+		base := url.Values{
+			"limit": {strconv.Itoa(maxLibraryPageLimit)},
+		}
+		if lang := c.api.Language(); lang != "" {
+			base.Set("l", lang)
+		}
+		seen := make(map[string]struct{})
+		const maxPages = 50
+		for pageNum := 0; next != ""; pageNum++ {
+			if pageNum >= maxPages {
+				return PlaylistDetail{}, ErrUnstablePage
+			}
+			target := ampapi.ContinueNextURL(next, base)
+			u, uerr := url.Parse(target)
+			if uerr != nil || u.EscapedPath() != tracksPath {
+				return PlaylistDetail{}, ErrUnstablePage
+			}
+			if _, dup := seen[u.RawQuery]; dup {
+				return PlaylistDetail{}, ErrUnstablePage
+			}
+			seen[u.RawQuery] = struct{}{}
+			var pageDoc ampapi.Document
+			if err := c.api.DoJSON(ctx, ampapi.RequestOptions{
+				Method:         http.MethodGet,
+				PathOrURL:      target,
+				MediaUserToken: mediaUserToken,
+			}, &pageDoc); err != nil {
+				if ampapi.IsNotFound(err) {
+					return PlaylistDetail{}, ErrUnstablePage
+				}
+				return PlaylistDetail{}, err
+			}
+			next = strings.TrimSpace(pageDoc.Next)
+			if pageDoc.Data == nil || (len(pageDoc.Data) == 0 && next != "") {
+				return PlaylistDetail{}, ErrUnstablePage
+			}
+			for _, ref := range pageDoc.Data {
+				r := pageDoc.Resolve(ref)
+				if r == nil || strings.TrimSpace(r.ID) == "" {
+					return PlaylistDetail{}, ErrUnstablePage
+				}
+				tracks = append(tracks, ItemFromResource(&pageDoc, r))
+			}
+		}
+	}
+	detail.Tracks = tracks
+	if detail.TrackCount == 0 {
+		detail.TrackCount = len(tracks)
+	}
+	return detail, nil
+}
+
 // PlaylistTracks reads one page of tracks for library playlistID in playlist
 // order. An HTTP 404 when offset > 0 (offset past end) is normalized to an
 // empty page with nil error.

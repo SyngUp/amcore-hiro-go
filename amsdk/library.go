@@ -106,6 +106,13 @@ func (l Library) Album(ctx context.Context, libraryAlbumID string) (library.Albu
 	})
 }
 
+// Playlist fetches one library playlist (p.*) together with all of its tracks.
+func (l Library) Playlist(ctx context.Context, libraryPlaylistID string) (library.PlaylistDetail, error) {
+	return call(ctx, l.d, personal, func(ctx context.Context, token string) (library.PlaylistDetail, error) {
+		return l.api.Playlist(ctx, token, libraryPlaylistID)
+	})
+}
+
 // Add returns the new library ID when the server supplies it.
 func (l Library) Add(ctx context.Context, song Song) (string, error) {
 	if !song.valid() || song.CatalogID == "" {

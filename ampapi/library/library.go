@@ -176,6 +176,13 @@ type AlbumDetail struct {
 	Tracks []Item
 }
 
+// PlaylistDetail holds a library playlist's metadata and its tracks in playlist
+// order.
+type PlaylistDetail struct {
+	Item
+	Tracks []Item
+}
+
 // PersonalState holds the user's membership and favorite flags for a catalog resource.
 type PersonalState struct {
 	InLibrary   bool

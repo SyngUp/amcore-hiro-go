@@ -537,3 +537,90 @@ func TestSongAndAlbumLibraryReads(t *testing.T) {
 		t.Fatalf("track[1] = %+v", album.Tracks[1])
 	}
 }
+
+func TestPlaylistLibraryRead(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/me/library/playlists/p.pl1":
+			if got := r.URL.Query().Get("include"); got != "tracks,catalog" {
+				t.Errorf("include = %q, want tracks,catalog", got)
+			}
+			_, _ = w.Write([]byte(`{
+				"data":[{
+					"id":"p.pl1","type":"library-playlists",
+					"attributes":{
+						"name":"Private Mix","canEdit":true,"canDelete":true,"hasCatalog":false,
+						"lastModifiedDate":"2024-07-02T14:47:49Z",
+						"artwork":{"url":"https://store-032.blobstore.apple.com/art/image?X-Amz-Signature=abc"},
+						"playParams":{"id":"p.pl1","isLibrary":true,"kind":"playlist"}
+					},
+					"relationships":{
+						"catalog":{"data":[]},
+						"tracks":{
+							"next":"/v1/me/library/playlists/p.pl1/tracks?offset=2",
+							"data":[
+								{"id":"i.cat1","type":"library-songs","attributes":{"name":"Catalog Song","artistName":"Artist A","albumName":"Album A","durationInMillis":180000,"playParams":{"id":"i.cat1","catalogId":"1407165116","isLibrary":true,"kind":"song"}}},
+								{"id":"i.up1","type":"library-songs","attributes":{"name":"Uploaded Song","artistName":"Indie B","albumName":"Album B","durationInMillis":120000,"playParams":{"id":"i.up1","isLibrary":true,"kind":"song","reporting":false}}}
+							]
+						}
+					}
+				}]
+			}`))
+		case "/v1/me/library/playlists/p.pl1/tracks":
+			_, _ = w.Write([]byte(`{
+				"meta":{"total":3},
+				"data":[
+					{"id":"i.gone1","type":"library-songs","attributes":{"name":"Withdrawn Song","artistName":"Artist C","durationInMillis":200000}}
+				]
+			}`))
+		case "/v1/me/library/playlists/p.empty":
+			_, _ = w.Write([]byte(`{
+				"data":[{
+					"id":"p.empty","type":"library-playlists",
+					"attributes":{"name":"Empty Mix","canEdit":true,"canDelete":true,"hasCatalog":false},
+					"relationships":{"tracks":{"data":[]}}
+				}]
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := New(ampapi.NewClient(ampapi.Config{
+		APIBase: srv.URL, AllowInsecureHTTP: true,
+		DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) {
+			return "dev-token", time.Now().Add(time.Hour), nil
+		},
+	}))
+
+	pl, err := c.Playlist(t.Context(), "mut", "p.pl1")
+	if err != nil {
+		t.Fatalf("Playlist(p.pl1): %v", err)
+	}
+	if pl.ID != "p.pl1" || pl.Name != "Private Mix" || pl.CatalogID != "" || pl.TrackCount != 3 || len(pl.Tracks) != 3 {
+		t.Fatalf("Playlist(p.pl1) = %+v", pl)
+	}
+	if pl.ArtworkURL != "https://store-032.blobstore.apple.com/art/image?X-Amz-Signature=abc" {
+		t.Fatalf("ArtworkURL = %q", pl.ArtworkURL)
+	}
+	if pl.Tracks[0].CatalogID != "1407165116" || pl.Tracks[0].Uploaded {
+		t.Fatalf("track[0] = %+v", pl.Tracks[0])
+	}
+	if !pl.Tracks[1].Uploaded || pl.Tracks[1].CatalogID != "" || pl.Tracks[1].ID != "i.up1" {
+		t.Fatalf("track[1] = %+v", pl.Tracks[1])
+	}
+	if pl.Tracks[2].Uploaded || pl.Tracks[2].CatalogID != "" || pl.Tracks[2].ID != "i.gone1" {
+		t.Fatalf("track[2] = %+v", pl.Tracks[2])
+	}
+
+	empty, err := c.Playlist(t.Context(), "mut", "p.empty")
+	if err != nil {
+		t.Fatalf("Playlist(p.empty): %v", err)
+	}
+	if empty.ID != "p.empty" || empty.TrackCount != 0 || len(empty.Tracks) != 0 {
+		t.Fatalf("Playlist(p.empty) = %+v", empty)
+	}
+}
