@@ -53,6 +53,12 @@ func IsLibraryAlbumID(id string) bool {
 	return strings.HasPrefix(id, "l.") && len(id) > 2
 }
 
+// IsLibraryPlaylistID reports whether id is a personal Apple Music library
+// playlist identifier ("p.<...>").
+func IsLibraryPlaylistID(id string) bool {
+	return strings.HasPrefix(id, "p.") && len(id) > 2
+}
+
 // ArtistIDFromURL returns the numeric Apple Music catalog artist ID carried by
 // an artist page URL (https://music.apple.com/{sf}/artist/{slug}/{id}), or "".
 func ArtistIDFromURL(raw string) string {
