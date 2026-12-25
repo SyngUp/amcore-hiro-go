@@ -86,13 +86,15 @@ type ALACFrameChallenge struct {
 	IntactHighL int
 	IntactHighR int
 
-	bodyEndBit  int
-	pktOffset   int64
-	pktSize     int
-	intactPCMLE []byte
-	varLeft     []int32
-	varRight    []int32
-	varCenter   int
+	bodyEndBit         int
+	pktOffset          int64
+	pktSize            int
+	clearTailStartByte int
+	prefixSHA256       [32]byte
+	intactPCMLE        []byte
+	varLeft            []int32
+	varRight           []int32
+	varCenter          int
 }
 
 // AnchorPCMLEBytes encodes AnchorPCM as little-endian signed int32 bytes ready
@@ -136,21 +138,62 @@ func (f *ALACFrameChallenge) ComputeProofSHA256(nonce []byte) (string, error) {
 // track and retains the local intact-context state needed to zero-trust verify
 // external exact-repair patches.
 type ALACTrackChallenge struct {
-	Params        ALACParams
-	TotalSamples  int64
-	DurationMS    int64
-	Concealed     bool
-	AlacBrokenTag string
-	Tags          TrackTags
-	Frames        []ALACFrameChallenge
+	Params              ALACParams
+	TotalSamples        int64
+	DurationMS          int64
+	Concealed           bool
+	AlacBrokenTag       string
+	AlacBrokenTruncated bool
+	Tags                TrackTags
+	Frames              []ALACFrameChallenge
+	// UnsupportedFrames lists 0-based damaged escape packet indices whose
+	// corruption geometry cannot be represented by a single tail-sample patch
+	// (e.g., mono 16-bit where 23 clobbered bits span 2 samples, short trailing
+	// packets with an 8/12-byte clear tail, or escape packets with trailing
+	// auxiliary elements). Their affected samples are excluded from neighboring
+	// frames' proof contexts and anchors, and AlacBroken is never cleared while
+	// any unsupported frame remains.
+	UnsupportedFrames []int
 
-	byPkt  map[int]int
-	layout MP4Layout
+	byPkt             map[int]int
+	layout            MP4Layout
+	sourceSize        int64
+	tagPkt0s          []int
+	callerPkt0s       []int
+	hasOutOfRangeHint bool
 }
 
-// HasDamage reports whether any damaged escape frames were extracted.
+// HasDamage reports whether any repairable damaged escape frames were extracted.
 func (c *ALACTrackChallenge) HasDamage() bool {
 	return c != nil && len(c.Frames) > 0
+}
+
+// CanMarkAllRepaired reports whether all known damaged frames on the track are
+// provably covered by c.Frames (no AlacBroken truncation, no unsupported
+// damaged escape frames, no out-of-range hints, and every tag/caller hint is in
+// c.byPkt). This allows writing AlacRepaired even when the file did not carry
+// an existing AlacBroken tag (e.g. a freshly staged download).
+func (c *ALACTrackChallenge) CanMarkAllRepaired() bool {
+	if c == nil || c.AlacBrokenTruncated || len(c.UnsupportedFrames) > 0 || c.hasOutOfRangeHint || len(c.Frames) == 0 {
+		return false
+	}
+	for _, p := range c.tagPkt0s {
+		if _, ok := c.byPkt[p]; !ok {
+			return false
+		}
+	}
+	for _, p := range c.callerPkt0s {
+		if _, ok := c.byPkt[p]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// CanClearAlacBroken reports whether removing an embedded AlacBroken tag is
+// provably complete: the tag is non-empty and CanMarkAllRepaired() holds.
+func (c *ALACTrackChallenge) CanClearAlacBroken() bool {
+	return c != nil && c.AlacBrokenTag != "" && c.CanMarkAllRepaired()
 }
 
 // ALACSamplePatch represents one exact-repair sample patch returned by an
@@ -166,8 +209,13 @@ type ALACSamplePatch struct {
 // ALACExactRepairOptions controls how verified exact patches are written back.
 type ALACExactRepairOptions struct {
 	// ClearAlacBroken removes any embedded AlacBroken / ALACBROKEN iTunes
-	// freeform atom while preserving mdat offsets via standard meta padding.
+	// freeform atom while preserving mdat offsets via standard meta padding
+	// (only when challenge.CanClearAlacBroken() proves complete coverage).
 	ClearAlacBroken bool
+	// SetAlacRepairedTag optionally writes an iTunes freeform "AlacRepaired"
+	// custom tag (in the same tag-write pass as ClearAlacBroken) when all
+	// damaged frames are provably covered. Leave empty to omit the tag.
+	SetAlacRepairedTag string
 	// PreserveModTime restores the original file mtime in ApplyALACExactPatchesFile.
 	PreserveModTime bool
 }
@@ -177,6 +225,7 @@ type ALACExactRepairResult struct {
 	RepairedFrames    int
 	ModifiedBytes     int
 	ClearedAlacBroken bool
+	WroteAlacRepaired bool
 }
 
 // ExtractALACTrackChallengeFile opens path and extracts a v2 ALAC challenge
@@ -242,9 +291,12 @@ func ExtractALACTrackChallenge(ctx context.Context, r io.ReaderAt, size int64, o
 	if _, err := r.ReadAt(moovBytes, layout.Moov.Start); err != nil {
 		return nil, fmt.Errorf("mp4: read moov: %w", err)
 	}
-	tags, _ := ReadTags(r, size)
+	tags, err := ReadTags(r, size)
+	if err != nil {
+		return nil, fmt.Errorf("mp4: read tags: %w", err)
+	}
 	alacBroken := findAlacBrokenCustomTag(tags)
-	tagPkt0s, concealed := parseAlacBrokenTag(alacBroken)
+	tagPkt0s, tagTruncated, concealed := parseAlacBrokenTag(alacBroken)
 
 	durations, err := extractALACSampleDurations(moovBytes, trackIdx, len(track.Samples), params.MaxSamplesPerFrame)
 	if err != nil {
@@ -264,14 +316,19 @@ func ExtractALACTrackChallenge(ctx context.Context, r io.ReaderAt, size int64, o
 	// Discover candidate damaged escape frames from caller hints, AlacBroken tag,
 	// and a fast bitstream scan over all packets.
 	candSet := make(map[int]struct{}, len(opts.DamagedPackets)+len(tagPkt0s))
+	hasOutOfRangeHint := false
 	for _, p := range opts.DamagedPackets {
 		if p >= 0 && p < len(track.Samples) {
 			candSet[p] = struct{}{}
+		} else {
+			hasOutOfRangeHint = true
 		}
 	}
 	for _, p := range tagPkt0s {
 		if p >= 0 && p < len(track.Samples) {
 			candSet[p] = struct{}{}
+		} else {
+			hasOutOfRangeHint = true
 		}
 	}
 
@@ -296,14 +353,19 @@ func ExtractALACTrackChallenge(ctx context.Context, r io.ReaderAt, size int64, o
 	}
 
 	challenge := &ALACTrackChallenge{
-		Params:        params,
-		TotalSamples:  totalSamples,
-		DurationMS:    durationMS,
-		Concealed:     concealed,
-		AlacBrokenTag: alacBroken,
-		Tags:          tags,
-		byPkt:         make(map[int]int),
-		layout:        layout,
+		Params:              params,
+		TotalSamples:        totalSamples,
+		DurationMS:          durationMS,
+		Concealed:           concealed,
+		AlacBrokenTag:       alacBroken,
+		AlacBrokenTruncated: tagTruncated,
+		Tags:                tags,
+		byPkt:               make(map[int]int),
+		layout:              layout,
+		sourceSize:          size,
+		tagPkt0s:            append([]int(nil), tagPkt0s...),
+		callerPkt0s:         append([]int(nil), opts.DamagedPackets...),
+		hasOutOfRangeHint:   hasOutOfRangeHint,
 	}
 	if len(candSet) == 0 {
 		return challenge, nil
@@ -311,15 +373,17 @@ func ExtractALACTrackChallenge(ctx context.Context, r io.ReaderAt, size int64, o
 
 	// Validate each candidate packet as a true CBCS-tail-affected escape frame.
 	type validCand struct {
-		pkt0        int
-		loc         SampleLocation
-		st          ALACPacketInspection
-		intactHighL int
-		intactHighR int
-		origL       int32
-		origR       int32
-		target      int64
-		frameSamps  int
+		pkt0               int
+		loc                SampleLocation
+		st                 ALACPacketInspection
+		intactHighL        int
+		intactHighR        int
+		origL              int32
+		origR              int32
+		target             int64
+		frameSamps         int
+		clearTailStartByte int
+		prefixSHA256       [32]byte
 	}
 	sortedCands := make([]int, 0, len(candSet))
 	for p := range candSet {
@@ -329,6 +393,37 @@ func ExtractALACTrackChallenge(ctx context.Context, r io.ReaderAt, size int64, o
 
 	validCands := make([]validCand, 0, len(sortedCands))
 	damagedSamples := make(map[int64]struct{}, len(sortedCands))
+	markUnsupported := func(p0 int, pkt []byte, st ALACPacketInspection) {
+		challenge.UnsupportedFrames = append(challenge.UnsupportedFrames, p0)
+		frameSamps := int(durations[p0])
+		if frameSamps <= 0 {
+			return
+		}
+		// Mark every sample intersecting the CBCS clear tail as damaged so
+		// neighboring frames never treat corrupted samples as intact context.
+		firstBadSample := frameSamps - 1
+		clearTailStartBit := (len(pkt) / 16) * 16 * 8
+		if st.Valid() && st.IsEscape {
+			br := fastALACBitReader{buf: pkt, totalBits: len(pkt) * 8}
+			if h, err := br.readElement(&params, nil); err == nil && h.escape && h.channels == channels {
+				if clearTailStartBit <= br.pos {
+					firstBadSample = 0
+				} else {
+					firstBadSample = (clearTailStartBit - br.pos) / (channels * sampleBits)
+					if firstBadSample < 0 {
+						firstBadSample = 0
+					}
+					if firstBadSample >= frameSamps {
+						firstBadSample = frameSamps - 1
+					}
+				}
+			}
+		}
+		for s := firstBadSample; s < frameSamps; s++ {
+			damagedSamples[starts[p0]+int64(s)] = struct{}{}
+		}
+	}
+
 	for _, p0 := range sortedCands {
 		loc := track.Samples[p0]
 		pkt, err := win.read(loc)
@@ -339,9 +434,21 @@ func ExtractALACTrackChallenge(ctx context.Context, r io.ReaderAt, size int64, o
 		if !st.Valid() || !st.IsEscape {
 			continue
 		}
-		clearTailStartBit := (len(pkt) / 16) * 16 * 8
+		// Ensure the escape element's PCM payload ends strictly at BodyEndBit
+		// (no trailing DSE/FIL auxiliary elements after the escape PCM, matching
+		// alac_conceal.go's safety invariant).
+		escL, _, escCh, bodyStartBit, escErr := readALACEscapePCM(pkt, &params)
+		if escErr != nil || escCh != channels || len(escL) != int(durations[p0]) || bodyStartBit+len(escL)*channels*sampleBits != st.BodyEndBit {
+			markUnsupported(p0, pkt, st)
+			continue
+		}
+		clearTailStartByte := (len(pkt) / 16) * 16
+		clearTailStartBit := clearTailStartByte * 8
 		lastSampleStartBit := st.BodyEndBit - channels*sampleBits
 		if lastSampleStartBit < 0 || clearTailStartBit < lastSampleStartBit || clearTailStartBit >= st.BodyEndBit {
+			if st.DamagedEscape() || st.NeedsRepair() || slices.Contains(tagPkt0s, p0) || slices.Contains(opts.DamagedPackets, p0) {
+				markUnsupported(p0, pkt, st)
+			}
 			continue
 		}
 		intactHighL := clampInt(clearTailStartBit-lastSampleStartBit, 0, sampleBits)
@@ -351,6 +458,9 @@ func ExtractALACTrackChallenge(ctx context.Context, r io.ReaderAt, size int64, o
 			intactHighR = clampInt(clearTailStartBit-rStartBit, 0, sampleBits)
 		}
 		if intactHighL >= sampleBits && (channels == 1 || intactHighR >= sampleBits) {
+			if st.DamagedEscape() || st.NeedsRepair() {
+				markUnsupported(p0, pkt, st)
+			}
 			continue
 		}
 
@@ -363,15 +473,17 @@ func ExtractALACTrackChallenge(ctx context.Context, r io.ReaderAt, size int64, o
 		frameSamps := int(durations[p0])
 		target := starts[p0] + int64(frameSamps) - 1
 		validCands = append(validCands, validCand{
-			pkt0:        p0,
-			loc:         loc,
-			st:          st,
-			intactHighL: intactHighL,
-			intactHighR: intactHighR,
-			origL:       origL,
-			origR:       origR,
-			target:      target,
-			frameSamps:  frameSamps,
+			pkt0:               p0,
+			loc:                loc,
+			st:                 st,
+			intactHighL:        intactHighL,
+			intactHighR:        intactHighR,
+			origL:              origL,
+			origR:              origR,
+			target:             target,
+			frameSamps:         frameSamps,
+			clearTailStartByte: clearTailStartByte,
+			prefixSHA256:       sha256.Sum256(pkt[:clearTailStartByte]),
 		})
 		damagedSamples[target] = struct{}{}
 	}
@@ -507,26 +619,28 @@ func ExtractALACTrackChallenge(ctx context.Context, r io.ReaderAt, size int64, o
 		}
 
 		fc := ALACFrameChallenge{
-			Pkt0:           vc.pkt0,
-			TargetSample:   vc.target,
-			FrameSamples:   vc.frameSamps,
-			OrigL:          vc.origL,
-			OrigR:          vc.origR,
-			AnchorOffset:   int(anchorStart - vc.target),
-			AnchorLen:      anchorLen,
-			AnchorPCM:      anchorPCM,
-			CtxLeft:        ctxLeft,
-			CtxRight:       ctxRight,
-			CtxExcludedRel: excludedRel,
-			IntactHighL:    vc.intactHighL,
-			IntactHighR:    vc.intactHighR,
-			bodyEndBit:     vc.st.BodyEndBit,
-			pktOffset:      vc.loc.Offset,
-			pktSize:        vc.loc.Size,
-			intactPCMLE:    intactBuf,
-			varLeft:        varL,
-			varRight:       varR,
-			varCenter:      int(vc.target - vLo),
+			Pkt0:               vc.pkt0,
+			TargetSample:       vc.target,
+			FrameSamples:       vc.frameSamps,
+			OrigL:              vc.origL,
+			OrigR:              vc.origR,
+			AnchorOffset:       int(anchorStart - vc.target),
+			AnchorLen:          anchorLen,
+			AnchorPCM:          anchorPCM,
+			CtxLeft:            ctxLeft,
+			CtxRight:           ctxRight,
+			CtxExcludedRel:     excludedRel,
+			IntactHighL:        vc.intactHighL,
+			IntactHighR:        vc.intactHighR,
+			bodyEndBit:         vc.st.BodyEndBit,
+			pktOffset:          vc.loc.Offset,
+			pktSize:            vc.loc.Size,
+			clearTailStartByte: vc.clearTailStartByte,
+			prefixSHA256:       vc.prefixSHA256,
+			intactPCMLE:        intactBuf,
+			varLeft:            varL,
+			varRight:           varR,
+			varCenter:          int(vc.target - vLo),
 		}
 		challenge.byPkt[vc.pkt0] = len(challenge.Frames)
 		challenge.Frames = append(challenge.Frames, fc)
@@ -548,11 +662,11 @@ func (c *ALACTrackChallenge) VerifyPatch(nonce []byte, patch ALACSamplePatch) er
 		return fmt.Errorf("%w: nonce must be %d bytes", ErrALACPatchInvalid, alacChallengeNonceBytes)
 	}
 	idx, ok := c.byPkt[patch.Pkt0]
-	if !ok {
+	if !ok || idx < 0 || idx >= len(c.Frames) || c.Frames[idx].Pkt0 != patch.Pkt0 {
 		return fmt.Errorf("%w: unexpected pkt0 %d", ErrALACPatchInvalid, patch.Pkt0)
 	}
 	fc := &c.Frames[idx]
-	if patch.TargetSample > 0 && patch.TargetSample != fc.TargetSample {
+	if patch.TargetSample != 0 && patch.TargetSample != fc.TargetSample {
 		return fmt.Errorf("%w: pkt0 %d target_sample %d != expected %d", ErrALACPatchInvalid, patch.Pkt0, patch.TargetSample, fc.TargetSample)
 	}
 
@@ -641,6 +755,10 @@ func ApplyALACExactPatches(
 		return nil, ALACExactRepairResult{}, err
 	}
 
+	if challenge.sourceSize > 0 && int64(len(song)) != challenge.sourceSize {
+		return nil, ALACExactRepairResult{}, fmt.Errorf("%w: stale challenge (size %d != expected %d)", ErrALACPatchInvalid, len(song), challenge.sourceSize)
+	}
+
 	out := append([]byte(nil), song...)
 	sampleBits := int(challenge.Params.SampleSize)
 	channels := int(challenge.Params.Channels)
@@ -655,6 +773,9 @@ func ApplyALACExactPatches(
 			return nil, ALACExactRepairResult{}, fmt.Errorf("%w: packet %d offset out of bounds", ErrALACPatchInvalid, p.Pkt0)
 		}
 		pktSlice := out[fc.pktOffset : fc.pktOffset+int64(fc.pktSize)]
+		if err := verifyPacketMatchesChallenge(pktSlice, fc, &challenge.Params); err != nil {
+			return nil, ALACExactRepairResult{}, err
+		}
 		before := append([]byte(nil), pktSlice...)
 
 		lastSampleStartBit := fc.bodyEndBit - channels*sampleBits
@@ -673,20 +794,31 @@ func ApplyALACExactPatches(
 	}
 
 	clearedBroken := false
-	if opts.ClearAlacBroken && challenge.AlacBrokenTag != "" {
+	wroteRepaired := false
+	wantClear := opts.ClearAlacBroken && challenge.CanClearAlacBroken()
+	wantMark := strings.TrimSpace(opts.SetAlacRepairedTag) != "" && challenge.CanMarkAllRepaired()
+	if wantClear || wantMark {
 		moovStart := challenge.layout.Moov.Start
 		moovEnd := challenge.layout.Moov.End
 		if moovStart >= 0 && moovEnd <= int64(len(out)) {
 			oldMoov := out[moovStart:moovEnd]
-			newMoov, err := ReplaceMoovMeta(oldMoov, TrackTags{}, TagWriteOptions{
-				ReplaceCustomKeys: []string{"AlacBroken"},
-			})
+			var tt TrackTags
+			var twOpts TagWriteOptions
+			if wantClear {
+				twOpts.ReplaceCustomKeys = append(twOpts.ReplaceCustomKeys, "AlacBroken")
+			}
+			if wantMark {
+				twOpts.ReplaceCustomKeys = append(twOpts.ReplaceCustomKeys, "AlacRepaired")
+				tt.Custom = map[string]string{"AlacRepaired": strings.TrimSpace(opts.SetAlacRepairedTag)}
+			}
+			newMoov, err := ReplaceMoovMeta(oldMoov, tt, twOpts)
 			if err != nil {
-				return nil, ALACExactRepairResult{}, fmt.Errorf("mp4: clear AlacBroken tag: %w", err)
+				return nil, ALACExactRepairResult{}, fmt.Errorf("mp4: update repair tags: %w", err)
 			}
 			if len(newMoov) == len(oldMoov) {
 				copy(out[moovStart:moovEnd], newMoov)
-				clearedBroken = true
+				clearedBroken = wantClear
+				wroteRepaired = wantMark
 			} else if len(challenge.layout.Mdats) > 0 && moovStart > challenge.layout.Mdats[len(challenge.layout.Mdats)-1].Start {
 				// Trailing moov (after mdat): safe to replace directly without shifting mdat.
 				replaced := make([]byte, 0, len(out)-len(oldMoov)+len(newMoov))
@@ -694,9 +826,10 @@ func ApplyALACExactPatches(
 				replaced = append(replaced, newMoov...)
 				replaced = append(replaced, out[moovEnd:]...)
 				out = replaced
-				clearedBroken = true
+				clearedBroken = wantClear
+				wroteRepaired = wantMark
 			} else {
-				return nil, ALACExactRepairResult{}, fmt.Errorf("mp4: cannot clear AlacBroken in-place without shifting mdat (moov %d -> %d bytes)", len(oldMoov), len(newMoov))
+				return nil, ALACExactRepairResult{}, fmt.Errorf("mp4: cannot update repair tags in-place without shifting mdat (moov %d -> %d bytes)", len(oldMoov), len(newMoov))
 			}
 		}
 	}
@@ -711,6 +844,7 @@ func ApplyALACExactPatches(
 		RepairedFrames:    len(patches),
 		ModifiedBytes:     modifiedBytes,
 		ClearedAlacBroken: clearedBroken,
+		WroteAlacRepaired: wroteRepaired,
 	}, nil
 }
 
@@ -748,9 +882,18 @@ func ApplyALACExactPatchesFile(
 		}
 		targetPath = resolved
 	}
+	unlock, err := lockPathContext(ctx, targetPath)
+	if err != nil {
+		return ALACExactRepairResult{}, err
+	}
+	defer unlock()
+
 	info, err := os.Stat(targetPath)
 	if err != nil {
 		return ALACExactRepairResult{}, err
+	}
+	if challenge.sourceSize > 0 && info.Size() != challenge.sourceSize {
+		return ALACExactRepairResult{}, fmt.Errorf("%w: stale challenge (file size %d != expected %d)", ErrALACPatchInvalid, info.Size(), challenge.sourceSize)
 	}
 	origModTime := info.ModTime()
 	origPerm := info.Mode().Perm()
@@ -800,6 +943,10 @@ func ApplyALACExactPatchesFile(
 			_ = tmpFile.Close()
 			return ALACExactRepairResult{}, fmt.Errorf("mp4: read packet %d: %w", p.Pkt0, err)
 		}
+		if err := verifyPacketMatchesChallenge(buf, fc, &challenge.Params); err != nil {
+			_ = tmpFile.Close()
+			return ALACExactRepairResult{}, err
+		}
 		before := append([]byte(nil), buf...)
 		lastSampleStartBit := fc.bodyEndBit - channels*sampleBits
 		writeALACBits(buf, lastSampleStartBit, uint32(p.L)&mask, sampleBits)
@@ -821,18 +968,33 @@ func ApplyALACExactPatchesFile(
 		}
 	}
 
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return ALACExactRepairResult{}, fmt.Errorf("mp4: sync temp file: %w", err)
+	}
 	if err := tmpFile.Close(); err != nil {
 		return ALACExactRepairResult{}, err
 	}
 
 	clearedBroken := false
-	if opts.ClearAlacBroken && challenge.AlacBrokenTag != "" {
-		if err := WriteTags(ctx, tmpPath, TrackTags{}, TagWriteOptions{
-			ReplaceCustomKeys: []string{"AlacBroken"},
-		}); err != nil {
-			return ALACExactRepairResult{}, fmt.Errorf("mp4: clear AlacBroken tag: %w", err)
+	wroteRepaired := false
+	wantClear := opts.ClearAlacBroken && challenge.CanClearAlacBroken()
+	wantMark := strings.TrimSpace(opts.SetAlacRepairedTag) != "" && challenge.CanMarkAllRepaired()
+	if wantClear || wantMark {
+		var tt TrackTags
+		var twOpts TagWriteOptions
+		if wantClear {
+			twOpts.ReplaceCustomKeys = append(twOpts.ReplaceCustomKeys, "AlacBroken")
 		}
-		clearedBroken = true
+		if wantMark {
+			twOpts.ReplaceCustomKeys = append(twOpts.ReplaceCustomKeys, "AlacRepaired")
+			tt.Custom = map[string]string{"AlacRepaired": strings.TrimSpace(opts.SetAlacRepairedTag)}
+		}
+		if err := WriteTags(ctx, tmpPath, tt, twOpts); err != nil {
+			return ALACExactRepairResult{}, fmt.Errorf("mp4: update repair tags: %w", err)
+		}
+		clearedBroken = wantClear
+		wroteRepaired = wantMark
 	}
 
 	// Post-verify the staged file before touching the destination path.
@@ -869,6 +1031,7 @@ func ApplyALACExactPatchesFile(
 		RepairedFrames:    len(patches),
 		ModifiedBytes:     modifiedBytes,
 		ClearedAlacBroken: clearedBroken,
+		WroteAlacRepaired: wroteRepaired,
 	}, nil
 }
 
@@ -888,7 +1051,7 @@ func postVerifyExactRepair(
 	}
 	var track *SoundTrackInfo
 	for i := range layout.Tracks {
-		if layout.Tracks[i].Format == "alac" && layout.Tracks[i].ALAC != nil {
+		if layout.Tracks[i].Format == "alac" && layout.Tracks[i].ALAC != nil && len(layout.Tracks[i].Samples) > 0 {
 			track = &layout.Tracks[i]
 			break
 		}
@@ -1120,10 +1283,27 @@ func pickIntactAnchor(
 	return bestStart, out, nil
 }
 
+func verifyPacketMatchesChallenge(pkt []byte, fc *ALACFrameChallenge, params *ALACParams) error {
+	if fc.clearTailStartByte <= 0 || fc.clearTailStartByte > len(pkt) {
+		return fmt.Errorf("%w: stale challenge packet %d length mismatch", ErrALACPatchInvalid, fc.Pkt0)
+	}
+	if sha256.Sum256(pkt[:fc.clearTailStartByte]) != fc.prefixSHA256 {
+		return fmt.Errorf("%w: stale challenge: packet %d prefix changed since extraction", ErrALACPatchInvalid, fc.Pkt0)
+	}
+	st := inspectALACPacket(pkt, params)
+	if !st.Valid() || !st.IsEscape || st.BodyEndBit != fc.bodyEndBit {
+		return fmt.Errorf("%w: stale challenge: packet %d bitstream structure changed since extraction", ErrALACPatchInvalid, fc.Pkt0)
+	}
+	return nil
+}
+
 func extractALACSampleDurations(moovBytes []byte, soundTrackIdx, wantSamples int, fallback uint32) ([]uint32, error) {
 	tracks, err := findSoundTracks(moovBytes)
-	if err != nil || soundTrackIdx >= len(tracks) {
+	if err != nil {
 		return nil, fmt.Errorf("mp4: locate ALAC stbl for durations: %w", err)
+	}
+	if soundTrackIdx < 0 || soundTrackIdx >= len(tracks) {
+		return nil, fmt.Errorf("mp4: ALAC sound track index %d out of range (%d)", soundTrackIdx, len(tracks))
 	}
 	stbl := tracks[soundTrackIdx].stbl
 	if stts, ok := findMP4Child(moovBytes, stbl.bodyOff, stbl.endOff, "stts"); ok {
@@ -1195,11 +1375,12 @@ func findAlacBrokenCustomTag(tags TrackTags) string {
 	return ""
 }
 
-// parseAlacBrokenTag extracts 0-based damaged packet indices (from bad=#996@...)
+// parseAlacBrokenTag extracts 0-based damaged packet indices (from bad=#996@...),
+// truncation flag (when bad= ends with an ellipsis token like "…" or "..."),
 // and concealed status from an am-hook/AMDL AlacBroken tag value.
-func parseAlacBrokenTag(raw string) (pkt0s []int, concealed bool) {
+func parseAlacBrokenTag(raw string) (pkt0s []int, truncated bool, concealed bool) {
 	if strings.TrimSpace(raw) == "" {
-		return nil, false
+		return nil, false, false
 	}
 	for _, part := range strings.Split(raw, ";") {
 		kv := strings.TrimSpace(part)
@@ -1219,6 +1400,10 @@ func parseAlacBrokenTag(raw string) (pkt0s []int, concealed bool) {
 		case "bad":
 			for _, tok := range strings.Split(v, ",") {
 				tok = strings.TrimSpace(tok)
+				if tok == "…" || tok == "..." || strings.HasSuffix(tok, "…") || strings.HasSuffix(tok, "...") {
+					truncated = true
+					continue
+				}
 				if !strings.HasPrefix(tok, "#") {
 					continue
 				}
@@ -1232,7 +1417,7 @@ func parseAlacBrokenTag(raw string) (pkt0s []int, concealed bool) {
 			}
 		}
 	}
-	return pkt0s, concealed
+	return pkt0s, truncated, concealed
 }
 
 func readALACBits(buf []byte, bitPos, n int) uint32 {
