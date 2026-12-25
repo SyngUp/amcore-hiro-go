@@ -3,6 +3,8 @@ package subtitles
 import (
 	"bytes"
 	"encoding/binary"
+	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -141,27 +143,9 @@ func FuzzCEA608AndSEI(f *testing.F) {
 	})
 }
 
-func FuzzExtractFromMP4(f *testing.F) {
-	// Seed with valid tx3g and clcp fMP4s plus hostile 64-bit box size wraparound.
-	f.Add([]byte(nil))
-	// 64-bit largesize mdat box wrapping pos+hdr.Size around uint64(0) at offset 8.
-	wrapBox := []byte{
-		0, 0, 0, 8, 'f', 'r', 'e', 'e',
-		0, 0, 0, 1, 'm', 'd', 'a', 't', 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf8,
-	}
-	f.Add(wrapBox)
-	// Minimal ftyp + moov + moof + mdat with clcp track.
-	init := mp4ff.NewMP4Init()
-	init.AddChild(mp4ff.NewFtyp("isom", 0x200, []string{"isom"}))
-	moov := mp4ff.NewMoovBox()
-	moov.AddChild(mp4ff.CreateMvhd())
-	trak := mp4ff.CreateEmptyTrak(1, 1000, "clcp", "und")
-	trak.Mdia.Minf.Stbl.Stsd.AddChild(mp4ff.NewVisualSampleEntryBox("c608"))
-	moov.AddChild(trak)
-	mvex := mp4ff.NewMvexBox()
-	mvex.AddChild(mp4ff.CreateTrex(1))
-	moov.AddChild(mvex)
-	init.AddChild(moov)
+func buildFuzzCLCPSeed(t testing.TB) (*mp4ff.InitSegment, []byte) {
+	t.Helper()
+	init := makeCLCPInit(t)
 
 	frag := mp4ff.NewFragment()
 	moof := &mp4ff.MoofBox{}
@@ -181,9 +165,30 @@ func FuzzExtractFromMP4(f *testing.F) {
 	trun.DataOffset = int32(moof.Size() + 8)
 
 	var validBuf bytes.Buffer
-	_ = init.Encode(&validBuf)
-	_ = frag.Encode(&validBuf)
-	f.Add(validBuf.Bytes())
+	if err := init.Encode(&validBuf); err != nil {
+		t.Fatalf("init.Encode: %v", err)
+	}
+	if err := frag.Encode(&validBuf); err != nil {
+		t.Fatalf("frag.Encode: %v", err)
+	}
+	return init, validBuf.Bytes()
+}
+
+func FuzzExtractFromMP4(f *testing.F) {
+	// Seed with valid tx3g and clcp fMP4s plus hostile 64-bit box size wraparound.
+	f.Add([]byte(nil))
+	// 64-bit largesize mdat box wrapping pos+hdr.Size around uint64(0) at offset 8.
+	wrapBox := []byte{
+		0, 0, 0, 8, 'f', 'r', 'e', 'e',
+		0, 0, 0, 1, 'm', 'd', 'a', 't', 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf8,
+	}
+	f.Add(wrapBox)
+	// Minimal ftyp + moov + moof + mdat with clcp track.
+	init, validBytes := buildFuzzCLCPSeed(f)
+	if pkts, err := ExtractFragmentCC1Packets(init, validBytes); err != nil || len(pkts) == 0 {
+		f.Fatalf("valid clcp fuzz seed extracted (%d, %v), want >0 CC1 packets", len(pkts), err)
+	}
+	f.Add(validBytes)
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) > 512<<10 {
@@ -213,11 +218,7 @@ func TestRegressionMP4LargeSizeWraparound(t *testing.T) {
 	if _, ok := MP4PresentationOrigin(bytes.NewReader(wrapBox)); ok {
 		t.Fatal("MP4PresentationOrigin unexpectedly succeeded on malformed wrapBox")
 	}
-	init := mp4ff.NewMP4Init()
-	moov := mp4ff.NewMoovBox()
-	trak := mp4ff.CreateEmptyTrak(1, 1000, "clcp", "und")
-	moov.AddChild(trak)
-	init.AddChild(moov)
+	init := makeCLCPInit(t)
 	if _, ok := FragmentMediaOrigin(init, wrapBox); ok {
 		t.Fatal("FragmentMediaOrigin unexpectedly succeeded on malformed wrapBox")
 	}
@@ -235,4 +236,143 @@ func TestRegressionWebVTTTimestampOverflowAndNegative(t *testing.T) {
 	}
 	cues := NormalizeCues([]Cue{{Start: time.Duration(1<<63 - 10), End: 0, Text: "edge"}})
 	checkCuesInvariants(t, cues)
+}
+
+func makeCLCPInit(t testing.TB) *mp4ff.InitSegment {
+	t.Helper()
+	init := mp4ff.NewMP4Init()
+	init.AddChild(mp4ff.NewFtyp("isom", 0x200, []string{"isom"}))
+	moov := mp4ff.NewMoovBox()
+	moov.AddChild(mp4ff.CreateMvhd())
+	trak := mp4ff.CreateEmptyTrak(1, 1000, "subt", "und")
+	trak.Mdia.Hdlr.HandlerType = "clcp"
+	c608Raw := []byte{0, 0, 0, 16, 'c', '6', '0', '8', 0, 0, 0, 0, 0, 0, 0, 1}
+	c608, err := mp4ff.DecodeBox(0, bytes.NewReader(c608Raw))
+	if err != nil {
+		t.Fatalf("DecodeBox(c608): %v", err)
+	}
+	trak.Mdia.Minf.Stbl.Stsd.AddChild(c608)
+	moov.AddChild(trak)
+	mvex := mp4ff.NewMvexBox()
+	mvex.AddChild(mp4ff.CreateTrex(1))
+	moov.AddChild(mvex)
+	init.AddChild(moov)
+	return init
+}
+
+func TestRegressionFuzzCLCPSeedExtractsPackets(t *testing.T) {
+	t.Parallel()
+	init, validBytes := buildFuzzCLCPSeed(t)
+	if got := trakHandler(init.Moov.Traks[0]); got != "clcp" {
+		t.Fatalf("fuzz seed handler = %q, want \"clcp\"", got)
+	}
+	pkts, err := ExtractFragmentCC1Packets(init, validBytes)
+	if err != nil {
+		t.Fatalf("ExtractFragmentCC1Packets(valid seed): %v", err)
+	}
+	if len(pkts) == 0 {
+		t.Fatal("ExtractFragmentCC1Packets(valid seed) extracted 0 CC1 packets, want > 0")
+	}
+}
+
+func TestRegressionFragmentBaseDataOffsetNearMaxInt64(t *testing.T) {
+	t.Parallel()
+	init := makeCLCPInit(t)
+
+	cases := []struct {
+		name       string
+		baseOff    uint64
+		hasDataOff bool
+		dataOff    int32
+		sampleSize []uint32
+	}{
+		{"max_int64_rel_plus_size_overflow", math.MaxInt64, false, 0, []uint32{256}},
+		{"uint64_above_max_int64", uint64(math.MaxInt64) + 128, false, 0, []uint32{16}},
+		{"base_plus_data_offset_overflow", math.MaxInt64 - 8, true, 64, []uint32{16}},
+		{"cursor_advance_overflow", math.MaxInt64 - 4, false, 0, []uint32{16, 16}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			frag := mp4ff.NewFragment()
+			moof := &mp4ff.MoofBox{}
+			moof.AddChild(&mp4ff.MfhdBox{SequenceNumber: 1})
+			traf := &mp4ff.TrafBox{}
+			traf.AddChild(&mp4ff.TfhdBox{
+				TrackID:        1,
+				Flags:          mp4ff.TfhdBaseDataOffsetPresentFlag,
+				BaseDataOffset: tc.baseOff,
+			})
+			traf.AddChild(mp4ff.CreateTfdt(1000))
+			trun := mp4ff.CreateTrun(1)
+			trun.Flags = mp4ff.TrunSampleDurationPresentFlag | mp4ff.TrunSampleSizePresentFlag
+			if tc.hasDataOff {
+				trun.Flags |= mp4ff.TrunDataOffsetPresentFlag
+				trun.DataOffset = tc.dataOff
+			}
+			for _, sz := range tc.sampleSize {
+				trun.Samples = append(trun.Samples, mp4ff.Sample{Dur: 1000, Size: sz})
+			}
+			traf.AddChild(trun)
+			moof.AddChild(traf)
+			frag.AddChild(moof)
+			frag.AddChild(&mp4ff.MdatBox{Data: make([]byte, 64)})
+
+			var fragBuf bytes.Buffer
+			if err := frag.Encode(&fragBuf); err != nil {
+				t.Fatalf("frag.Encode: %v", err)
+			}
+			pkts, err := ExtractFragmentCC1Packets(init, fragBuf.Bytes())
+			if err != nil {
+				t.Fatalf("ExtractFragmentCC1Packets(%s): %v", tc.name, err)
+			}
+			if len(pkts) != 0 {
+				t.Fatalf("ExtractFragmentCC1Packets(%s) = %d packets, want 0", tc.name, len(pkts))
+			}
+		})
+	}
+}
+
+func TestRegressionMdatLargeSize16ByteParity(t *testing.T) {
+	t.Parallel()
+	init := makeCLCPInit(t)
+	sample := makeFuzzCdatSample([2]byte{0x14, 0x20}, [2]byte{'H', 'I'}, [2]byte{0x14, 0x2F})
+
+	buildFrag := func(largeSize bool) []byte {
+		frag := mp4ff.NewFragment()
+		moof := &mp4ff.MoofBox{}
+		moof.AddChild(&mp4ff.MfhdBox{SequenceNumber: 1})
+		traf := &mp4ff.TrafBox{}
+		traf.AddChild(&mp4ff.TfhdBox{TrackID: 1, Flags: mp4ff.TfhdDefaultBaseIsMoofFlag})
+		traf.AddChild(mp4ff.CreateTfdt(10000))
+		trun := mp4ff.CreateTrun(1)
+		trun.Flags = mp4ff.TrunDataOffsetPresentFlag | mp4ff.TrunSampleDurationPresentFlag | mp4ff.TrunSampleSizePresentFlag
+		trun.Samples = []mp4ff.Sample{{Dur: 1000, Size: uint32(len(sample))}}
+		traf.AddChild(trun)
+		moof.AddChild(traf)
+		frag.AddChild(moof)
+		mdat := &mp4ff.MdatBox{Data: sample, LargeSize: largeSize}
+		frag.AddChild(mdat)
+		trun.DataOffset = int32(moof.Size() + mdat.HeaderSize())
+		var buf bytes.Buffer
+		if err := frag.Encode(&buf); err != nil {
+			t.Fatalf("frag.Encode(large=%v): %v", largeSize, err)
+		}
+		return buf.Bytes()
+	}
+
+	pkts8, err := ExtractFragmentCC1Packets(init, buildFrag(false))
+	if err != nil {
+		t.Fatalf("ExtractFragmentCC1Packets(8B mdat): %v", err)
+	}
+	if len(pkts8) == 0 {
+		t.Fatal("8B mdat extracted 0 CC1 packets")
+	}
+	pkts16, err := ExtractFragmentCC1Packets(init, buildFrag(true))
+	if err != nil {
+		t.Fatalf("ExtractFragmentCC1Packets(16B mdat): %v", err)
+	}
+	if !slices.Equal(pkts16, pkts8) {
+		t.Fatalf("16B mdat packets = %+v, want parity with 8B mdat %+v", pkts16, pkts8)
+	}
 }

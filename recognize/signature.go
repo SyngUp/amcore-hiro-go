@@ -529,6 +529,9 @@ func DecodeBinary(data []byte) (Signature, error) {
 			if i+4 > len(chunk) {
 				return Signature{}, fmt.Errorf("%w: truncated peak", ErrInvalidSignature)
 			}
+			if uint32(delta) > math.MaxUint32-fftPass {
+				return Signature{}, fmt.Errorf("%w: fft pass overflow", ErrInvalidSignature)
+			}
 			fftPass += uint32(delta)
 			sig.Bands[band] = append(sig.Bands[band], FrequencyPeak{
 				FFTPass:          fftPass,

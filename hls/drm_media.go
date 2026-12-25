@@ -2,14 +2,29 @@ package hls
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"encoding/base64"
 	"fmt"
 	"math"
+	"math/bits"
 	"slices"
 	"strconv"
 	"strings"
 )
+
+const maxActiveKeyFormats = 16
+
+// comparePixelArea compares non-negative pixel areas (aw*ah) vs (bw*bh)
+// using exact 128-bit products so large dimensions never wrap 64-bit ints.
+func comparePixelArea(aw, ah, bw, bh int) int {
+	aHi, aLo := bits.Mul64(uint64(max(0, aw)), uint64(max(0, ah)))
+	bHi, bLo := bits.Mul64(uint64(max(0, bw)), uint64(max(0, bh)))
+	if c := cmp.Compare(aHi, bHi); c != 0 {
+		return c
+	}
+	return cmp.Compare(aLo, bLo)
+}
 
 const (
 	// PlayReadyKeyFormat is the HLS KEYFORMAT value for Microsoft PlayReady.
@@ -248,15 +263,24 @@ func ParseEncryptedMediaPlaylist(body, baseURL string) (EncryptedMediaPlaylist, 
 	var pendingRange *ByteRange
 	var pendingPDT string
 	var pendingDiscont bool
-	var seqOffset int64
+	var seqOffset uint64
 	var mediaSeq int64
 
 	seenKeys := make(map[string]struct{})
 	activeKeys := make(map[string]DRMKey)
 	var activeOrder []string
+	var cachedKeys []DRMKey
+	var cachedPrimary DRMKey
+	var cachedHasKey bool
+	snapshotDirty := false
 
 	snapshotActiveKeys := func() ([]DRMKey, DRMKey, bool) {
+		if !snapshotDirty {
+			return cachedKeys, cachedPrimary, cachedHasKey
+		}
+		snapshotDirty = false
 		if len(activeOrder) == 0 {
+			cachedKeys, cachedPrimary, cachedHasKey = nil, DRMKey{}, false
 			return nil, DRMKey{}, false
 		}
 		keys := make([]DRMKey, 0, len(activeOrder))
@@ -274,9 +298,14 @@ func ParseEncryptedMediaPlaylist(body, baseURL string) (EncryptedMediaPlaylist, 
 			}
 		}
 		if len(keys) == 0 {
+			cachedKeys, cachedPrimary, cachedHasKey = nil, DRMKey{}, false
 			return nil, DRMKey{}, false
 		}
-		return keys, primary, true
+		// Clip capacity so callers appending to seg.DRMKeys cannot alias or
+		// mutate the shared immutable snapshot backing array across segments.
+		keys = keys[:len(keys):len(keys)]
+		cachedKeys, cachedPrimary, cachedHasKey = keys, primary, true
+		return cachedKeys, cachedPrimary, cachedHasKey
 	}
 
 	for sc.Scan() {
@@ -300,11 +329,15 @@ func ParseEncryptedMediaPlaylist(body, baseURL string) (EncryptedMediaPlaylist, 
 			if strings.EqualFold(attrs["METHOD"], "NONE") {
 				format := strings.ToLower(strings.TrimSpace(attrs["KEYFORMAT"]))
 				if format == "" {
-					clear(activeKeys)
-					activeOrder = nil
+					if len(activeKeys) > 0 {
+						clear(activeKeys)
+						activeOrder = nil
+						snapshotDirty = true
+					}
 				} else if _, ok := activeKeys[format]; ok {
 					delete(activeKeys, format)
 					activeOrder = slices.DeleteFunc(activeOrder, func(s string) bool { return s == format })
+					snapshotDirty = true
 				}
 				continue
 			}
@@ -312,10 +345,17 @@ func ParseEncryptedMediaPlaylist(body, baseURL string) (EncryptedMediaPlaylist, 
 			if !ok {
 				continue
 			}
-			if _, exists := activeKeys[key.Format]; !exists {
+			if prev, exists := activeKeys[key.Format]; !exists {
+				if len(activeKeys) >= maxActiveKeyFormats {
+					return EncryptedMediaPlaylist{}, fmt.Errorf("hls: too many active DRM key formats (max %d)", maxActiveKeyFormats)
+				}
 				activeOrder = append(activeOrder, key.Format)
+				activeKeys[key.Format] = key
+				snapshotDirty = true
+			} else if prev.Method != key.Method || prev.URI != key.URI || prev.IV != key.IV || !bytes.Equal(prev.InitData, key.InitData) {
+				activeKeys[key.Format] = key
+				snapshotDirty = true
 			}
-			activeKeys[key.Format] = key
 			dedup := key.Format + "|" + key.Method + "|" + key.URI + "|" + key.IV
 			if _, dup := seenKeys[dedup]; !dup {
 				seenKeys[dedup] = struct{}{}
@@ -325,10 +365,12 @@ func ParseEncryptedMediaPlaylist(body, baseURL string) (EncryptedMediaPlaylist, 
 			attrs := ParseAttrs(strings.TrimPrefix(line, "#EXT-X-MAP:"))
 			var brPtr *ByteRange
 			if raw := attrs["BYTERANGE"]; raw != "" {
-				if br, err := ParseByteRange(raw); err == nil {
-					brCopy := br
-					brPtr = &brCopy
+				br, err := ParseByteRange(raw)
+				if err != nil {
+					return EncryptedMediaPlaylist{}, err
 				}
+				brCopy := br
+				brPtr = &brCopy
 			}
 			if u := attrs["URI"]; u != "" {
 				resolved := ResolveMediaURL(baseURL, u)
@@ -350,15 +392,20 @@ func ParseEncryptedMediaPlaylist(body, baseURL string) (EncryptedMediaPlaylist, 
 			}
 		case strings.HasPrefix(line, "#EXT-X-BYTERANGE:"):
 			raw := strings.TrimPrefix(line, "#EXT-X-BYTERANGE:")
-			if br, err := ParseByteRange(raw); err == nil {
-				pendingRange = &br
+			br, err := ParseByteRange(raw)
+			if err != nil {
+				return EncryptedMediaPlaylist{}, err
 			}
+			pendingRange = &br
 		case strings.HasPrefix(line, "#"):
 			continue
 		default:
 			segURI := ResolveMediaURL(baseURL, line)
-			if !resolveImplicitByteRange(pendingRange, segURI, out.Segments, currentMapURI, currentMapRange) {
-				pendingRange = nil
+			if err := resolveImplicitByteRange(pendingRange, segURI, out.Segments, currentMapURI, currentMapRange); err != nil {
+				return EncryptedMediaPlaylist{}, err
+			}
+			if seqOffset > uint64(math.MaxInt64-mediaSeq) {
+				return EncryptedMediaPlaylist{}, fmt.Errorf("hls: media sequence overflow")
 			}
 			segKeys, primaryKey, hasKey := snapshotActiveKeys()
 			seg := Segment{
@@ -368,7 +415,7 @@ func ParseEncryptedMediaPlaylist(body, baseURL string) (EncryptedMediaPlaylist, 
 				MapRange:        currentMapRange,
 				ByteRange:       pendingRange,
 				Duration:        pendingDur,
-				MediaSequence:   mediaSeq + seqOffset,
+				MediaSequence:   mediaSeq + int64(seqOffset),
 				ProgramDateTime: pendingPDT,
 				Discontinuity:   pendingDiscont,
 			}
@@ -727,9 +774,7 @@ func OrderMVVideoVariants(variants []VideoVariant, opts MVSelectOptions) ([]Vide
 		if c := cmp.Compare(rangeScore(b), rangeScore(a)); c != 0 {
 			return c
 		}
-		aArea := int64(max(0, a.Width)) * int64(max(0, a.Height))
-		bArea := int64(max(0, b.Width)) * int64(max(0, b.Height))
-		if c := cmp.Compare(bArea, aArea); c != 0 {
+		if c := comparePixelArea(b.Width, b.Height, a.Width, a.Height); c != 0 {
 			return c
 		}
 		if c := cmp.Compare(b.FrameRate, a.FrameRate); c != 0 {

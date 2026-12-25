@@ -2,6 +2,7 @@ package lyrics
 
 import (
 	"math"
+	"math/bits"
 	"sort"
 	"strings"
 	"time"
@@ -170,14 +171,21 @@ func SpreadWords(text string, start, end time.Duration) []Word {
 	for _, tok := range tokens {
 		total += utf8.RuneCountInString(strings.TrimSpace(tok))
 	}
-	var span time.Duration
+	var span uint64
 	if end > start {
-		span = time.Duration(float64(end-start) * 0.85)
+		diff := uint64(end) - uint64(start)
+		hi, lo := bits.Mul64(diff, 85)
+		span, _ = bits.Div64(hi, lo, 100)
+		span = min(span, uint64(math.MaxInt64))
 	}
+	denom := uint64(max(total, 1))
 	out := make([]Word, len(tokens))
 	at := start
 	for i, tok := range tokens {
-		d := span * time.Duration(utf8.RuneCountInString(strings.TrimSpace(tok))) / time.Duration(max(total, 1))
+		rc := uint64(utf8.RuneCountInString(strings.TrimSpace(tok)))
+		hi, lo := bits.Mul64(span, rc)
+		q, _ := bits.Div64(hi, lo, denom)
+		d := time.Duration(q)
 		out[i] = Word{Text: tok, Start: at, End: at + d}
 		at += d
 	}

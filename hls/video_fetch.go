@@ -125,9 +125,8 @@ func isAVCVideoCodec(codecs string) bool  { return hasVideoCodecPrefix(codecs, "
 func pickHighestVideoVariant(variants []VideoVariant) VideoVariant {
 	best := variants[0]
 	for _, v := range variants[1:] {
-		pa, pb := v.Width*v.Height, best.Width*best.Height
-		if pa != pb {
-			if pa > pb {
+		if c := comparePixelArea(v.Width, v.Height, best.Width, best.Height); c != 0 {
+			if c > 0 {
 				best = v
 			}
 			continue

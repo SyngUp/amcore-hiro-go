@@ -1,8 +1,10 @@
 package hls
 
 import (
+	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -150,6 +152,9 @@ func FuzzParseMediaPlaylists(f *testing.F) {
 				t.Fatalf("ParseMediaPlaylist negative HeadLen=%d", pl.HeadLen)
 			}
 			for i, seg := range pl.Segments {
+				if seg.MediaSequence < 0 {
+					t.Fatalf("ParseMediaPlaylist seg[%d] negative MediaSequence=%d", i, seg.MediaSequence)
+				}
 				if seg.ByteRange != nil {
 					if seg.ByteRange.Length < 0 || seg.ByteRange.Offset < 0 || seg.ByteRange.Offset > math.MaxInt64-seg.ByteRange.Length {
 						t.Fatalf("ParseMediaPlaylist seg[%d] invalid ByteRange %+v", i, *seg.ByteRange)
@@ -166,6 +171,9 @@ func FuzzParseMediaPlaylists(f *testing.F) {
 				t.Fatalf("ParseEncryptedMediaPlaylist invalid Duration=%v", epl.Duration)
 			}
 			for i, seg := range epl.Segments {
+				if seg.MediaSequence < 0 {
+					t.Fatalf("ParseEncryptedMediaPlaylist seg[%d] negative MediaSequence=%d", i, seg.MediaSequence)
+				}
 				if seg.ByteRange != nil {
 					if seg.ByteRange.Length < 0 || seg.ByteRange.Offset < 0 || seg.ByteRange.Offset > math.MaxInt64-seg.ByteRange.Length {
 						t.Fatalf("ParseEncryptedMediaPlaylist seg[%d] invalid ByteRange %+v", i, *seg.ByteRange)
@@ -253,5 +261,160 @@ func TestRegressionByteRangeAndDurationOverflow(t *testing.T) {
 	}
 	if math.IsInf(epl.Duration, 0) || math.IsNaN(epl.Duration) {
 		t.Fatalf("ParseEncryptedMediaPlaylist Duration overflowed to %v", epl.Duration)
+	}
+}
+
+func TestRegressionByteRangeOverflowReturnsError(t *testing.T) {
+	t.Parallel()
+	const base = "https://cdn.example.com/a.m3u8"
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "explicit_map_byterange_overflow",
+			body: "#EXTM3U\n#EXT-X-MAP:URI=\"a.mp4\",BYTERANGE=\"9223372036854775807@9223372036854775807\"\n#EXTINF:1.0,\na.mp4\n",
+		},
+		{
+			name: "explicit_segment_byterange_overflow",
+			body: "#EXTM3U\n#EXT-X-MAP:URI=\"a.mp4\",BYTERANGE=\"100@0\"\n#EXTINF:1.0,\n#EXT-X-BYTERANGE:9223372036854775807@9223372036854775807\na.mp4\n",
+		},
+		{
+			name: "implicit_segment_overflow_after_map",
+			body: "#EXTM3U\n#EXT-X-MAP:URI=\"a.mp4\",BYTERANGE=\"5000000000000000000@0\"\n#EXTINF:1.0,\n#EXT-X-BYTERANGE:5000000000000000000\na.mp4\n",
+		},
+		{
+			name: "implicit_segment_overflow_after_prev_segment",
+			body: "#EXTM3U\n#EXT-X-MAP:URI=\"a.mp4\",BYTERANGE=\"100@0\"\n#EXTINF:1.0,\n#EXT-X-BYTERANGE:5000000000000000000@100\na.mp4\n#EXTINF:1.0,\n#EXT-X-BYTERANGE:5000000000000000000\na.mp4\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if pl, err := ParseMediaPlaylist(tc.body, base); err == nil {
+				t.Fatalf("ParseMediaPlaylist(%s) unexpectedly succeeded (MapRange=%+v, segs=%+v)", tc.name, pl.MapRange, pl.Segments)
+			}
+			if epl, err := ParseEncryptedMediaPlaylist(tc.body, base); err == nil {
+				t.Fatalf("ParseEncryptedMediaPlaylist(%s) unexpectedly succeeded (InitRange=%+v, segs=%+v)", tc.name, epl.InitRange, epl.Segments)
+			}
+			if vpl, err := ParseVideoMedia(tc.body, base); err == nil {
+				t.Fatalf("ParseVideoMedia(%s) unexpectedly succeeded (pieces=%+v)", tc.name, vpl.Pieces)
+			}
+		})
+	}
+}
+
+func TestRegressionDRMKeySnapshotReuseAndFormatCap(t *testing.T) {
+	t.Parallel()
+	const base = "https://cdn.example.com/v.m3u8"
+
+	// Part A: unchanged active key set must reuse an immutable snapshot slice.
+	var sb strings.Builder
+	sb.WriteString("#EXTM3U\n")
+	sb.WriteString("#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://itunes.apple.com/P1\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n")
+	sb.WriteString("#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"data:text/plain;base64,AQID\",KEYFORMAT=\"urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed\"\n")
+	sb.WriteString("#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"data:text/plain;charset=UTF-16;base64,BAUG\",KEYFORMAT=\"com.microsoft.playready\"\n")
+	sb.WriteString("#EXT-X-MAP:URI=\"init.mp4\"\n")
+	for i := range 32 {
+		fmt.Fprintf(&sb, "#EXTINF:6.0,\nseg%d.m4s\n", i)
+	}
+	// Rotate FairPlay key -> new snapshot, earlier segments unaffected.
+	sb.WriteString("#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://itunes.apple.com/P2\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n")
+	sb.WriteString("#EXTINF:6.0,\nseg32.m4s\n#EXTINF:6.0,\nseg33.m4s\n")
+	// Clear keys -> empty snapshot, earlier segments unaffected.
+	sb.WriteString("#EXT-X-KEY:METHOD=NONE\n#EXTINF:6.0,\nseg34.m4s\n")
+
+	pl, err := ParseEncryptedMediaPlaylist(sb.String(), base)
+	if err != nil {
+		t.Fatalf("ParseEncryptedMediaPlaylist: %v", err)
+	}
+	if len(pl.Segments) != 35 {
+		t.Fatalf("segments = %d, want 35", len(pl.Segments))
+	}
+	if len(pl.Segments[0].DRMKeys) != 3 || cap(pl.Segments[0].DRMKeys) != 3 {
+		t.Fatalf("seg[0].DRMKeys len=%d cap=%d, want 3/3", len(pl.Segments[0].DRMKeys), cap(pl.Segments[0].DRMKeys))
+	}
+	if &pl.Segments[0].DRMKeys[0] != &pl.Segments[31].DRMKeys[0] {
+		t.Fatal("segments with unchanged active key set did not reuse shared DRMKey snapshot")
+	}
+	if &pl.Segments[0].DRMKeys[0] == &pl.Segments[32].DRMKeys[0] {
+		t.Fatal("rotated key segment aliased pre-rotation DRMKey snapshot")
+	}
+	if &pl.Segments[32].DRMKeys[0] != &pl.Segments[33].DRMKeys[0] {
+		t.Fatal("post-rotation unchanged segments did not reuse shared DRMKey snapshot")
+	}
+	if k, ok := pl.Segments[0].KeyFor(FairPlayKeyFormat); !ok || k.URI != "skd://itunes.apple.com/P1" {
+		t.Fatalf("seg[0] FairPlay key mutated: %+v", k)
+	}
+	if k, ok := pl.Segments[32].KeyFor(FairPlayKeyFormat); !ok || k.URI != "skd://itunes.apple.com/P2" {
+		t.Fatalf("seg[32] FairPlay key = %+v, want P2", k)
+	}
+	if len(pl.Segments[34].DRMKeys) != 0 {
+		t.Fatalf("seg[34] after METHOD=NONE has %d keys, want 0", len(pl.Segments[34].DRMKeys))
+	}
+
+	// Part B: excessive distinct active KEYFORMAT values must fail instead of amplifying memory.
+	var flood strings.Builder
+	flood.WriteString("#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n")
+	for i := range 64 {
+		fmt.Fprintf(&flood, "#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"https://cdn/k%d\",KEYFORMAT=\"urn:test:fmt-%d\"\n", i, i)
+	}
+	flood.WriteString("#EXTINF:6.0,\nseg0.m4s\n")
+	if _, err := ParseEncryptedMediaPlaylist(flood.String(), base); err == nil {
+		t.Fatal("ParseEncryptedMediaPlaylist accepted 64 distinct active KEYFORMAT entries, want error")
+	}
+}
+
+func TestRegressionMediaSequenceOverflow(t *testing.T) {
+	t.Parallel()
+	const base = "https://cdn.example.com/live.m3u8"
+
+	// Single segment at MaxInt64 is valid.
+	oneSeg := "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:9223372036854775807\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.0,\nseg0.m4s\n"
+	pl, err := ParseMediaPlaylist(oneSeg, base)
+	if err != nil || len(pl.Segments) != 1 || pl.Segments[0].MediaSequence != math.MaxInt64 {
+		t.Fatalf("ParseMediaPlaylist(1 seg @ MaxInt64) = (%+v, %v)", pl.Segments, err)
+	}
+	epl, err := ParseEncryptedMediaPlaylist(oneSeg, base)
+	if err != nil || len(epl.Segments) != 1 || epl.Segments[0].MediaSequence != math.MaxInt64 {
+		t.Fatalf("ParseEncryptedMediaPlaylist(1 seg @ MaxInt64) = (%+v, %v)", epl.Segments, err)
+	}
+
+	// Second segment would wrap MaxInt64+1 -> MinInt64 and must fail.
+	twoSegs := oneSeg + "#EXTINF:2.0,\nseg1.m4s\n"
+	if got, err := ParseMediaPlaylist(twoSegs, base); err == nil {
+		t.Fatalf("ParseMediaPlaylist wrapped MediaSequence: %+v", got.Segments)
+	}
+	if got, err := ParseEncryptedMediaPlaylist(twoSegs, base); err == nil {
+		t.Fatalf("ParseEncryptedMediaPlaylist wrapped MediaSequence: %+v", got.Segments)
+	}
+}
+
+func TestRegressionVideoResolutionAreaOverflow(t *testing.T) {
+	t.Parallel()
+	small := VideoVariant{URI: "https://cdn/4k.m3u8", Width: 3840, Height: 2160, Codecs: "hvc1.1.6.L150.B0", VideoRange: "SDR", Bandwidth: 20_000_000}
+	hugeNeg := VideoVariant{URI: "https://cdn/huge-neg.m3u8", Width: 3037000500, Height: 3037000500, Codecs: "hvc1.1.6.L150.B0", VideoRange: "SDR", Bandwidth: 20_000_000}
+	hugeZero := VideoVariant{URI: "https://cdn/huge-zero.m3u8", Width: 4294967296, Height: 4294967296, Codecs: "hvc1.1.6.L150.B0", VideoRange: "SDR", Bandwidth: 20_000_000}
+
+	ordered, err := OrderMVVideoVariants([]VideoVariant{small, hugeNeg, hugeZero}, MVSelectOptions{
+		Quality:      "best",
+		Allow4K:      true,
+		DynamicRange: VideoRangeSDR,
+	})
+	if err != nil {
+		t.Fatalf("OrderMVVideoVariants: %v", err)
+	}
+	if len(ordered) != 3 || ordered[0].URI != hugeZero.URI || ordered[1].URI != hugeNeg.URI || ordered[2].URI != small.URI {
+		t.Fatalf("OrderMVVideoVariants area order = [%s, %s, %s], want [%s, %s, %s]",
+			ordered[0].URI, ordered[1].URI, ordered[2].URI, hugeZero.URI, hugeNeg.URI, small.URI)
+	}
+
+	avcSmall := VideoVariant{URI: "avc-small", Width: 3840, Height: 2160, Codecs: "avc1.640028"}
+	avcHugeZero := VideoVariant{URI: "avc-huge", Width: 4294967296, Height: 4294967296, Codecs: "avc1.640028"}
+	if got, ok := PickVideoByBounds([]VideoVariant{avcHugeZero, avcSmall}, 1920, 1080, 0, 0); !ok || got.URI != avcSmall.URI {
+		t.Fatalf("PickVideoByBounds picked %+v (ok=%v), want %s (smallest covering target)", got, ok, avcSmall.URI)
+	}
+	if got := pickHighestVideoVariant([]VideoVariant{avcSmall, avcHugeZero}); got.URI != avcHugeZero.URI {
+		t.Fatalf("pickHighestVideoVariant picked %s, want %s", got.URI, avcHugeZero.URI)
 	}
 }

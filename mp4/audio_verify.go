@@ -463,8 +463,8 @@ type audioSampleWindow struct {
 }
 
 func (w *audioSampleWindow) readSample(loc SampleLocation) ([]byte, error) {
-	if loc.Size < 0 || loc.Offset < 0 || loc.Offset+int64(loc.Size) > w.size {
-		return nil, fmt.Errorf("sample range [%d, %d) outside file size %d", loc.Offset, loc.Offset+int64(loc.Size), w.size)
+	if loc.Size < 0 || loc.Offset < 0 || loc.Offset > w.size || int64(loc.Size) > w.size-loc.Offset {
+		return nil, fmt.Errorf("sample range (offset=%d, size=%d) outside file size %d", loc.Offset, loc.Size, w.size)
 	}
 	if loc.Size == 0 {
 		return nil, nil
@@ -482,7 +482,7 @@ func (w *audioSampleWindow) readSample(loc SampleLocation) ([]byte, error) {
 	}
 	if loc.Offset < w.start || end > w.end {
 		readLen := int64(len(w.buf))
-		if loc.Offset+readLen > w.size {
+		if readLen > w.size-loc.Offset {
 			readLen = w.size - loc.Offset
 		}
 		n, err := w.r.ReadAt(w.buf[:readLen], loc.Offset)

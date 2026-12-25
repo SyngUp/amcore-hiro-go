@@ -1,6 +1,7 @@
 package mp4
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/aes"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	mp4ff "github.com/Eyevinn/mp4ff/mp4"
 )
@@ -706,5 +708,266 @@ func TestRegressionFMP4GiantMdatReject(t *testing.T) {
 		OnFragment: func(context.Context, *FragmentInput) error { return nil },
 	}); err == nil {
 		t.Fatal("DecryptFragments succeeded on giant truncated mdat")
+	}
+}
+
+func TestRegressionCo64MaxInt64OffsetNoPanic(t *testing.T) {
+	t.Parallel()
+	makeCo64ALACMP4 := func(chunkOffset uint64, sampleSizes []uint32) []byte {
+		cookie := make([]byte, 28)
+		binary.BigEndian.PutUint32(cookie[4:8], 128)
+		cookie[9] = 16
+		cookie[10] = 40
+		cookie[11] = 10
+		cookie[12] = 14
+		cookie[13] = 2
+		binary.BigEndian.PutUint32(cookie[24:28], 44100)
+		alacCfg := makeRawMP4Box("alac", cookie)
+
+		entryPayload := make([]byte, 28)
+		binary.BigEndian.PutUint16(entryPayload[6:8], 1)
+		binary.BigEndian.PutUint16(entryPayload[16:18], 2)
+		binary.BigEndian.PutUint16(entryPayload[18:20], 16)
+		binary.BigEndian.PutUint16(entryPayload[24:26], 44100)
+		entryPayload = append(entryPayload, alacCfg...)
+		entryBox := makeRawMP4Box("alac", entryPayload)
+
+		stsdPayload := append([]byte{0, 0, 0, 0, 0, 0, 0, 1}, entryBox...)
+		stszPayload := make([]byte, 12+4*len(sampleSizes))
+		binary.BigEndian.PutUint32(stszPayload[8:12], uint32(len(sampleSizes)))
+		for i, sz := range sampleSizes {
+			binary.BigEndian.PutUint32(stszPayload[12+i*4:16+i*4], sz)
+		}
+		stscPayload := make([]byte, 20)
+		binary.BigEndian.PutUint32(stscPayload[4:8], 1)
+		binary.BigEndian.PutUint32(stscPayload[8:12], 1)
+		binary.BigEndian.PutUint32(stscPayload[12:16], uint32(len(sampleSizes)))
+		binary.BigEndian.PutUint32(stscPayload[16:20], 1)
+		co64Payload := make([]byte, 16)
+		binary.BigEndian.PutUint32(co64Payload[4:8], 1)
+		binary.BigEndian.PutUint64(co64Payload[8:16], chunkOffset)
+
+		stbl := makeRawMP4Box("stbl", bytes.Join([][]byte{
+			makeRawMP4Box("stsd", stsdPayload),
+			makeRawMP4Box("stsz", stszPayload),
+			makeRawMP4Box("stsc", stscPayload),
+			makeRawMP4Box("co64", co64Payload),
+		}, nil))
+		hdlrPayload := make([]byte, 25)
+		copy(hdlrPayload[8:12], "soun")
+		moov := makeRawMP4Box("moov", makeRawMP4Box("trak", makeRawMP4Box("mdia", bytes.Join([][]byte{
+			makeRawMP4Box("hdlr", hdlrPayload),
+			makeRawMP4Box("minf", stbl),
+		}, nil))))
+		return bytes.Join([][]byte{
+			makeRawMP4Box("ftyp", []byte("M4A \x00\x00\x00\x00")),
+			moov,
+			makeRawMP4Box("mdat", make([]byte, 32)),
+		}, nil)
+	}
+
+	cases := []struct {
+		name        string
+		chunkOffset uint64
+		sizes       []uint32
+	}{
+		{"max_int64_plus_8", math.MaxInt64, []uint32{8}},
+		{"high_bit_uint64", uint64(1) << 63, []uint32{8}},
+		{"cursor_advance_overflow", math.MaxInt64 - 4, []uint32{8, 8}},
+		{"past_file_end", 1 << 30, []uint32{8}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			raw := makeCo64ALACMP4(tc.chunkOffset, tc.sizes)
+			if _, err := InspectMP4Layout(bytes.NewReader(raw), int64(len(raw))); err == nil {
+				t.Fatalf("InspectMP4Layout(%s) succeeded, want error", tc.name)
+			}
+			if err := VerifyMP4Layout(context.Background(), bytes.NewReader(raw), int64(len(raw))); err == nil {
+				t.Fatalf("VerifyMP4Layout(%s) succeeded, want error", tc.name)
+			}
+			if _, _, err := RepairALAC(raw); err == nil {
+				t.Fatalf("RepairALAC(%s) succeeded, want error", tc.name)
+			}
+			if _, _, err := RepairALACWithOptions(raw, ALACRepairOptions{ConcealEscapeSamples: true}); err == nil {
+				t.Fatalf("RepairALACWithOptions(%s) succeeded, want error", tc.name)
+			}
+		})
+	}
+
+	// Direct sampleWindow / audioSampleWindow / insideBox overflow defense.
+	overflowLoc := SampleLocation{Offset: math.MaxInt64, Size: 8}
+	if insideBox([]boxRange{{start: 0, body: 8, end: 64}}, overflowLoc) {
+		t.Fatal("insideBox accepted MaxInt64+8 wraparound")
+	}
+	params := ALACParams{MaxSamplesPerFrame: 128, SampleSize: 16, RiceHistoryMult: 40, RiceInitialHistory: 10, RiceLimit: 14, Channels: 2, SampleRate: 44100}
+	if err := ScanALACPackets(context.Background(), bytes.NewReader(make([]byte, 64)), 64, params, []SampleLocation{overflowLoc}); err == nil {
+		t.Fatal("ScanALACPackets accepted MaxInt64+8 wraparound")
+	}
+	aw := &audioSampleWindow{r: bytes.NewReader(make([]byte, 64)), size: 64}
+	if _, err := aw.readSample(overflowLoc); err == nil {
+		t.Fatal("audioSampleWindow.readSample accepted MaxInt64+8 wraparound")
+	}
+}
+
+func TestRegressionRefragmentZeroDurationSampleCap(t *testing.T) {
+	t.Parallel()
+	key := []byte{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}
+	iv := []byte{0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0, 0x01}
+
+	const sampleCount = 4200
+	plain := makeValidAACPacket(16, 0x33)
+	encSample := bytes.Clone(plain)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cipher.NewCBCEncrypter(block, iv).CryptBlocks(encSample, encSample)
+
+	init := mp4ff.NewMP4Init()
+	init.AddChild(mp4ff.NewFtyp("isom", 0x200, []string{"isom"}))
+	moov := mp4ff.NewMoovBox()
+	mvhd := mp4ff.CreateMvhd()
+	mvhd.Timescale = 44100
+	moov.AddChild(mvhd)
+	trak := mp4ff.CreateEmptyTrak(1, 44100, "soun", "und")
+	trak.Mdia.Minf.Stbl.Stsd.AddChild(makeEncryptedAudioEntry("mp4a", "cbcs", make([]byte, 16), 0, iv, 0, 0))
+	moov.AddChild(trak)
+	mvex := mp4ff.NewMvexBox()
+	mvex.AddChild(mp4ff.CreateTrex(1))
+	moov.AddChild(mvex)
+	init.AddChild(moov)
+
+	frag := mp4ff.NewFragment()
+	moof := &mp4ff.MoofBox{}
+	moof.AddChild(&mp4ff.MfhdBox{SequenceNumber: 1})
+	traf := &mp4ff.TrafBox{}
+	traf.AddChild(&mp4ff.TfhdBox{TrackID: 1, Flags: mp4ff.TfhdDefaultBaseIsMoofFlag})
+	traf.AddChild(mp4ff.CreateTfdt(0))
+	trun := mp4ff.CreateTrun(1)
+	trun.Flags = mp4ff.TrunDataOffsetPresentFlag | mp4ff.TrunSampleDurationPresentFlag | mp4ff.TrunSampleSizePresentFlag
+	trun.Samples = make([]mp4ff.Sample, sampleCount)
+	mdatData := make([]byte, 0, sampleCount*len(encSample))
+	for i := range sampleCount {
+		trun.Samples[i] = mp4ff.Sample{Dur: 0, Size: uint32(len(encSample))}
+		mdatData = append(mdatData, encSample...)
+	}
+	traf.AddChild(trun)
+	moof.AddChild(traf)
+	frag.AddChild(moof)
+	frag.AddChild(&mp4ff.MdatBox{Data: mdatData})
+	trun.DataOffset = int32(moof.Size() + 8)
+
+	var in bytes.Buffer
+	if err := init.Encode(&in); err != nil {
+		t.Fatal(err)
+	}
+	if err := frag.Encode(&in); err != nil {
+		t.Fatal(err)
+	}
+
+	dec, err := NewCBCSDecrypter(key, iv, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyOf := func(int, bool) (SampleDecrypter, error) { return dec, nil }
+
+	var out bytes.Buffer
+	if err := DecryptStream(context.Background(), bytes.NewReader(in.Bytes()), &out, keyOf, StreamOptions{
+		Mode:             OutputRefragment,
+		FragmentDuration: time.Second,
+		Workers:          1,
+	}); err != nil {
+		t.Fatalf("DecryptStream(OutputRefragment): %v", err)
+	}
+
+	decoded, err := mp4ff.DecodeFile(bytes.NewReader(out.Bytes()))
+	if err != nil {
+		t.Fatalf("DecodeFile(refragmented): %v", err)
+	}
+	var fragCount, totalOutSamples int
+	for _, seg := range decoded.Segments {
+		for _, f := range seg.Fragments {
+			fragCount++
+			if f.Moof != nil && f.Moof.Traf != nil {
+				for _, tr := range f.Moof.Traf.Truns {
+					totalOutSamples += int(tr.SampleCount())
+				}
+			}
+		}
+	}
+	if fragCount < 2 {
+		t.Fatalf("emitted %d fragment(s) for %d zero-duration samples, want >= 2 due to batch sample cap", fragCount, sampleCount)
+	}
+	if totalOutSamples != sampleCount {
+		t.Fatalf("total refragmented samples = %d, want %d", totalOutSamples, sampleCount)
+	}
+}
+
+func TestRegressionRefragmentBatchByteCapAndSlabOverflow(t *testing.T) {
+	t.Parallel()
+	// Pre-grow integer overflow and cap guards in growRefragmentSlab.
+	if _, err := growRefragmentSlab(make([]byte, 10), math.MaxInt-5, maxRefragmentBatchBytes); err == nil {
+		t.Fatal("growRefragmentSlab accepted len+add int overflow")
+	}
+	if _, err := growRefragmentSlab(make([]byte, 10), -1, maxRefragmentBatchBytes); err == nil {
+		t.Fatal("growRefragmentSlab accepted negative add")
+	}
+	if _, err := growRefragmentSlab(make([]byte, 64), 1, 64); err == nil {
+		t.Fatal("growRefragmentSlab accepted growth past maxBytes")
+	}
+	if got, err := growRefragmentSlab(nil, 32, 64); err != nil || len(got) != 32 || cap(got) > 64 {
+		t.Fatalf("growRefragmentSlab(nil, 32, 64) = (len=%d cap=%d, err=%v), want len=32 cap<=64", len(got), cap(got), err)
+	}
+
+	// Byte-cap early emit on zero-duration samples keeps slab bounded.
+	const (
+		nSamples   = 10
+		sampleSize = 32
+		byteCap    = 64
+	)
+	moof := &mp4ff.MoofBox{}
+	moof.AddChild(&mp4ff.MfhdBox{SequenceNumber: 1})
+	traf := &mp4ff.TrafBox{}
+	traf.AddChild(&mp4ff.TfhdBox{TrackID: 1, Flags: mp4ff.TfhdDefaultBaseIsMoofFlag})
+	traf.AddChild(mp4ff.CreateTfdt(0))
+	trun := mp4ff.CreateTrun(1)
+	trun.Flags = mp4ff.TrunDataOffsetPresentFlag | mp4ff.TrunSampleDurationPresentFlag | mp4ff.TrunSampleSizePresentFlag
+	mdatPayload := make([]byte, 0, nSamples*sampleSize)
+	for i := range nSamples {
+		trun.Samples = append(trun.Samples, mp4ff.Sample{Dur: 0, Size: sampleSize})
+		mdatPayload = append(mdatPayload, bytes.Repeat([]byte{byte(i + 1)}, sampleSize)...)
+	}
+	traf.AddChild(trun)
+	moof.AddChild(traf)
+	trun.DataOffset = int32(moof.Size() + 8)
+
+	var out bytes.Buffer
+	rf := &refragmenter{
+		ctx:             context.Background(),
+		bw:              bufio.NewWriter(&out),
+		trackID:         1,
+		every:           44100,
+		maxBatchBytes:   byteCap,
+		maxBatchSamples: 100,
+		encInfo: InitEncryption{
+			Scheme:                 "cenc",
+			TrackID:                1,
+			Timescale:              44100,
+			DefaultSampleDescIndex: 1,
+		},
+	}
+	hdr := mp4ff.BoxHeader{Name: "mdat", Size: uint64(8 + len(mdatPayload)), Hdrlen: 8}
+	if err := rf.mdat(bytes.NewReader(mdatPayload), moof, moof.Size(), hdr, nil); err != nil {
+		t.Fatalf("refragmenter.mdat: %v", err)
+	}
+	if err := rf.bw.Flush(); err != nil {
+		t.Fatalf("bw.Flush: %v", err)
+	}
+	if rf.seq < 5 {
+		t.Fatalf("emitted %d fragments for %d bytes with byteCap=%d, want >= 5", rf.seq, len(mdatPayload), byteCap)
+	}
+	if cap(rf.slab) > byteCap {
+		t.Fatalf("slab cap grew to %d, exceeds byteCap=%d", cap(rf.slab), byteCap)
 	}
 }

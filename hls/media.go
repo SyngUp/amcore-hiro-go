@@ -2,6 +2,7 @@ package hls
 
 import (
 	"bufio"
+	"fmt"
 	"math"
 	"slices"
 	"strconv"
@@ -79,7 +80,7 @@ func ParseMediaPlaylist(body, baseURL string) (MediaPlaylist, error) {
 	var pendingRange *ByteRange
 	var pendingPDT string
 	var pendingDiscont bool
-	var seqOffset int64
+	var seqOffset uint64
 
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -123,10 +124,12 @@ func ParseMediaPlaylist(body, baseURL string) (MediaPlaylist, error) {
 			attrs := ParseAttrs(strings.TrimPrefix(line, "#EXT-X-MAP:"))
 			var brPtr *ByteRange
 			if raw := attrs["BYTERANGE"]; raw != "" {
-				if br, err := ParseByteRange(raw); err == nil {
-					brCopy := br
-					brPtr = &brCopy
+				br, err := ParseByteRange(raw)
+				if err != nil {
+					return MediaPlaylist{}, err
 				}
+				brCopy := br
+				brPtr = &brCopy
 			}
 			if u := attrs["URI"]; u != "" {
 				resolved := ResolveMediaURL(baseURL, u)
@@ -151,15 +154,20 @@ func ParseMediaPlaylist(body, baseURL string) (MediaPlaylist, error) {
 			}
 		case strings.HasPrefix(line, "#EXT-X-BYTERANGE:"):
 			raw := strings.TrimPrefix(line, "#EXT-X-BYTERANGE:")
-			if br, err := ParseByteRange(raw); err == nil {
-				pendingRange = &br
+			br, err := ParseByteRange(raw)
+			if err != nil {
+				return MediaPlaylist{}, err
 			}
+			pendingRange = &br
 		case strings.HasPrefix(line, "#"):
 			continue
 		default:
 			segURI := ResolveMediaURL(baseURL, line)
-			if !resolveImplicitByteRange(pendingRange, segURI, out.Segments, currentMapURI, currentMapRange) {
-				pendingRange = nil
+			if err := resolveImplicitByteRange(pendingRange, segURI, out.Segments, currentMapURI, currentMapRange); err != nil {
+				return MediaPlaylist{}, err
+			}
+			if seqOffset > uint64(math.MaxInt64-out.MediaSequence) {
+				return MediaPlaylist{}, fmt.Errorf("hls: media sequence overflow")
 			}
 			out.Segments = append(out.Segments, Segment{
 				URI:             segURI,
@@ -170,7 +178,7 @@ func ParseMediaPlaylist(body, baseURL string) (MediaPlaylist, error) {
 				MapRange:        currentMapRange,
 				ByteRange:       pendingRange,
 				Duration:        pendingDur,
-				MediaSequence:   out.MediaSequence + seqOffset,
+				MediaSequence:   out.MediaSequence + int64(seqOffset),
 				ProgramDateTime: pendingPDT,
 				Discontinuity:   pendingDiscont,
 			})
@@ -194,34 +202,34 @@ func ParseMediaPlaylist(body, baseURL string) (MediaPlaylist, error) {
 // @offset per RFC 8216 §4.3.2.2: the sub-range begins at the byte immediately
 // following the previous media segment's sub-range on the same resource (or
 // after #EXT-X-MAP's byte range when it is the first segment on that resource).
-func resolveImplicitByteRange(br *ByteRange, segURI string, segments []Segment, mapURI string, mapRange *ByteRange) bool {
+func resolveImplicitByteRange(br *ByteRange, segURI string, segments []Segment, mapURI string, mapRange *ByteRange) error {
 	if br == nil || br.HasOffset {
-		return true
+		return nil
 	}
 	for i := len(segments) - 1; i >= 0; i-- {
 		if segments[i].URI == segURI {
 			if prev := segments[i].ByteRange; prev != nil {
 				if prev.Offset > math.MaxInt64-prev.Length {
-					return false
+					return fmt.Errorf("hls: byte range offset overflow")
 				}
 				nextOff := prev.Offset + prev.Length
 				if nextOff > math.MaxInt64-br.Length {
-					return false
+					return fmt.Errorf("hls: byte range overflow")
 				}
 				br.Offset = nextOff
 			}
-			return true
+			return nil
 		}
 	}
 	if mapRange != nil && mapURI == segURI {
 		if mapRange.Offset > math.MaxInt64-mapRange.Length {
-			return false
+			return fmt.Errorf("hls: byte range offset overflow")
 		}
 		nextOff := mapRange.Offset + mapRange.Length
 		if nextOff > math.MaxInt64-br.Length {
-			return false
+			return fmt.Errorf("hls: byte range overflow")
 		}
 		br.Offset = nextOff
 	}
-	return true
+	return nil
 }

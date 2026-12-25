@@ -508,8 +508,8 @@ func PickVideoByBounds(variants []VideoVariant, targetW, targetH, maxW, maxH int
 		}
 	}
 	better := func(a, b VideoVariant, smaller bool) bool {
-		if pa, pb := a.Width*a.Height, b.Width*b.Height; pa != pb {
-			return (pa < pb) == smaller
+		if c := comparePixelArea(a.Width, a.Height, b.Width, b.Height); c != 0 {
+			return (c < 0) == smaller
 		}
 		return a.Bandwidth < b.Bandwidth
 	}

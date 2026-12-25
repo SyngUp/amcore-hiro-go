@@ -1,6 +1,7 @@
 package lyrics
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -76,6 +77,7 @@ func FuzzParseTTMLAndLRC(f *testing.F) {
   </body>
 </tt>`)
 	f.Add(`<tt itunes:timing="None"><body><div><p>Untimed line</p></div></body></tt>`)
+	f.Add(`<tt><body><div><p begin="0s" end="6000000000s">ab</p></div></body></tt>`)
 	f.Add(strings.Repeat("<span>", 200) + "deep" + strings.Repeat("</span>", 200))
 
 	f.Fuzz(func(t *testing.T, raw string) {
@@ -154,6 +156,24 @@ func checkResolvedLines(t *testing.T, lines []ResolvedLine) {
 			if w.Start < 0 || (w.End != 0 && w.End < w.Start) {
 				t.Fatalf("line[%d].Words[%d] invalid interval [%v, %v]", i, j, w.Start, w.End)
 			}
+			if !l.Sung {
+				if w.Start < l.At || w.End < w.Start || (l.End > 0 && w.End > l.End) {
+					t.Fatalf("line[%d].Words[%d] spread interval [%v, %v] outside [%v, %v]", i, j, w.Start, w.End, l.At, l.End)
+				}
+				if j > 0 && w.Start < l.Words[j-1].End {
+					t.Fatalf("line[%d].Words[%d] overlaps previous word: %v < %v", i, j, w.Start, l.Words[j-1].End)
+				}
+			}
+		}
+		for j, w := range l.Pronounced {
+			if w.Start < 0 || (w.End != 0 && w.End < w.Start) {
+				t.Fatalf("line[%d].Pronounced[%d] invalid interval [%v, %v]", i, j, w.Start, w.End)
+			}
+		}
+		for j, w := range l.Behind {
+			if w.Start < 0 || (w.End != 0 && w.End < w.Start) {
+				t.Fatalf("line[%d].Behind[%d] invalid interval [%v, %v]", i, j, w.Start, w.End)
+			}
 		}
 	}
 }
@@ -181,4 +201,45 @@ func TestRegressionReversedSpanInterval(t *testing.T) {
 	}
 	lines := ResolveLines(doc, "")
 	checkResolvedLines(t, lines)
+}
+
+func TestRegressionSpreadWordsOverflow(t *testing.T) {
+	t.Parallel()
+	const end6G = 6_000_000_000 * time.Second
+
+	words := SpreadWords("ab", 0, end6G)
+	if len(words) != 1 {
+		t.Fatalf("SpreadWords(\"ab\") len = %d, want 1", len(words))
+	}
+	wantEnd := 5_100_000_000 * time.Second
+	if words[0].Start != 0 || words[0].End != wantEnd {
+		t.Fatalf("SpreadWords(\"ab\", 0, 6e9s) = [%v, %v], want [0, %v]", words[0].Start, words[0].End, wantEnd)
+	}
+
+	multi := SpreadWords("ab cd 你好", 0, time.Duration(math.MaxInt64))
+	if len(multi) != 4 {
+		t.Fatalf("SpreadWords multi len = %d, want 4", len(multi))
+	}
+	for i, w := range multi {
+		if w.Start < 0 || w.End <= w.Start || w.End > time.Duration(math.MaxInt64) {
+			t.Fatalf("multi[%d] invalid interval [%v, %v]", i, w.Start, w.End)
+		}
+		if i > 0 && w.Start != multi[i-1].End {
+			t.Fatalf("multi[%d] non-contiguous: %v != %v", i, w.Start, multi[i-1].End)
+		}
+	}
+
+	raw := `<tt><body><div><p begin="0s" end="6000000000s">ab</p></div></body></tt>`
+	doc, err := ParseTTML(raw)
+	if err != nil {
+		t.Fatalf("ParseTTML: %v", err)
+	}
+	lines := ResolveLines(doc, "")
+	if len(lines) != 1 || len(lines[0].Words) != 1 {
+		t.Fatalf("ResolveLines = %+v", lines)
+	}
+	checkResolvedLines(t, lines)
+	if lines[0].Words[0].End != wantEnd {
+		t.Fatalf("resolved word End = %v, want %v", lines[0].Words[0].End, wantEnd)
+	}
 }
