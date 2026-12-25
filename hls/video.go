@@ -3,6 +3,7 @@ package hls
 import (
 	"bufio"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -171,7 +172,10 @@ func ParseMasterPlaylist(body, baseURL string) (*MasterPlaylist, error) {
 			w, h := parseResolution(res)
 			avgBW := atoi(attrs["AVERAGE-BANDWIDTH"])
 			bw := atoi(firstNonEmpty(attrs["AVERAGE-BANDWIDTH"], attrs["BANDWIDTH"]))
-			fps, _ := strconv.ParseFloat(attrs["FRAME-RATE"], 64)
+			fps, err := strconv.ParseFloat(attrs["FRAME-RATE"], 64)
+			if err != nil || math.IsNaN(fps) || math.IsInf(fps, 0) || fps < 0 {
+				fps = 0
+			}
 			pending = &VideoVariant{
 				Width:            w,
 				Height:           h,
@@ -552,12 +556,20 @@ func ParseVideoMedia(body, baseURL string) (VideoMediaPlaylist, error) {
 				p.Offset = br.Offset
 			} else if len(out.Pieces) > 0 && out.Pieces[len(out.Pieces)-1].URI == uri && out.Pieces[len(out.Pieces)-1].Length >= 0 {
 				last := out.Pieces[len(out.Pieces)-1]
+				if last.Offset > math.MaxInt64-last.Length {
+					return fmt.Errorf("hls: byte range offset overflow")
+				}
 				p.Offset = last.Offset + last.Length
+			}
+			if p.Offset > math.MaxInt64-p.Length {
+				return fmt.Errorf("hls: byte range overflow")
 			}
 		}
 		if len(out.Pieces) > 0 {
 			last := &out.Pieces[len(out.Pieces)-1]
-			if last.URI == p.URI && last.Length >= 0 && p.Length >= 0 && last.Offset+last.Length == p.Offset {
+			if last.URI == p.URI && last.Length >= 0 && p.Length >= 0 &&
+				last.Offset <= math.MaxInt64-last.Length && last.Offset+last.Length == p.Offset &&
+				last.Length <= math.MaxInt64-p.Length && last.Offset <= math.MaxInt64-(last.Length+p.Length) {
 				last.Length += p.Length
 				return nil
 			}
@@ -607,8 +619,11 @@ func parseResolution(s string) (w, h int) {
 	if !ok {
 		return 0, 0
 	}
-	w, _ = strconv.Atoi(ws)
-	h, _ = strconv.Atoi(hs)
+	w, errW := strconv.Atoi(ws)
+	h, errH := strconv.Atoi(hs)
+	if errW != nil || errH != nil || w <= 0 || h <= 0 {
+		return 0, 0
+	}
 	return w, h
 }
 

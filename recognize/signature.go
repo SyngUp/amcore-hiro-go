@@ -469,7 +469,7 @@ func DecodeBinary(data []byte) (Signature, error) {
 	if magic1 != sigMagic1 || magic2 != sigMagic2 {
 		return Signature{}, fmt.Errorf("%w: bad magic", ErrInvalidSignature)
 	}
-	if int(sizeMinusHeader) != len(data)-sigHeaderBytes {
+	if uint64(sizeMinusHeader) != uint64(len(data)-sigHeaderBytes) {
 		return Signature{}, fmt.Errorf("%w: size mismatch", ErrInvalidSignature)
 	}
 	if crc32.ChecksumIEEE(data[8:]) != wantCRC {
@@ -487,7 +487,7 @@ func DecodeBinary(data []byte) (Signature, error) {
 
 	chunk0Type := binary.LittleEndian.Uint32(data[48:52])
 	chunk0Size := binary.LittleEndian.Uint32(data[52:56])
-	if chunk0Type != sigChunkSizeMarker || int(chunk0Size) != len(data)-sigHeaderBytes {
+	if chunk0Type != sigChunkSizeMarker || uint64(chunk0Size) != uint64(len(data)-sigHeaderBytes) {
 		return Signature{}, fmt.Errorf("%w: invalid root chunk", ErrInvalidSignature)
 	}
 
@@ -502,14 +502,15 @@ func DecodeBinary(data []byte) (Signature, error) {
 			return Signature{}, fmt.Errorf("%w: truncated band header", ErrInvalidSignature)
 		}
 		bandID := binary.LittleEndian.Uint32(data[pos : pos+4])
-		bandSize := int(binary.LittleEndian.Uint32(data[pos+4 : pos+8]))
+		bandSizeU32 := binary.LittleEndian.Uint32(data[pos+4 : pos+8])
 		pos += 8
 		if bandID < sigBandBase || bandID-sigBandBase >= 4 {
 			return Signature{}, fmt.Errorf("%w: invalid band id 0x%x", ErrInvalidSignature, bandID)
 		}
-		if bandSize < 0 || pos+bandSize > len(data) {
+		if uint64(bandSizeU32) > uint64(len(data)-pos) {
 			return Signature{}, fmt.Errorf("%w: truncated band payload", ErrInvalidSignature)
 		}
+		bandSize := int(bandSizeU32)
 
 		band := int(bandID - sigBandBase)
 		chunk := data[pos : pos+bandSize]

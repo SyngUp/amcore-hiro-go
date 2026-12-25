@@ -81,7 +81,13 @@ func NormalizeCues(in []Cue) []Cue {
 			c.Start = 0
 		}
 		if c.End <= c.Start {
-			c.End = c.Start + 2*time.Second
+			if c.Start <= math.MaxInt64-2*time.Second {
+				c.End = c.Start + 2*time.Second
+			} else if c.Start < math.MaxInt64 {
+				c.End = math.MaxInt64
+			} else {
+				continue
+			}
 		}
 		cues = append(cues, Cue{Start: c.Start, End: c.End, Text: txt})
 	}
@@ -95,7 +101,7 @@ func NormalizeCues(in []Cue) []Cue {
 	for _, c := range cues {
 		if len(out) > 0 {
 			last := &out[len(out)-1]
-			if last.Text == c.Text && c.Start <= last.End+50*time.Millisecond {
+			if last.Text == c.Text && (last.End > math.MaxInt64-50*time.Millisecond || c.Start <= last.End+50*time.Millisecond) {
 				if c.End > last.End {
 					last.End = c.End
 				}
@@ -410,44 +416,81 @@ func parseVTTTimestamp(raw string) (time.Duration, bool) {
 	if len(parts) < 2 || len(parts) > 3 {
 		return 0, false
 	}
-	var h, m int
-	var err error
-	secPart := parts[len(parts)-1]
-	if len(parts) == 3 {
-		h, err = strconv.Atoi(parts[0])
-		if err != nil {
+	parseNonNegDigits := func(s string) (int64, bool) {
+		if s == "" {
 			return 0, false
 		}
-		m, err = strconv.Atoi(parts[1])
-		if err != nil {
+		for i := range len(s) {
+			if s[i] < '0' || s[i] > '9' {
+				return 0, false
+			}
+		}
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || n < 0 {
+			return 0, false
+		}
+		return n, true
+	}
+	var h, m int64
+	var ok bool
+	secPart := parts[len(parts)-1]
+	if len(parts) == 3 {
+		if h, ok = parseNonNegDigits(parts[0]); !ok {
+			return 0, false
+		}
+		if m, ok = parseNonNegDigits(parts[1]); !ok {
 			return 0, false
 		}
 	} else {
-		m, err = strconv.Atoi(parts[0])
-		if err != nil {
+		if m, ok = parseNonNegDigits(parts[0]); !ok {
 			return 0, false
 		}
 	}
 	secStr, fracStr, hasFrac := strings.Cut(secPart, ".")
-	sec, err := strconv.Atoi(secStr)
-	if err != nil {
+	sec, ok := parseNonNegDigits(secStr)
+	if !ok {
 		return 0, false
 	}
-	var ms int
+	var ms int64
 	if hasFrac {
+		if fracStr == "" {
+			return 0, false
+		}
+		for i := range len(fracStr) {
+			if fracStr[i] < '0' || fracStr[i] > '9' {
+				return 0, false
+			}
+		}
 		for len(fracStr) < 3 {
 			fracStr += "0"
 		}
 		if len(fracStr) > 3 {
 			fracStr = fracStr[:3]
 		}
-		ms, err = strconv.Atoi(fracStr)
-		if err != nil {
+		ms, ok = parseNonNegDigits(fracStr)
+		if !ok {
 			return 0, false
 		}
 	}
-	d := time.Duration(h)*time.Hour + time.Duration(m)*time.Minute + time.Duration(sec)*time.Second + time.Duration(ms)*time.Millisecond
-	return d, true
+	if h > math.MaxInt64/int64(time.Hour) || m > math.MaxInt64/int64(time.Minute) || sec > math.MaxInt64/int64(time.Second) {
+		return 0, false
+	}
+	total := h * int64(time.Hour)
+	minNS := m * int64(time.Minute)
+	if total > math.MaxInt64-minNS {
+		return 0, false
+	}
+	total += minNS
+	secNS := sec * int64(time.Second)
+	if total > math.MaxInt64-secNS {
+		return 0, false
+	}
+	total += secNS
+	msNS := ms * int64(time.Millisecond)
+	if total > math.MaxInt64-msNS {
+		return 0, false
+	}
+	return time.Duration(total + msNS), true
 }
 
 func cleanVTTLine(line string) string {

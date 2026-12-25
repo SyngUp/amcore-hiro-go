@@ -233,11 +233,8 @@ func DecryptFragments(ctx context.Context, r io.Reader, keyOf KeySource, opts Fr
 			if moof == nil {
 				return fmt.Errorf("mp4: mdat box without preceding moof (ends @ offset %d)", offset)
 			}
-			if payload > maxMdat {
-				return fmt.Errorf("mp4: fragment mdat size %d exceeds limit %d", payload, maxMdat)
-			}
-			mdatBuf = growPayloadSlab(mdatBuf, payload)
-			if _, err := io.ReadFull(br, mdatBuf); err != nil {
+			mdatBuf, err = readPayloadSlab(br, mdatBuf, payload, maxMdat)
+			if err != nil {
 				return fmt.Errorf("mp4: read fragment: %w", err)
 			}
 			if err := parseMoofSenc(moof, encInfo); err != nil {

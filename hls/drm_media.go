@@ -2,6 +2,7 @@ package hls
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/base64"
 	"fmt"
 	"math"
@@ -176,7 +177,7 @@ func (p EncryptedMediaPlaylist) ContiguousSingleFile(playlistURL string, minByte
 		if ResourceURL(playlistURL, seg.URI) != baseURL {
 			return SingleFileSpec{}, false
 		}
-		if seg.ByteRange == nil || seg.ByteRange.Length <= 0 || seg.ByteRange.Offset != cursor {
+		if seg.ByteRange == nil || seg.ByteRange.Length <= 0 || seg.ByteRange.Offset != cursor || cursor > math.MaxInt64-seg.ByteRange.Length {
 			return SingleFileSpec{}, false
 		}
 		cursor += seg.ByteRange.Length
@@ -199,7 +200,7 @@ func (p EncryptedMediaPlaylist) EstimatedBytes() int64 {
 		total += p.InitRange.Length
 	}
 	for _, seg := range p.Segments {
-		if seg.ByteRange == nil || seg.ByteRange.Length <= 0 {
+		if seg.ByteRange == nil || seg.ByteRange.Length <= 0 || total > math.MaxInt64-seg.ByteRange.Length {
 			return 0
 		}
 		total += seg.ByteRange.Length
@@ -343,7 +344,9 @@ func ParseEncryptedMediaPlaylist(body, baseURL string) (EncryptedMediaPlaylist, 
 			raw, _, _ = strings.Cut(raw, ",")
 			if f, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil && f > 0 && !math.IsNaN(f) && !math.IsInf(f, 0) {
 				pendingDur = f
-				out.Duration += f
+				if sum := out.Duration + f; !math.IsInf(sum, 0) {
+					out.Duration = sum
+				}
 			}
 		case strings.HasPrefix(line, "#EXT-X-BYTERANGE:"):
 			raw := strings.TrimPrefix(line, "#EXT-X-BYTERANGE:")
@@ -354,7 +357,9 @@ func ParseEncryptedMediaPlaylist(body, baseURL string) (EncryptedMediaPlaylist, 
 			continue
 		default:
 			segURI := ResolveMediaURL(baseURL, line)
-			resolveImplicitByteRange(pendingRange, segURI, out.Segments, currentMapURI, currentMapRange)
+			if !resolveImplicitByteRange(pendingRange, segURI, out.Segments, currentMapURI, currentMapRange) {
+				pendingRange = nil
+			}
 			segKeys, primaryKey, hasKey := snapshotActiveKeys()
 			seg := Segment{
 				URI:             segURI,
@@ -713,25 +718,24 @@ func OrderMVVideoVariants(variants []VideoVariant, opts MVSelectOptions) ([]Vide
 	}
 
 	slices.SortStableFunc(candidates, func(a, b VideoVariant) int {
-		if ah, bh := a.EffectiveHeight(), b.EffectiveHeight(); ah != bh {
-			return bh - ah
+		if c := cmp.Compare(b.EffectiveHeight(), a.EffectiveHeight()); c != 0 {
+			return c
 		}
-		if ac, bc := codecScore(a), codecScore(b); ac != bc {
-			return bc - ac
+		if c := cmp.Compare(codecScore(b), codecScore(a)); c != 0 {
+			return c
 		}
-		if ar, br := rangeScore(a), rangeScore(b); ar != br {
-			return br - ar
+		if c := cmp.Compare(rangeScore(b), rangeScore(a)); c != 0 {
+			return c
 		}
-		if a.Width*a.Height != b.Width*b.Height {
-			return b.Width*b.Height - a.Width*a.Height
+		aArea := int64(max(0, a.Width)) * int64(max(0, a.Height))
+		bArea := int64(max(0, b.Width)) * int64(max(0, b.Height))
+		if c := cmp.Compare(bArea, aArea); c != 0 {
+			return c
 		}
-		if a.FrameRate != b.FrameRate {
-			if b.FrameRate > a.FrameRate {
-				return 1
-			}
-			return -1
+		if c := cmp.Compare(b.FrameRate, a.FrameRate); c != 0 {
+			return c
 		}
-		return b.Bandwidth - a.Bandwidth
+		return cmp.Compare(b.Bandwidth, a.Bandwidth)
 	})
 	return candidates, nil
 }

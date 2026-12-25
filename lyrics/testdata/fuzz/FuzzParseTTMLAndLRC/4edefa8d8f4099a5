@@ -1,0 +1,2 @@
+go test fuzz v1
+string("<tt><body><div><p>0<span begin=\"7\"end=\"1\" ></span></p></div></body></tt>")

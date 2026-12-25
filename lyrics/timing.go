@@ -1,6 +1,7 @@
 package lyrics
 
 import (
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -116,7 +117,11 @@ func ResolveLines(doc *Document, language string) []ResolvedLine {
 	for i := range out {
 		rl := &out[i]
 		if rl.End <= rl.At {
-			rl.End = rl.At + 6*time.Second
+			if rl.At <= math.MaxInt64-6*time.Second {
+				rl.End = rl.At + 6*time.Second
+			} else {
+				rl.End = time.Duration(math.MaxInt64)
+			}
 			if i+1 < len(out) {
 				rl.End = min(rl.End, out[i+1].At)
 			}
@@ -165,7 +170,10 @@ func SpreadWords(text string, start, end time.Duration) []Word {
 	for _, tok := range tokens {
 		total += utf8.RuneCountInString(strings.TrimSpace(tok))
 	}
-	span := time.Duration(float64(end-start) * 0.85)
+	var span time.Duration
+	if end > start {
+		span = time.Duration(float64(end-start) * 0.85)
+	}
 	out := make([]Word, len(tokens))
 	at := start
 	for i, tok := range tokens {

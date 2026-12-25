@@ -9,6 +9,7 @@ package hls
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -207,7 +208,7 @@ func ParseByteRange(raw string) (ByteRange, error) {
 	br := ByteRange{Length: length, HasOffset: hasOffset}
 	if hasOffset {
 		offset, err := strconv.ParseInt(strings.TrimSpace(offStr), 10, 64)
-		if err != nil || offset < 0 {
+		if err != nil || offset < 0 || offset > math.MaxInt64-length {
 			return ByteRange{}, fmt.Errorf("hls: invalid byte range offset in %q", raw)
 		}
 		br.Offset = offset

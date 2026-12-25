@@ -4,6 +4,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -89,7 +90,22 @@ func ParseTimestamp(raw string) (time.Duration, error) {
 	if err != nil {
 		return 0, fmt.Errorf("lyrics: invalid timestamp %q", raw)
 	}
-	return time.Duration(hours)*time.Hour + time.Duration(minutes)*time.Minute + secDur, nil
+	if hours > math.MaxInt64/int64(time.Hour) {
+		return 0, fmt.Errorf("lyrics: timestamp overflow %q", raw)
+	}
+	total := time.Duration(hours) * time.Hour
+	if minutes > math.MaxInt64/int64(time.Minute) {
+		return 0, fmt.Errorf("lyrics: timestamp overflow %q", raw)
+	}
+	minDur := time.Duration(minutes) * time.Minute
+	if int64(total) > math.MaxInt64-int64(minDur) {
+		return 0, fmt.Errorf("lyrics: timestamp overflow %q", raw)
+	}
+	total += minDur
+	if int64(total) > math.MaxInt64-int64(secDur) {
+		return 0, fmt.Errorf("lyrics: timestamp overflow %q", raw)
+	}
+	return total + secDur, nil
 }
 
 func parseNonNegInt(raw string) (int64, error) {
@@ -110,6 +126,9 @@ func parseScaledDecimal(raw string, unit time.Duration) (time.Duration, error) {
 		return 0, fmt.Errorf("empty decimal")
 	}
 	intPart, fracPart, hasDot := strings.Cut(s, ".")
+	if intPart == "" && fracPart == "" {
+		return 0, fmt.Errorf("empty decimal")
+	}
 	var whole int64
 	if intPart != "" {
 		var err error
@@ -117,8 +136,9 @@ func parseScaledDecimal(raw string, unit time.Duration) (time.Duration, error) {
 		if err != nil {
 			return 0, err
 		}
-	} else if !hasDot {
-		return 0, fmt.Errorf("empty decimal")
+	}
+	if whole > math.MaxInt64/int64(unit) {
+		return 0, fmt.Errorf("timestamp overflow %q", raw)
 	}
 	var frac time.Duration
 	if hasDot && fracPart != "" {
@@ -134,7 +154,11 @@ func parseScaledDecimal(raw string, unit time.Duration) (time.Duration, error) {
 			frac += time.Duration(int64(fracPart[i]-'0') * scale)
 		}
 	}
-	return time.Duration(whole)*unit + frac, nil
+	base := time.Duration(whole) * unit
+	if int64(base) > math.MaxInt64-int64(frac) {
+		return 0, fmt.Errorf("timestamp overflow %q", raw)
+	}
+	return base + frac, nil
 }
 
 // ParseTTML parses an Apple Music TTML XML document (or bare plain-text lyrics)
@@ -369,10 +393,14 @@ func parseParagraph(p *xmlNode, singers *singerTracker) (Line, error) {
 	}
 
 	// Background words without explicit timestamps inherit the line's interval.
+	bgEnd := line.End
+	if bgEnd < line.Start {
+		bgEnd = line.Start
+	}
 	for i := range line.Background {
 		if line.Background[i].Start == 0 && line.Background[i].End == 0 {
 			line.Background[i].Start = line.Start
-			line.Background[i].End = line.End
+			line.Background[i].End = bgEnd
 		}
 	}
 
@@ -455,6 +483,9 @@ func extractInlineContent(node *xmlNode) (inlineResult, error) {
 					end, err = ParseTimestamp(endStr)
 					if err != nil {
 						return err
+					}
+					if end < start {
+						end = start
 					}
 					hasEnd = true
 				}
