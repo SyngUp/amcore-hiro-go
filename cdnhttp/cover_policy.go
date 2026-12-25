@@ -19,7 +19,13 @@ type CoverPolicy struct {
 	HeaderHedgeDelay  time.Duration // default 5.5s after writing the request
 	BodyHedgeDelay    time.Duration // default 2.5s from 200 OK
 	MaxHedges         int           // staged default 1, maximum 2
-	HedgeBudget       *CoverHedgeBudget
+	// MaxTotalBudget caps how far active body progress may extend TotalBudget
+	// while real payload chunks keep arriving. Zero defaults to
+	// DefaultCoverMaxTotalBudget when CoverFetchOptions.TotalBudget is also
+	// zero, or CoverFetchOptions.TotalBudget when an explicit base budget is
+	// supplied without opting into progress extension.
+	MaxTotalBudget time.Duration
+	HedgeBudget    *CoverHedgeBudget
 	// OnFetchStats runs once per attempted candidate URL, including failures.
 	OnFetchStats func(CoverFetchStats)
 }

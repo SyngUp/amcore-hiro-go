@@ -402,3 +402,122 @@ func TestCoverWeakNetworkSteadyTransferNoHedgeOrAttemptKill(t *testing.T) {
 		t.Fatalf("expected 1 unhedged attempt and healthy IP, got hits=%d stats=%+v bad=%v", hits.Load(), stats, edge.IsBadIP(artHost, ipA))
 	}
 }
+
+func TestCoverFetchOptionsResolvedMaxTotalBudget(t *testing.T) {
+	t.Parallel()
+	if got := resolveCoverMaxTotalBudget(0, DefaultCoverTotalBudget, 0); got != DefaultCoverMaxTotalBudget {
+		t.Fatalf("default max budget = %s, want %s", got, DefaultCoverMaxTotalBudget)
+	}
+	if got := resolveCoverMaxTotalBudget(5*time.Second, 5*time.Second, 0); got != 5*time.Second {
+		t.Fatalf("explicit TotalBudget max budget = %s, want 5s", got)
+	}
+	if got := resolveCoverMaxTotalBudget(10*time.Second, 10*time.Second, 3*time.Second); got != 10*time.Second {
+		t.Fatalf("clamped max budget = %s, want 10s", got)
+	}
+	if got := resolveCoverMaxTotalBudget(10*time.Second, 10*time.Second, 45*time.Second); got != 45*time.Second {
+		t.Fatalf("explicit max budget = %s, want 45s", got)
+	}
+}
+
+func TestCoverProgressExtendsBudgetUpToMaxTotalBudget(t *testing.T) {
+	t.Parallel()
+	const totalBytes = 640 << 10 // 10 x 64 KiB chunks over ~500ms (> 260ms TotalBudget, < 1.5s MaxTotalBudget)
+	srv := artServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", fmt.Sprint(totalBytes))
+		w.Header().Set("Content-Type", "image/png")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		chunk := make([]byte, 64<<10)
+		for sent := 0; sent < totalBytes; sent += len(chunk) {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(50 * time.Millisecond):
+				if _, err := w.Write(chunk); err != nil {
+					return
+				}
+				w.(http.Flusher).Flush()
+			}
+		}
+	})
+	edge := artEdge(t, map[string]*httptest.Server{ipA: srv}, ipA)
+	start := time.Now()
+	data, ct, err := FetchCoverWithPolicy(t.Context(), edge, []string{artURL}, CoverFetchOptions{
+		TotalBudget:    260 * time.Millisecond,
+		AttemptTimeout: 200 * time.Millisecond,
+		StallTimeout:   180 * time.Millisecond,
+		Size:           "5000x5000",
+	}, CoverPolicy{StagedHedging: true, MaxTotalBudget: 1500 * time.Millisecond})
+	if err != nil || len(data) != totalBytes || ct != "image/png" {
+		t.Fatalf("FetchCoverWithPolicy = (%d bytes, %q, %v), want (%d, image/png, nil)", len(data), ct, err, totalBytes)
+	}
+	if elapsed := time.Since(start); elapsed < 350*time.Millisecond {
+		t.Fatalf("elapsed = %s, want > TotalBudget (260ms) to verify progress extension", elapsed)
+	}
+	if edge.IsBadIP(artHost, ipA) {
+		t.Fatal("healthy slow IP was marked bad after progress-extended transfer")
+	}
+}
+
+func TestCoverProgressBudgetCapsAtMaxTotalBudget(t *testing.T) {
+	t.Parallel()
+	const totalBytes = 2 << 20 // keeps streaming past MaxTotalBudget (550ms)
+	srv := artServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", fmt.Sprint(totalBytes))
+		w.Header().Set("Content-Type", "image/png")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		chunk := make([]byte, 64<<10)
+		for sent := 0; sent < totalBytes; sent += len(chunk) {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(50 * time.Millisecond):
+				if _, err := w.Write(chunk); err != nil {
+					return
+				}
+				w.(http.Flusher).Flush()
+			}
+		}
+	})
+	edge := artEdge(t, map[string]*httptest.Server{ipA: srv}, ipA)
+	start := time.Now()
+	_, _, err := FetchCoverWithPolicy(t.Context(), edge, []string{artURL}, CoverFetchOptions{
+		TotalBudget:    220 * time.Millisecond,
+		AttemptTimeout: 180 * time.Millisecond,
+		StallTimeout:   150 * time.Millisecond,
+		Size:           "5000x5000",
+	}, CoverPolicy{StagedHedging: true, MaxTotalBudget: 550 * time.Millisecond})
+	elapsed := time.Since(start)
+	if !errors.Is(err, ErrCoverTimeout) {
+		t.Fatalf("FetchCoverWithPolicy err = %v, want ErrCoverTimeout", err)
+	}
+	if elapsed < 450*time.Millisecond || elapsed > 1200*time.Millisecond {
+		t.Fatalf("elapsed = %s, want near MaxTotalBudget (550ms)", elapsed)
+	}
+	if edge.IsBadIP(artHost, ipA) {
+		t.Fatal("actively streaming IP must not be marked bad when MaxTotalBudget expires")
+	}
+}
+
+func TestCoverIdleOrHeaderHangStillStopsAtBaseTotalBudget(t *testing.T) {
+	t.Parallel()
+	srv := artServer(t, func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	})
+	edge := artEdge(t, map[string]*httptest.Server{ipA: srv}, ipA)
+	start := time.Now()
+	_, _, err := FetchCoverWithPolicy(t.Context(), edge, []string{artURL}, CoverFetchOptions{
+		TotalBudget:    220 * time.Millisecond,
+		AttemptTimeout: time.Second,
+		StallTimeout:   time.Second,
+		Size:           "5000x5000",
+	}, CoverPolicy{StagedHedging: true, MaxTotalBudget: 2 * time.Second})
+	elapsed := time.Since(start)
+	if !errors.Is(err, ErrCoverTimeout) {
+		t.Fatalf("FetchCoverWithPolicy err = %v, want ErrCoverTimeout", err)
+	}
+	if elapsed < 180*time.Millisecond || elapsed > 600*time.Millisecond {
+		t.Fatalf("header hang waited %s, want stop near base TotalBudget (220ms) instead of MaxTotalBudget (2s)", elapsed)
+	}
+}
