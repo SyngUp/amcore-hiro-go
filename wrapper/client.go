@@ -446,9 +446,13 @@ func NewClient(cfg Config, options ...ClientOption) (*Client, error) {
 			if len(via) >= 10 {
 				return errors.New("stopped after 10 redirects")
 			}
-			if !sameOrigin(base, req.URL) {
+			if req.URL == nil || req.URL.User != nil || !sameOrigin(base, req.URL) {
 				req.Header.Del("Authorization")
-				return fmt.Errorf("%w: refusing cross-origin redirect to %s", ErrWrapperResponse, RedactAddress(req.URL.String()))
+				target := ""
+				if req.URL != nil {
+					target = RedactAddress(req.URL.String())
+				}
+				return fmt.Errorf("%w: refusing unsafe redirect to %s", ErrWrapperResponse, target)
 			}
 			if c.customHTTP != nil && c.customHTTP.CheckRedirect != nil {
 				return c.customHTTP.CheckRedirect(req, via)
@@ -953,6 +957,20 @@ func (c *Client) WebPlayback(ctx context.Context, adamID string) (ampapi.WebPlay
 	if video.HLSPlaylistURL == "" {
 		return ampapi.WebPlaybackVideo{}, fmt.Errorf("%w: remote wrapper /webplayback returned empty m3u8", ErrWrapperResponse)
 	}
+	allowLoopback := c.allowLoopbackReturnedURLs()
+	if err := validateReturnedURL(video.HLSPlaylistURL, allowLoopback); err != nil {
+		return ampapi.WebPlaybackVideo{}, fmt.Errorf("%w: remote wrapper /webplayback returned unsafe m3u8 URL: %v", ErrWrapperResponse, err)
+	}
+	if video.KeyServerURL != "" {
+		if err := validateReturnedURL(video.KeyServerURL, allowLoopback); err != nil {
+			return ampapi.WebPlaybackVideo{}, fmt.Errorf("%w: remote wrapper /webplayback returned unsafe keyServerUrl: %v", ErrWrapperResponse, err)
+		}
+	}
+	if video.KeyCertURL != "" {
+		if err := validateReturnedURL(video.KeyCertURL, allowLoopback); err != nil {
+			return ampapi.WebPlaybackVideo{}, fmt.Errorf("%w: remote wrapper /webplayback returned unsafe keyCertUrl: %v", ErrWrapperResponse, err)
+		}
+	}
 	c.webPlaybacks.putIfValid(tok, cacheKey, adamID, video)
 	return video, nil
 }
@@ -1055,6 +1073,17 @@ func (c *Client) MVFairPlayKey(ctx context.Context, adamID, keyURI string, opts 
 	}
 	keyServer := strings.TrimSpace(opts.KeyServerURL)
 	keyCert := strings.TrimSpace(opts.KeyCertURL)
+	allowLoopback := c.allowLoopbackReturnedURLs()
+	if keyServer != "" {
+		if err := validateReturnedURL(keyServer, allowLoopback); err != nil {
+			return nil, fmt.Errorf("remote wrapper /key: invalid keyServerUrl: %w", err)
+		}
+	}
+	if keyCert != "" {
+		if err := validateReturnedURL(keyCert, allowLoopback); err != nil {
+			return nil, fmt.Errorf("remote wrapper /key: invalid keyCertUrl: %w", err)
+		}
+	}
 	region := RegionFromContext(ctx)
 
 	cacheKey := mvKeyCacheKey{
@@ -1268,11 +1297,21 @@ func (c *Client) Classic(ctx context.Context, adamID string, opts ClassicOptions
 		return nil, err
 	}
 
+	allowLoopback := c.allowLoopbackReturnedURLs()
 	assets := make([]classic.ClassicAsset, 0, len(body.Assets))
 	for _, wa := range body.Assets {
 		urlStr := strings.TrimSpace(wa.URL)
 		if urlStr == "" {
 			continue
+		}
+		if err := validateReturnedURL(urlStr, allowLoopback); err != nil {
+			return nil, fmt.Errorf("%w: remote wrapper /classic returned unsafe asset url: %v", ErrWrapperResponse, err)
+		}
+		artworkURL := strings.TrimSpace(wa.ArtworkURL)
+		if artworkURL != "" {
+			if err := validateReturnedURL(artworkURL, allowLoopback); err != nil {
+				return nil, fmt.Errorf("%w: remote wrapper /classic returned unsafe artworkUrl: %v", ErrWrapperResponse, err)
+			}
 		}
 		trackKeys := make(map[string]classic.TrackKey, len(wa.Keys))
 		for rawName, wk := range wa.Keys {
@@ -1312,7 +1351,7 @@ func (c *Client) Classic(ctx context.Context, adamID string, opts ClassicOptions
 			TrackKeys:     trackKeys,
 			Chunks:        chunks,
 			Metadata:      maps.Clone(wa.Metadata),
-			ArtworkURL:    strings.TrimSpace(wa.ArtworkURL),
+			ArtworkURL:    artworkURL,
 		}
 		if !asset.HasKeyMaterial() {
 			continue
@@ -1574,10 +1613,14 @@ func (c *Client) M3U8(ctx context.Context, adamID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if body.M3U8 != "" {
-		c.m3u8s.put(adamID, body.M3U8)
+	m3u8URL := strings.TrimSpace(body.M3U8)
+	if m3u8URL != "" {
+		if err := validateReturnedURL(m3u8URL, c.allowLoopbackReturnedURLs()); err != nil {
+			return "", fmt.Errorf("%w: remote wrapper /m3u8 returned unsafe m3u8 URL: %v", ErrWrapperResponse, err)
+		}
+		c.m3u8s.put(adamID, m3u8URL)
 	}
-	return body.M3U8, nil
+	return m3u8URL, nil
 }
 
 // InvalidateM3U8 evicts adamID's cached master playlist URL.
