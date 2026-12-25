@@ -87,21 +87,52 @@ func isCurrentWebKit() bool {
 	return isWebKitBrowser(nav.Get("vendor").String(), nav.Get("userAgent").String())
 }
 
-// configureAudioSession declares media playback intent on browsers supporting
-// the Audio Session API (Safari 16.4+), bypassing iOS's hardware silent switch.
-func configureAudioSession() {
-	defer func() { _ = recover() }()
+var pageAudioSession browserAudioSession
+
+func navigatorAudioSession() js.Value {
 	nav := js.Global().Get("navigator")
 	if !nav.Truthy() {
-		return
+		return js.Undefined()
 	}
 	session := nav.Get("audioSession")
 	if !session.Truthy() {
+		return js.Undefined()
+	}
+	return session
+}
+
+func applyBrowserAudioSession(next func(current string) string) {
+	defer func() { _ = recover() }()
+	session := navigatorAudioSession()
+	if !session.Truthy() {
 		return
 	}
-	if session.Get("type").String() != "playback" {
-		session.Set("type", "playback")
+	cur := session.Get("type").String()
+	if target := next(cur); target != "" && target != cur {
+		session.Set("type", target)
 	}
+}
+
+// configureAudioSession declares media playback intent on browsers supporting
+// the Audio Session API (Safari 16.4+), bypassing iOS's hardware silent switch.
+func configureAudioSession() {
+	applyBrowserAudioSession(pageAudioSession.requestPlayback)
+}
+
+func releasePlaybackAudioSession() {
+	applyBrowserAudioSession(pageAudioSession.releasePlayback)
+}
+
+func beginCaptureAudioSession() {
+	applyBrowserAudioSession(pageAudioSession.beginCapture)
+}
+
+func endCaptureAudioSession() {
+	applyBrowserAudioSession(pageAudioSession.endCapture)
+}
+
+func restorePlaybackAudioSessionIfIdle() {
+	applyBrowserAudioSession(pageAudioSession.restorePlaybackIfIdle)
 }
 
 // ignorePromiseRejection attaches Function.prototype as a CSP-safe no-op catch
@@ -378,6 +409,7 @@ func CloseBrowser() {
 	browser.Lock()
 	defer browser.Unlock()
 	closeBrowserLocked()
+	releasePlaybackAudioSession()
 }
 
 func closeBrowserLocked() {

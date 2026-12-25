@@ -97,16 +97,17 @@ func startCapture(opts CaptureOptions) (func(), error) {
 	}
 
 	var (
-		stopped     atomic.Bool
-		mu          sync.Mutex
-		stream      js.Value
-		audioCtx    js.Value
-		sourceNode  js.Value
-		workletNode js.Value
-		scriptNode  js.Value
-		silentGain  js.Value
-		blobURL     string
-		funcs       []js.Func
+		stopped       atomic.Bool
+		sessionActive atomic.Bool
+		mu            sync.Mutex
+		stream        js.Value
+		audioCtx      js.Value
+		sourceNode    js.Value
+		workletNode   js.Value
+		scriptNode    js.Value
+		silentGain    js.Value
+		blobURL       string
+		funcs         []js.Func
 	)
 
 	addFunc := func(fn js.Func) js.Func {
@@ -163,6 +164,9 @@ func startCapture(opts CaptureOptions) (func(), error) {
 		}
 		for _, f := range rel {
 			f.Release()
+		}
+		if sessionActive.Swap(false) {
+			endCaptureAudioSession()
 		}
 	}
 
@@ -223,6 +227,9 @@ func startCapture(opts CaptureOptions) (func(), error) {
 				for i := range tracks.Length() {
 					tracks.Index(i).Call("stop")
 				}
+			}
+			if !isSystem {
+				restorePlaybackAudioSessionIfIdle()
 			}
 			return nil
 		}
@@ -369,6 +376,26 @@ func startCapture(opts CaptureOptions) (func(), error) {
 		return nil
 	}))
 
-	mediaDevices.Call(method, constraints).Call("then", onStream, onStreamErr)
+	if !isSystem {
+		sessionActive.Store(true)
+		beginCaptureAudioSession()
+	}
+	var callErr error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if e, ok := r.(js.Error); ok {
+					callErr = e
+					return
+				}
+				panic(r)
+			}
+		}()
+		mediaDevices.Call(method, constraints).Call("then", onStream, onStreamErr)
+	}()
+	if callErr != nil {
+		stop()
+		return nil, callErr
+	}
 	return stop, nil
 }
