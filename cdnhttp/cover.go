@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -16,9 +17,15 @@ import (
 )
 
 const (
-	// DefaultCoverTotalBudget is the default wall-clock budget for fetching a
-	// cover across speculative hedging, fresh-edge retries, and fallback URLs.
+	// DefaultCoverTotalBudget is the default base wall-clock budget for fetching
+	// a cover across speculative hedging, fresh-edge retries, and fallback URLs
+	// when no active body progress extends it.
 	DefaultCoverTotalBudget = 25 * time.Second
+	// DefaultCoverMaxTotalBudget caps how far active body progress (receiving
+	// real payload chunks without stalling) may extend the cover budget, so
+	// large 5000x5000 PNGs on slow-but-steady links finish without letting dead
+	// edges hang past DefaultCoverTotalBudget.
+	DefaultCoverMaxTotalBudget = 90 * time.Second
 	// DefaultCoverAttemptTimeout bounds a single cover HTTP attempt.
 	DefaultCoverAttemptTimeout = 15 * time.Second
 	// DefaultCoverStallTimeout aborts a cover body read when no bytes arrive.
@@ -183,8 +190,10 @@ func WrapCoverTimeout(size string, cause error) error {
 // Network timeouts, body stalls, and transient 5xx
 // errors NEVER silently downgrade to later candidate URLs: instead FetchCover
 // hedges onto an alternate edge IP after HedgeDelay (default 3s), retries the
-// same URL once on a fresh edge within TotalBudget (default 25s), and returns
-// an error wrapping [ErrCoverTimeout] (or the transient error) if unsuccessful.
+// same URL once on a fresh edge within TotalBudget (default 25s, extending up
+// to DefaultCoverMaxTotalBudget / CoverPolicy.MaxTotalBudget while real body
+// chunks keep arriving), and returns an error wrapping [ErrCoverTimeout] (or
+// the transient error) if unsuccessful.
 func FetchCover(ctx context.Context, edge *EdgeTransport, urls []string, opts CoverFetchOptions) (data []byte, contentType string, err error) {
 	return FetchCoverWithPolicy(ctx, edge, urls, opts, CoverPolicy{})
 }
@@ -197,10 +206,11 @@ func FetchCoverWithPolicy(ctx context.Context, edge *EdgeTransport, urls []strin
 	}
 	policy = policy.resolved()
 	resolved := opts.resolved()
+	maxBudget := resolveCoverMaxTotalBudget(opts.TotalBudget, resolved.TotalBudget, policy.MaxTotalBudget)
 	client := coverClient(edge, resolved)
 
-	budgetCtx, cancelBudget := context.WithTimeout(ctx, resolved.TotalBudget)
-	defer cancelBudget()
+	budget := newCoverBudget(ctx, resolved.TotalBudget, maxBudget)
+	defer budget.stop()
 
 	var (
 		lastURL    string
@@ -214,11 +224,11 @@ func FetchCoverWithPolicy(ctx context.Context, edge *EdgeTransport, urls []strin
 		if ctx.Err() != nil {
 			return nil, "", ctx.Err()
 		}
-		if budgetCtx.Err() != nil {
+		if budget.ctx.Err() != nil {
 			break
 		}
 		lastURL = rawURL
-		body, ct, fetchErr := fetchCoverURL(budgetCtx, ctx, client, rawURL, resolved, policy)
+		body, ct, fetchErr := fetchCoverURL(budget, ctx, client, rawURL, resolved, policy)
 		if fetchErr == nil && len(body) > 0 {
 			return body, ct, nil
 		}
@@ -244,10 +254,14 @@ func FetchCoverWithPolicy(ctx context.Context, edge *EdgeTransport, urls []strin
 	if lastErr == nil && timeoutErr == nil {
 		return nil, "", errors.New("cdnhttp: no cover url available")
 	}
-	if timeoutErr != nil || isCoverTransientTimeout(lastErr) || budgetCtx.Err() != nil {
+	if timeoutErr != nil || isCoverTransientTimeout(lastErr) || budget.timedOut() {
 		cause := timeoutErr
 		if cause == nil {
-			cause = lastErr
+			if budget.timedOut() {
+				cause = context.DeadlineExceeded
+			} else {
+				cause = lastErr
+			}
 		}
 		emitCoverEvent(ctx, CoverEvent{
 			Kind: CoverEventTimeout,
@@ -258,6 +272,117 @@ func FetchCoverWithPolicy(ctx context.Context, edge *EdgeTransport, urls []strin
 		return nil, "", WrapCoverTimeout(resolved.Size, cause)
 	}
 	return nil, "", lastErr
+}
+
+func resolveCoverMaxTotalBudget(rawTotal, resolvedTotal, maxTotal time.Duration) time.Duration {
+	if maxTotal <= 0 {
+		if rawTotal <= 0 {
+			maxTotal = DefaultCoverMaxTotalBudget
+		} else {
+			maxTotal = resolvedTotal
+		}
+	}
+	if maxTotal < resolvedTotal {
+		maxTotal = resolvedTotal
+	}
+	return maxTotal
+}
+
+// coverBudget enforces a base wall-clock budget that may slide forward up to a
+// hard ceiling only while real response body chunks keep arriving.
+type coverBudget struct {
+	ctx      context.Context
+	cancel   context.CancelCauseFunc
+	mu       sync.Mutex
+	timer    *time.Timer
+	deadline time.Time
+	ceiling  time.Time
+	expired  bool
+	stopped  bool
+}
+
+func newCoverBudget(parent context.Context, base, maxBudget time.Duration) *coverBudget {
+	if maxBudget < base {
+		maxBudget = base
+	}
+	now := time.Now()
+	ctx, cancel := context.WithCancelCause(parent)
+	b := &coverBudget{
+		ctx:      ctx,
+		cancel:   cancel,
+		deadline: now.Add(base),
+		ceiling:  now.Add(maxBudget),
+	}
+	b.timer = time.AfterFunc(base, b.onTimeout)
+	return b
+}
+
+func (b *coverBudget) onTimeout() {
+	b.mu.Lock()
+	if b.stopped || b.expired {
+		b.mu.Unlock()
+		return
+	}
+	if rem := time.Until(b.deadline); rem > 0 {
+		b.timer.Reset(rem)
+		b.mu.Unlock()
+		return
+	}
+	b.expired = true
+	b.mu.Unlock()
+	b.cancel(context.DeadlineExceeded)
+}
+
+func (b *coverBudget) extend(window time.Duration) {
+	if b == nil || window <= 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.stopped || b.expired || !b.ceiling.After(b.deadline) {
+		return
+	}
+	next := time.Now().Add(window)
+	if next.After(b.ceiling) {
+		next = b.ceiling
+	}
+	if !next.After(b.deadline) {
+		return
+	}
+	b.deadline = next
+	b.timer.Reset(time.Until(next))
+}
+
+func (b *coverBudget) remaining() time.Duration {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.expired {
+		return 0
+	}
+	return time.Until(b.deadline)
+}
+
+func (b *coverBudget) timedOut() bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.expired
+}
+
+func (b *coverBudget) stop() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.stopped = true
+	b.timer.Stop()
+	b.mu.Unlock()
+	b.cancel(nil)
 }
 
 func coverClient(edge *EdgeTransport, opts CoverFetchOptions) *http.Client {
@@ -301,10 +426,10 @@ type coverResult struct {
 	err     error
 }
 
-func (a *coverAttempt) run(ctx context.Context, client *http.Client, rawURL string, opts CoverFetchOptions) coverResult {
+func (a *coverAttempt) run(ctx context.Context, client *http.Client, rawURL string, opts CoverFetchOptions, budget *coverBudget) coverResult {
 	cp := *client
 	cp.Transport = a
-	data, ct, err := fetchCoverAttempt(ctx, &cp, rawURL, opts, a)
+	data, ct, err := fetchCoverAttempt(ctx, &cp, rawURL, opts, a, budget)
 	if err == nil && len(data) == 0 {
 		err = errors.New("cdnhttp: empty cover response")
 	}
@@ -341,9 +466,10 @@ func nextUntriedCoverIndex(route *coverRoute, attempts []*coverAttempt) (int, bo
 }
 
 func fetchCoverURL(
-	budgetCtx, callerCtx context.Context, client *http.Client,
+	budget *coverBudget, callerCtx context.Context, client *http.Client,
 	rawURL string, opts CoverFetchOptions, p CoverPolicy,
 ) (data []byte, ct string, err error) {
+	budgetCtx := budget.ctx
 	started := time.Now()
 	stats := CoverFetchStats{Size: opts.Size}
 	if u, e := url.Parse(rawURL); e == nil {
@@ -353,7 +479,7 @@ func fetchCoverURL(
 		defer func() {
 			stats.Total = time.Since(started)
 			stats.Bytes = len(data)
-			stats.TimedOut = isCoverTransientTimeout(err) || errors.Is(budgetCtx.Err(), context.DeadlineExceeded)
+			stats.TimedOut = isCoverTransientTimeout(err) || budget.timedOut()
 			p.OnFetchStats(stats)
 		}()
 	}
@@ -407,7 +533,7 @@ func fetchCoverURL(
 			stats.Retries++
 		}
 		go func() {
-			res := a.run(ctx, client, rawURL, opts)
+			res := a.run(ctx, client, rawURL, opts, budget)
 			if a.hedge {
 				p.HedgeBudget.Release()
 			}
@@ -498,7 +624,7 @@ func fetchCoverURL(
 			if errors.As(err, &status) && status.urlUnavailable() {
 				continue
 			}
-			if deadline, ok := budgetCtx.Deadline(); ok && time.Until(deadline) <= min(time.Second, opts.TotalBudget/5) {
+			if budget.remaining() <= min(time.Second, opts.TotalBudget/5) {
 				continue
 			}
 			retryBase := sample
@@ -550,6 +676,7 @@ func fetchCoverAttempt(
 	rawURL string,
 	opts CoverFetchOptions,
 	a *coverAttempt,
+	budget *coverBudget,
 ) ([]byte, string, error) {
 	if rawURL == "" {
 		return nil, "", errors.New("cdnhttp: empty cover url")
@@ -598,6 +725,8 @@ func fetchCoverAttempt(
 	if err != nil {
 		if cause := context.Cause(attemptCtx); errors.Is(cause, errCoverAttemptTimeout) {
 			return nil, "", fmt.Errorf("cdnhttp: cover exceeded %s: %w", opts.AttemptTimeout, errCoverAttemptTimeout)
+		} else if errors.Is(cause, context.DeadlineExceeded) {
+			return nil, "", context.DeadlineExceeded
 		}
 		return nil, "", err
 	}
@@ -612,7 +741,7 @@ func fetchCoverAttempt(
 	if resp.StatusCode == http.StatusOK {
 		a.startBody(resp.ContentLength)
 	}
-	data, err := readCoverBodyWithStall(attemptCtx, cancelAttempt, resp.Body, opts.MaxBytes, opts.StallTimeout, opts.AttemptTimeout, attemptTimer, a)
+	data, err := readCoverBodyWithStall(attemptCtx, cancelAttempt, resp.Body, opts.MaxBytes, opts.StallTimeout, opts.AttemptTimeout, attemptTimer, a, budget)
 	if err != nil {
 		return nil, "", err
 	}
@@ -629,6 +758,7 @@ func readCoverBodyWithStall(
 	stall, attemptTimeout time.Duration,
 	attemptTimer *time.Timer,
 	a *coverAttempt,
+	budget *coverBudget,
 ) ([]byte, error) {
 	var stallTimer *time.Timer
 	var resetInterval time.Duration
@@ -642,6 +772,7 @@ func readCoverBodyWithStall(
 		lastReset = time.Now()
 	}
 
+	budgetExtendWindow := max(attemptTimeout, stall)
 	var buf bytes.Buffer
 	var sinceExtend int64
 	chunk := make([]byte, coverReadBufferBytes)
@@ -654,11 +785,16 @@ func readCoverBodyWithStall(
 			buf.Write(chunk[:n])
 			a.progress(n)
 			sinceExtend += int64(n)
-			if attemptTimer != nil && attemptTimeout > 0 && sinceExtend >= coverProgressExtendBytes {
+			if sinceExtend >= coverProgressExtendBytes {
 				// Do not cut off a large 5000x5000 PNG mid-stream while real
-				// chunks keep arriving; StallTimeout and TotalBudget still bound
-				// hangs and overall caller wait.
-				attemptTimer.Reset(attemptTimeout)
+				// chunks keep arriving; StallTimeout and MaxTotalBudget still
+				// bound hangs and overall caller wait.
+				if attemptTimer != nil && attemptTimeout > 0 {
+					attemptTimer.Reset(attemptTimeout)
+				}
+				if budget != nil && budgetExtendWindow > 0 {
+					budget.extend(budgetExtendWindow)
+				}
 				sinceExtend = 0
 			}
 			if stallTimer != nil {
@@ -678,6 +814,8 @@ func readCoverBodyWithStall(
 				return nil, fmt.Errorf("cdnhttp: cover stalled (no bytes for %s): %w", stall, errCoverStalled)
 			case errors.Is(cause, errCoverAttemptTimeout):
 				return nil, fmt.Errorf("cdnhttp: cover body exceeded %s: %w", attemptTimeout, errCoverAttemptTimeout)
+			case errors.Is(cause, context.DeadlineExceeded):
+				return nil, context.DeadlineExceeded
 			default:
 				return nil, err
 			}
