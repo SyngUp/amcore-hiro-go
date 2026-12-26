@@ -254,3 +254,99 @@ func TestSearchRechecksDeveloperWithoutReplayingSamePair(t *testing.T) {
 		t.Fatalf("calls=%d err=%v", calls.Load(), err)
 	}
 }
+
+func TestSearchMappedWithLyricHighlights(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("platform") != "web" || q.Get("format[resources]") != "map" ||
+			q.Get("omit[resource]") != "autos" || q.Get("fields[artists]") != mappedArtistFields ||
+			q.Get("fields[albums]") != mappedAlbumFields || q.Get("with") != "lyricHighlights,lyrics" {
+			t.Errorf("unexpected mapped+lyrics query: %s", r.URL.RawQuery)
+		}
+		io.WriteString(w, `{
+			"results":{
+				"songs":{
+					"next":"/v1/catalog/jp/search?offset=6&types=songs",
+					"data":[
+						{"id":"10","type":"songs","meta":{"snippets":[{"kind":"lyric","text":"<mark>騒がしい日々</mark>に笑えない君に"}]}},
+						{"id":"11","type":"songs","meta":{"snippets":[{"kind":"other","text":"ignore"}]}}
+					]
+				}
+			},
+			"resources":{
+				"songs":{
+					"10":{"id":"10","type":"songs","attributes":{"name":"夜に駆ける","audioTraits":["lossless"]}},
+					"11":{"id":"11","type":"songs","attributes":{"name":"群青"}}
+				}
+			}
+		}`)
+	}))
+	defer srv.Close()
+	c := NewClient(Config{
+		APIBase: srv.URL, AllowInsecureHTTP: true, OmitDefaultLanguage: true,
+		DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) {
+			return "dev", time.Now().Add(time.Hour), nil
+		},
+	})
+	res, err := c.Search(t.Context(), "jp", "騒がしい日々", SearchOptions{
+		Types:           []string{"songs", "albums"},
+		Limit:           6,
+		Mapped:          true,
+		LyricHighlights: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	songs := res.Results["songs"]
+	if songs == nil || len(songs.Data) != 2 || songs.NextOffset != 6 {
+		t.Fatalf("songs group = %+v", songs)
+	}
+	if got := songs.Data[0].Meta.LyricSnippet(); got != "騒がしい日々に笑えない君に" {
+		t.Fatalf("LyricSnippet[0] = %q, want stripped text", got)
+	}
+	if got := songs.Data[1].Meta.LyricSnippet(); got != "" {
+		t.Fatalf("LyricSnippet[1] = %q, want empty", got)
+	}
+	if resolved := res.Resolve(songs.Data[0]); resolved == nil || resolved.Attrs().Name != "夜に駆ける" {
+		t.Fatalf("resolved[0] = %+v", resolved)
+	}
+}
+
+func TestSearchSuggestions(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		q := r.URL.Query()
+		if r.URL.Path != "/v1/catalog/jp/search/suggestions" || q.Get("term") != "yoas" ||
+			q.Get("kinds") != "terms" || q.Get("limit") != "5" || q.Get("l") != "ja-JP" {
+			t.Errorf("unexpected suggestions request: %s", r.URL)
+		}
+		io.WriteString(w, `{"results":{"suggestions":[
+			{"displayTerm":"yoasobi","searchTerm":"yoasobi"},
+			{"displayTerm":"YOASOBI","searchTerm":"yoasobi"},
+			{"displayTerm":"","searchTerm":"yoasobi 怪物"},
+			{"displayTerm":"   ","searchTerm":""}
+		]}}`)
+	}))
+	defer srv.Close()
+	c := NewClient(Config{
+		APIBase: srv.URL, EdgeAPIBase: srv.URL, AllowInsecureHTTP: true, Language: "ja-JP",
+		DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) {
+			return "dev", time.Now().Add(time.Hour), nil
+		},
+	})
+	// Blank term does not hit the network.
+	empty, err := c.SearchSuggestions(t.Context(), "jp", "   ", SearchSuggestionsOptions{})
+	if err != nil || len(empty) != 0 || calls.Load() != 0 {
+		t.Fatalf("blank term = %v, %v, calls=%d", empty, err, calls.Load())
+	}
+	got, err := c.SearchSuggestions(t.Context(), "JP", "  yoas  ", SearchSuggestionsOptions{Limit: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != "yoasobi" || got[1] != "yoasobi 怪物" {
+		t.Fatalf("suggestions = %v", got)
+	}
+}

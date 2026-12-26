@@ -199,12 +199,38 @@ type LibraryPinMeta struct {
 	PositionUUID string `json:"positionUUID"`
 }
 
+// SearchSnippet is a single search match highlight returned on a search hit's
+// meta (for example, a matched lyric line when with=lyricHighlights,lyrics is
+// requested).
+type SearchSnippet struct {
+	Kind string `json:"kind"`
+	Text string `json:"text"`
+}
+
 // ResourceMeta holds per-pointer metadata such as track popularity,
-// recommendation reason, or library pin position.
+// recommendation reason, library pin position, or search match snippets.
 type ResourceMeta struct {
 	Popularity float64         `json:"popularity"`
 	Reason     DisplayText     `json:"reason"`
 	LibraryPin *LibraryPinMeta `json:"libraryPin"`
+	Snippets   []SearchSnippet `json:"snippets,omitempty"`
+}
+
+// LyricSnippet returns the first non-empty lyric match highlight in plain text
+// (with any HTML <mark> tags stripped), or "" when absent.
+func (m *ResourceMeta) LyricSnippet() string {
+	if m == nil {
+		return ""
+	}
+	for _, s := range m.Snippets {
+		if !strings.EqualFold(strings.TrimSpace(s.Kind), "lyric") {
+			continue
+		}
+		if clean := strings.Join(strings.Fields(StripHTML(s.Text)), " "); clean != "" {
+			return clean
+		}
+	}
+	return ""
 }
 
 // Ref is a lightweight JSON:API resource identifier pointing into Document.Resources.

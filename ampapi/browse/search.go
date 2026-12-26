@@ -4,9 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"net/url"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
@@ -206,43 +204,11 @@ func (c *Client) SearchSuggestions(ctx context.Context, storefront, term string,
 	if !ampapi.ValidStorefront(sf) {
 		return nil, fmt.Errorf("browse: invalid storefront %q", storefront)
 	}
-	limit := opts.Limit
-	if limit <= 0 {
-		limit = 10
-	}
-	params := url.Values{
-		"term":  {term},
-		"kinds": {"terms"},
-		"limit": {strconv.Itoa(limit)},
-	}
-	if lang := c.resolveLang(opts.Language); lang != "" {
-		params.Set("l", lang)
-	}
-	var resp struct {
-		Results struct {
-			Suggestions []struct {
-				DisplayTerm string `json:"displayTerm"`
-				SearchTerm  string `json:"searchTerm"`
-			} `json:"suggestions"`
-		} `json:"results"`
-	}
-	err := c.api.DoJSON(ctx, ampapi.RequestOptions{
-		Method:                 http.MethodGet,
-		PathOrURL:              fmt.Sprintf("/v1/catalog/%s/search/suggestions", sf),
-		Query:                  params,
-		MediaUserToken:         opts.MediaUserToken,
-		AllowAnonymousFallback: opts.MediaUserToken != "",
-	}, &resp)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]string, 0, len(resp.Results.Suggestions))
-	for _, s := range resp.Results.Suggestions {
-		if t := firstNonEmpty(s.DisplayTerm, s.SearchTerm); t != "" {
-			out = append(out, t)
-		}
-	}
-	return out, nil
+	return c.api.SearchSuggestions(ctx, sf, term, ampapi.SearchSuggestionsOptions{
+		Limit:          opts.Limit,
+		Language:       c.resolveLang(opts.Language),
+		MediaUserToken: opts.MediaUserToken,
+	})
 }
 
 // SearchLanding fetches the browse categories shown before typing a search term

@@ -4,14 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 )
 
 const (
-	defaultSearchTypes = "songs,albums,playlists,artists"
-	bubbleSearchTypes  = "activities,albums,apple-curators,artists,curators,editorial-items,music-movies,music-videos,playlists,record-labels,songs,stations,tv-episodes,uploaded-videos"
+	defaultSearchTypes      = "songs,albums,playlists,artists"
+	bubbleSearchTypes       = "activities,albums,apple-curators,artists,curators,editorial-items,music-movies,music-videos,playlists,record-labels,songs,stations,tv-episodes,uploaded-videos"
+	mappedArtistFields      = "name,url,artwork,genreNames"
+	mappedAlbumFields       = "name,artistName,artistUrl,artwork,releaseDate,genreNames,trackCount,contentRating,isMasteredForItunes,audioTraits,isSingle,isCompilation,url,copyright,recordLabel,upc"
+	defaultSuggestionsLimit = 10
 )
 
 // SearchOptions selects one page of catalog search results.
@@ -23,8 +27,12 @@ type SearchOptions struct {
 	Groups        []string
 	ServerBubbles bool
 	// Mapped requests the web player's resource map instead of inline
-	// resources. ServerBubbles implies Mapped.
+	// resources, along with pruned artist/album fields and omit[resource]=autos.
+	// ServerBubbles implies Mapped.
 	Mapped bool
+	// LyricHighlights asks Apple to attach matched lyric snippets (meta.snippets)
+	// via with=lyricHighlights,lyrics.
+	LyricHighlights bool
 	// Limit is per group (default 25, or 21 for server bubbles).
 	Limit  int
 	Offset int
@@ -136,23 +144,107 @@ func (opts SearchOptions) request(sf, term string) RequestOptions {
 			q.Set("extend[songs]", "extendedAssetUrls,inLibrary")
 		}
 	} else {
+		needAlbums := false
 		for typ := range strings.SplitSeq(types, ",") {
 			switch typ {
 			case "songs":
 				q.Set("include[songs]", "albums,artists")
+				needAlbums = true
 			case "albums":
 				q.Set("include[albums]", "artists")
+				needAlbums = true
 			case "music-videos":
 				q.Set("include[music-videos]", "albums,artists")
+				needAlbums = true
+			}
+		}
+		if opts.Mapped {
+			q.Set("omit[resource]", "autos")
+			q.Set("fields[artists]", mappedArtistFields)
+			if needAlbums {
+				q.Set("fields[albums]", mappedAlbumFields)
 			}
 		}
 		if opts.MediaUserToken != "" {
 			ensureCSVQueryToken(q, "extend", "inLibrary")
 		}
 	}
+	if opts.LyricHighlights {
+		ensureCSVQueryToken(q, "with", "lyricHighlights")
+		ensureCSVQueryToken(q, "with", "lyrics")
+	}
 	return RequestOptions{
 		PathOrURL:      "/v1/catalog/" + sf + "/search",
 		Query:          q,
 		MediaUserToken: opts.MediaUserToken,
 	}
+}
+
+// SearchSuggestionsOptions configures Client.SearchSuggestions.
+type SearchSuggestionsOptions struct {
+	// Limit bounds the number of suggestion terms requested (default 10).
+	Limit int
+	// Language overrides Client.Language. If both are empty, Apple chooses.
+	Language string
+	// MediaUserToken is optional; anonymous fallback is always enabled when set.
+	MediaUserToken string
+}
+
+// SearchSuggestions fetches autocomplete search terms from
+// /v1/catalog/{storefront}/search/suggestions (edge-eligible when anonymous).
+func (c *Client) SearchSuggestions(ctx context.Context, storefront, term string, opts SearchSuggestionsOptions) ([]string, error) {
+	term = strings.Join(strings.Fields(term), " ")
+	if term == "" {
+		return []string{}, nil
+	}
+	sf := strings.ToLower(strings.TrimSpace(storefront))
+	if !ValidStorefront(sf) {
+		return nil, fmt.Errorf("ampapi: invalid storefront %q", storefront)
+	}
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = defaultSuggestionsLimit
+	}
+	params := url.Values{
+		"term":  {term},
+		"kinds": {"terms"},
+		"limit": {strconv.Itoa(limit)},
+	}
+	if lang := firstNonEmpty(strings.TrimSpace(opts.Language), c.Language()); lang != "" {
+		params.Set("l", lang)
+	}
+	userToken := strings.TrimSpace(opts.MediaUserToken)
+	var resp struct {
+		Results struct {
+			Suggestions []struct {
+				DisplayTerm string `json:"displayTerm"`
+				SearchTerm  string `json:"searchTerm"`
+			} `json:"suggestions"`
+		} `json:"results"`
+	}
+	err := c.DoJSON(ctx, RequestOptions{
+		Method:                 http.MethodGet,
+		PathOrURL:              "/v1/catalog/" + sf + "/search/suggestions",
+		Query:                  params,
+		MediaUserToken:         userToken,
+		AllowAnonymousFallback: userToken != "",
+	}, &resp)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(resp.Results.Suggestions))
+	seen := make(map[string]struct{}, len(resp.Results.Suggestions))
+	for _, s := range resp.Results.Suggestions {
+		t := strings.TrimSpace(firstNonEmpty(s.DisplayTerm, s.SearchTerm))
+		if t == "" {
+			continue
+		}
+		key := strings.ToLower(t)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, t)
+	}
+	return out, nil
 }
