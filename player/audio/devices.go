@@ -303,9 +303,10 @@ func commitRoute(r route, job *routeChange, d device, rate int, layout speakerLa
 		info.Channels, info.ChannelMask = layout.channels(), uint32(layout)
 	}
 	mu.Lock()
-	defer mu.Unlock()
+	startDispatch := false
 	if job != nil {
 		if pending != job {
+			mu.Unlock()
 			return false
 		}
 		if job.ctx.Err() != nil {
@@ -313,6 +314,7 @@ func commitRoute(r route, job *routeChange, d device, rate int, layout speakerLa
 		}
 		pending = nil
 		if err != nil {
+			mu.Unlock()
 			job.done <- err
 			return false
 		}
@@ -334,17 +336,26 @@ func commitRoute(r route, job *routeChange, d device, rate int, layout speakerLa
 			wanted, wantedLayout = defaultRate, job.initial
 		}
 		status = info
+		startDispatch = recordErrLocked(nil, status)
 		job.done <- nil
 	} else {
 		if selected != r {
+			mu.Unlock()
 			return false
 		}
 		status = info
+		if err == nil {
+			startDispatch = recordErrLocked(nil, status)
+		}
+	}
+	mu.Unlock()
+	if startDispatch {
+		go dispatchErrNotifications()
 	}
 	return true
 }
 
-func setFallbackStatus(deviceID string, rate int, layout speakerLayout, err error) {
+func setFallbackOutputErr(deviceID string, rate int, layout speakerLayout, err error) {
 	mu.Lock()
 	status = OutputStatus{
 		DeviceID:    deviceID,
@@ -355,16 +366,24 @@ func setFallbackStatus(deviceID string, rate int, layout speakerLayout, err erro
 		Fallback:    true,
 		Error:       errString(err),
 	}
+	start := recordErrLocked(err, status)
 	mu.Unlock()
+	if start {
+		go dispatchErrNotifications()
+	}
 }
 
-func setErrorStatus(deviceID string, err error) {
+func setDeviceOutputErr(deviceID string, err error) {
 	mu.Lock()
 	status = OutputStatus{
 		DeviceID: deviceID,
 		Error:    errString(err),
 	}
+	start := recordErrLocked(err, status)
 	mu.Unlock()
+	if start {
+		go dispatchErrNotifications()
+	}
 }
 
 func routeClosed() {

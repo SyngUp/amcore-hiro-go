@@ -91,6 +91,57 @@ pcm.!default {
 `,
 			want: "dmix",
 		},
+		{
+			name: "nested pcm block with !default",
+			src: `
+pcm {
+    !default {
+        type null
+    }
+}
+`,
+			want: "null",
+		},
+		{
+			name: "nested pcm block with default alias",
+			src: `
+pcm {
+    default "hw"
+}
+`,
+			want: "hw",
+		},
+		{
+			name: "nested pcm block with !default.type",
+			src: `
+pcm {
+    !default.type = pulse
+}
+`,
+			want: "pulse",
+		},
+		{
+			name: "nested ctl block ignored and hooks skipped",
+			src: `
+@hooks [
+    {
+        func load
+        files [ "/etc/alsa/conf.d" ]
+    }
+]
+ctl {
+    !default {
+        type pipewire
+    }
+}
+pcm {
+    !default {
+        type null
+    }
+}
+`,
+			want: "null",
+		},
 	}
 
 	for _, tc := range cases {
@@ -420,5 +471,170 @@ func TestLinuxOpenGuardTimeoutCircuitBreakerAndLateClose(t *testing.T) {
 	}
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("total calls = %d, want 2", got)
+	}
+}
+
+type slowCloseDevice struct {
+	delay  time.Duration
+	closed atomic.Bool
+}
+
+func (d *slowCloseDevice) write([]float32) error { return nil }
+func (d *slowCloseDevice) close() {
+	time.Sleep(d.delay)
+	d.closed.Store(true)
+}
+
+// Regression test for B2: even when timer.C and fn() race simultaneously and
+// device.close() blocks for 50ms, openGuard.call must return immediately on
+// timeout and close the abandoned handle off the audio output thread.
+func TestLinuxOpenGuardTimeoutNeverBlocksOnSlowClose(t *testing.T) {
+	t.Parallel()
+
+	timedOut := 0
+	for i := range 30 {
+		var gate openGuard
+		dev := &slowCloseDevice{delay: 50 * time.Millisecond}
+		timeout := 100 * time.Nanosecond
+		if i%2 == 1 {
+			timeout = time.Microsecond
+		}
+		start := time.Now()
+		got, err := gate.call(timeout, "ALSA", func() (device, error) {
+			return dev, nil
+		})
+		elapsed := time.Since(start)
+		if err == nil {
+			if got != dev {
+				t.Fatalf("iter %d: unexpected device %v", i, got)
+			}
+			continue
+		}
+		if !errors.Is(err, errOpenTimeout) {
+			t.Fatalf("iter %d: unexpected error %v", i, err)
+		}
+		timedOut++
+		if elapsed >= 25*time.Millisecond {
+			t.Fatalf("iter %d: timeout call blocked %v (synchronously ran 50ms close?)", i, elapsed)
+		}
+		gate.mu.Lock()
+		done := gate.done
+		gate.mu.Unlock()
+		waitFor(t, "async slow close", done)
+		if !dev.closed.Load() {
+			t.Fatalf("iter %d: timed-out device was not closed asynchronously", i)
+		}
+	}
+	if timedOut == 0 {
+		t.Fatal("expected at least one timeout race iteration")
+	}
+}
+
+// Regression test for R1: rapid serial calls returning errSpeakerLayout must
+// never observe a stale inFlight flag and trip the circuit breaker.
+func TestLinuxOpenGuardSerialFastCallsNeverFalseTrip(t *testing.T) {
+	t.Parallel()
+
+	var gate openGuard
+	for i := range 2000 {
+		dev, err := gate.call(time.Second, "PulseAudio", func() (device, error) {
+			return nil, errSpeakerLayout
+		})
+		if dev != nil || !errors.Is(err, errSpeakerLayout) {
+			t.Fatalf("iteration %d: call = (%v, %v), want errSpeakerLayout", i, dev, err)
+		}
+		if errors.Is(err, errBackendUnavailable) {
+			t.Fatalf("iteration %d: false circuit-breaker trip: %v", i, err)
+		}
+	}
+}
+
+// Regression test for R2: nested pcm { !default { type null } } overrides and
+// libasound XDG asoundrc > ~/.asoundrc precedence.
+func TestLinuxALSANestedOverrideAndXDGPrecedence(t *testing.T) {
+	resetLinuxOpenHooks(t)
+
+	var alsaCalls atomic.Int32
+	pulseOpener = func(time.Duration, int, int, speakerLayout) (device, error) {
+		return nil, errors.New("audio: PulseAudio: Connection refused")
+	}
+	alsaOpener = func(time.Duration, int, speakerLayout) (device, error) {
+		alsaCalls.Add(1)
+		return newLoggedDevice(), nil
+	}
+
+	// 1. ~/.asoundrc using nested block overrides /etc/alsa/conf.d pipewire default.
+	linuxEnv = makeFakeLinuxEnv(
+		map[string]string{
+			"XDG_RUNTIME_DIR": "/tmp/empty-rt",
+			"HOME":            "/home/alice",
+		},
+		map[string]string{
+			"/etc/alsa/conf.d/99-pipewire-default.conf": `pcm.!default { type pipewire }`,
+			"/home/alice/.asoundrc":                     "pcm {\n  !default {\n    type null\n  }\n}\n",
+		},
+		map[string][]string{
+			"/etc/alsa/conf.d": {"99-pipewire-default.conf"},
+		},
+		nil,
+		nil,
+	)
+	dev, _, err := openDeviceChannels(40*time.Millisecond, 48000, stereoLayout)
+	if err != nil || dev == nil {
+		t.Fatalf("nested .asoundrc override failed: (%v, %v)", dev, err)
+	}
+	dev.close()
+	if got := alsaCalls.Load(); got != 1 {
+		t.Fatalf("alsaCalls = %d, want 1", got)
+	}
+
+	// 2. XDG asoundrc overrides ~/.asoundrc (matches /usr/share/alsa/alsa.conf):
+	// ~/.asoundrc sets pipewire, XDG overrides to null -> ALSA must NOT be skipped.
+	alsaCalls.Store(0)
+	linuxEnv = makeFakeLinuxEnv(
+		map[string]string{
+			"XDG_RUNTIME_DIR": "/tmp/empty-rt",
+			"HOME":            "/home/alice",
+			"XDG_CONFIG_HOME": "/home/alice/.xdg",
+		},
+		map[string]string{
+			"/home/alice/.asoundrc":          `pcm.!default { type pipewire }`,
+			"/home/alice/.xdg/alsa/asoundrc": `pcm { !default { type null } }`,
+		},
+		nil,
+		nil,
+		nil,
+	)
+	dev, _, err = openDeviceChannels(40*time.Millisecond, 48000, stereoLayout)
+	if err != nil || dev == nil {
+		t.Fatalf("XDG override to null failed: (%v, %v)", dev, err)
+	}
+	dev.close()
+	if got := alsaCalls.Load(); got != 1 {
+		t.Fatalf("alsaCalls with XDG null override = %d, want 1", got)
+	}
+
+	// 3. Reverse: ~/.asoundrc sets null, XDG overrides to pipewire -> ALSA MUST be skipped.
+	alsaCalls.Store(0)
+	linuxEnv = makeFakeLinuxEnv(
+		map[string]string{
+			"XDG_RUNTIME_DIR": "/tmp/empty-rt",
+			"HOME":            "/home/alice",
+			"XDG_CONFIG_HOME": "/home/alice/.xdg",
+		},
+		map[string]string{
+			"/home/alice/.asoundrc":          `pcm { !default { type null } }`,
+			"/home/alice/.xdg/alsa/asoundrc": `pcm.!default { type pipewire }`,
+		},
+		nil,
+		nil,
+		nil,
+	)
+	dev, _, err = openDeviceChannels(40*time.Millisecond, 48000, stereoLayout)
+	if dev != nil || !errors.Is(err, errBackendUnavailable) {
+		t.Fatalf("XDG override to pipewire = (%v, %v), want nil + errBackendUnavailable", dev, err)
+	}
+	if got := alsaCalls.Load(); got != 0 {
+		t.Fatalf("alsaCalls with XDG pipewire override = %d, want 0", got)
 	}
 }

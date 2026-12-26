@@ -646,22 +646,21 @@ func NewEngine(events Events, opts ...EngineOption) *Engine {
 	}
 	if e.events.OutputError != nil {
 		cb := e.events.OutputError
-		e.offOutputErr = audio.OnOutputError(func(err error) {
+		e.offOutputErr = audio.OnOutputErrorStatus(func(ev audio.OutputErrorSnapshot) {
 			e.mu.Lock()
 			closed := e.closed
 			e.mu.Unlock()
 			if closed {
 				return
 			}
-			st := audio.Status()
-			dev := st.DeviceID
+			dev := ev.Status.DeviceID
 			if dev == "" {
 				dev = "default"
 			}
 			cb(OutputErrorEvent{
-				Err:      err,
+				Err:      ev.Err,
 				Device:   dev,
-				Fallback: err != nil && st.Fallback,
+				Fallback: ev.Err != nil && ev.Status.Fallback,
 			})
 		})
 	}

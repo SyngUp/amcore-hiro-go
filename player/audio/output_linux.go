@@ -199,50 +199,69 @@ func (g *openGuard) call(timeout time.Duration, name string, fn func() (device, 
 	g.done = done
 	g.mu.Unlock()
 
-	var (
-		handoffMu sync.Mutex
-		abandoned bool
-	)
-	resCh := make(chan openResult, 1)
+	resCh := make(chan openResult)
+	abandoned := make(chan struct{})
+	acked := make(chan struct{})
 
 	go func() {
+		panicked := true
 		defer func() {
+			if panicked {
+				g.mu.Lock()
+				g.inFlight = false
+				g.mu.Unlock()
+				close(done)
+			}
+		}()
+		d, err := fn()
+		panicked = false
+
+		// Check if the caller already timed out before attempting handoff.
+		select {
+		case <-abandoned:
+			if d != nil {
+				d.close()
+			}
 			g.mu.Lock()
 			g.inFlight = false
 			g.mu.Unlock()
 			close(done)
-		}()
-		d, err := fn()
-		handoffMu.Lock()
-		if abandoned {
-			handoffMu.Unlock()
+			return
+		default:
+		}
+
+		// Unbuffered rendezvous guarantees exact single ownership:
+		// - If the caller accepts (d, err), clear inFlight and signal acked
+		//   before the caller returns so immediate serial retries never see a
+		//   stale inFlight flag.
+		// - If the caller timed out, close d strictly on this background
+		//   goroutine so the audio output thread can never block in close().
+		select {
+		case resCh <- openResult{dev: d, err: err}:
+			g.mu.Lock()
+			g.inFlight = false
+			g.mu.Unlock()
+			close(done)
+			close(acked)
+		case <-abandoned:
 			if d != nil {
 				d.close()
 			}
-			return
+			g.mu.Lock()
+			g.inFlight = false
+			g.mu.Unlock()
+			close(done)
 		}
-		resCh <- openResult{dev: d, err: err}
-		handoffMu.Unlock()
 	}()
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case r := <-resCh:
+		<-acked
 		return r.dev, r.err
 	case <-timer.C:
-		handoffMu.Lock()
-		abandoned = true
-		var late device
-		select {
-		case r := <-resCh:
-			late = r.dev
-		default:
-		}
-		handoffMu.Unlock()
-		if late != nil {
-			late.close()
-		}
+		close(abandoned)
 		return nil, fmt.Errorf("%w: %w: %w: %s open exceeded %v", ErrDevice, errBackendUnavailable, errOpenTimeout, name, timeout)
 	}
 }
@@ -374,19 +393,21 @@ func hasALSAPlaybackPCM(env linuxAudioEnv) bool {
 
 func alsaConfigFiles(env linuxAudioEnv) []string {
 	if custom := strings.TrimSpace(env.getenv("ALSA_CONFIG_PATH")); custom != "" {
-		return []string{custom}
+		var out []string
+		for _, p := range filepath.SplitList(custom) {
+			if p = strings.TrimSpace(p); p != "" {
+				out = append(out, p)
+			}
+		}
+		return out
 	}
+	// Mirrors /usr/share/alsa/alsa.conf pre-load order so later files override
+	// earlier ones identically to libasound (notably XDG asoundrc overrides ~/.asoundrc).
 	var files []string
-	confDirs := []string{
-		"/usr/share/alsa/alsa.conf.d",
-		"/var/lib/alsa/conf.d",
-		"/usr/etc/alsa/conf.d",
-		"/etc/alsa/conf.d",
-	}
-	for _, dir := range confDirs {
+	appendConfDir := func(dir string) int {
 		entries, err := env.readDir(dir)
 		if err != nil {
-			continue
+			return 0
 		}
 		names := make([]string, 0, len(entries))
 		for _, e := range entries {
@@ -398,19 +419,32 @@ func alsaConfigFiles(env linuxAudioEnv) []string {
 		for _, name := range names {
 			files = append(files, filepath.Join(dir, name))
 		}
+		return len(names)
+	}
+	loadedConfD := 0
+	for _, dir := range []string{
+		"/var/lib/alsa/conf.d",
+		"/usr/etc/alsa/conf.d",
+		"/etc/alsa/conf.d",
+	} {
+		loadedConfD += appendConfDir(dir)
+	}
+	if loadedConfD == 0 {
+		appendConfDir("/usr/share/alsa/alsa.conf.d")
 	}
 	if _, err := env.stat("/etc/asound.conf"); err == nil {
 		files = append(files, "/etc/asound.conf")
 	} else {
 		files = append(files, "/usr/etc/asound.conf")
 	}
+	home := strings.TrimSpace(env.getenv("HOME"))
+	if home != "" {
+		files = append(files, filepath.Join(home, ".asoundrc"))
+	}
 	if xdg := strings.TrimSpace(env.getenv("XDG_CONFIG_HOME")); xdg != "" {
 		files = append(files, filepath.Join(xdg, "alsa", "asoundrc"))
-	} else if home := strings.TrimSpace(env.getenv("HOME")); home != "" {
+	} else if home != "" {
 		files = append(files, filepath.Join(home, ".config", "alsa", "asoundrc"))
-	}
-	if home := strings.TrimSpace(env.getenv("HOME")); home != "" {
-		files = append(files, filepath.Join(home, ".asoundrc"))
 	}
 	return files
 }
@@ -429,80 +463,119 @@ func alsaDefaultPCMType(env linuxAudioEnv) string {
 	return resolved
 }
 
-// parseALSADefaultPCMType scans an ALSA configuration snippet for top-level
-// pcm.!default or pcm.default declarations and returns the last resolved PCM
-// plugin type (e.g. "pipewire", "pulse", "hw", "dmix").
+type alsaToken struct {
+	text   string
+	quoted bool
+}
+
+// parseALSADefaultPCMType parses an ALSA configuration file in both flat
+// (pcm.!default { type pipewire }, pcm.!default.type pipewire, pcm.!default "null")
+// and nested compound forms (pcm { !default { type null } }) and returns the
+// last resolved default PCM plugin type.
 func parseALSADefaultPCMType(src string) string {
 	tokens := tokenizeALSAConfig(src)
 	resolved := ""
-	depth := 0
-	for i := 0; i < len(tokens); i++ {
-		tok := tokens[i]
-		if tok == "{" {
-			depth++
-			continue
-		}
-		if tok == "}" {
-			if depth > 0 {
-				depth--
-			}
-			continue
-		}
-		if depth != 0 {
-			continue
-		}
-		switch tok {
-		case "pcm.!default", "pcm.default":
-			j := i + 1
-			if j < len(tokens) && tokens[j] == "=" {
-				j++
-			}
-			if j >= len(tokens) {
-				break
-			}
-			if tokens[j] != "{" {
-				resolved = strings.ToLower(tokens[j])
-				i = j
-				continue
-			}
-			// Scan the pcm.!default { ... } block, reading "type" only at block depth 1.
-			blockDepth := 1
-			for k := j + 1; k < len(tokens) && blockDepth > 0; k++ {
-				switch tokens[k] {
-				case "{":
-					blockDepth++
-				case "}":
-					blockDepth--
-				case "type":
-					if blockDepth == 1 {
-						v := k + 1
-						if v < len(tokens) && tokens[v] == "=" {
-							v++
-						}
-						if v < len(tokens) && tokens[v] != "{" && tokens[v] != "}" {
-							resolved = strings.ToLower(tokens[v])
-							k = v
-						}
-					}
-				}
-				i = k
-			}
-		case "pcm.!default.type", "pcm.default.type":
-			j := i + 1
-			if j < len(tokens) && tokens[j] == "=" {
-				j++
-			}
-			if j < len(tokens) && tokens[j] != "{" && tokens[j] != "}" {
-				resolved = strings.ToLower(tokens[j])
-				i = j
-			}
-		}
-	}
+	parseALSABlock(tokens, 0, nil, &resolved)
 	return resolved
 }
 
-func tokenizeALSAConfig(src string) []string {
-	var tokens []string
+func parseALSABlock(tokens []alsaToken, pos int, prefix []string, resolved *string) int {
+	for pos < len(tokens) {
+		tok := tokens[pos]
+		if !tok.quoted {
+			switch tok.text {
+			case "}":
+				return pos + 1
+			case "[":
+				pos = skipALSABracket(tokens, pos+1, "[", "]")
+				continue
+			case "{":
+				pos = skipALSABracket(tokens, pos+1, "{", "}")
+				continue
+			case "]", "=":
+				pos++
+				continue
+			}
+		}
+		keyParts := splitALSAKey(tok)
+		pos++
+		if pos < len(tokens) && !tokens[pos].quoted && tokens[pos].text == "=" {
+			pos++
+		}
+		if pos >= len(tokens) {
+			break
+		}
+		val := tokens[pos]
+		fullPath := make([]string, 0, len(prefix)+len(keyParts))
+		fullPath = append(fullPath, prefix...)
+		fullPath = append(fullPath, keyParts...)
+		if !val.quoted {
+			switch val.text {
+			case "{":
+				pos = parseALSABlock(tokens, pos+1, fullPath, resolved)
+				continue
+			case "[":
+				pos = skipALSABracket(tokens, pos+1, "[", "]")
+				continue
+			case "}":
+				return pos + 1
+			}
+		}
+		if isALSADefaultPCMPath(fullPath) {
+			*resolved = strings.ToLower(val.text)
+		}
+		pos++
+	}
+	return pos
+}
+
+func skipALSABracket(tokens []alsaToken, pos int, open, close string) int {
+	depth := 1
+	for pos < len(tokens) && depth > 0 {
+		if !tokens[pos].quoted {
+			if tokens[pos].text == open {
+				depth++
+			} else if tokens[pos].text == close {
+				depth--
+			}
+		}
+		pos++
+	}
+	return pos
+}
+
+func splitALSAKey(tok alsaToken) []string {
+	if tok.quoted {
+		return []string{tok.text}
+	}
+	raw := strings.Split(tok.text, ".")
+	parts := make([]string, 0, len(raw))
+	for _, s := range raw {
+		if s != "" {
+			parts = append(parts, s)
+		}
+	}
+	return parts
+}
+
+func isALSADefaultPCMPath(path []string) bool {
+	if len(path) != 2 && len(path) != 3 {
+		return false
+	}
+	if strings.TrimPrefix(path[0], "!") != "pcm" {
+		return false
+	}
+	if strings.TrimPrefix(path[1], "!") != "default" {
+		return false
+	}
+	if len(path) == 3 {
+		return strings.TrimPrefix(path[2], "!") == "type"
+	}
+	return true
+}
+
+func tokenizeALSAConfig(src string) []alsaToken {
+	var tokens []alsaToken
 	n := len(src)
 	for i := 0; i < n; {
 		c := src[i]
@@ -513,21 +586,23 @@ func tokenizeALSAConfig(src string) []string {
 			for i < n && src[i] != '\n' {
 				i++
 			}
-		case c == '{' || c == '}' || c == '=':
-			tokens = append(tokens, src[i:i+1])
+		case c == '{' || c == '}' || c == '[' || c == ']' || c == '=':
+			tokens = append(tokens, alsaToken{text: src[i : i+1]})
 			i++
 		case c == '"' || c == '\'':
 			quote := c
 			i++
-			start := i
+			var sb strings.Builder
 			for i < n && src[i] != quote {
 				if src[i] == '\\' && i+1 < n {
+					sb.WriteByte(src[i+1])
 					i += 2
 					continue
 				}
+				sb.WriteByte(src[i])
 				i++
 			}
-			tokens = append(tokens, src[start:i])
+			tokens = append(tokens, alsaToken{text: sb.String(), quoted: true})
 			if i < n {
 				i++
 			}
@@ -535,12 +610,12 @@ func tokenizeALSAConfig(src string) []string {
 			start := i
 			for i < n {
 				ch := src[i]
-				if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == ';' || ch == ',' || ch == '{' || ch == '}' || ch == '=' || ch == '#' {
+				if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == ';' || ch == ',' || ch == '{' || ch == '}' || ch == '[' || ch == ']' || ch == '=' || ch == '#' {
 					break
 				}
 				i++
 			}
-			tokens = append(tokens, src[start:i])
+			tokens = append(tokens, alsaToken{text: src[start:i]})
 		}
 	}
 	return tokens

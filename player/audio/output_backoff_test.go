@@ -83,6 +83,75 @@ func TestOnOutputErrorOrderingDeduplicationAndUnsubscribe(t *testing.T) {
 	setErr(nil)
 }
 
+// Regression test for R6: asynchronous output error events must carry the
+// DeviceID and Fallback status captured at the moment the error occurred, even
+// if an earlier listener blocks while the output switches to another device.
+func TestOnOutputErrorStatusCapturesOccurrenceSnapshotDuringBlockedListener(t *testing.T) {
+	setup(t)
+
+	blockerEntered := make(chan struct{})
+	releaseBlocker := make(chan struct{})
+	var blockOnce sync.Once
+	offBlocker := OnOutputErrorStatus(func(ev OutputErrorSnapshot) {
+		if ev.Err != nil && ev.Err.Error() == "park-dispatcher" {
+			blockOnce.Do(func() {
+				close(blockerEntered)
+				<-releaseBlocker
+			})
+		}
+	})
+	defer offBlocker()
+
+	gotCh := make(chan OutputErrorSnapshot, 8)
+	offObs := OnOutputErrorStatus(func(ev OutputErrorSnapshot) {
+		gotCh <- ev
+	})
+	defer offObs()
+
+	// Park the dispatcher goroutine inside the first listener.
+	setDeviceOutputErr("", errors.New("park-dispatcher"))
+	waitFor(t, "blocker listener to pause dispatcher", blockerEntered)
+
+	// While delivery is blocked: (1) default device degrades to null fallback,
+	// then (2) output switches to pulse:B and recovers.
+	errRefused := errors.New("audio: PulseAudio: Connection refused")
+	setFallbackOutputErr("", defaultRate, stereoLayout, errRefused)
+
+	mu.Lock()
+	status = OutputStatus{
+		DeviceID:   "pulse:B",
+		Backend:    "pulse",
+		Format:     "float32",
+		SampleRate: defaultRate,
+		Channels:   2,
+		Active:     true,
+	}
+	start := recordErrLocked(nil, status)
+	mu.Unlock()
+	if start {
+		go dispatchErrNotifications()
+	}
+
+	close(releaseBlocker)
+
+	// Expect exact occurrence-time snapshots in order:
+	// 1. park-dispatcher on default
+	ev0 := waitFor(t, "park event", gotCh)
+	if ev0.Err == nil || ev0.Err.Error() != "park-dispatcher" {
+		t.Fatalf("ev0 = %+v, want park-dispatcher", ev0)
+	}
+	// 2. refused on default with Fallback=true (NOT pulse:B / Fallback=false!)
+	ev1 := waitFor(t, "degraded fallback event", gotCh)
+	if !errors.Is(ev1.Err, errRefused) || ev1.Status.DeviceID != "" || !ev1.Status.Fallback || ev1.Status.Backend != "null" || ev1.Status.Active {
+		t.Fatalf("ev1 = %+v, want occurrence-time snapshot (DeviceID='', Fallback=true, Backend='null', Active=false)", ev1)
+	}
+	// 3. recovery on pulse:B with Active=true, Fallback=false
+	ev2 := waitFor(t, "recovery event", gotCh)
+	if ev2.Err != nil || ev2.Status.DeviceID != "pulse:B" || ev2.Status.Fallback || !ev2.Status.Active {
+		t.Fatalf("ev2 = %+v, want recovery snapshot on pulse:B", ev2)
+	}
+}
+
 func TestOutputExponentialBackoffResetAndErrorExposure(t *testing.T) {
 	setup(t)
 

@@ -750,6 +750,7 @@ var (
 	volume         = 1.0
 	latency        = LatencyInteractive
 	outErr         error
+	outErrStatus   OutputStatus
 	errMu          sync.Mutex
 	errListeners   []errListener
 	nextErrListen  uint64
@@ -757,14 +758,21 @@ var (
 	errDispatching bool
 )
 
+// OutputErrorSnapshot captures an audio output error transition together with
+// the OutputStatus recorded at the exact moment the transition occurred.
+type OutputErrorSnapshot struct {
+	Err    error
+	Status OutputStatus
+}
+
 type errListener struct {
 	id      uint64
-	fn      func(error)
+	fn      func(OutputErrorSnapshot)
 	removed *atomic.Bool
 }
 
 type errDelivery struct {
-	err       error
+	snap      OutputErrorSnapshot
 	listeners []errListener
 }
 
@@ -854,6 +862,19 @@ func OnOutputError(fn func(err error)) (off func()) {
 	if fn == nil {
 		return func() {}
 	}
+	return OnOutputErrorStatus(func(ev OutputErrorSnapshot) {
+		fn(ev.Err)
+	})
+}
+
+// OnOutputErrorStatus registers fn to be called in order whenever the audio
+// output transitions into an error state, changes error/device/fallback state,
+// or recovers (ev.Err == nil). ev.Status is captured atomically when the
+// transition occurs rather than at asynchronous delivery time.
+func OnOutputErrorStatus(fn func(OutputErrorSnapshot)) (off func()) {
+	if fn == nil {
+		return func() {}
+	}
 	errMu.Lock()
 	nextErrListen++
 	id := nextErrListen
@@ -880,6 +901,16 @@ func errChanged(prev, next error) bool {
 	return prev.Error() != next.Error()
 }
 
+func errTransitioned(prevErr error, prevStatus OutputStatus, nextErr error, nextStatus OutputStatus) bool {
+	if errChanged(prevErr, nextErr) {
+		return true
+	}
+	if nextErr == nil {
+		return false
+	}
+	return prevStatus.DeviceID != nextStatus.DeviceID || prevStatus.Fallback != nextStatus.Fallback
+}
+
 func errString(err error) string {
 	if err == nil {
 		return ""
@@ -887,20 +918,36 @@ func errString(err error) string {
 	return err.Error()
 }
 
-func setErr(err error) {
+// recordErrLocked updates outErr and enqueues an occurrence-time snapshot for
+// listeners. Callers hold mu (or supply a consistent OutputStatus snapshot).
+// If it returns true, the caller must invoke go dispatchErrNotifications()
+// after releasing mu.
+func recordErrLocked(err error, snap OutputStatus) bool {
 	errMu.Lock()
-	changed := errChanged(outErr, err)
+	changed := errTransitioned(outErr, outErrStatus, err, snap)
 	outErr = err
+	outErrStatus = snap
 	if !changed || len(errListeners) == 0 {
 		errMu.Unlock()
-		return
+		return false
 	}
-	snapshot := slices.Clone(errListeners)
-	errQueue = append(errQueue, errDelivery{err: err, listeners: snapshot})
+	listeners := slices.Clone(errListeners)
+	errQueue = append(errQueue, errDelivery{
+		snap:      OutputErrorSnapshot{Err: err, Status: snap},
+		listeners: listeners,
+	})
 	startDispatcher := !errDispatching
 	errDispatching = true
 	errMu.Unlock()
-	if startDispatcher {
+	return startDispatcher
+}
+
+func setErr(err error) {
+	mu.Lock()
+	snap := status
+	start := recordErrLocked(err, snap)
+	mu.Unlock()
+	if start {
 		go dispatchErrNotifications()
 	}
 }
@@ -919,7 +966,7 @@ func dispatchErrNotifications() {
 		errMu.Unlock()
 		for _, l := range batch.listeners {
 			if !l.removed.Load() {
-				l.fn(batch.err)
+				l.fn(batch.snap)
 			}
 		}
 	}

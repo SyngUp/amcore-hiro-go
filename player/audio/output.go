@@ -336,8 +336,7 @@ func run() {
 		if err != nil && (route.id != "" || runtime.GOOS == "js") {
 			// Never drain a pinned route or a browser awaiting user
 			// activation into the silent fallback.
-			setErrorStatus(route.id, err)
-			setErr(err)
+			setDeviceOutputErr(route.id, err)
 			wait := time.Second
 			if runtime.GOOS != "js" {
 				retryFailures++
@@ -366,8 +365,7 @@ func run() {
 				}
 			}
 			setFormat(opened, actual, n)
-			setFallbackStatus(route.id, opened, actual, err)
-			setErr(err)
+			setFallbackOutputErr(route.id, opened, actual, err)
 			// It holds nothing: what it takes is heard as it takes it.
 			setHeld(0, false)
 		} else {
@@ -380,7 +378,6 @@ func run() {
 		sc, _ := dev.(smoothClocker)
 		smooth := err == nil && sc != nil && sc.smoothClock()
 		if err == nil {
-			setErr(nil)
 			if h != nil {
 				var frames int64
 				frames, sure = h.holds()
@@ -490,8 +487,7 @@ func run() {
 				// one that never played, whose players go back to where
 				// they were before it took anything of them.
 				if real {
-					setErrorStatus(route.id, err)
-					setErr(err)
+					setDeviceOutputErr(route.id, err)
 					if written < held {
 						failed = err
 					}
