@@ -207,10 +207,12 @@ func TestOutputExponentialBackoffResetAndErrorExposure(t *testing.T) {
 		return openOutput(ahead, rate)
 	}
 
+	mu.Lock()
 	standIn = func(retry bool, rate int) device {
 		activeOpens.Add(1)
 		return &trackedNull{nullDevice: newNullDevice(retry, rate), closes: &activeCloses, appliedCh: appliedDelays}
 	}
+	mu.Unlock()
 
 	errNotifs := make(chan error, 8)
 	offErr := OnOutputError(func(err error) {
@@ -237,7 +239,9 @@ func TestOutputExponentialBackoffResetAndErrorExposure(t *testing.T) {
 		}
 		openOutput = origOpen
 		openOutputChannels = origOpenCh
+		mu.Lock()
 		standIn = origStandIn
+		mu.Unlock()
 		setErr(nil)
 	})
 
@@ -317,6 +321,9 @@ func TestOutputExponentialBackoffResetAndErrorExposure(t *testing.T) {
 	if nextFail != 1 {
 		t.Fatalf("failure count after recovery reset = %d, want 1", nextFail)
 	}
+	if gotDelay := waitFor(t, "post-recovery applied delay", appliedDelays); gotDelay != 15*time.Millisecond {
+		t.Fatalf("post-recovery applied delay = %v, want 15ms", gotDelay)
+	}
 	p.Close()
 }
 
@@ -346,6 +353,7 @@ func TestBackendUnavailableSkipsRedundantStereoAnd48kRetries(t *testing.T) {
 		openCalls.Add(1)
 		return nil, 0, fmtErrBackend(errors.New("no daemon"))
 	}
+	mu.Lock()
 	standIn = func(retry bool, rate int) device {
 		activeOpens.Add(1)
 		select {
@@ -354,6 +362,7 @@ func TestBackendUnavailableSkipsRedundantStereoAnd48kRetries(t *testing.T) {
 		}
 		return &trackedNull{nullDevice: newNullDevice(retry, rate), closes: &activeCloses}
 	}
+	mu.Unlock()
 
 	t.Cleanup(func() {
 		mu.Lock()
@@ -375,7 +384,9 @@ func TestBackendUnavailableSkipsRedundantStereoAnd48kRetries(t *testing.T) {
 		}
 		openOutput = origOpen
 		openOutputChannels = origOpenCh
+		mu.Lock()
 		standIn = origStandIn
+		mu.Unlock()
 		setErr(nil)
 	})
 

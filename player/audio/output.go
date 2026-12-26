@@ -101,7 +101,7 @@ var (
 	// parkFor is the clock a device holding nothing waits by.
 	parkFor = func(d time.Duration) <-chan time.Time { return time.After(d) }
 	// standIn is the device that plays nothing in place of one that
-	// didn't open, or opened and wouldn't play.
+	// didn't open, or opened and wouldn't play (under mu).
 	standIn = func(retry bool, rate int) device { return newNullDevice(retry, rate) }
 	// retryDelay maps consecutive open failures to the next retry delay (under mu).
 	retryDelay = retryBackoff
@@ -274,6 +274,7 @@ func run() {
 	// one that didn't open.
 	var failed error
 	retryFailures := 0
+	lastGen := 0
 	for {
 		for !active() {
 			<-wake
@@ -283,6 +284,10 @@ func run() {
 		// the rate it ran at before.
 		lat := outputLatency()
 		rate, requested, gen := outputFormat()
+		if gen != lastGen {
+			retryFailures = 0
+			lastGen = gen
+		}
 		route, change := outputPlan()
 		if route.rate != 0 {
 			rate = route.rate
@@ -358,7 +363,7 @@ func run() {
 				delay = nextRetryDelay(retryFailures)
 			}
 			actual = stereoLayout
-			dev, n = standIn(retry, opened), nullFrames(opened)
+			dev, n = newStandIn(retry, opened), nullFrames(opened)
 			if retry {
 				if rd, ok := dev.(interface{ setRetryDelay(time.Duration) }); ok {
 					rd.setRetryDelay(delay)
@@ -538,6 +543,13 @@ func run() {
 			restoreDevice()
 		}
 	}
+}
+
+func newStandIn(retry bool, rate int) device {
+	mu.Lock()
+	fn := standIn
+	mu.Unlock()
+	return fn(retry, rate)
 }
 
 func nextRetryDelay(failures int) time.Duration {

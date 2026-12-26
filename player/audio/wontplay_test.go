@@ -41,18 +41,22 @@ func (d watchedDevice) close() {
 // opens and then fails to start, a song played out in a moment.
 func TestDeviceThatWontPlayIsStoodInFor(t *testing.T) {
 	stood := make(chan watchedDevice, 2)
+	mu.Lock()
 	standIn = func(retry bool, rate int) device {
 		d := watchedDevice{newLoggedDevice(), make(chan struct{})}
 		stood <- d
 		return d
 	}
+	mu.Unlock()
 	var in watchedDevice
 	// After outputTo's, which lets the output go of what it holds.
 	t.Cleanup(func() {
 		if in.loggedDevice != nil {
 			<-in.closed
 		}
+		mu.Lock()
 		standIn = func(retry bool, rate int) device { return newNullDevice(retry, rate) }
+		mu.Unlock()
 	})
 	opens := make(chan int, 64)
 	outputTo(t, func(rate int) device {
