@@ -1,0 +1,353 @@
+package audio
+
+import (
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestRetryBackoffSequence(t *testing.T) {
+	t.Parallel()
+
+	want := []time.Duration{
+		2 * time.Second,
+		4 * time.Second,
+		8 * time.Second,
+		16 * time.Second,
+		30 * time.Second,
+		30 * time.Second,
+		30 * time.Second,
+	}
+	for i, w := range want {
+		failures := i + 1
+		if got := retryBackoff(failures); got != w {
+			t.Fatalf("retryBackoff(%d) = %v, want %v", failures, got, w)
+		}
+	}
+	if got := retryBackoff(0); got != 2*time.Second {
+		t.Fatalf("retryBackoff(0) = %v, want 2s", got)
+	}
+}
+
+func TestOnOutputErrorOrderingDeduplicationAndUnsubscribe(t *testing.T) {
+	setup(t)
+
+	var (
+		muGot sync.Mutex
+		got   []string
+		done  = make(chan struct{}, 8)
+	)
+	off := OnOutputError(func(err error) {
+		muGot.Lock()
+		if err == nil {
+			got = append(got, "<nil>")
+		} else {
+			got = append(got, err.Error())
+		}
+		muGot.Unlock()
+		done <- struct{}{}
+	})
+	defer off()
+
+	e1 := errors.New("pulse offline")
+	e2 := errors.New("alsa timed out")
+	setErr(e1)
+	setErr(errors.New("pulse offline")) // duplicate message must not spam
+	setErr(e2)
+	setErr(nil)
+	setErr(nil) // duplicate nil must not fire
+
+	for range 3 {
+		waitFor(t, "output error notification", done)
+	}
+	// Give any stray goroutine a moment to settle, then assert exact sequence.
+	time.Sleep(20 * time.Millisecond)
+	muGot.Lock()
+	snapshot := append([]string(nil), got...)
+	muGot.Unlock()
+	if len(snapshot) != 3 || snapshot[0] != "pulse offline" || snapshot[1] != "alsa timed out" || snapshot[2] != "<nil>" {
+		t.Fatalf("notifications = %v, want [pulse offline, alsa timed out, <nil>]", snapshot)
+	}
+
+	// Unregistering must suppress further notifications.
+	off()
+	setErr(errors.New("after off"))
+	time.Sleep(20 * time.Millisecond)
+	select {
+	case <-done:
+		t.Fatal("received notification after off()")
+	default:
+	}
+	setErr(nil)
+}
+
+func TestOutputExponentialBackoffResetAndErrorExposure(t *testing.T) {
+	setup(t)
+
+	origOpen := openOutput
+	origOpenCh := openOutputChannels
+	origStandIn := standIn
+	origRetryDelay := retryDelay
+
+	var (
+		openMu        sync.Mutex
+		shouldFail    = true
+		failErr       = errors.New("simulated PulseAudio refused")
+		activeCloses  atomic.Int32
+		activeOpens   atomic.Int32
+		seenFailures  []int
+		failEvents    = make(chan int, 16)
+		appliedDelays = make(chan time.Duration, 16)
+		recoveredCh   = make(chan struct{}, 4)
+	)
+
+	mu.Lock()
+	retryDelay = func(failures int) time.Duration {
+		openMu.Lock()
+		seenFailures = append(seenFailures, failures)
+		openMu.Unlock()
+		select {
+		case failEvents <- failures:
+		default:
+		}
+		// Keep real wall-clock waits short while verifying exact failure counter
+		// progression and monotonic backoff calculation.
+		return time.Duration(failures) * 15 * time.Millisecond
+	}
+	mu.Unlock()
+
+	openOutput = func(_ time.Duration, rate int) (device, int, error) {
+		openMu.Lock()
+		fail := shouldFail
+		err := failErr
+		openMu.Unlock()
+		if fail {
+			return nil, 0, fmtErrBackend(err)
+		}
+		activeOpens.Add(1)
+		d := tracked{newLoggedDevice(), &activeCloses}
+		select {
+		case recoveredCh <- struct{}{}:
+		default:
+		}
+		return d, nullFrames(rate), nil
+	}
+	openOutputChannels = func(ahead time.Duration, rate int, _ speakerLayout) (device, int, error) {
+		return openOutput(ahead, rate)
+	}
+
+	standIn = func(retry bool, rate int) device {
+		activeOpens.Add(1)
+		return &trackedNull{nullDevice: newNullDevice(retry, rate), closes: &activeCloses, appliedCh: appliedDelays}
+	}
+
+	errNotifs := make(chan error, 8)
+	offErr := OnOutputError(func(err error) {
+		errNotifs <- err
+	})
+
+	t.Cleanup(func() {
+		offErr()
+		mu.Lock()
+		testMode = true
+		for _, v := range voices {
+			v.close()
+		}
+		voices = nil
+		selected, previous, status = route{}, route{}, OutputStatus{}
+		retryDelay = origRetryDelay
+		mu.Unlock()
+		for start := time.Now(); activeCloses.Load() != activeOpens.Load(); time.Sleep(time.Millisecond) {
+			signalOutput()
+			if time.Since(start) > 10*time.Second {
+				t.Error("output device never closed during cleanup")
+				break
+			}
+		}
+		openOutput = origOpen
+		openOutputChannels = origOpenCh
+		standIn = origStandIn
+		setErr(nil)
+	})
+
+	mu.Lock()
+	testMode = false
+	reopens++
+	mu.Unlock()
+
+	p := NewSound(defaultRate, 1, make([]float32, defaultRate*5)).NewPlayer().SetLoop(true)
+	defer p.Close()
+	p.Play()
+
+	// Wait for 3 consecutive backed-off failures: 1 -> 2 -> 3, and verify each
+	// delay was actually applied to the stand-in device.
+	for want := 1; want <= 3; want++ {
+		got := waitFor(t, "backed-off failure", failEvents)
+		if got != want {
+			t.Fatalf("failure count = %d, want %d", got, want)
+		}
+		wantDelay := time.Duration(want) * 15 * time.Millisecond
+		if gotDelay := waitFor(t, "applied retry delay", appliedDelays); gotDelay != wantDelay {
+			t.Fatalf("applied retry delay = %v, want %v", gotDelay, wantDelay)
+		}
+	}
+
+	// Verify degraded status and error exposure (and single deduplicated notification).
+	st := Status()
+	if st.Active || !st.Fallback || st.Backend != "null" || st.Error == "" {
+		t.Fatalf("degraded Status() = %+v, want Active=false Fallback=true Backend=null Error!=empty", st)
+	}
+	if Err() == nil {
+		t.Fatal("Err() = nil while degraded, want non-nil")
+	}
+	firstNotif := waitFor(t, "initial OnOutputError", errNotifs)
+	if firstNotif == nil {
+		t.Fatal("first OnOutputError = nil, want error")
+	}
+	select {
+	case extra := <-errNotifs:
+		t.Fatalf("unexpected duplicate OnOutputError during retries: %v", extra)
+	default:
+	}
+
+	// Calling Select(ctx, "") while degraded on System default must NOT short-circuit;
+	// it must immediately retry, reset backoff, and recover once the backend is back.
+	openMu.Lock()
+	shouldFail = false
+	openMu.Unlock()
+
+	var o Output
+	if err := o.Select(t.Context(), ""); err != nil {
+		t.Fatalf("Select default recovery failed: %v", err)
+	}
+	waitFor(t, "device recovery", recoveredCh)
+	recNotif := waitFor(t, "recovery OnOutputError(nil)", errNotifs)
+	if recNotif != nil {
+		t.Fatalf("recovery OnOutputError = %v, want nil", recNotif)
+	}
+	st = Status()
+	if !st.Active || st.Fallback || st.Error != "" {
+		t.Fatalf("recovered Status() = %+v, want Active=true Fallback=false Error=empty", st)
+	}
+	if Err() != nil {
+		t.Fatalf("Err() after recovery = %v, want nil", Err())
+	}
+
+	// After recovery, a fresh failure must restart backoff from 1 (not 4).
+	openMu.Lock()
+	shouldFail = true
+	openMu.Unlock()
+	mu.Lock()
+	reopens++
+	mu.Unlock()
+	signalOutput()
+
+	nextFail := waitFor(t, "post-recovery failure", failEvents)
+	if nextFail != 1 {
+		t.Fatalf("failure count after recovery reset = %d, want 1", nextFail)
+	}
+	p.Close()
+}
+
+func TestBackendUnavailableSkipsRedundantStereoAnd48kRetries(t *testing.T) {
+	setup(t)
+
+	origOpen := openOutput
+	origOpenCh := openOutputChannels
+	origStandIn := standIn
+	origRetryDelay := retryDelay
+
+	var (
+		openCalls    atomic.Int32
+		activeOpens  atomic.Int32
+		activeCloses atomic.Int32
+		stood        = make(chan struct{}, 2)
+	)
+	mu.Lock()
+	retryDelay = func(int) time.Duration { return time.Hour }
+	mu.Unlock()
+
+	openOutput = func(time.Duration, int) (device, int, error) {
+		openCalls.Add(1)
+		return nil, 0, fmtErrBackend(errors.New("no daemon"))
+	}
+	openOutputChannels = func(time.Duration, int, speakerLayout) (device, int, error) {
+		openCalls.Add(1)
+		return nil, 0, fmtErrBackend(errors.New("no daemon"))
+	}
+	standIn = func(retry bool, rate int) device {
+		activeOpens.Add(1)
+		select {
+		case stood <- struct{}{}:
+		default:
+		}
+		return &trackedNull{nullDevice: newNullDevice(retry, rate), closes: &activeCloses}
+	}
+
+	t.Cleanup(func() {
+		mu.Lock()
+		testMode = true
+		for _, v := range voices {
+			v.close()
+		}
+		voices = nil
+		selected, previous, status = route{}, route{}, OutputStatus{}
+		wanted, wantedLayout = defaultRate, stereoLayout
+		retryDelay = origRetryDelay
+		mu.Unlock()
+		for start := time.Now(); activeCloses.Load() != activeOpens.Load(); time.Sleep(time.Millisecond) {
+			signalOutput()
+			if time.Since(start) > 10*time.Second {
+				t.Error("stand-in device never closed during cleanup")
+				break
+			}
+		}
+		openOutput = origOpen
+		openOutputChannels = origOpenCh
+		standIn = origStandIn
+		setErr(nil)
+	})
+
+	mu.Lock()
+	testMode = false
+	reopens++
+	mu.Unlock()
+
+	// 96 kHz 6ch would otherwise trigger 3 opens (6ch@96k, 2ch@96k, 2ch@48k).
+	p := NewSound(96000, 6, make([]float32, 96000*6)).NewPlayer().SetLoop(true)
+	defer p.Close()
+	p.Play()
+
+	waitFor(t, "stand-in device", stood)
+	if got := openCalls.Load(); got != 1 {
+		t.Fatalf("open calls for unavailable backend = %d, want 1 (no stereo/48k retry amplification)", got)
+	}
+	p.Close()
+}
+
+type trackedNull struct {
+	*nullDevice
+	closes    *atomic.Int32
+	appliedCh chan time.Duration
+}
+
+func (d *trackedNull) setRetryDelay(delay time.Duration) {
+	d.nullDevice.setRetryDelay(delay)
+	if d.appliedCh != nil {
+		select {
+		case d.appliedCh <- delay:
+		default:
+		}
+	}
+}
+
+func (d *trackedNull) close() {
+	d.nullDevice.close()
+	d.closes.Add(1)
+}
+
+func fmtErrBackend(err error) error {
+	return errors.Join(errBackendUnavailable, err)
+}

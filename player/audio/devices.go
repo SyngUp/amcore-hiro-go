@@ -45,6 +45,11 @@ type OutputStatus struct {
 	Exclusive    bool   `json:"exclusive"`
 	BitPerfect   bool   `json:"bitPerfect"`
 	Active       bool   `json:"active"`
+	// Fallback reports that playback fell back to the silent timing stand-in
+	// because the audio output could not be opened or failed.
+	Fallback bool `json:"fallback,omitempty"`
+	// Error describes the active audio output failure, if any.
+	Error string `json:"error,omitempty"`
 }
 
 type deviceReporter interface{ outputStatus() OutputStatus }
@@ -182,7 +187,7 @@ func (o *Output) change(ctx context.Context, next route, initial speakerLayout) 
 	if len(voices) != 0 {
 		initial = 0
 	}
-	if selected == next && (next.id == "" || status.Active && (initial == 0 || initial == wantedLayout)) {
+	if selected == next && ((next.id == "" && Err() == nil && !status.Fallback) || (status.Active && (initial == 0 || initial == wantedLayout))) {
 		mu.Unlock()
 		return nil
 	}
@@ -339,9 +344,33 @@ func commitRoute(r route, job *routeChange, d device, rate int, layout speakerLa
 	return true
 }
 
-func routeClosed() {
+func setFallbackStatus(deviceID string, rate int, layout speakerLayout, err error) {
 	mu.Lock()
-	status = OutputStatus{DeviceID: selected.id}
+	status = OutputStatus{
+		DeviceID:    deviceID,
+		Backend:     "null",
+		SampleRate:  rate,
+		Channels:    layout.channels(),
+		ChannelMask: uint32(layout),
+		Fallback:    true,
+		Error:       errString(err),
+	}
+	mu.Unlock()
+}
+
+func setErrorStatus(deviceID string, err error) {
+	mu.Lock()
+	status = OutputStatus{
+		DeviceID: deviceID,
+		Error:    errString(err),
+	}
+	mu.Unlock()
+}
+
+func routeClosed() {
+	errStr := errString(Err())
+	mu.Lock()
+	status = OutputStatus{DeviceID: selected.id, Error: errStr}
 	mu.Unlock()
 }
 

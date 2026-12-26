@@ -150,3 +150,40 @@ func TestResumePropagatesStartFailure(t *testing.T) {
 		e.Close()
 	}
 }
+
+func TestSnapshotAndEngineOutputErrorSubscription(t *testing.T) {
+	t.Parallel()
+
+	cleanRaw, err := json.Marshal(Snapshot{Playing: true, Device: "default"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(cleanRaw), "outputError") || strings.Contains(string(cleanRaw), "outputDegraded") {
+		t.Fatalf("healthy Snapshot should omit output error fields: %s", cleanRaw)
+	}
+
+	degradedRaw, err := json.Marshal(Snapshot{
+		Playing:        true,
+		Device:         "default",
+		OutputError:    "audio: PulseAudio: Connection refused",
+		OutputDegraded: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(degradedRaw), `"outputError":"audio: PulseAudio: Connection refused"`) ||
+		!strings.Contains(string(degradedRaw), `"outputDegraded":true`) {
+		t.Fatalf("degraded Snapshot missing expected JSON fields: %s", degradedRaw)
+	}
+
+	e := NewEngine(Events{
+		OutputError: func(OutputErrorEvent) {},
+	})
+	if e.offOutputErr == nil {
+		t.Fatal("expected NewEngine to subscribe to audio.OnOutputError when Events.OutputError is set")
+	}
+	e.Close()
+	if e.offOutputErr != nil {
+		t.Fatal("expected Engine.Close to unregister OutputError listener")
+	}
+}

@@ -5,8 +5,11 @@ package audio
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -125,6 +128,125 @@ func appName() string {
 	return "mygo"
 }
 
+var (
+	errOpenTimeout     = errors.New("audio: backend open timed out")
+	errPulseLoadFailed = errors.New("audio: PulseAudio library unavailable")
+
+	// linuxOpenTimeout bounds any blocking PulseAudio or ALSA open call so a
+	// hung sound daemon or ALSA plugin cannot permanently wedge audio.run().
+	linuxOpenTimeout = 2 * time.Second
+
+	pulseOpenGate openGuard
+	alsaOpenGate  openGuard
+
+	// Overridable in Linux unit tests.
+	pulseOpener = openPulse
+	alsaOpener  = openALSA
+	linuxEnv    = defaultLinuxAudioEnv()
+)
+
+type linuxAudioEnv struct {
+	getenv   func(string) string
+	readFile func(string) ([]byte, error)
+	readDir  func(string) ([]os.DirEntry, error)
+	stat     func(string) (os.FileInfo, error)
+	dialUnix func(string, time.Duration) error
+	getuid   func() int
+}
+
+func defaultLinuxAudioEnv() linuxAudioEnv {
+	return linuxAudioEnv{
+		getenv:   os.Getenv,
+		readFile: os.ReadFile,
+		readDir:  os.ReadDir,
+		stat:     os.Stat,
+		dialUnix: func(path string, timeout time.Duration) error {
+			c, err := net.DialTimeout("unix", path, timeout)
+			if err != nil {
+				return err
+			}
+			_ = c.Close()
+			return nil
+		},
+		getuid: os.Getuid,
+	}
+}
+
+type openResult struct {
+	dev device
+	err error
+}
+
+// openGuard runs a blocking native Linux audio open off audio.run()'s goroutine
+// with a timeout. If a C call deadlocks (such as PipeWire's ALSA plugin during
+// failure teardown), openGuard trips so subsequent retries fail immediately
+// without spawning additional leaked threads, and closes any late handle if the
+// call eventually unblocks.
+type openGuard struct {
+	mu       sync.Mutex
+	inFlight bool
+	done     chan struct{}
+}
+
+func (g *openGuard) call(timeout time.Duration, name string, fn func() (device, error)) (device, error) {
+	g.mu.Lock()
+	if g.inFlight {
+		g.mu.Unlock()
+		return nil, fmt.Errorf("%w: %w: %s open is still unresponsive", ErrDevice, errBackendUnavailable, name)
+	}
+	g.inFlight = true
+	done := make(chan struct{})
+	g.done = done
+	g.mu.Unlock()
+
+	var (
+		handoffMu sync.Mutex
+		abandoned bool
+	)
+	resCh := make(chan openResult, 1)
+
+	go func() {
+		defer func() {
+			g.mu.Lock()
+			g.inFlight = false
+			g.mu.Unlock()
+			close(done)
+		}()
+		d, err := fn()
+		handoffMu.Lock()
+		if abandoned {
+			handoffMu.Unlock()
+			if d != nil {
+				d.close()
+			}
+			return
+		}
+		resCh <- openResult{dev: d, err: err}
+		handoffMu.Unlock()
+	}()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case r := <-resCh:
+		return r.dev, r.err
+	case <-timer.C:
+		handoffMu.Lock()
+		abandoned = true
+		var late device
+		select {
+		case r := <-resCh:
+			late = r.dev
+		default:
+		}
+		handoffMu.Unlock()
+		if late != nil {
+			late.close()
+		}
+		return nil, fmt.Errorf("%w: %w: %w: %s open exceeded %v", ErrDevice, errBackendUnavailable, errOpenTimeout, name, timeout)
+	}
+}
+
 func openDevice(ahead time.Duration, rate int) (device, int, error) {
 	return openDeviceChannels(ahead, rate, stereoLayout)
 }
@@ -134,18 +256,294 @@ func openDeviceChannels(ahead time.Duration, rate int, layout speakerLayout) (de
 	if ahead >= 160*time.Millisecond {
 		perWrite = rate / 25 // 40 ms for playback latency
 	}
-	d, perr := openPulse(ahead, rate, perWrite, layout)
+	timeout := linuxOpenTimeout
+	d, perr := pulseOpenGate.call(timeout, "PulseAudio", func() (device, error) {
+		return pulseOpener(ahead, rate, perWrite, layout)
+	})
 	if perr == nil {
 		return d, perWrite, nil
 	}
 	if errors.Is(perr, errSpeakerLayout) {
 		return nil, 0, perr
 	}
-	d, aerr := openALSA(ahead, rate, layout)
+	if skip, reason := shouldSkipALSADefault(linuxEnv, perr); skip {
+		return nil, 0, fmt.Errorf("%w: %w (%s)", errBackendUnavailable, perr, reason)
+	}
+	d, aerr := alsaOpenGate.call(timeout, "ALSA", func() (device, error) {
+		return alsaOpener(ahead, rate, layout)
+	})
 	if aerr == nil {
 		return d, perWrite, nil
 	}
 	return nil, 0, errors.Join(perr, aerr)
+}
+
+func shouldSkipALSADefault(env linuxAudioEnv, perr error) (bool, string) {
+	alsaType := alsaDefaultPCMType(env)
+	switch alsaType {
+	case "pipewire":
+		if errors.Is(perr, errOpenTimeout) {
+			return true, "ALSA default routes to PipeWire after PulseAudio open timeout"
+		}
+		if !pipewireSocketReachable(env) {
+			return true, "ALSA default routes to PipeWire but no PipeWire socket is reachable"
+		}
+		return false, ""
+	case "pulse":
+		// If libpulse-simple loaded and already failed to connect, falling back to
+		// ALSA's pulse plugin only repeats the same failed server handshake.
+		if !errors.Is(perr, errPulseLoadFailed) || errors.Is(perr, errOpenTimeout) {
+			return true, "ALSA default routes to PulseAudio after PulseAudio failure"
+		}
+		if !pulseSocketReachable(env) {
+			return true, "ALSA default routes to PulseAudio but no PulseAudio socket is reachable"
+		}
+		return false, ""
+	case "":
+		if !hasALSAPlaybackPCM(env) {
+			return true, "no ALSA playback PCM devices available"
+		}
+		return false, ""
+	default:
+		return false, ""
+	}
+}
+
+func pipewireSocketReachable(env linuxAudioEnv) bool {
+	remote := strings.TrimSpace(env.getenv("PIPEWIRE_REMOTE"))
+	if remote == "" {
+		remote = "pipewire-0"
+	}
+	// Matches PipeWire's local-socket runtime directory resolution:
+	// PIPEWIRE_RUNTIME_DIR -> XDG_RUNTIME_DIR -> USERPROFILE (no /run/user fallback).
+	rtDir := env.getenv("PIPEWIRE_RUNTIME_DIR")
+	if rtDir == "" {
+		rtDir = env.getenv("XDG_RUNTIME_DIR")
+	}
+	if rtDir == "" {
+		rtDir = env.getenv("USERPROFILE")
+	}
+	for _, entry := range strings.Split(remote, ",") {
+		name := strings.TrimSpace(entry)
+		if name == "" {
+			continue
+		}
+		sockPath := name
+		if !filepath.IsAbs(sockPath) {
+			if rtDir == "" {
+				continue
+			}
+			sockPath = filepath.Join(rtDir, sockPath)
+		}
+		if unixSocketReachable(env, sockPath) {
+			return true
+		}
+	}
+	return false
+}
+
+func pulseSocketReachable(env linuxAudioEnv) bool {
+	if strings.TrimSpace(env.getenv("PULSE_SERVER")) != "" {
+		return true
+	}
+	rtDir := env.getenv("XDG_RUNTIME_DIR")
+	if rtDir == "" {
+		rtDir = fmt.Sprintf("/run/user/%d", env.getuid())
+	}
+	if unixSocketReachable(env, filepath.Join(rtDir, "pulse", "native")) {
+		return true
+	}
+	return unixSocketReachable(env, "/run/pulse/native")
+}
+
+func unixSocketReachable(env linuxAudioEnv, path string) bool {
+	fi, err := env.stat(path)
+	if err != nil || fi.Mode()&os.ModeSocket == 0 {
+		return false
+	}
+	return env.dialUnix(path, 50*time.Millisecond) == nil
+}
+
+func hasALSAPlaybackPCM(env linuxAudioEnv) bool {
+	b, err := env.readFile("/proc/asound/pcm")
+	if err != nil {
+		return false
+	}
+	return pcmLine.Match(b)
+}
+
+func alsaConfigFiles(env linuxAudioEnv) []string {
+	if custom := strings.TrimSpace(env.getenv("ALSA_CONFIG_PATH")); custom != "" {
+		return []string{custom}
+	}
+	var files []string
+	confDirs := []string{
+		"/usr/share/alsa/alsa.conf.d",
+		"/var/lib/alsa/conf.d",
+		"/usr/etc/alsa/conf.d",
+		"/etc/alsa/conf.d",
+	}
+	for _, dir := range confDirs {
+		entries, err := env.readDir(dir)
+		if err != nil {
+			continue
+		}
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".conf") {
+				names = append(names, e.Name())
+			}
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			files = append(files, filepath.Join(dir, name))
+		}
+	}
+	if _, err := env.stat("/etc/asound.conf"); err == nil {
+		files = append(files, "/etc/asound.conf")
+	} else {
+		files = append(files, "/usr/etc/asound.conf")
+	}
+	if xdg := strings.TrimSpace(env.getenv("XDG_CONFIG_HOME")); xdg != "" {
+		files = append(files, filepath.Join(xdg, "alsa", "asoundrc"))
+	} else if home := strings.TrimSpace(env.getenv("HOME")); home != "" {
+		files = append(files, filepath.Join(home, ".config", "alsa", "asoundrc"))
+	}
+	if home := strings.TrimSpace(env.getenv("HOME")); home != "" {
+		files = append(files, filepath.Join(home, ".asoundrc"))
+	}
+	return files
+}
+
+func alsaDefaultPCMType(env linuxAudioEnv) string {
+	resolved := ""
+	for _, path := range alsaConfigFiles(env) {
+		data, err := env.readFile(path)
+		if err != nil {
+			continue
+		}
+		if t := parseALSADefaultPCMType(string(data)); t != "" {
+			resolved = t
+		}
+	}
+	return resolved
+}
+
+// parseALSADefaultPCMType scans an ALSA configuration snippet for top-level
+// pcm.!default or pcm.default declarations and returns the last resolved PCM
+// plugin type (e.g. "pipewire", "pulse", "hw", "dmix").
+func parseALSADefaultPCMType(src string) string {
+	tokens := tokenizeALSAConfig(src)
+	resolved := ""
+	depth := 0
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if tok == "{" {
+			depth++
+			continue
+		}
+		if tok == "}" {
+			if depth > 0 {
+				depth--
+			}
+			continue
+		}
+		if depth != 0 {
+			continue
+		}
+		switch tok {
+		case "pcm.!default", "pcm.default":
+			j := i + 1
+			if j < len(tokens) && tokens[j] == "=" {
+				j++
+			}
+			if j >= len(tokens) {
+				break
+			}
+			if tokens[j] != "{" {
+				resolved = strings.ToLower(tokens[j])
+				i = j
+				continue
+			}
+			// Scan the pcm.!default { ... } block, reading "type" only at block depth 1.
+			blockDepth := 1
+			for k := j + 1; k < len(tokens) && blockDepth > 0; k++ {
+				switch tokens[k] {
+				case "{":
+					blockDepth++
+				case "}":
+					blockDepth--
+				case "type":
+					if blockDepth == 1 {
+						v := k + 1
+						if v < len(tokens) && tokens[v] == "=" {
+							v++
+						}
+						if v < len(tokens) && tokens[v] != "{" && tokens[v] != "}" {
+							resolved = strings.ToLower(tokens[v])
+							k = v
+						}
+					}
+				}
+				i = k
+			}
+		case "pcm.!default.type", "pcm.default.type":
+			j := i + 1
+			if j < len(tokens) && tokens[j] == "=" {
+				j++
+			}
+			if j < len(tokens) && tokens[j] != "{" && tokens[j] != "}" {
+				resolved = strings.ToLower(tokens[j])
+				i = j
+			}
+		}
+	}
+	return resolved
+}
+
+func tokenizeALSAConfig(src string) []string {
+	var tokens []string
+	n := len(src)
+	for i := 0; i < n; {
+		c := src[i]
+		switch {
+		case c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ';' || c == ',':
+			i++
+		case c == '#':
+			for i < n && src[i] != '\n' {
+				i++
+			}
+		case c == '{' || c == '}' || c == '=':
+			tokens = append(tokens, src[i:i+1])
+			i++
+		case c == '"' || c == '\'':
+			quote := c
+			i++
+			start := i
+			for i < n && src[i] != quote {
+				if src[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				i++
+			}
+			tokens = append(tokens, src[start:i])
+			if i < n {
+				i++
+			}
+		default:
+			start := i
+			for i < n {
+				ch := src[i]
+				if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == ';' || ch == ',' || ch == '{' || ch == '}' || ch == '=' || ch == '#' {
+					break
+				}
+				i++
+			}
+			tokens = append(tokens, src[start:i])
+		}
+	}
+	return tokens
 }
 
 type pulseDevice struct{ s uintptr }
@@ -169,7 +567,7 @@ func openPulse(ahead time.Duration, rate, perWrite int, layout speakerLayout) (d
 		purego.RegisterLibFunc(&paStrerror, lib, "pa_strerror")
 	})
 	if pulseErr != nil {
-		return nil, pulseErr
+		return nil, fmt.Errorf("%w: %w", errPulseLoadFailed, pulseErr)
 	}
 	spec := paSampleSpec{format: paSampleFloat32LE, rate: uint32(rate), channels: uint8(ch)}
 	// ahead, asking for more every 10 ms.

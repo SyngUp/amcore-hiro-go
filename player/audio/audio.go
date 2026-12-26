@@ -32,6 +32,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -746,11 +747,26 @@ func (p *Player) Close() {
 }
 
 var (
-	volume  = 1.0
-	latency = LatencyInteractive
-	outErr  error
-	errMu   sync.Mutex
+	volume         = 1.0
+	latency        = LatencyInteractive
+	outErr         error
+	errMu          sync.Mutex
+	errListeners   []errListener
+	nextErrListen  uint64
+	errQueue       []errDelivery
+	errDispatching bool
 )
+
+type errListener struct {
+	id      uint64
+	fn      func(error)
+	removed *atomic.Bool
+}
+
+type errDelivery struct {
+	err       error
+	listeners []errListener
+}
 
 // SetVolume sets the volume of everything played, a gain: 1 (the default)
 // as decoded, 0 silent.
@@ -831,8 +847,80 @@ func Err() error {
 	return outErr
 }
 
+// OnOutputError registers fn to be called in order whenever the audio output
+// transitions into an error state, changes error, or recovers (err == nil).
+// Callbacks run asynchronously off the audio output thread. off unregisters fn.
+func OnOutputError(fn func(err error)) (off func()) {
+	if fn == nil {
+		return func() {}
+	}
+	errMu.Lock()
+	nextErrListen++
+	id := nextErrListen
+	l := errListener{id: id, fn: fn, removed: new(atomic.Bool)}
+	errListeners = append(errListeners, l)
+	errMu.Unlock()
+	return func() {
+		l.removed.Store(true)
+		errMu.Lock()
+		errListeners = slices.DeleteFunc(slices.Clone(errListeners), func(item errListener) bool {
+			return item.id == id
+		})
+		errMu.Unlock()
+	}
+}
+
+func errChanged(prev, next error) bool {
+	if prev == nil && next == nil {
+		return false
+	}
+	if prev == nil || next == nil {
+		return true
+	}
+	return prev.Error() != next.Error()
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
 func setErr(err error) {
 	errMu.Lock()
-	defer errMu.Unlock()
+	changed := errChanged(outErr, err)
 	outErr = err
+	if !changed || len(errListeners) == 0 {
+		errMu.Unlock()
+		return
+	}
+	snapshot := slices.Clone(errListeners)
+	errQueue = append(errQueue, errDelivery{err: err, listeners: snapshot})
+	startDispatcher := !errDispatching
+	errDispatching = true
+	errMu.Unlock()
+	if startDispatcher {
+		go dispatchErrNotifications()
+	}
+}
+
+func dispatchErrNotifications() {
+	for {
+		errMu.Lock()
+		if len(errQueue) == 0 {
+			errDispatching = false
+			errMu.Unlock()
+			return
+		}
+		batch := errQueue[0]
+		errQueue[0] = errDelivery{}
+		errQueue = errQueue[1:]
+		errMu.Unlock()
+		for _, l := range batch.listeners {
+			if !l.removed.Load() {
+				l.fn(batch.err)
+			}
+		}
+	}
 }
