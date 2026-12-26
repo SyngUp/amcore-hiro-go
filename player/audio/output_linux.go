@@ -597,13 +597,16 @@ func tokenizeALSAConfig(src string) []alsaToken {
 			tokens = append(tokens, alsaToken{text: src[i : i+1]})
 			i++
 		case c == '<':
-			// Matches alsa-lib conf.c get_char_skip_comments: <...> include
-			// directives scan raw characters straight to the closing '>' without
-			// quote parsing so apostrophes (e.g. </tmp/Bob's Audio.conf>) stay
-			// inside the directive rather than swallowing subsequent keys.
+			// Matches alsa-lib conf.c: <...> include directives honor backslash
+			// escapes (e.g. </tmp/A\>B.conf>) without treating quotes as string
+			// delimiters (so apostrophes like </tmp/Bob's Audio.conf> stay inside).
 			start := i
 			i++
 			for i < n && src[i] != '>' {
+				if src[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
 				i++
 			}
 			if i < n && src[i] == '>' {

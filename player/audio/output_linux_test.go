@@ -149,6 +149,7 @@ pcm {
 <confdir:pcm/default.conf>
 <"/tmp/a b.conf">
 </tmp/Bob's Audio.conf>
+</tmp/A\>B.conf>
 pcm {
     <extra.conf>
     !default {
@@ -688,32 +689,40 @@ func TestLinuxALSANestedOverrideAndXDGPrecedence(t *testing.T) {
 		t.Fatalf("alsaCalls with XDG include + null override = %d, want 1", got)
 	}
 
-	// 5. Regression: apostrophe inside <...> include path (</tmp/Bob's Audio.conf>)
-	// must match libasound's raw scan to '>' and not swallow following pcm block.
-	alsaCalls.Store(0)
-	linuxEnv = makeFakeLinuxEnv(
-		map[string]string{
-			"XDG_RUNTIME_DIR": "/tmp/empty-rt",
-			"HOME":            "/home/alice",
-			"XDG_CONFIG_HOME": "/home/alice/.xdg",
-		},
-		map[string]string{
-			"/home/alice/.asoundrc":          `pcm.!default { type pipewire }`,
-			"/home/alice/.xdg/alsa/asoundrc": "</tmp/Bob's Audio.conf>\npcm { !default { type null } }\n",
-		},
-		nil,
-		nil,
-		nil,
-	)
-	if got := alsaDefaultPCMType(linuxEnv); got != "null" {
-		t.Fatalf("alsaDefaultPCMType with apostrophe include = %q, want null", got)
-	}
-	dev, _, err = openDeviceChannels(40*time.Millisecond, 48000, stereoLayout)
-	if err != nil || dev == nil {
-		t.Fatalf("XDG apostrophe include + null override failed: (%v, %v)", dev, err)
-	}
-	dev.close()
-	if got := alsaCalls.Load(); got != 1 {
-		t.Fatalf("alsaCalls with apostrophe include = %d, want 1", got)
+	// 5. Regression: all 5 include directive forms (bare, confdir:, quoted spaces,
+	// apostrophe, and backslash-escaped \>) must parse as "null" and allow ALSA.
+	for _, inc := range []string{
+		`<foo.conf>`,
+		`<confdir:pcm/default.conf>`,
+		`<"/tmp/a b.conf">`,
+		`</tmp/Bob's Audio.conf>`,
+		`</tmp/A\>B.conf>`,
+	} {
+		alsaCalls.Store(0)
+		linuxEnv = makeFakeLinuxEnv(
+			map[string]string{
+				"XDG_RUNTIME_DIR": "/tmp/empty-rt",
+				"HOME":            "/home/alice",
+				"XDG_CONFIG_HOME": "/home/alice/.xdg",
+			},
+			map[string]string{
+				"/home/alice/.asoundrc":          `pcm.!default { type pipewire }`,
+				"/home/alice/.xdg/alsa/asoundrc": inc + "\npcm { !default { type null } }\n",
+			},
+			nil,
+			nil,
+			nil,
+		)
+		if got := alsaDefaultPCMType(linuxEnv); got != "null" {
+			t.Fatalf("alsaDefaultPCMType with %s = %q, want null", inc, got)
+		}
+		dev, _, err = openDeviceChannels(40*time.Millisecond, 48000, stereoLayout)
+		if err != nil || dev == nil {
+			t.Fatalf("XDG %s + null override failed: (%v, %v)", inc, dev, err)
+		}
+		dev.close()
+		if got := alsaCalls.Load(); got != 1 {
+			t.Fatalf("alsaCalls with %s = %d, want 1", inc, got)
+		}
 	}
 }
