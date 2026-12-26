@@ -38,7 +38,10 @@ func systemAudioIsTabOnly() bool { return false }
 func startCapture(opts CaptureOptions) (func(), error) {
 	isLoopback := opts.Source == CaptureSystem
 	ready := make(chan error, 1)
+	startDone := make(chan struct{})
+	stopCh := make(chan struct{})
 	done := make(chan struct{})
+	started := newCaptureStartGate(opts.OnStarted)
 	var stopped atomic.Bool
 
 	stopEv, _, err := procCreateEventW.Call(0, 1, 0, 0)
@@ -50,6 +53,8 @@ func startCapture(opts CaptureOptions) (func(), error) {
 	stop := func() {
 		stopOnce.Do(func() {
 			stopped.Store(true)
+			started.markStopped()
+			close(stopCh)
 			procSetEvent.Call(stopEv)
 			<-done
 			procCloseHandle.Call(stopEv)
@@ -158,6 +163,14 @@ func startCapture(opts CaptureOptions) (func(), error) {
 			return
 		}
 		ready <- nil
+		select {
+		case <-startDone:
+		case <-stopCh:
+			return
+		}
+		if stopped.Load() {
+			return
+		}
 
 		handles := [2]uintptr{stopEv, dataEv}
 		for !stopped.Load() {
@@ -216,6 +229,14 @@ func startCapture(opts CaptureOptions) (func(), error) {
 	if initErr := <-ready; initErr != nil {
 		stop()
 		return nil, initErr
+	}
+	if opts.OnStarted != nil {
+		go func() {
+			defer close(startDone)
+			started.fire(stop)
+		}()
+	} else {
+		close(startDone)
 	}
 	return stop, nil
 }

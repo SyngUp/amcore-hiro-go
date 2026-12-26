@@ -32,6 +32,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -746,11 +747,34 @@ func (p *Player) Close() {
 }
 
 var (
-	volume  = 1.0
-	latency = LatencyInteractive
-	outErr  error
-	errMu   sync.Mutex
+	volume         = 1.0
+	latency        = LatencyInteractive
+	outErr         error
+	outErrStatus   OutputStatus
+	errMu          sync.Mutex
+	errListeners   []errListener
+	nextErrListen  uint64
+	errQueue       []errDelivery
+	errDispatching bool
 )
+
+// OutputErrorSnapshot captures an audio output error transition together with
+// the OutputStatus recorded at the exact moment the transition occurred.
+type OutputErrorSnapshot struct {
+	Err    error
+	Status OutputStatus
+}
+
+type errListener struct {
+	id      uint64
+	fn      func(OutputErrorSnapshot)
+	removed *atomic.Bool
+}
+
+type errDelivery struct {
+	snap      OutputErrorSnapshot
+	listeners []errListener
+}
 
 // SetVolume sets the volume of everything played, a gain: 1 (the default)
 // as decoded, 0 silent.
@@ -831,8 +855,119 @@ func Err() error {
 	return outErr
 }
 
-func setErr(err error) {
+// OnOutputError registers fn to be called in order whenever the audio output
+// transitions into an error state, changes error, or recovers (err == nil).
+// Callbacks run asynchronously off the audio output thread. off unregisters fn.
+func OnOutputError(fn func(err error)) (off func()) {
+	if fn == nil {
+		return func() {}
+	}
+	return OnOutputErrorStatus(func(ev OutputErrorSnapshot) {
+		fn(ev.Err)
+	})
+}
+
+// OnOutputErrorStatus registers fn to be called in order whenever the audio
+// output transitions into an error state, changes error/device/fallback state,
+// or recovers (ev.Err == nil). ev.Status is captured atomically when the
+// transition occurs rather than at asynchronous delivery time.
+func OnOutputErrorStatus(fn func(OutputErrorSnapshot)) (off func()) {
+	if fn == nil {
+		return func() {}
+	}
 	errMu.Lock()
-	defer errMu.Unlock()
+	nextErrListen++
+	id := nextErrListen
+	l := errListener{id: id, fn: fn, removed: new(atomic.Bool)}
+	errListeners = append(errListeners, l)
+	errMu.Unlock()
+	return func() {
+		l.removed.Store(true)
+		errMu.Lock()
+		errListeners = slices.DeleteFunc(slices.Clone(errListeners), func(item errListener) bool {
+			return item.id == id
+		})
+		errMu.Unlock()
+	}
+}
+
+func errChanged(prev, next error) bool {
+	if prev == nil && next == nil {
+		return false
+	}
+	if prev == nil || next == nil {
+		return true
+	}
+	return prev.Error() != next.Error()
+}
+
+func errTransitioned(prevErr error, prevStatus OutputStatus, nextErr error, nextStatus OutputStatus) bool {
+	if errChanged(prevErr, nextErr) {
+		return true
+	}
+	if nextErr == nil {
+		return false
+	}
+	return prevStatus.DeviceID != nextStatus.DeviceID || prevStatus.Fallback != nextStatus.Fallback
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// recordErrLocked updates outErr and enqueues an occurrence-time snapshot for
+// listeners. Callers hold mu (or supply a consistent OutputStatus snapshot).
+// If it returns true, the caller must invoke go dispatchErrNotifications()
+// after releasing mu.
+func recordErrLocked(err error, snap OutputStatus) bool {
+	errMu.Lock()
+	changed := errTransitioned(outErr, outErrStatus, err, snap)
 	outErr = err
+	outErrStatus = snap
+	if !changed || len(errListeners) == 0 {
+		errMu.Unlock()
+		return false
+	}
+	listeners := slices.Clone(errListeners)
+	errQueue = append(errQueue, errDelivery{
+		snap:      OutputErrorSnapshot{Err: err, Status: snap},
+		listeners: listeners,
+	})
+	startDispatcher := !errDispatching
+	errDispatching = true
+	errMu.Unlock()
+	return startDispatcher
+}
+
+func setErr(err error) {
+	mu.Lock()
+	snap := status
+	start := recordErrLocked(err, snap)
+	mu.Unlock()
+	if start {
+		go dispatchErrNotifications()
+	}
+}
+
+func dispatchErrNotifications() {
+	for {
+		errMu.Lock()
+		if len(errQueue) == 0 {
+			errDispatching = false
+			errMu.Unlock()
+			return
+		}
+		batch := errQueue[0]
+		errQueue[0] = errDelivery{}
+		errQueue = errQueue[1:]
+		errMu.Unlock()
+		for _, l := range batch.listeners {
+			if !l.removed.Load() {
+				l.fn(batch.snap)
+			}
+		}
+	}
 }

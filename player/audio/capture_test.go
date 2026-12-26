@@ -3,6 +3,8 @@ package audio
 import (
 	"fmt"
 	"math"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/SyngUp/amcore-hiro-go/recognize"
@@ -152,4 +154,102 @@ func TestTapResamplerLiveRateSwitch(t *testing.T) {
 	if crossings < 1950 || crossings > 2050 {
 		t.Fatalf("post-switch 1000 Hz tone zero crossings=%d, want ~2000", crossings)
 	}
+}
+
+func TestCaptureStartGateSemantics(t *testing.T) {
+	t.Parallel()
+
+	t.Run("fires exactly once with stop parameter", func(t *testing.T) {
+		t.Parallel()
+		var calls, stopCalls atomic.Int32
+		stopFn := func() { stopCalls.Add(1) }
+		g := newCaptureStartGate(func(stop func()) {
+			calls.Add(1)
+			if stop == nil {
+				t.Error("OnStarted received nil stop")
+				return
+			}
+			stop()
+		})
+		if !g.fire(stopFn) {
+			t.Fatal("first fire() = false, want true")
+		}
+		if g.fire(stopFn) {
+			t.Fatal("second fire() = true, want false")
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("OnStarted calls = %d, want 1", got)
+		}
+		if got := stopCalls.Load(); got != 1 {
+			t.Fatalf("stop calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("cancelled before start never fires", func(t *testing.T) {
+		t.Parallel()
+		var calls atomic.Int32
+		g := newCaptureStartGate(func(func()) { calls.Add(1) })
+		g.markStopped()
+		if g.fire(func() {}) {
+			t.Fatal("fire() after markStopped() = true, want false")
+		}
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("OnStarted calls after stop = %d, want 0", got)
+		}
+	})
+
+	t.Run("nil callback is safe", func(t *testing.T) {
+		t.Parallel()
+		g := newCaptureStartGate(nil)
+		if !g.fire(func() {}) {
+			t.Fatal("first fire() with nil callback = false, want true")
+		}
+		if g.fire(func() {}) {
+			t.Fatal("second fire() with nil callback = true, want false")
+		}
+	})
+
+	t.Run("reentrant stop inside OnStarted does not deadlock", func(t *testing.T) {
+		t.Parallel()
+		var g *captureStartGate
+		var calls atomic.Int32
+		g = newCaptureStartGate(func(stop func()) {
+			calls.Add(1)
+			stop()
+		})
+		stopFn := func() { g.markStopped() }
+		if !g.fire(stopFn) {
+			t.Fatal("fire() = false, want true")
+		}
+		if g.fire(stopFn) {
+			t.Fatal("second fire() = true, want false")
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("OnStarted calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("concurrent fire and markStopped invoke at most once", func(t *testing.T) {
+		t.Parallel()
+		for range 100 {
+			var calls atomic.Int32
+			g := newCaptureStartGate(func(func()) { calls.Add(1) })
+			var wg sync.WaitGroup
+			for i := range 8 {
+				wg.Add(1)
+				go func(id int) {
+					defer wg.Done()
+					if id%2 == 0 {
+						g.fire(func() {})
+					} else {
+						g.markStopped()
+					}
+				}(i)
+			}
+			wg.Wait()
+			if got := calls.Load(); got > 1 {
+				t.Fatalf("OnStarted called %d times concurrently, want <= 1", got)
+			}
+		}
+	})
 }

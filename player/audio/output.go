@@ -65,12 +65,40 @@ func heldBy(holds int64, n int, smooth bool) int64 {
 	return holds + int64(n)/2
 }
 
-// idleClose is how long the output stays open with nothing playing.
-const idleClose = 5 * time.Second
+// idleClose is how long the output stays open with nothing playing (under mu in tests).
+var idleClose = 5 * time.Second
+
+func idleCloseDuration() time.Duration {
+	mu.Lock()
+	d := idleClose
+	mu.Unlock()
+	return d
+}
 
 // deviceCheck is how often the output looks for the system's output device
 // changing, to open again on the new one and set it to the music's rate.
 const deviceCheck = time.Second
+
+const (
+	retryBackoffInitial = 2 * time.Second
+	retryBackoffMax     = 30 * time.Second
+)
+
+// retryBackoff returns the capped exponential delay before retrying a failed
+// output open: 2s, 4s, 8s, 16s, 30s, ...
+func retryBackoff(failures int) time.Duration {
+	if failures <= 1 {
+		return retryBackoffInitial
+	}
+	d := retryBackoffInitial
+	for i := 1; i < failures; i++ {
+		if d >= retryBackoffMax/2 {
+			return retryBackoffMax
+		}
+		d *= 2
+	}
+	return d
+}
 
 var (
 	openOutput         = openDevice // tests replace them
@@ -80,8 +108,10 @@ var (
 	// parkFor is the clock a device holding nothing waits by.
 	parkFor = func(d time.Duration) <-chan time.Time { return time.After(d) }
 	// standIn is the device that plays nothing in place of one that
-	// didn't open, or opened and wouldn't play.
+	// didn't open, or opened and wouldn't play (under mu).
 	standIn = func(retry bool, rate int) device { return newNullDevice(retry, rate) }
+	// retryDelay maps consecutive open failures to the next retry delay (under mu).
+	retryDelay = retryBackoff
 
 	wake     = make(chan struct{}, 1)
 	runOnce  sync.Once
@@ -250,6 +280,8 @@ func run() {
 	// music, which then played out in a moment; so it is stood in for, as
 	// one that didn't open.
 	var failed error
+	retryFailures := 0
+	lastGen := 0
 	for {
 		for !active() {
 			<-wake
@@ -259,6 +291,10 @@ func run() {
 		// the rate it ran at before.
 		lat := outputLatency()
 		rate, requested, gen := outputFormat()
+		if gen != lastGen {
+			retryFailures = 0
+			lastGen = gen
+		}
 		route, change := outputPlan()
 		if route.rate != 0 {
 			rate = route.rate
@@ -268,6 +304,7 @@ func run() {
 		}
 		if change != nil {
 			failed = nil
+			retryFailures = 0
 			if change.initial != 0 {
 				rate, requested = defaultRate, change.initial
 			}
@@ -289,14 +326,14 @@ func run() {
 			err, failed = failed, nil
 		} else {
 			dev, n, err = openRoute(route, lat.ahead(), rate, requested)
-			if err != nil && route.owner == nil && err != errUnsupported {
+			if err != nil && route.owner == nil && !errors.Is(err, errUnsupported) && !errors.Is(err, errBackendUnavailable) {
 				// If multichannel open fails (e.g. 2ch-only headphones/DAC),
 				// fall back to stereo and fold down in the mixer.
 				if requested != stereoLayout {
 					actual = stereoLayout
 					dev, n, err = openRoute(route, lat.ahead(), rate, actual)
 				}
-				if err != nil && rate != defaultRate {
+				if err != nil && rate != defaultRate && !errors.Is(err, errBackendUnavailable) {
 					opened = defaultRate
 					dev, n, err = openRoute(route, lat.ahead(), opened, actual)
 				}
@@ -311,18 +348,36 @@ func run() {
 		if err != nil && (route.id != "" || runtime.GOOS == "js") {
 			// Never drain a pinned route or a browser awaiting user
 			// activation into the silent fallback.
-			setErr(err)
+			setDeviceOutputErr(route.id, err)
+			wait := time.Second
+			if runtime.GOOS != "js" {
+				retryFailures++
+				wait = nextRetryDelay(retryFailures)
+			}
+			timer := time.NewTimer(wait)
 			select {
 			case <-wake:
-			case <-time.After(time.Second):
+			case <-timer.C:
 			}
+			timer.Stop()
 			continue
 		}
 		if err != nil {
+			retry := !errors.Is(err, errUnsupported)
+			var delay time.Duration
+			if retry {
+				retryFailures++
+				delay = nextRetryDelay(retryFailures)
+			}
 			actual = stereoLayout
-			dev, n = standIn(err != errUnsupported, opened), nullFrames(opened)
+			dev, n = newStandIn(retry, opened), nullFrames(opened)
+			if retry {
+				if rd, ok := dev.(interface{ setRetryDelay(time.Duration) }); ok {
+					rd.setRetryDelay(delay)
+				}
+			}
 			setFormat(opened, actual, n)
-			setErr(err)
+			setFallbackOutputErr(route.id, opened, actual, err)
 			// It holds nothing: what it takes is heard as it takes it.
 			setHeld(0, false)
 		} else {
@@ -335,7 +390,6 @@ func run() {
 		sc, _ := dev.(smoothClocker)
 		smooth := err == nil && sc != nil && sc.smoothClock()
 		if err == nil {
-			setErr(nil)
 			if h != nil {
 				var frames int64
 				frames, sure = h.holds()
@@ -391,13 +445,14 @@ func run() {
 						pk.setParked(true)
 						parkedNotified = true
 					}
+					idleLimit := idleCloseDuration()
 					start := time.Now()
 					select {
 					case <-wake:
-					case <-parkFor(idleClose - idle):
-						idle = idleClose
+					case <-parkFor(idleLimit - idle):
+						idle = idleLimit
 					}
-					if idle += time.Since(start); idle >= idleClose {
+					if idle += time.Since(start); idle >= idleLimit {
 						idled = true
 						break
 					}
@@ -445,7 +500,7 @@ func run() {
 				// one that never played, whose players go back to where
 				// they were before it took anything of them.
 				if real {
-					setErr(err)
+					setDeviceOutputErr(route.id, err)
 					if written < held {
 						failed = err
 					}
@@ -454,6 +509,9 @@ func run() {
 				break
 			}
 			written += int64(n)
+			if real && retryFailures > 0 && written >= held {
+				retryFailures = 0
+			}
 			empty = false
 			if !sure {
 				var frames int64
@@ -464,7 +522,7 @@ func run() {
 			}
 			if busy {
 				idle = 0
-			} else if idle += per; idle >= idleClose {
+			} else if idle += per; idle >= idleCloseDuration() {
 				idled = true
 				break
 			}
@@ -480,6 +538,9 @@ func run() {
 		mu.Lock()
 		switching := defaultChanged || gen != reopens
 		mu.Unlock()
+		if switching || idled {
+			retryFailures = 0
+		}
 		if switching && real {
 			rewindHeard(0)
 		}
@@ -492,12 +553,32 @@ func run() {
 	}
 }
 
+func newStandIn(retry bool, rate int) device {
+	mu.Lock()
+	fn := standIn
+	mu.Unlock()
+	return fn(retry, rate)
+}
+
+func nextRetryDelay(failures int) time.Duration {
+	mu.Lock()
+	fn := retryDelay
+	mu.Unlock()
+	if fn == nil {
+		return retryBackoff(failures)
+	}
+	return fn(failures)
+}
+
 // RestoreDevice puts the system's output device back at the rate it had
 // before the output set it to the music's (devicerate.go), as the app
 // quits. Only macOS sets it.
 func RestoreDevice() { restoreDevice() }
 
-var errUnsupported = errors.New("audio: no audio output on this platform")
+var (
+	errUnsupported        = errors.New("audio: no audio output on this platform")
+	errBackendUnavailable = errors.New("audio: audio backend unavailable")
+)
 
 // nullFrames returns how many frames a null device takes at a time at
 // rate: 10 ms.
@@ -518,9 +599,17 @@ type nullDevice struct {
 func newNullDevice(retry bool, rate int) *nullDevice {
 	d := &nullDevice{rate: rate, next: time.Now(), now: time.Now, sleep: time.Sleep}
 	if retry {
-		d.retry = d.next.Add(2 * time.Second)
+		d.retry = d.next.Add(retryBackoffInitial)
 	}
 	return d
+}
+
+func (d *nullDevice) setRetryDelay(delay time.Duration) {
+	if delay <= 0 {
+		d.retry = time.Time{}
+		return
+	}
+	d.retry = d.next.Add(delay)
 }
 
 var errRetry = errors.New("audio: try the device again")

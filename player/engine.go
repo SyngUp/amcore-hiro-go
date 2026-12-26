@@ -58,6 +58,15 @@ type FormatEvent struct {
 	Format  Format
 }
 
+// OutputErrorEvent reports a transition in OS audio output health. Err is nil
+// when audible output recovers; Fallback is true when playback has degraded to
+// the silent timing stand-in.
+type OutputErrorEvent struct {
+	Err      error
+	Device   string
+	Fallback bool
+}
+
 // Events are how the engine reports playback. They run on the goroutine that
 // produces them; a UI embedding the engine posts them to its own main thread.
 type Events struct {
@@ -67,21 +76,24 @@ type Events struct {
 	Transitioned func(TransitionEvent)
 	Error        func(ErrorEvent)
 	Format       func(FormatEvent)
+	OutputError  func(OutputErrorEvent)
 }
 
 // Snapshot is the current playback state without mutating it. Volume is the
 // linear control value, 0 to 1, before its perceptual curve.
 type Snapshot struct {
-	Token    uint64        `json:"token,omitempty"`
-	Playing  bool          `json:"playing"`
-	TrackID  string        `json:"trackId,omitempty"`
-	Position time.Duration `json:"position"`
-	Duration time.Duration `json:"duration"`
-	Volume   float64       `json:"volume"`
-	Device   string        `json:"device"`
-	Ended    bool          `json:"ended"`
-	Failed   bool          `json:"failed,omitempty"`
-	Starved  bool          `json:"starved,omitempty"`
+	Token          uint64        `json:"token,omitempty"`
+	Playing        bool          `json:"playing"`
+	TrackID        string        `json:"trackId,omitempty"`
+	Position       time.Duration `json:"position"`
+	Duration       time.Duration `json:"duration"`
+	Volume         float64       `json:"volume"`
+	Device         string        `json:"device"`
+	Ended          bool          `json:"ended"`
+	Failed         bool          `json:"failed,omitempty"`
+	Starved        bool          `json:"starved,omitempty"`
+	OutputError    string        `json:"outputError,omitempty"`
+	OutputDegraded bool          `json:"outputDegraded,omitempty"`
 }
 
 // TrackState is what a pause, resume or seek leaves playing. From is the
@@ -607,7 +619,8 @@ type Engine struct {
 	atOnce   bool
 	fade     Fader
 
-	closed bool
+	offOutputErr func()
+	closed       bool
 }
 
 // NewEngine returns an engine reporting events, with the options the app
@@ -630,6 +643,26 @@ func NewEngine(events Events, opts ...EngineOption) *Engine {
 	}
 	if e.lowLatencySpatialLocked() {
 		e.applySpatialModeLocked()
+	}
+	if e.events.OutputError != nil {
+		cb := e.events.OutputError
+		e.offOutputErr = audio.OnOutputErrorStatus(func(ev audio.OutputErrorSnapshot) {
+			e.mu.Lock()
+			closed := e.closed
+			e.mu.Unlock()
+			if closed {
+				return
+			}
+			dev := ev.Status.DeviceID
+			if dev == "" {
+				dev = "default"
+			}
+			cb(OutputErrorEvent{
+				Err:      ev.Err,
+				Device:   dev,
+				Fallback: ev.Err != nil && ev.Status.Fallback,
+			})
+		})
 	}
 	return e
 }
@@ -778,8 +811,21 @@ func (e *Engine) State() Snapshot {
 		Ended:   e.ended,
 		Failed:  e.failed != nil,
 	}
-	if id := audio.Status().DeviceID; id != "" {
-		snap.Device = id
+	outStatus := audio.Status()
+	if outStatus.DeviceID != "" {
+		snap.Device = outStatus.DeviceID
+	}
+	if !outStatus.Active {
+		if outStatus.Fallback {
+			snap.OutputDegraded = true
+			snap.OutputError = outStatus.Error
+		}
+		if outErr := audio.Err(); outErr != nil {
+			snap.OutputDegraded = true
+			if snap.OutputError == "" {
+				snap.OutputError = outErr.Error()
+			}
+		}
 	}
 	if e.cur != nil {
 		snap.TrackID = e.cur.TrackID
@@ -1764,10 +1810,12 @@ func (e *Engine) Close() {
 		e.output.Release()
 	}
 	off := e.curOffEnd
+	offOut := e.offOutputErr
 	ahead := e.ahead
 	ahead.unqueue()
 	e.cur = nil
 	e.curOffEnd = nil
+	e.offOutputErr = nil
 	e.ahead = nil
 	if ahead != nil {
 		finishAheadLocked(ahead)
@@ -1782,6 +1830,9 @@ func (e *Engine) Close() {
 	}
 	if off != nil {
 		off()
+	}
+	if offOut != nil {
+		offOut()
 	}
 	stopHandle(cur)
 }

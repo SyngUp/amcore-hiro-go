@@ -468,14 +468,55 @@ func startDarwinSystemAudioTap(opts CaptureOptions) (func(), error) {
 	}
 	sess.procID = procID
 
+	caTapActive.Store(sess)
+	if st := caDeviceStart(aggDevID, procID); st != 0 {
+		sess.stopped.Store(true)
+		caTapActive.CompareAndSwap(sess, nil)
+		caDeviceDestroyIOProcID(aggDevID, procID)
+		caDestroyAggregateDevice(aggDevID)
+		caDestroyProcessTap(tapID)
+		return nil, fmt.Errorf("failed to start system audio tap (check macOS System Audio Recording permission, status %d)", st)
+	}
+
+	started := newCaptureStartGate(opts.OnStarted)
+	startDone := make(chan struct{})
 	workerDone := make(chan struct{})
 	stopCh := make(chan struct{})
 	srcRate := resolveTapSampleRate(caReadNominalSampleRate(aggDevID), caReadNominalSampleRate(outputDevID), asbd.sampleRate)
 	resampler := newTapResampler(srcRate)
 	const outChunkTarget = recognize.TargetSampleRate / 20 // 50 ms batches at 16 kHz
 
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			sess.stopped.Store(true)
+			started.markStopped()
+			caTapActive.CompareAndSwap(sess, nil)
+			caDeviceStop(aggDevID, procID)
+			close(stopCh)
+			<-workerDone
+			caDeviceDestroyIOProcID(aggDevID, procID)
+			caDestroyAggregateDevice(aggDevID)
+			caDestroyProcessTap(tapID)
+		})
+	}
+
+	if opts.OnStarted != nil {
+		go func() {
+			defer close(startDone)
+			started.fire(stop)
+		}()
+	} else {
+		close(startDone)
+	}
+
 	go func() {
 		defer close(workerDone)
+		select {
+		case <-startDone:
+		case <-stopCh:
+			return
+		}
 		var (
 			outAccum      []int16
 			lastRateCheck time.Time
@@ -510,30 +551,5 @@ func startDarwinSystemAudioTap(opts CaptureOptions) (func(), error) {
 		}
 	}()
 
-	caTapActive.Store(sess)
-	if st := caDeviceStart(aggDevID, procID); st != 0 {
-		sess.stopped.Store(true)
-		caTapActive.CompareAndSwap(sess, nil)
-		close(stopCh)
-		<-workerDone
-		caDeviceDestroyIOProcID(aggDevID, procID)
-		caDestroyAggregateDevice(aggDevID)
-		caDestroyProcessTap(tapID)
-		return nil, fmt.Errorf("failed to start system audio tap (check macOS System Audio Recording permission, status %d)", st)
-	}
-
-	var stopOnce sync.Once
-	stop := func() {
-		stopOnce.Do(func() {
-			sess.stopped.Store(true)
-			caTapActive.CompareAndSwap(sess, nil)
-			caDeviceStop(aggDevID, procID)
-			close(stopCh)
-			<-workerDone
-			caDeviceDestroyIOProcID(aggDevID, procID)
-			caDestroyAggregateDevice(aggDevID)
-			caDestroyProcessTap(tapID)
-		})
-	}
 	return stop, nil
 }

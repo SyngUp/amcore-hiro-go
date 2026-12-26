@@ -31,10 +31,94 @@ type ParsedURL struct {
 }
 
 var (
-	storefrontPattern = regexp.MustCompile(`^[a-z]{2}$`)
-	catalogIDPattern  = regexp.MustCompile(`^[0-9]{1,20}$`)
-	isrcPattern       = regexp.MustCompile(`^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$`)
+	storefrontPattern    = regexp.MustCompile(`^[a-z]{2}$`)
+	catalogIDPattern     = regexp.MustCompile(`^[0-9]{1,20}$`)
+	prefixedIDPattern    = regexp.MustCompile(`^[a-zA-Z]{1,4}\.[A-Za-z0-9._-]+$`)
+	isrcPattern          = regexp.MustCompile(`^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$`)
+	artistSectionPattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
+	artistSubpaths       = map[string]struct{}{
+		"see-all":            {},
+		"albums":             {},
+		"full-albums":        {},
+		"singles":            {},
+		"live-albums":        {},
+		"compilations":       {},
+		"essential-albums":   {},
+		"essentials":         {},
+		"featured-albums":    {},
+		"featured-playlists": {},
+		"appears-on":         {},
+		"top-songs":          {},
+		"songs":              {},
+		"music-videos":       {},
+		"videos":             {},
+		"playlists":          {},
+		"similar-artists":    {},
+		"interviews":         {},
+		"radio-episodes":     {},
+		"eps":                {},
+		"latest-release":     {},
+		"dj-mixes":           {},
+	}
 )
+
+func isArtistSubpath(seg string) bool {
+	_, ok := artistSubpaths[strings.ToLower(seg)]
+	return ok
+}
+
+// isArtistID reports whether seg is a valid Apple Music artist identifier:
+// either a numeric catalog ID ("1490256993") or a prefixed library/collection
+// artist ID (such as "r.<...>" or "ar.<...>"). It is strictly disjoint from
+// Apple Music Web display subpaths like "see-all" or "singles".
+func isArtistID(seg string) bool {
+	return IsCatalogID(seg) || prefixedIDPattern.MatchString(seg)
+}
+
+func parseArtistID(tail []string) (string, error) {
+	for _, seg := range tail {
+		if seg == "" {
+			return "", fmt.Errorf("invalid Apple Music artist URL")
+		}
+	}
+	switch len(tail) {
+	case 1:
+		// /{sf}/artist/{id}
+		if isArtistID(tail[0]) {
+			return tail[0], nil
+		}
+		return "", fmt.Errorf("invalid Apple Music artist ID %q", tail[0])
+	case 2:
+		// /{sf}/artist/{slug}/{id} takes precedence so numeric slugs (e.g. "1975")
+		// keep the real artist ID.
+		if isArtistID(tail[1]) {
+			return tail[1], nil
+		}
+		// /{sf}/artist/{id}/{subpath} (e.g. /us/artist/1490256993/see-all)
+		if isArtistSubpath(tail[1]) && isArtistID(tail[0]) {
+			return tail[0], nil
+		}
+		return "", fmt.Errorf("invalid Apple Music artist ID %q", tail[1])
+	case 3:
+		// /{sf}/artist/{slug}/{id}/{subpath}
+		if isArtistSubpath(tail[2]) && isArtistID(tail[1]) {
+			return tail[1], nil
+		}
+		// /{sf}/artist/{id}/see-all/{section}
+		if strings.EqualFold(tail[1], "see-all") && artistSectionPattern.MatchString(strings.ToLower(tail[2])) && isArtistID(tail[0]) {
+			return tail[0], nil
+		}
+		return "", fmt.Errorf("invalid Apple Music artist URL")
+	case 4:
+		// /{sf}/artist/{slug}/{id}/see-all/{section}
+		if strings.EqualFold(tail[2], "see-all") && artistSectionPattern.MatchString(strings.ToLower(tail[3])) && isArtistID(tail[1]) {
+			return tail[1], nil
+		}
+		return "", fmt.Errorf("invalid Apple Music artist URL")
+	default:
+		return "", fmt.Errorf("invalid Apple Music artist URL")
+	}
+}
 
 // IsCatalogID reports whether id is a numeric Apple Music catalog identifier.
 func IsCatalogID(id string) bool {
@@ -134,9 +218,17 @@ func ParseURL(raw, albumTrackURLMode string) (ParsedURL, error) {
 	if host != appleMusicHost && host != betaAppleMusicHost && host != classicalAppleMusicHost {
 		return ParsedURL{}, fmt.Errorf("unsupported host %q; %s", u.Host, linkShape)
 	}
-	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-	if len(parts) < 3 {
+	rawParts := strings.Split(strings.Trim(u.EscapedPath(), "/"), "/")
+	if len(rawParts) < 3 {
 		return ParsedURL{}, fmt.Errorf("invalid Apple Music URL")
+	}
+	parts := make([]string, len(rawParts))
+	for i, seg := range rawParts {
+		unescaped, err := url.PathUnescape(seg)
+		if err != nil {
+			return ParsedURL{}, fmt.Errorf("invalid Apple Music URL path escape: %w", err)
+		}
+		parts[i] = unescaped
 	}
 	storefront := strings.ToLower(parts[0])
 	if !storefrontPattern.MatchString(storefront) {
@@ -146,6 +238,13 @@ func ParseURL(raw, albumTrackURLMode string) (ParsedURL, error) {
 	if host == classicalAppleMusicHost && (kind == TypeVideo || kind == TypeStation) {
 		return ParsedURL{}, fmt.Errorf("unsupported Apple Music Classical URL type %q", kind)
 	}
+	if kind == TypeArtist {
+		id, err := parseArtistID(parts[2:])
+		if err != nil {
+			return ParsedURL{}, err
+		}
+		return ParsedURL{Raw: raw, Storefront: storefront, Type: TypeArtist, ID: id}, nil
+	}
 	id := parts[len(parts)-1]
 	switch kind {
 	case TypeAlbum:
@@ -154,7 +253,7 @@ func ParseURL(raw, albumTrackURLMode string) (ParsedURL, error) {
 			return ParsedURL{Raw: raw, Storefront: storefront, Type: TypeSong, ID: songID, TrackID: songID}, nil
 		}
 		return ParsedURL{Raw: raw, Storefront: storefront, Type: TypeAlbum, ID: id, TrackID: songID}, nil
-	case TypeSong, TypePlaylist, TypeArtist, TypeStation, TypeVideo:
+	case TypeSong, TypePlaylist, TypeStation, TypeVideo:
 		return ParsedURL{Raw: raw, Storefront: storefront, Type: kind, ID: id}, nil
 	default:
 		return ParsedURL{}, fmt.Errorf("unsupported Apple Music URL type %q", kind)

@@ -24,7 +24,9 @@ func setup(t *testing.T) {
 	held, unheard = 0, 0
 	sampleRate, rampFrames, wanted = defaultRate, defaultRate/200, defaultRate
 	outWriteFrames = 0
+	status = OutputStatus{}
 	mu.Unlock()
+	setErr(nil)
 }
 
 // hold makes the output hold n frames ahead of what is heard, as a device
