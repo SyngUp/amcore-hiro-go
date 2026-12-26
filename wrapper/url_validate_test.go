@@ -351,14 +351,14 @@ func TestRemoteWrapperAllowsLegitimateAppleCDNAndLoopbackTestServers(t *testing.
 	} {
 		localTarget.Store(denied)
 		id := string(rune('a' + i))
-		if _, err := localClient.M3U8(context.Background(), "deny-m-"+id); !errors.Is(err, ErrWrapperResponse) {
-			t.Errorf("loopback M3U8(%q) err = %v, want ErrWrapperResponse", denied, err)
+		if _, err := localClient.M3U8(context.Background(), "deny-m-"+id); !errors.Is(err, ErrWrapperResponse) || !errors.Is(err, ErrUnsafeRemoteURL) {
+			t.Errorf("loopback M3U8(%q) err = %v, want ErrWrapperResponse + ErrUnsafeRemoteURL", denied, err)
 		}
-		if _, err := localClient.WebPlayback(context.Background(), "deny-w-"+id); !errors.Is(err, ErrWrapperResponse) {
-			t.Errorf("loopback WebPlayback(%q) err = %v, want ErrWrapperResponse", denied, err)
+		if _, err := localClient.WebPlayback(context.Background(), "deny-w-"+id); !errors.Is(err, ErrWrapperResponse) || !errors.Is(err, ErrUnsafeRemoteURL) {
+			t.Errorf("loopback WebPlayback(%q) err = %v, want ErrWrapperResponse + ErrUnsafeRemoteURL", denied, err)
 		}
-		if _, err := localClient.Classic(context.Background(), "deny-c-"+id, ClassicOptions{}); !errors.Is(err, ErrWrapperResponse) {
-			t.Errorf("loopback Classic(%q) err = %v, want ErrWrapperResponse", denied, err)
+		if _, err := localClient.Classic(context.Background(), "deny-c-"+id, ClassicOptions{}); !errors.Is(err, ErrWrapperResponse) || !errors.Is(err, ErrUnsafeRemoteURL) {
+			t.Errorf("loopback Classic(%q) err = %v, want ErrWrapperResponse + ErrUnsafeRemoteURL", denied, err)
 		}
 	}
 }

@@ -32,6 +32,11 @@ import (
 var (
 	// ErrWrapperResponse indicates an unexpected or malformed upstream reply.
 	ErrWrapperResponse = errors.New("remote wrapper returned an unexpected response")
+	// ErrUnsafeRemoteURL indicates that a remote wrapper returned a disallowed
+	// media, playlist, artwork, or license URL (for example non-HTTP(S) or a
+	// private/internal IP). Errors wrapping ErrUnsafeRemoteURL also wrap
+	// [ErrWrapperResponse].
+	ErrUnsafeRemoteURL = errors.New("remote wrapper returned an unsafe URL")
 	// ErrNoClassicAssets indicates GET /classic returned 404 or no usable Classic assets.
 	ErrNoClassicAssets = errors.New("remote wrapper returned no Classic assets")
 )
@@ -99,6 +104,10 @@ type Config struct {
 	RateLimit float64
 	// KeyStore optionally persists extracted 32-byte keys across restarts.
 	KeyStore KeyStore
+	// UserAgent sets the outgoing HTTP User-Agent header on all remote wrapper
+	// requests. Control characters and line breaks are stripped; when empty,
+	// [DefaultUserAgent] is sent instead of Go's default "Go-http-client/1.1".
+	UserAgent string
 }
 
 // Capabilities describes the FairPlay and extended endpoint capabilities
@@ -314,6 +323,12 @@ func WithHTTPClient(hc *http.Client) ClientOption {
 	return func(c *Client) { c.customHTTP = hc }
 }
 
+// WithUserAgent overrides the outgoing HTTP User-Agent header. Passing an empty
+// string falls back to [DefaultUserAgent].
+func WithUserAgent(ua string) ClientOption {
+	return func(c *Client) { c.userAgent = sanitizeUserAgent(ua) }
+}
+
 // Client talks to one remote wrapper-lite, native-lite, or multi-region
 // wrapper-manager relay. Safe for concurrent use.
 type Client struct {
@@ -366,9 +381,10 @@ type Client struct {
 	lastKeyEpoch   uint64
 	instanceEpochs map[string]uint64
 
-	token    func() string
-	life     context.Context
-	shutdown context.CancelFunc
+	token     func() string
+	userAgent string
+	life      context.Context
+	shutdown  context.CancelFunc
 }
 
 // NewClient creates a [Client] for cfg.Address without making network calls.
@@ -409,6 +425,7 @@ func NewClient(cfg Config, options ...ClientOption) (*Client, error) {
 		webPlaybacks:  newTTLCache[webPlaybackCacheKey, ampapi.WebPlaybackVideo](DefaultM3U8CacheSize, DefaultM3U8CacheTTL),
 		classics:      newTTLCache[classicCacheKey, *ClassicReply](DefaultM3U8CacheSize, DefaultM3U8CacheTTL),
 		retryDelays:   append([]time.Duration(nil), defaultKeyRetryDelays...),
+		userAgent:     sanitizeUserAgent(cfg.UserAgent),
 		life:          life,
 		shutdown:      shutdown,
 	}
@@ -422,6 +439,9 @@ func NewClient(cfg Config, options ...ClientOption) (*Client, error) {
 	}
 	for _, opt := range options {
 		opt(c)
+	}
+	if c.userAgent == "" {
+		c.userAgent = DefaultUserAgent()
 	}
 
 	var baseTransport http.RoundTripper
@@ -469,6 +489,15 @@ func (c *Client) Address() string {
 		return ""
 	}
 	return c.base.String()
+}
+
+// UserAgent returns the effective HTTP User-Agent header attached to outgoing
+// remote wrapper requests.
+func (c *Client) UserAgent() string {
+	if c == nil {
+		return ""
+	}
+	return c.userAgent
 }
 
 // SetRateLimit updates the client's local outgoing request rate limit (requests
@@ -535,6 +564,9 @@ func (c *Client) call(ctx context.Context, method, endpoint string, query url.Va
 	req, err := http.NewRequestWithContext(reqCtx, method, target.String(), reader)
 	if err != nil {
 		return nil, fmt.Errorf("build remote wrapper %s request: %w", endpoint, err)
+	}
+	if c.userAgent != "" {
+		req.Header.Set("User-Agent", c.userAgent)
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -959,16 +991,16 @@ func (c *Client) WebPlayback(ctx context.Context, adamID string) (ampapi.WebPlay
 	}
 	allowLoopback := c.allowLoopbackReturnedURLs()
 	if err := validateReturnedURL(video.HLSPlaylistURL, allowLoopback); err != nil {
-		return ampapi.WebPlaybackVideo{}, fmt.Errorf("%w: remote wrapper /webplayback returned unsafe m3u8 URL: %v", ErrWrapperResponse, err)
+		return ampapi.WebPlaybackVideo{}, fmt.Errorf("%w: %w: remote wrapper /webplayback returned unsafe m3u8 URL: %v", ErrWrapperResponse, ErrUnsafeRemoteURL, err)
 	}
 	if video.KeyServerURL != "" {
 		if err := validateReturnedURL(video.KeyServerURL, allowLoopback); err != nil {
-			return ampapi.WebPlaybackVideo{}, fmt.Errorf("%w: remote wrapper /webplayback returned unsafe keyServerUrl: %v", ErrWrapperResponse, err)
+			return ampapi.WebPlaybackVideo{}, fmt.Errorf("%w: %w: remote wrapper /webplayback returned unsafe keyServerUrl: %v", ErrWrapperResponse, ErrUnsafeRemoteURL, err)
 		}
 	}
 	if video.KeyCertURL != "" {
 		if err := validateReturnedURL(video.KeyCertURL, allowLoopback); err != nil {
-			return ampapi.WebPlaybackVideo{}, fmt.Errorf("%w: remote wrapper /webplayback returned unsafe keyCertUrl: %v", ErrWrapperResponse, err)
+			return ampapi.WebPlaybackVideo{}, fmt.Errorf("%w: %w: remote wrapper /webplayback returned unsafe keyCertUrl: %v", ErrWrapperResponse, ErrUnsafeRemoteURL, err)
 		}
 	}
 	c.webPlaybacks.putIfValid(tok, cacheKey, adamID, video)
@@ -1305,12 +1337,12 @@ func (c *Client) Classic(ctx context.Context, adamID string, opts ClassicOptions
 			continue
 		}
 		if err := validateReturnedURL(urlStr, allowLoopback); err != nil {
-			return nil, fmt.Errorf("%w: remote wrapper /classic returned unsafe asset url: %v", ErrWrapperResponse, err)
+			return nil, fmt.Errorf("%w: %w: remote wrapper /classic returned unsafe asset url: %v", ErrWrapperResponse, ErrUnsafeRemoteURL, err)
 		}
 		artworkURL := strings.TrimSpace(wa.ArtworkURL)
 		if artworkURL != "" {
 			if err := validateReturnedURL(artworkURL, allowLoopback); err != nil {
-				return nil, fmt.Errorf("%w: remote wrapper /classic returned unsafe artworkUrl: %v", ErrWrapperResponse, err)
+				return nil, fmt.Errorf("%w: %w: remote wrapper /classic returned unsafe artworkUrl: %v", ErrWrapperResponse, ErrUnsafeRemoteURL, err)
 			}
 		}
 		trackKeys := make(map[string]classic.TrackKey, len(wa.Keys))
@@ -1616,7 +1648,7 @@ func (c *Client) M3U8(ctx context.Context, adamID string) (string, error) {
 	m3u8URL := strings.TrimSpace(body.M3U8)
 	if m3u8URL != "" {
 		if err := validateReturnedURL(m3u8URL, c.allowLoopbackReturnedURLs()); err != nil {
-			return "", fmt.Errorf("%w: remote wrapper /m3u8 returned unsafe m3u8 URL: %v", ErrWrapperResponse, err)
+			return "", fmt.Errorf("%w: %w: remote wrapper /m3u8 returned unsafe m3u8 URL: %v", ErrWrapperResponse, ErrUnsafeRemoteURL, err)
 		}
 		c.m3u8s.put(adamID, m3u8URL)
 	}
