@@ -121,6 +121,30 @@ func TestParseURLArtistSubpaths(t *testing.T) {
 			wantID:         "5040714",
 		},
 		{
+			name:           "percent-encoded artist ID",
+			raw:            "https://music.apple.com/us/artist/a/%31%32%33",
+			wantStorefront: "us",
+			wantID:         "123",
+		},
+		{
+			name:           "prefixed library/collection artist ID ar.1",
+			raw:            "https://music.apple.com/us/artist/yoasobi/ar.1",
+			wantStorefront: "us",
+			wantID:         "ar.1",
+		},
+		{
+			name:           "prefixed artist ID without slug",
+			raw:            "https://music.apple.com/us/artist/r.abc123",
+			wantStorefront: "us",
+			wantID:         "r.abc123",
+		},
+		{
+			name:           "prefixed artist ID with see-all",
+			raw:            "https://music.apple.com/us/artist/yoasobi/ar.1/see-all?section=full-albums",
+			wantStorefront: "us",
+			wantID:         "ar.1",
+		},
+		{
 			name:           "unicode slug with see-all",
 			raw:            "https://music.apple.com/jp/artist/%E3%82%88%E3%81%82%E3%81%9D%E3%81%B3/1490256993/see-all?section=full-albums",
 			wantStorefront: "jp",
@@ -199,8 +223,12 @@ func TestParseURLArtistSubpaths(t *testing.T) {
 			if got.Storefront != tc.wantStorefront || got.Type != TypeArtist || got.ID != tc.wantID || got.Raw != tc.raw {
 				t.Fatalf("ParseURL(%q) = %+v, want storefront=%q type=%q id=%q", tc.raw, got, tc.wantStorefront, TypeArtist, tc.wantID)
 			}
-			if id := ArtistIDFromURL(tc.raw); id != tc.wantID {
-				t.Fatalf("ArtistIDFromURL(%q) = %q, want %q", tc.raw, id, tc.wantID)
+			wantCatalogID := ""
+			if IsCatalogID(tc.wantID) {
+				wantCatalogID = tc.wantID
+			}
+			if id := ArtistIDFromURL(tc.raw); id != wantCatalogID {
+				t.Fatalf("ArtistIDFromURL(%q) = %q, want %q", tc.raw, id, wantCatalogID)
 			}
 		})
 	}
@@ -259,6 +287,22 @@ func TestParseURLNonArtistPreserved(t *testing.T) {
 			mode:     "song",
 			wantType: TypeVideo,
 			wantID:   "1682032123",
+			wantSF:   "us",
+		},
+		{
+			name:     "percent-encoded storefront in album URL",
+			raw:      "https://music.apple.com/%75s/album/a/123",
+			mode:     "song",
+			wantType: TypeAlbum,
+			wantID:   "123",
+			wantSF:   "us",
+		},
+		{
+			name:     "percent-encoded type in song URL",
+			raw:      "https://music.apple.com/us/%73ong/a/123",
+			mode:     "song",
+			wantType: TypeSong,
+			wantID:   "123",
 			wantSF:   "us",
 		},
 		{
