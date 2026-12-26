@@ -69,12 +69,30 @@ func isLoopbackConnectHost(host string) bool {
 	return lower == "localhost" || lower == "127.0.0.1" || lower == "::1"
 }
 
+// ConnectRedeemOptions configures [RedeemConnectTicketWithOptions].
+type ConnectRedeemOptions struct {
+	// HTTPClient optionally overrides the underlying transport and timeout.
+	HTTPClient *http.Client
+	// UserAgent sets the outgoing HTTP User-Agent header. When empty,
+	// [DefaultUserAgent] is sent.
+	UserAgent string
+}
+
 // RedeemConnectTicket exchanges a single-use connect ticket at
 // POST <serverURL>/connect/redeem without cookies, Authorization headers, or
 // HTTP redirects, and enforces strict same-origin pinning against serverURL.
 //
 // Callers must only invoke RedeemConnectTicket after explicit user confirmation.
 func RedeemConnectTicket(ctx context.Context, serverURL, ticket string, customHTTP *http.Client) (ConnectRedeemResult, error) {
+	return RedeemConnectTicketWithOptions(ctx, serverURL, ticket, ConnectRedeemOptions{
+		HTTPClient: customHTTP,
+	})
+}
+
+// RedeemConnectTicketWithOptions is like [RedeemConnectTicket] with explicit
+// transport and User-Agent configuration.
+func RedeemConnectTicketWithOptions(ctx context.Context, serverURL, ticket string, opts ConnectRedeemOptions) (ConnectRedeemResult, error) {
+	customHTTP := opts.HTTPClient
 	base, err := ValidateConnectServer(serverURL)
 	if err != nil {
 		return ConnectRedeemResult{}, err
@@ -121,6 +139,11 @@ func RedeemConnectTicket(ctx context.Context, serverURL, ticket string, customHT
 	if err != nil {
 		return ConnectRedeemResult{}, fmt.Errorf("build /connect/redeem request: %w", err)
 	}
+	ua := sanitizeUserAgent(opts.UserAgent)
+	if ua == "" {
+		ua = DefaultUserAgent()
+	}
+	req.Header.Set("User-Agent", ua)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
