@@ -407,6 +407,147 @@ func TestBackendUnavailableSkipsRedundantStereoAnd48kRetries(t *testing.T) {
 	p.Close()
 }
 
+// Regression test: natural idle close (idled == true, without changing reopens
+// or switching devices) must reset retryFailures so the next playback attempt
+// restarts backoff at failure 1 (2s) instead of continuing from failure 4 (16s).
+func TestOutputBackoffResetsOnNaturalIdleClose(t *testing.T) {
+	setup(t)
+
+	origOpen := openOutput
+	origOpenCh := openOutputChannels
+	origStandIn := standIn
+	origRetryDelay := retryDelay
+	origIdleClose := idleClose
+
+	var (
+		activeOpens   atomic.Int32
+		activeCloses  atomic.Int32
+		failEvents    = make(chan int, 16)
+		appliedDelays = make(chan time.Duration, 16)
+		closedCh      = make(chan struct{}, 16)
+	)
+
+	mu.Lock()
+	idleClose = 50 * time.Millisecond
+	retryDelay = func(failures int) time.Duration {
+		select {
+		case failEvents <- failures:
+		default:
+		}
+		// Keep failures 1 and 2 short, and failure 3 long enough that closing
+		// the player triggers natural idleClose (50ms) rather than errRetry.
+		if failures <= 2 {
+			return 15 * time.Millisecond
+		}
+		return 2 * time.Second
+	}
+	standIn = func(retry bool, rate int) device {
+		activeOpens.Add(1)
+		return &signalingTrackedNull{
+			trackedNull: trackedNull{
+				nullDevice: newNullDevice(retry, rate),
+				closes:     &activeCloses,
+				appliedCh:  appliedDelays,
+			},
+			closedCh: closedCh,
+		}
+	}
+	mu.Unlock()
+
+	openOutput = func(time.Duration, int) (device, int, error) {
+		return nil, 0, fmtErrBackend(errors.New("simulated daemon down"))
+	}
+	openOutputChannels = func(ahead time.Duration, rate int, _ speakerLayout) (device, int, error) {
+		return openOutput(ahead, rate)
+	}
+
+	t.Cleanup(func() {
+		mu.Lock()
+		testMode = true
+		for _, v := range voices {
+			v.close()
+		}
+		voices = nil
+		selected, previous, status = route{}, route{}, OutputStatus{}
+		retryDelay = origRetryDelay
+		idleClose = origIdleClose
+		mu.Unlock()
+		for start := time.Now(); activeCloses.Load() != activeOpens.Load(); time.Sleep(time.Millisecond) {
+			signalOutput()
+			if time.Since(start) > 10*time.Second {
+				t.Error("stand-in device never closed during cleanup")
+				break
+			}
+		}
+		openOutput = origOpen
+		openOutputChannels = origOpenCh
+		mu.Lock()
+		standIn = origStandIn
+		mu.Unlock()
+		setErr(nil)
+	})
+
+	mu.Lock()
+	testMode = false
+	reopens++
+	mu.Unlock()
+
+	p1 := NewSound(defaultRate, 1, make([]float32, defaultRate*5)).NewPlayer().SetLoop(true)
+	defer p1.Close()
+	p1.Play()
+
+	for want := 1; want <= 3; want++ {
+		if got := waitFor(t, "initial failure", failEvents); got != want {
+			t.Fatalf("initial failure count = %d, want %d", got, want)
+		}
+		waitFor(t, "initial applied delay", appliedDelays)
+	}
+
+	// Stop playback without touching reopens or calling Select; wait for the
+	// stand-in device to close naturally after idleClose.
+	p1.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for activeCloses.Load() != activeOpens.Load() {
+		if time.Now().After(deadline) {
+			t.Fatalf("natural idle close never occurred (opens=%d closes=%d)", activeOpens.Load(), activeCloses.Load())
+		}
+		select {
+		case <-closedCh:
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	// Start a fresh player with no reopen or device change: retryFailures must
+	// have been reset to 0 by natural idle close, so the next failure is 1.
+	p2 := NewSound(defaultRate, 1, make([]float32, defaultRate*5)).NewPlayer().SetLoop(true)
+	defer p2.Close()
+	p2.Play()
+
+	if got := waitFor(t, "post-idle failure", failEvents); got != 1 {
+		t.Fatalf("failure count after natural idle close = %d, want 1 (2s initial backoff)", got)
+	}
+	if gotDelay := waitFor(t, "post-idle applied delay", appliedDelays); gotDelay != 15*time.Millisecond {
+		t.Fatalf("post-idle applied delay = %v, want 15ms (tier 1)", gotDelay)
+	}
+	if got := retryBackoff(1); got != 2*time.Second {
+		t.Fatalf("retryBackoff(1) = %v, want 2s", got)
+	}
+	p2.Close()
+}
+
+type signalingTrackedNull struct {
+	trackedNull
+	closedCh chan struct{}
+}
+
+func (d *signalingTrackedNull) close() {
+	d.trackedNull.close()
+	select {
+	case d.closedCh <- struct{}{}:
+	default:
+	}
+}
+
 type trackedNull struct {
 	*nullDevice
 	closes    *atomic.Int32

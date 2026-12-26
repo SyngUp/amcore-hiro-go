@@ -65,8 +65,15 @@ func heldBy(holds int64, n int, smooth bool) int64 {
 	return holds + int64(n)/2
 }
 
-// idleClose is how long the output stays open with nothing playing.
-const idleClose = 5 * time.Second
+// idleClose is how long the output stays open with nothing playing (under mu in tests).
+var idleClose = 5 * time.Second
+
+func idleCloseDuration() time.Duration {
+	mu.Lock()
+	d := idleClose
+	mu.Unlock()
+	return d
+}
 
 // deviceCheck is how often the output looks for the system's output device
 // changing, to open again on the new one and set it to the music's rate.
@@ -438,13 +445,14 @@ func run() {
 						pk.setParked(true)
 						parkedNotified = true
 					}
+					idleLimit := idleCloseDuration()
 					start := time.Now()
 					select {
 					case <-wake:
-					case <-parkFor(idleClose - idle):
-						idle = idleClose
+					case <-parkFor(idleLimit - idle):
+						idle = idleLimit
 					}
-					if idle += time.Since(start); idle >= idleClose {
+					if idle += time.Since(start); idle >= idleLimit {
 						idled = true
 						break
 					}
@@ -514,7 +522,7 @@ func run() {
 			}
 			if busy {
 				idle = 0
-			} else if idle += per; idle >= idleClose {
+			} else if idle += per; idle >= idleCloseDuration() {
 				idled = true
 				break
 			}
@@ -530,7 +538,7 @@ func run() {
 		mu.Lock()
 		switching := defaultChanged || gen != reopens
 		mu.Unlock()
-		if switching {
+		if switching || idled {
 			retryFailures = 0
 		}
 		if switching && real {

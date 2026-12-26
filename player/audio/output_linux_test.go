@@ -142,6 +142,21 @@ pcm {
 `,
 			want: "null",
 		},
+		{
+			name: "include directives before pcm block do not swallow pcm key",
+			src: `
+<foo.conf>
+<confdir:pcm/default.conf>
+<"/tmp/a b.conf">
+pcm {
+    <extra.conf>
+    !default {
+        type null
+    }
+}
+`,
+			want: "null",
+		},
 	}
 
 	for _, tc := range cases {
@@ -636,5 +651,39 @@ func TestLinuxALSANestedOverrideAndXDGPrecedence(t *testing.T) {
 	}
 	if got := alsaCalls.Load(); got != 0 {
 		t.Fatalf("alsaCalls with XDG pipewire override = %d, want 0", got)
+	}
+
+	// 4. Regression for R2 include directives: ~/.asoundrc sets pipewire, while
+	// XDG asoundrc starts with standalone <...> include directives (including
+	// confdir: and quoted paths with spaces) before pcm { !default { type null } }.
+	// Parser must skip includes without swallowing the following pcm key.
+	alsaCalls.Store(0)
+	linuxEnv = makeFakeLinuxEnv(
+		map[string]string{
+			"XDG_RUNTIME_DIR": "/tmp/empty-rt",
+			"HOME":            "/home/alice",
+			"XDG_CONFIG_HOME": "/home/alice/.xdg",
+		},
+		map[string]string{
+			"/home/alice/.asoundrc": `pcm.!default { type pipewire }`,
+			"/home/alice/.xdg/alsa/asoundrc": "<foo.conf>\n" +
+				"<confdir:pcm/default.conf>\n" +
+				"<\"/tmp/a b.conf\">\n" +
+				"pcm { !default { type null } }\n",
+		},
+		nil,
+		nil,
+		nil,
+	)
+	if got := alsaDefaultPCMType(linuxEnv); got != "null" {
+		t.Fatalf("alsaDefaultPCMType with XDG includes = %q, want null", got)
+	}
+	dev, _, err = openDeviceChannels(40*time.Millisecond, 48000, stereoLayout)
+	if err != nil || dev == nil {
+		t.Fatalf("XDG include + null override failed: (%v, %v)", dev, err)
+	}
+	dev.close()
+	if got := alsaCalls.Load(); got != 1 {
+		t.Fatalf("alsaCalls with XDG include + null override = %d, want 1", got)
 	}
 }

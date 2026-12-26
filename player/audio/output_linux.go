@@ -464,8 +464,9 @@ func alsaDefaultPCMType(env linuxAudioEnv) string {
 }
 
 type alsaToken struct {
-	text   string
-	quoted bool
+	text    string
+	quoted  bool
+	include bool
 }
 
 // parseALSADefaultPCMType parses an ALSA configuration file in both flat
@@ -482,6 +483,12 @@ func parseALSADefaultPCMType(src string) string {
 func parseALSABlock(tokens []alsaToken, pos int, prefix []string, resolved *string) int {
 	for pos < len(tokens) {
 		tok := tokens[pos]
+		if tok.include {
+			// Standalone ALSA include directive (<foo.conf>, <confdir:...>, etc.)
+			// does not take a value token; advance without consuming the next key.
+			pos++
+			continue
+		}
 		if !tok.quoted {
 			switch tok.text {
 			case "}":
@@ -589,6 +596,35 @@ func tokenizeALSAConfig(src string) []alsaToken {
 		case c == '{' || c == '}' || c == '[' || c == ']' || c == '=':
 			tokens = append(tokens, alsaToken{text: src[i : i+1]})
 			i++
+		case c == '<':
+			start := i
+			i++
+			for i < n && src[i] != '>' {
+				if src[i] == '"' || src[i] == '\'' {
+					quote := src[i]
+					i++
+					for i < n && src[i] != quote {
+						if src[i] == '\\' && i+1 < n {
+							i += 2
+							continue
+						}
+						i++
+					}
+					if i < n {
+						i++
+					}
+					continue
+				}
+				if src[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				i++
+			}
+			if i < n && src[i] == '>' {
+				i++
+			}
+			tokens = append(tokens, alsaToken{text: src[start:i], include: true})
 		case c == '"' || c == '\'':
 			quote := c
 			i++
@@ -610,7 +646,7 @@ func tokenizeALSAConfig(src string) []alsaToken {
 			start := i
 			for i < n {
 				ch := src[i]
-				if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == ';' || ch == ',' || ch == '{' || ch == '}' || ch == '[' || ch == ']' || ch == '=' || ch == '#' {
+				if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == ';' || ch == ',' || ch == '{' || ch == '}' || ch == '[' || ch == ']' || ch == '=' || ch == '#' || ch == '<' {
 					break
 				}
 				i++
