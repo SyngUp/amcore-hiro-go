@@ -39,7 +39,7 @@ func TestLinuxStartCaptureOnStartedOrderingAndErrorSuppression(t *testing.T) {
 		var startedCalls atomic.Int32
 		stop, err := StartCapture(CaptureOptions{
 			Source:    CaptureMic,
-			OnStarted: func() { startedCalls.Add(1) },
+			OnStarted: func(func()) { startedCalls.Add(1) },
 		})
 		if err == nil || stop != nil {
 			t.Fatalf("StartCapture = (stop!=nil:%v, %v), want nil stop and error", stop != nil, err)
@@ -54,7 +54,7 @@ func TestLinuxStartCaptureOnStartedOrderingAndErrorSuppression(t *testing.T) {
 		var startedCalls atomic.Int32
 		stop, err := StartCapture(CaptureOptions{
 			Source:    CaptureSystem,
-			OnStarted: func() { startedCalls.Add(1) },
+			OnStarted: func(func()) { startedCalls.Add(1) },
 		})
 		if err == nil || stop != nil {
 			t.Fatalf("StartCapture = (stop!=nil:%v, %v), want nil stop and error", stop != nil, err)
@@ -95,7 +95,10 @@ func TestLinuxStartCaptureOnStartedOrderingAndErrorSuppression(t *testing.T) {
 
 		stop, err := StartCapture(CaptureOptions{
 			Source: CaptureSystem,
-			OnStarted: func() {
+			OnStarted: func(cbStop func()) {
+				if cbStop == nil {
+					t.Error("OnStarted received nil stop")
+				}
 				startedCount.Add(1)
 				startedCh <- struct{}{}
 			},
@@ -129,14 +132,16 @@ func TestLinuxStartCaptureOnStartedOrderingAndErrorSuppression(t *testing.T) {
 		}
 	})
 
-	// Regression test for R3: StartCapture returns stop before OnStarted needs it,
-	// so OnStarted can synchronize on outer stop and call stop() directly without
-	// nil dereference or deadlock, and without delivering any OnChunk.
-	t.Run("OnStarted can coordinate with outer stop and call stop without deadlock", func(t *testing.T) {
+	// Regression test for R3: 10,000 iterations verifying OnStarted(stop) ALWAYS
+	// receives a non-nil stop and can synchronously invoke stop() directly inside
+	// OnStarted with zero nil dereferences, zero deadlocks, zero OnChunk leaks,
+	// and every native handle closed.
+	t.Run("OnStarted(stop) stress 10k direct stop without nil race or deadlock", func(t *testing.T) {
 		var (
-			readCalls    atomic.Int32
-			chunkCalls   atomic.Int32
-			closedHandle atomic.Bool
+			readCalls    atomic.Int64
+			chunkCalls   atomic.Int64
+			closedCount  atomic.Int64
+			nilStopCount atomic.Int64
 		)
 		capPulseLoader = func() error { return nil }
 		capPulseOpen = func(*byte, *byte, int32, *byte, *byte, *paSampleSpec, unsafe.Pointer, unsafe.Pointer, *int32) uintptr {
@@ -148,39 +153,45 @@ func TestLinuxStartCaptureOnStartedOrderingAndErrorSuppression(t *testing.T) {
 		}
 		capPulseClose = func(h uintptr) {
 			if h == 0x5678 {
-				closedHandle.Store(true)
+				closedCount.Add(1)
 			}
 		}
 
-		stopReady := make(chan struct{})
-		stoppedFromCB := make(chan struct{})
-		var stop func()
-		var err error
-		stop, err = StartCapture(CaptureOptions{
-			Source: CaptureMic,
-			OnStarted: func() {
-				<-stopReady
-				stop()
-				close(stoppedFromCB)
-			},
-			OnChunk: func([]int16, float32) {
-				chunkCalls.Add(1)
-			},
-		})
-		if err != nil || stop == nil {
-			t.Fatalf("StartCapture = (stop!=nil:%v, %v), want success", stop != nil, err)
+		const iters = 10_000
+		for i := range iters {
+			done := make(chan struct{})
+			stop, err := StartCapture(CaptureOptions{
+				Source: CaptureMic,
+				OnStarted: func(cbStop func()) {
+					if cbStop == nil {
+						nilStopCount.Add(1)
+					} else {
+						cbStop()
+					}
+					close(done)
+				},
+				OnChunk: func([]int16, float32) {
+					chunkCalls.Add(1)
+				},
+			})
+			if err != nil || stop == nil {
+				t.Fatalf("iter %d: StartCapture = (stop!=nil:%v, %v), want success", i, stop != nil, err)
+			}
+			<-done
+			// Calling outer stop() too verifies idempotency with cbStop().
+			stop()
 		}
-		close(stopReady)
-		waitFor(t, "OnStarted to invoke stop()", stoppedFromCB)
-
-		if !closedHandle.Load() {
-			t.Fatal("capture handle was not closed when stop() ran inside OnStarted")
+		if got := nilStopCount.Load(); got != 0 {
+			t.Fatalf("OnStarted received nil stop %d/%d times, want 0", got, iters)
+		}
+		if got := closedCount.Load(); got != iters {
+			t.Fatalf("closed handles = %d, want %d", got, iters)
 		}
 		if got := readCalls.Load(); got != 0 {
-			t.Fatalf("capPulseRead called %d times after immediate stop inside OnStarted, want 0", got)
+			t.Fatalf("capPulseRead called %d times after direct stop in OnStarted, want 0", got)
 		}
 		if got := chunkCalls.Load(); got != 0 {
-			t.Fatalf("OnChunk called %d times after immediate stop inside OnStarted, want 0", got)
+			t.Fatalf("OnChunk called %d times after direct stop in OnStarted, want 0", got)
 		}
 	})
 }

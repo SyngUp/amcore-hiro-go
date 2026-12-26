@@ -73,6 +73,28 @@ func systemAudioIsTabOnly() bool {
 	return !strings.Contains(ua, "Windows") && !strings.Contains(ua, "CrOS")
 }
 
+var activeCaptureJSFuncs atomic.Int64
+
+type trackedJSFunc struct {
+	fn   js.Func
+	once sync.Once
+}
+
+func makeCaptureFunc(f func(this js.Value, args []js.Value) any) *trackedJSFunc {
+	activeCaptureJSFuncs.Add(1)
+	return &trackedJSFunc{fn: js.FuncOf(f)}
+}
+
+func (t *trackedJSFunc) Release() {
+	if t == nil {
+		return
+	}
+	t.once.Do(func() {
+		t.fn.Release()
+		activeCaptureJSFuncs.Add(-1)
+	})
+}
+
 func startCapture(opts CaptureOptions) (func(), error) {
 	isSystem := opts.Source == CaptureSystem
 	win := js.Global()
@@ -108,13 +130,50 @@ func startCapture(opts CaptureOptions) (func(), error) {
 		scriptNode    js.Value
 		silentGain    js.Value
 		endedTrack    js.Value
-		endedHandler  js.Func
-		hasEnded      bool
+		endedHandler  *trackedJSFunc
 		blobURL       string
-		funcs         []js.Func
+		funcs         []*trackedJSFunc
 	)
 
-	releaseFuncsDeferred := func(rel []js.Func) {
+	// Create a session-level abortPromise whose executor runs synchronously and
+	// releases immediately (zero persistent callback overhead, 100% CSP-safe).
+	// Racing all pending JS Promises (getDisplayMedia/getUserMedia, resume,
+	// addModule) against abortPromise guarantees their .then js.Func callbacks
+	// are released on the very next microtask after stop() even if the browser
+	// Promise stays pending forever, and prevents late settlement from invoking
+	// released Go callbacks or emitting unhandled rejections.
+	promiseCtor := win.Get("Promise")
+	var (
+		abortPromise js.Value
+		abortResolve js.Value
+		abortOnce    sync.Once
+	)
+	if !promiseCtor.IsUndefined() && !promiseCtor.IsNull() {
+		exec := makeCaptureFunc(func(_ js.Value, args []js.Value) any {
+			if len(args) > 0 {
+				abortResolve = args[0]
+			}
+			return nil
+		})
+		abortPromise = promiseCtor.New(exec.fn)
+		exec.Release()
+	}
+	signalAbort := func() {
+		abortOnce.Do(func() {
+			if !abortResolve.IsUndefined() && !abortResolve.IsNull() && abortResolve.Type() == js.TypeFunction {
+				abortResolve.Invoke(js.Undefined())
+			}
+		})
+	}
+	raceWithAbort := func(p js.Value) js.Value {
+		if abortPromise.IsUndefined() || abortPromise.IsNull() || promiseCtor.Get("race").Type() != js.TypeFunction {
+			return p
+		}
+		pair := win.Get("Array").New(p, abortPromise)
+		return promiseCtor.Call("race", pair)
+	}
+
+	releaseFuncsDeferred := func(rel []*trackedJSFunc) {
 		if len(rel) == 0 {
 			return
 		}
@@ -125,22 +184,22 @@ func startCapture(opts CaptureOptions) (func(), error) {
 			}
 			return
 		}
-		var cb js.Func
-		cb = js.FuncOf(func(_ js.Value, _ []js.Value) any {
+		var cb *trackedJSFunc
+		cb = makeCaptureFunc(func(_ js.Value, _ []js.Value) any {
 			for _, f := range rel {
 				f.Release()
 			}
 			cb.Release()
 			return nil
 		})
-		setTimeout.Invoke(cb, 0)
+		setTimeout.Invoke(cb.fn, 0)
 	}
 
-	addFunc := func(fn js.Func) js.Func {
+	addFunc := func(fn *trackedJSFunc) *trackedJSFunc {
 		mu.Lock()
 		if stopped.Load() {
 			mu.Unlock()
-			releaseFuncsDeferred([]js.Func{fn})
+			releaseFuncsDeferred([]*trackedJSFunc{fn})
 			return fn
 		}
 		funcs = append(funcs, fn)
@@ -185,7 +244,6 @@ func startCapture(opts CaptureOptions) (func(), error) {
 		gn := silentGain
 		et := endedTrack
 		eh := endedHandler
-		hadEnded := hasEnded
 		bu := blobURL
 		rel := funcs
 		stream = js.Undefined()
@@ -195,11 +253,15 @@ func startCapture(opts CaptureOptions) (func(), error) {
 		scriptNode = js.Undefined()
 		silentGain = js.Undefined()
 		endedTrack = js.Undefined()
-		endedHandler = js.Func{}
-		hasEnded = false
+		endedHandler = nil
 		blobURL = ""
 		funcs = nil
 		mu.Unlock()
+
+		// Resolve abortPromise first so any pending getDisplayMedia/getUserMedia,
+		// resume(), or addModule() Promise.race handlers settle and release their
+		// js.Func callbacks on the next microtask.
+		signalAbort()
 
 		// Always detach JS callbacks and close ports before deferring js.Func
 		// release so pre-queued MessagePort/ScriptProcessor events never invoke
@@ -212,8 +274,8 @@ func startCapture(opts CaptureOptions) (func(), error) {
 		if !gn.IsUndefined() && !gn.IsNull() && gn.Get("disconnect").Type() == js.TypeFunction {
 			gn.Call("disconnect")
 		}
-		if hadEnded && !et.IsUndefined() && !et.IsNull() && et.Get("removeEventListener").Type() == js.TypeFunction {
-			et.Call("removeEventListener", "ended", eh)
+		if eh != nil && !et.IsUndefined() && !et.IsNull() && et.Get("removeEventListener").Type() == js.TypeFunction {
+			et.Call("removeEventListener", "ended", eh.fn)
 		}
 		if !st.IsUndefined() && !st.IsNull() {
 			tracks := st.Call("getTracks")
@@ -284,7 +346,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 	}
 
 	var (
-		onStream, onStreamErr js.Func
+		onStream, onStreamErr *trackedJSFunc
 		settleReleaseOnce     sync.Once
 	)
 	releaseSettleFuncs := func() {
@@ -293,9 +355,9 @@ func startCapture(opts CaptureOptions) (func(), error) {
 			onStreamErr.Release()
 		})
 	}
-	onStream = js.FuncOf(func(_ js.Value, args []js.Value) any {
+	onStream = makeCaptureFunc(func(_ js.Value, args []js.Value) any {
 		defer releaseSettleFuncs()
-		if stopped.Load() || len(args) == 0 {
+		if stopped.Load() || len(args) == 0 || args[0].IsUndefined() || args[0].IsNull() {
 			if len(args) > 0 && !args[0].IsUndefined() && !args[0].IsNull() {
 				tracks := args[0].Call("getTracks")
 				for i := range tracks.Length() {
@@ -328,7 +390,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 				}
 				return nil
 			}
-			onEnded := addFunc(js.FuncOf(func(_ js.Value, _ []js.Value) any {
+			onEnded := addFunc(makeCaptureFunc(func(_ js.Value, _ []js.Value) any {
 				if !stopped.Load() {
 					stop()
 					if opts.OnError != nil {
@@ -338,12 +400,12 @@ func startCapture(opts CaptureOptions) (func(), error) {
 				return nil
 			}))
 			firstAudio := aTracks.Index(0)
-			firstAudio.Call("addEventListener", "ended", onEnded)
+			firstAudio.Call("addEventListener", "ended", onEnded.fn)
 			mu.Lock()
 			if stopped.Load() {
 				mu.Unlock()
 				if firstAudio.Get("removeEventListener").Type() == js.TypeFunction {
-					firstAudio.Call("removeEventListener", "ended", onEnded)
+					firstAudio.Call("removeEventListener", "ended", onEnded.fn)
 				}
 				tracks := st.Call("getTracks")
 				for i := range tracks.Length() {
@@ -353,7 +415,6 @@ func startCapture(opts CaptureOptions) (func(), error) {
 			}
 			endedTrack = firstAudio
 			endedHandler = onEnded
-			hasEnded = true
 			mu.Unlock()
 		}
 
@@ -420,7 +481,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 				}
 				return
 			}
-			onAudio := addFunc(js.FuncOf(func(_ js.Value, pArgs []js.Value) any {
+			onAudio := addFunc(makeCaptureFunc(func(_ js.Value, pArgs []js.Value) any {
 				if stopped.Load() || len(pArgs) == 0 {
 					return nil
 				}
@@ -428,7 +489,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 				deliverFloat32(inBuf.Call("getChannelData", 0), sr)
 				return nil
 			}))
-			proc.Set("onaudioprocess", onAudio)
+			proc.Set("onaudioprocess", onAudio.fn)
 			src.Call("connect", proc)
 			proc.Call("connect", gain)
 			mu.Lock()
@@ -439,7 +500,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 			}
 			scriptNode = proc
 			mu.Unlock()
-			started.fire()
+			started.fire(stop)
 		}
 
 		startPipeline := func() {
@@ -464,7 +525,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 			mu.Unlock()
 
 			var (
-				onModOK, onModErr js.Func
+				onModOK, onModErr *trackedJSFunc
 				modReleaseOnce    sync.Once
 			)
 			releaseModFuncs := func() {
@@ -473,7 +534,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 					onModErr.Release()
 				})
 			}
-			onModOK = js.FuncOf(func(_ js.Value, _ []js.Value) any {
+			onModOK = makeCaptureFunc(func(_ js.Value, _ []js.Value) any {
 				defer releaseModFuncs()
 				if stopped.Load() || ac.Get("state").String() != "running" {
 					return nil
@@ -496,14 +557,14 @@ func startCapture(opts CaptureOptions) (func(), error) {
 					attachScriptFallback()
 					return nil
 				}
-				onMsg := addFunc(js.FuncOf(func(_ js.Value, mArgs []js.Value) any {
+				onMsg := addFunc(makeCaptureFunc(func(_ js.Value, mArgs []js.Value) any {
 					if stopped.Load() || len(mArgs) == 0 {
 						return nil
 					}
 					deliverFloat32(mArgs[0].Get("data"), sr)
 					return nil
 				}))
-				wn.Get("port").Set("onmessage", onMsg)
+				wn.Get("port").Set("onmessage", onMsg.fn)
 				src.Call("connect", wn)
 				wn.Call("connect", gain)
 				mu.Lock()
@@ -514,11 +575,14 @@ func startCapture(opts CaptureOptions) (func(), error) {
 				}
 				workletNode = wn
 				mu.Unlock()
-				started.fire()
+				started.fire(stop)
 				return nil
 			})
-			onModErr = js.FuncOf(func(_ js.Value, _ []js.Value) any {
+			onModErr = makeCaptureFunc(func(_ js.Value, _ []js.Value) any {
 				defer releaseModFuncs()
+				if stopped.Load() {
+					return nil
+				}
 				attachScriptFallback()
 				return nil
 			})
@@ -533,7 +597,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 						panic(r)
 					}
 				}()
-				aw.Call("addModule", urlStr).Call("then", onModOK, onModErr)
+				raceWithAbort(aw.Call("addModule", urlStr)).Call("then", onModOK.fn, onModErr.fn)
 			}()
 			if addModErr {
 				releaseModFuncs()
@@ -593,7 +657,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 			return nil
 		}
 		var (
-			onResumeOK, onResumeErr js.Func
+			onResumeOK, onResumeErr *trackedJSFunc
 			resumeReleaseOnce       sync.Once
 		)
 		releaseResumeFuncs := func() {
@@ -602,7 +666,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 				onResumeErr.Release()
 			})
 		}
-		onResumeOK = js.FuncOf(func(_ js.Value, _ []js.Value) any {
+		onResumeOK = makeCaptureFunc(func(_ js.Value, _ []js.Value) any {
 			defer releaseResumeFuncs()
 			if stopped.Load() {
 				return nil
@@ -617,7 +681,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 			startPipeline()
 			return nil
 		})
-		onResumeErr = js.FuncOf(func(_ js.Value, args []js.Value) any {
+		onResumeErr = makeCaptureFunc(func(_ js.Value, args []js.Value) any {
 			defer releaseResumeFuncs()
 			if stopped.Load() {
 				return nil
@@ -643,7 +707,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 					panic(r)
 				}
 			}()
-			resumePromise.Call("then", onResumeOK, onResumeErr)
+			raceWithAbort(resumePromise).Call("then", onResumeOK.fn, onResumeErr.fn)
 		}()
 		if resumeThenErr != nil {
 			releaseResumeFuncs()
@@ -657,7 +721,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 		return nil
 	})
 
-	onStreamErr = js.FuncOf(func(_ js.Value, args []js.Value) any {
+	onStreamErr = makeCaptureFunc(func(_ js.Value, args []js.Value) any {
 		defer releaseSettleFuncs()
 		if stopped.Load() {
 			return nil
@@ -701,7 +765,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 				panic(r)
 			}
 		}()
-		mediaDevices.Call(method, constraints).Call("then", onStream, onStreamErr)
+		raceWithAbort(mediaDevices.Call(method, constraints)).Call("then", onStream.fn, onStreamErr.fn)
 	}()
 	if callErr != nil {
 		releaseSettleFuncs()

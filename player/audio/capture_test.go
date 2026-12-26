@@ -159,27 +159,38 @@ func TestTapResamplerLiveRateSwitch(t *testing.T) {
 func TestCaptureStartGateSemantics(t *testing.T) {
 	t.Parallel()
 
-	t.Run("fires exactly once", func(t *testing.T) {
+	t.Run("fires exactly once with stop parameter", func(t *testing.T) {
 		t.Parallel()
-		var calls atomic.Int32
-		g := newCaptureStartGate(func() { calls.Add(1) })
-		if !g.fire() {
+		var calls, stopCalls atomic.Int32
+		stopFn := func() { stopCalls.Add(1) }
+		g := newCaptureStartGate(func(stop func()) {
+			calls.Add(1)
+			if stop == nil {
+				t.Error("OnStarted received nil stop")
+				return
+			}
+			stop()
+		})
+		if !g.fire(stopFn) {
 			t.Fatal("first fire() = false, want true")
 		}
-		if g.fire() {
+		if g.fire(stopFn) {
 			t.Fatal("second fire() = true, want false")
 		}
 		if got := calls.Load(); got != 1 {
 			t.Fatalf("OnStarted calls = %d, want 1", got)
+		}
+		if got := stopCalls.Load(); got != 1 {
+			t.Fatalf("stop calls = %d, want 1", got)
 		}
 	})
 
 	t.Run("cancelled before start never fires", func(t *testing.T) {
 		t.Parallel()
 		var calls atomic.Int32
-		g := newCaptureStartGate(func() { calls.Add(1) })
+		g := newCaptureStartGate(func(func()) { calls.Add(1) })
 		g.markStopped()
-		if g.fire() {
+		if g.fire(func() {}) {
 			t.Fatal("fire() after markStopped() = true, want false")
 		}
 		if got := calls.Load(); got != 0 {
@@ -190,10 +201,10 @@ func TestCaptureStartGateSemantics(t *testing.T) {
 	t.Run("nil callback is safe", func(t *testing.T) {
 		t.Parallel()
 		g := newCaptureStartGate(nil)
-		if !g.fire() {
+		if !g.fire(func() {}) {
 			t.Fatal("first fire() with nil callback = false, want true")
 		}
-		if g.fire() {
+		if g.fire(func() {}) {
 			t.Fatal("second fire() with nil callback = true, want false")
 		}
 	})
@@ -202,14 +213,15 @@ func TestCaptureStartGateSemantics(t *testing.T) {
 		t.Parallel()
 		var g *captureStartGate
 		var calls atomic.Int32
-		g = newCaptureStartGate(func() {
+		g = newCaptureStartGate(func(stop func()) {
 			calls.Add(1)
-			g.markStopped()
+			stop()
 		})
-		if !g.fire() {
+		stopFn := func() { g.markStopped() }
+		if !g.fire(stopFn) {
 			t.Fatal("fire() = false, want true")
 		}
-		if g.fire() {
+		if g.fire(stopFn) {
 			t.Fatal("second fire() = true, want false")
 		}
 		if got := calls.Load(); got != 1 {
@@ -221,14 +233,14 @@ func TestCaptureStartGateSemantics(t *testing.T) {
 		t.Parallel()
 		for range 100 {
 			var calls atomic.Int32
-			g := newCaptureStartGate(func() { calls.Add(1) })
+			g := newCaptureStartGate(func(func()) { calls.Add(1) })
 			var wg sync.WaitGroup
 			for i := range 8 {
 				wg.Add(1)
 				go func(id int) {
 					defer wg.Done()
 					if id%2 == 0 {
-						g.fire()
+						g.fire(func() {})
 					} else {
 						g.markStopped()
 					}

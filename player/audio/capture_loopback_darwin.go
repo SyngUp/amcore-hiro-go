@@ -486,10 +486,25 @@ func startDarwinSystemAudioTap(opts CaptureOptions) (func(), error) {
 	resampler := newTapResampler(srcRate)
 	const outChunkTarget = recognize.TargetSampleRate / 20 // 50 ms batches at 16 kHz
 
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			sess.stopped.Store(true)
+			started.markStopped()
+			caTapActive.CompareAndSwap(sess, nil)
+			caDeviceStop(aggDevID, procID)
+			close(stopCh)
+			<-workerDone
+			caDeviceDestroyIOProcID(aggDevID, procID)
+			caDestroyAggregateDevice(aggDevID)
+			caDestroyProcessTap(tapID)
+		})
+	}
+
 	if opts.OnStarted != nil {
 		go func() {
 			defer close(startDone)
-			started.fire()
+			started.fire(stop)
 		}()
 	} else {
 		close(startDone)
@@ -536,19 +551,5 @@ func startDarwinSystemAudioTap(opts CaptureOptions) (func(), error) {
 		}
 	}()
 
-	var stopOnce sync.Once
-	stop := func() {
-		stopOnce.Do(func() {
-			sess.stopped.Store(true)
-			started.markStopped()
-			caTapActive.CompareAndSwap(sess, nil)
-			caDeviceStop(aggDevID, procID)
-			close(stopCh)
-			<-workerDone
-			caDeviceDestroyIOProcID(aggDevID, procID)
-			caDestroyAggregateDevice(aggDevID)
-			caDestroyProcessTap(tapID)
-		})
-	}
 	return stop, nil
 }

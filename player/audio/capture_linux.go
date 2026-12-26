@@ -132,7 +132,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 	if opts.OnStarted != nil {
 		go func() {
 			defer close(startDone)
-			started.fire()
+			started.fire(stop)
 		}()
 	} else {
 		close(startDone)

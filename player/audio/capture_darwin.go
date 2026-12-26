@@ -154,10 +154,23 @@ func startDarwinMicCapture(opts CaptureOptions) (func(), error) {
 	stopCh := make(chan struct{})
 	workerDone := make(chan struct{})
 
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			sess.stopped.Store(true)
+			started.markStopped()
+			aqCapActive.CompareAndSwap(sess, nil)
+			aqCapStop(q, true)
+			aqCapDispose(q, true)
+			close(stopCh)
+			<-workerDone
+		})
+	}
+
 	if opts.OnStarted != nil {
 		go func() {
 			defer close(startDone)
-			started.fire()
+			started.fire(stop)
 		}()
 	} else {
 		close(startDone)
@@ -182,17 +195,5 @@ func startDarwinMicCapture(opts CaptureOptions) (func(), error) {
 		}
 	}()
 
-	var stopOnce sync.Once
-	stop := func() {
-		stopOnce.Do(func() {
-			sess.stopped.Store(true)
-			started.markStopped()
-			aqCapActive.CompareAndSwap(sess, nil)
-			aqCapStop(q, true)
-			aqCapDispose(q, true)
-			close(stopCh)
-			<-workerDone
-		})
-	}
 	return stop, nil
 }

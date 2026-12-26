@@ -139,19 +139,22 @@ return {
 };
 `)
 
+	beforeFuncs := activeCaptureJSFuncs.Load()
 	var startedCalls atomic.Int32
 	done := make(chan struct{})
-	var stop func()
-	var err error
-	stop, err = StartCapture(CaptureOptions{
+	stop, err := StartCapture(CaptureOptions{
 		Source: CaptureSystem,
-		OnStarted: func() {
+		OnStarted: func(cbStop func()) {
 			startedCalls.Add(1)
-			stop()
+			if cbStop == nil {
+				t.Error("OnStarted received nil stop")
+			} else {
+				cbStop()
+			}
 			close(done)
 		},
 	})
-	if err != nil {
+	if err != nil || stop == nil {
 		t.Fatalf("StartCapture failed: %v", err)
 	}
 	if startedCalls.Load() != 0 {
@@ -181,6 +184,9 @@ return {
 	errs := st.Get("unhandledErrors")
 	for i := range errs.Length() {
 		t.Fatalf("unexpected console error (released callback?): %s", errs.Index(i).String())
+	}
+	if leaked := activeCaptureJSFuncs.Load() - beforeFuncs; leaked != 0 {
+		t.Fatalf("leaked %d js.Func callbacks after stop", leaked)
 	}
 }
 
@@ -257,7 +263,7 @@ return {
 		startedCh := make(chan struct{}, 1)
 		stop, err := StartCapture(CaptureOptions{
 			Source: CaptureSystem,
-			OnStarted: func() {
+			OnStarted: func(func()) {
 				startedCalls.Add(1)
 				startedCh <- struct{}{}
 			},
@@ -338,7 +344,7 @@ return {
 		errCh := make(chan error, 1)
 		stop, err := StartCapture(CaptureOptions{
 			Source:    CaptureSystem,
-			OnStarted: func() { startedCalls.Add(1) },
+			OnStarted: func(func()) { startedCalls.Add(1) },
 			OnError:   func(e error) { errCh <- e },
 		})
 		if err != nil {
@@ -418,7 +424,7 @@ return {
 		var startedCalls, errCalls atomic.Int32
 		stop, err := StartCapture(CaptureOptions{
 			Source:    CaptureSystem,
-			OnStarted: func() { startedCalls.Add(1) },
+			OnStarted: func(func()) { startedCalls.Add(1) },
 			OnError:   func(error) { errCalls.Add(1) },
 		})
 		if err != nil {
@@ -434,6 +440,220 @@ return {
 		}
 		if errCalls.Load() != 0 {
 			t.Fatalf("OnError called %d times after stop during resume, want 0", errCalls.Load())
+		}
+	})
+}
+
+// Regression test for R5: permanently pending resume(), getDisplayMedia(), and
+// addModule() Promises must release all js.Func callbacks via Promise.race with
+// abortPromise when stop() is called, leaving 0 leaked callbacks across repeated
+// start/stop cycles and 0 errors if the original Promise later settles.
+func TestCaptureJSPendingPromisesZeroFuncLeaks(t *testing.T) {
+	t.Run("permanently pending resume 5 cycles leaks zero js.Func", func(t *testing.T) {
+		ctrl := installMockCaptureEnv(t, `
+const origNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+const origAC = globalThis.AudioContext;
+const origAWN = globalThis.AudioWorkletNode;
+const origConsoleError = console.error;
+const state = { errors: [], resumeCalls: 0, resolvers: [], rejecters: [] };
+console.error = (...args) => {
+  state.errors.push(args.map(String).join(' '));
+  origConsoleError(...args);
+};
+
+const fakeTrack = { stop() {}, addEventListener() {}, removeEventListener() {} };
+const fakeStream = {
+  getTracks() { return [fakeTrack]; },
+  getVideoTracks() { return []; },
+  getAudioTracks() { return [fakeTrack]; },
+  removeTrack() {},
+};
+
+Object.defineProperty(globalThis, 'navigator', {
+  configurable: true,
+  value: {
+    userAgent: 'Chrome/130',
+    mediaDevices: {
+      getDisplayMedia() { return Promise.resolve(fakeStream); },
+    },
+  },
+});
+globalThis.AudioWorkletNode = undefined;
+globalThis.AudioContext = class FakeAudioContext {
+  constructor() {
+    this.state = 'suspended';
+    this.sampleRate = 48000;
+    this.destination = {};
+  }
+  resume() {
+    state.resumeCalls++;
+    return new Promise((res, rej) => {
+      state.resolvers.push(() => { this.state = 'running'; res(); });
+      state.rejecters.push((e) => { rej(e); });
+    });
+  }
+  createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+  createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} }; }
+  createScriptProcessor() { return { connect() {}, disconnect() {}, onaudioprocess: null }; }
+  close() { this.state = 'closed'; return Promise.resolve(); }
+};
+
+return {
+  state,
+  settleLate() {
+    if (state.resolvers[0]) state.resolvers[0]();
+    if (state.rejecters[1]) state.rejecters[1](new Error('late reject'));
+  },
+  restore() {
+    console.error = origConsoleError;
+    if (origNavigator) Object.defineProperty(globalThis, 'navigator', origNavigator);
+    else delete globalThis.navigator;
+    globalThis.AudioContext = origAC;
+    globalThis.AudioWorkletNode = origAWN;
+  },
+};
+`)
+
+		before := activeCaptureJSFuncs.Load()
+		var startedCalls, errCalls atomic.Int32
+		for i := range 5 {
+			stop, err := StartCapture(CaptureOptions{
+				Source:    CaptureSystem,
+				OnStarted: func(func()) { startedCalls.Add(1) },
+				OnError:   func(error) { errCalls.Add(1) },
+			})
+			if err != nil {
+				t.Fatalf("cycle %d: StartCapture failed: %v", i, err)
+			}
+			// Let getDisplayMedia resolve so resume() is called and stays pending.
+			time.Sleep(15 * time.Millisecond)
+			stop()
+			// Drain microtasks and deferred setTimeout release callbacks.
+			time.Sleep(25 * time.Millisecond)
+			if leaked := activeCaptureJSFuncs.Load() - before; leaked != 0 {
+				t.Fatalf("cycle %d: leaked %d js.Func callbacks after stop()", i, leaked)
+			}
+		}
+
+		// Late resolve + late reject on original resume Promises must not invoke
+		// any released js.Func or trigger callbacks/errors.
+		ctrl.Call("settleLate")
+		time.Sleep(25 * time.Millisecond)
+
+		if got := ctrl.Get("state").Get("resumeCalls").Int(); got != 5 {
+			t.Fatalf("resume() calls = %d, want 5", got)
+		}
+		if startedCalls.Load() != 0 || errCalls.Load() != 0 {
+			t.Fatalf("unexpected callbacks: started=%d err=%d", startedCalls.Load(), errCalls.Load())
+		}
+		if leaked := activeCaptureJSFuncs.Load() - before; leaked != 0 {
+			t.Fatalf("leaked %d js.Func callbacks after late settle", leaked)
+		}
+		errs := ctrl.Get("state").Get("errors")
+		for i := range errs.Length() {
+			t.Fatalf("unexpected console error: %s", errs.Index(i).String())
+		}
+	})
+
+	t.Run("permanently pending getUserMedia and addModule 5 cycles leak zero js.Func", func(t *testing.T) {
+		// 1. Permanently pending getUserMedia.
+		installMockCaptureEnv(t, `
+const origNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+const origAC = globalThis.AudioContext;
+Object.defineProperty(globalThis, 'navigator', {
+  configurable: true,
+  value: {
+    userAgent: 'Chrome/130',
+    mediaDevices: {
+      getUserMedia() { return new Promise(() => {}); },
+    },
+  },
+});
+globalThis.AudioContext = class FakeAudioContext {};
+return {
+  restore() {
+    if (origNavigator) Object.defineProperty(globalThis, 'navigator', origNavigator);
+    else delete globalThis.navigator;
+    globalThis.AudioContext = origAC;
+  },
+};
+`)
+		before := activeCaptureJSFuncs.Load()
+		for i := range 5 {
+			stop, err := StartCapture(CaptureOptions{Source: CaptureMic})
+			if err != nil {
+				t.Fatalf("getUserMedia cycle %d: %v", i, err)
+			}
+			stop()
+			time.Sleep(20 * time.Millisecond)
+			if leaked := activeCaptureJSFuncs.Load() - before; leaked != 0 {
+				t.Fatalf("getUserMedia cycle %d: leaked %d js.Func callbacks", i, leaked)
+			}
+		}
+
+		// 2. Permanently pending audioWorklet.addModule.
+		installMockCaptureEnv(t, `
+const origNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+const origAC = globalThis.AudioContext;
+const origAWN = globalThis.AudioWorkletNode;
+const origURL = globalThis.URL;
+const origBlob = globalThis.Blob;
+
+const fakeTrack = { stop() {}, addEventListener() {}, removeEventListener() {} };
+const fakeStream = {
+  getTracks() { return [fakeTrack]; },
+  getVideoTracks() { return []; },
+  getAudioTracks() { return [fakeTrack]; },
+  removeTrack() {},
+};
+Object.defineProperty(globalThis, 'navigator', {
+  configurable: true,
+  value: {
+    userAgent: 'Chrome/130',
+    mediaDevices: {
+      getDisplayMedia() { return Promise.resolve(fakeStream); },
+    },
+  },
+});
+globalThis.Blob = class FakeBlob {};
+globalThis.URL = { createObjectURL() { return 'blob:fake'; }, revokeObjectURL() {} };
+globalThis.AudioWorkletNode = class FakeAWN {};
+globalThis.AudioContext = class FakeAudioContext {
+  constructor() {
+    this.state = 'running';
+    this.sampleRate = 48000;
+    this.destination = {};
+    this.audioWorklet = {
+      addModule() { return new Promise(() => {}); },
+    };
+  }
+  createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+  createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} }; }
+  close() { this.state = 'closed'; return Promise.resolve(); }
+};
+return {
+  restore() {
+    if (origNavigator) Object.defineProperty(globalThis, 'navigator', origNavigator);
+    else delete globalThis.navigator;
+    globalThis.AudioContext = origAC;
+    globalThis.AudioWorkletNode = origAWN;
+    globalThis.URL = origURL;
+    globalThis.Blob = origBlob;
+  },
+};
+`)
+		before = activeCaptureJSFuncs.Load()
+		for i := range 5 {
+			stop, err := StartCapture(CaptureOptions{Source: CaptureSystem})
+			if err != nil {
+				t.Fatalf("addModule cycle %d: %v", i, err)
+			}
+			time.Sleep(15 * time.Millisecond)
+			stop()
+			time.Sleep(25 * time.Millisecond)
+			if leaked := activeCaptureJSFuncs.Load() - before; leaked != 0 {
+				t.Fatalf("addModule cycle %d: leaked %d js.Func callbacks", i, leaked)
+			}
 		}
 	})
 }

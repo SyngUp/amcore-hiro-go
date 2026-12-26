@@ -24,15 +24,18 @@ type CaptureOptions struct {
 	// AppName identifies the application in OS audio mixers (such as PulseAudio
 	// or macOS Core Audio). Defaults to "amcore" when empty.
 	AppName string
-	// OnStarted is invoked asynchronously at most once when capture has
-	// genuinely acquired its input stream and is actively recording, strictly
-	// before any OnChunk or OnError callback. StartCapture returns its stop
-	// function without waiting for OnStarted so callbacks may safely coordinate
-	// with and invoke stop(). On js/wasm it fires only after getDisplayMedia or
-	// getUserMedia resolves, AudioContext reaches "running", and the Web Audio
-	// capture pipeline is connected. It is never called on startup failure,
-	// permission denial, or if stop() was called before startup completed.
-	OnStarted func()
+	// OnStarted is invoked at most once when capture has genuinely acquired its
+	// input stream and is actively recording, strictly before any OnChunk or
+	// OnError callback. It receives the same idempotent stop function returned
+	// by StartCapture; OnStarted may run concurrently with StartCapture
+	// returning, so callers that want to stop capture from inside OnStarted
+	// should invoke the provided stop parameter directly (or synchronize with
+	// their own lock). On js/wasm it fires asynchronously only after
+	// getDisplayMedia/getUserMedia resolves, AudioContext reaches "running",
+	// and the Web Audio capture pipeline is connected. It is never called on
+	// startup failure, permission denial, or if stop() was called before
+	// startup completed.
+	OnStarted func(stop func())
 	// OnChunk receives 16 kHz mono signed 16-bit PCM chunks together with a
 	// normalized visual loudness level in [0, 1].
 	OnChunk func(pcm []int16, level float32)
@@ -47,10 +50,10 @@ type captureStartGate struct {
 	mu      sync.Mutex
 	stopped bool
 	started bool
-	fn      func()
+	fn      func(func())
 }
 
-func newCaptureStartGate(fn func()) *captureStartGate {
+func newCaptureStartGate(fn func(func())) *captureStartGate {
 	return &captureStartGate{fn: fn}
 }
 
@@ -60,7 +63,7 @@ func (g *captureStartGate) markStopped() {
 	g.mu.Unlock()
 }
 
-func (g *captureStartGate) fire() bool {
+func (g *captureStartGate) fire(stop func()) bool {
 	g.mu.Lock()
 	if g.stopped || g.started {
 		g.mu.Unlock()
@@ -70,7 +73,7 @@ func (g *captureStartGate) fire() bool {
 	fn := g.fn
 	g.mu.Unlock()
 	if fn != nil {
-		fn()
+		fn(stop)
 	}
 	return true
 }
