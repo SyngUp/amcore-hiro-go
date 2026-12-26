@@ -1325,18 +1325,20 @@ func parseSttsPayload(body []byte, wantSamples int) ([]uint32, bool) {
 	if len(body) < 8 || wantSamples <= 0 {
 		return nil, false
 	}
-	entryCount := int(binary.BigEndian.Uint32(body[4:8]))
-	if entryCount < 0 || 8+entryCount*8 > len(body) {
+	entryCountU32 := binary.BigEndian.Uint32(body[4:8])
+	if uint64(entryCountU32)*8 > uint64(len(body)-8) {
 		return nil, false
 	}
+	entryCount := int(entryCountU32)
 	durs := make([]uint32, 0, wantSamples)
 	for i := 0; i < entryCount; i++ {
 		off := 8 + i*8
-		count := int(binary.BigEndian.Uint32(body[off : off+4]))
+		countU32 := binary.BigEndian.Uint32(body[off : off+4])
 		delta := binary.BigEndian.Uint32(body[off+4 : off+8])
-		if count < 0 || len(durs)+count > wantSamples {
+		if uint64(countU32) > uint64(wantSamples-len(durs)) {
 			return nil, false
 		}
+		count := int(countU32)
 		for j := 0; j < count; j++ {
 			durs = append(durs, delta)
 		}

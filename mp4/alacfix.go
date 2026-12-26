@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/bits"
 	"os"
 	"time"
@@ -65,7 +66,11 @@ func InspectMP4Layout(r io.ReaderAt, size int64) (MP4Layout, error) {
 	if err != nil {
 		return MP4Layout{}, err
 	}
-	moovBytes := make([]byte, moov.end-moov.start)
+	moovLen := moov.end - moov.start
+	if moovLen < 8 || moovLen > maxHeadReserveBytes*4 {
+		return MP4Layout{}, fmt.Errorf("mp4: moov box size %d out of bounds", moovLen)
+	}
+	moovBytes := make([]byte, moovLen)
 	if _, err := r.ReadAt(moovBytes, moov.start); err != nil {
 		return MP4Layout{}, fmt.Errorf("mp4: read moov box: %w", err)
 	}
@@ -81,7 +86,7 @@ func InspectMP4Layout(r io.ReaderAt, size int64) (MP4Layout, error) {
 		out.Mdats[i] = BoxRange{Start: m.start, Body: m.body, End: m.end}
 	}
 	for _, tr := range tracks {
-		locs, err := readSampleLocations(moovBytes, tr.stbl)
+		locs, err := readSampleLocations(moovBytes, tr.stbl, size)
 		if err != nil {
 			return MP4Layout{}, fmt.Errorf("mp4: %s sample table: %w", tr.format, err)
 		}
@@ -450,7 +455,7 @@ func RepairALACWithOptions(song []byte, opts ALACRepairOptions) ([]byte, ALACRep
 		packetBase := report.TotalPackets
 		report.TotalPackets += len(track.locs)
 		for i, loc := range track.locs {
-			if loc.Size <= 0 || loc.Offset < 0 || loc.Offset+int64(loc.Size) > int64(len(repaired)) {
+			if loc.Size <= 0 || loc.Offset < 0 || loc.Offset > int64(len(repaired)) || int64(loc.Size) > int64(len(repaired))-loc.Offset {
 				continue
 			}
 			packet := repaired[loc.Offset : loc.Offset+int64(loc.Size)]
@@ -474,7 +479,7 @@ func RepairALACWithOptions(song []byte, opts ALACRepairOptions) ([]byte, ALACRep
 				var nextPkt []byte
 				if i+1 < len(track.locs) {
 					nloc := track.locs[i+1]
-					if nloc.Size > 0 && nloc.Offset >= 0 && nloc.Offset+int64(nloc.Size) <= int64(len(repaired)) {
+					if nloc.Size > 0 && nloc.Offset >= 0 && nloc.Offset <= int64(len(repaired)) && int64(nloc.Size) <= int64(len(repaired))-nloc.Offset {
 						nextPkt = repaired[nloc.Offset : nloc.Offset+int64(nloc.Size)]
 					}
 				}
@@ -546,7 +551,11 @@ func VerifyMP4Layout(ctx context.Context, r io.ReaderAt, size int64) error {
 	if err != nil {
 		return err
 	}
-	moovBytes := make([]byte, moov.end-moov.start)
+	moovLen := moov.end - moov.start
+	if moovLen < 8 || moovLen > maxHeadReserveBytes*4 {
+		return fmt.Errorf("mp4: moov box size %d out of bounds", moovLen)
+	}
+	moovBytes := make([]byte, moovLen)
 	if _, err := r.ReadAt(moovBytes, moov.start); err != nil {
 		return fmt.Errorf("mp4: read moov box: %w", err)
 	}
@@ -559,7 +568,7 @@ func VerifyMP4Layout(ctx context.Context, r io.ReaderAt, size int64) error {
 	}
 	window := &sampleWindow{r: r, size: size}
 	for _, track := range tracks {
-		locs, err := readSampleLocations(moovBytes, track.stbl)
+		locs, err := readSampleLocations(moovBytes, track.stbl, size)
 		if err != nil {
 			return fmt.Errorf("mp4: %s sample table: %w", track.format, err)
 		}
@@ -1143,7 +1152,7 @@ func findALACRepairTracks(data []byte) ([]alacTrackData, error) {
 		if err != nil {
 			return nil, err
 		}
-		locs, err := readSampleLocations(data, track.stbl)
+		locs, err := readSampleLocations(data, track.stbl, int64(len(data)))
 		if err != nil {
 			return nil, err
 		}
@@ -1299,7 +1308,7 @@ func parseALACCookie(data []byte, cfg mp4Atom) (ALACParams, error) {
 	return params, nil
 }
 
-func readSampleLocations(data []byte, stbl mp4Atom) ([]SampleLocation, error) {
+func readSampleLocations(data []byte, stbl mp4Atom, maxFileSize int64) ([]SampleLocation, error) {
 	stsz, ok := findMP4Child(data, stbl.bodyOff, stbl.endOff, "stsz")
 	if !ok {
 		return nil, errors.New("stsz atom missing")
@@ -1322,37 +1331,40 @@ func readSampleLocations(data []byte, stbl mp4Atom) ([]SampleLocation, error) {
 		return nil, errors.New("stsz atom too short")
 	}
 	defaultSize := binary.BigEndian.Uint32(data[stsz.bodyOff+4 : stsz.bodyOff+8])
-	sampleCount := int(binary.BigEndian.Uint32(data[stsz.bodyOff+8 : stsz.bodyOff+12]))
-	sizes := make([]uint32, sampleCount)
+	sampleCountU32 := binary.BigEndian.Uint32(data[stsz.bodyOff+8 : stsz.bodyOff+12])
+	if sampleCountU32 > maxInterleavedSamples {
+		return nil, fmt.Errorf("stsz sample count %d exceeds limit", sampleCountU32)
+	}
 	if defaultSize == 0 {
-		if stsz.endOff-stsz.bodyOff < 12+sampleCount*4 {
+		if uint64(sampleCountU32)*4 > uint64(stsz.endOff-(stsz.bodyOff+12)) {
 			return nil, errors.New("stsz sample table truncated")
 		}
-		for i := 0; i < sampleCount; i++ {
-			sizes[i] = binary.BigEndian.Uint32(data[stsz.bodyOff+12+i*4 : stsz.bodyOff+16+i*4])
-		}
-	} else {
-		for i := range sizes {
-			sizes[i] = defaultSize
-		}
+	} else if maxFileSize >= 0 && uint64(sampleCountU32)*uint64(defaultSize) > uint64(maxFileSize) {
+		return nil, errors.New("stsz uniform sample payload exceeds file size")
 	}
+	sampleCount := int(sampleCountU32)
 
 	if stco.endOff-stco.bodyOff < 8 {
 		return nil, errors.New("chunk offset atom too short")
 	}
-	chunkCount := int(binary.BigEndian.Uint32(data[stco.bodyOff+4 : stco.bodyOff+8]))
-	chunkOffsets := make([]int64, chunkCount)
+	chunkCountU32 := binary.BigEndian.Uint32(data[stco.bodyOff+4 : stco.bodyOff+8])
 	pos := stco.bodyOff + 8
 	entrySize := 4
 	if is64 {
 		entrySize = 8
 	}
-	if stco.endOff-pos < chunkCount*entrySize {
+	if uint64(chunkCountU32)*uint64(entrySize) > uint64(stco.endOff-pos) {
 		return nil, errors.New("chunk offset table truncated")
 	}
+	chunkCount := int(chunkCountU32)
+	chunkOffsets := make([]int64, chunkCount)
 	for i := 0; i < chunkCount; i++ {
 		if is64 {
-			chunkOffsets[i] = int64(binary.BigEndian.Uint64(data[pos : pos+8]))
+			off := binary.BigEndian.Uint64(data[pos : pos+8])
+			if off > math.MaxInt64 {
+				return nil, fmt.Errorf("co64 chunk %d offset %d overflows int64", i+1, off)
+			}
+			chunkOffsets[i] = int64(off)
 		} else {
 			chunkOffsets[i] = int64(binary.BigEndian.Uint32(data[pos : pos+4]))
 		}
@@ -1362,10 +1374,11 @@ func readSampleLocations(data []byte, stbl mp4Atom) ([]SampleLocation, error) {
 	if stsc.endOff-stsc.bodyOff < 8 {
 		return nil, errors.New("stsc atom too short")
 	}
-	runCount := int(binary.BigEndian.Uint32(data[stsc.bodyOff+4 : stsc.bodyOff+8]))
-	if stsc.endOff-stsc.bodyOff < 8+runCount*12 {
+	runCountU32 := binary.BigEndian.Uint32(data[stsc.bodyOff+4 : stsc.bodyOff+8])
+	if uint64(runCountU32)*12 > uint64(stsc.endOff-(stsc.bodyOff+8)) {
 		return nil, errors.New("stsc table truncated")
 	}
+	runCount := int(runCountU32)
 	type stscRun struct {
 		firstChunk      uint32
 		samplesPerChunk uint32
@@ -1386,10 +1399,9 @@ func readSampleLocations(data []byte, stbl mp4Atom) ([]SampleLocation, error) {
 		if i+1 < len(runs) {
 			nextFirstChunk = runs[i+1].firstChunk
 		}
-		for chunk := run.firstChunk; chunk < nextFirstChunk && int(chunk-1) < len(samplesPerChunk); chunk++ {
-			if chunk > 0 {
-				samplesPerChunk[chunk-1] = run.samplesPerChunk
-			}
+		startChunk := max(uint32(1), run.firstChunk)
+		for chunk := startChunk; chunk < nextFirstChunk && int(chunk-1) < len(samplesPerChunk); chunk++ {
+			samplesPerChunk[chunk-1] = run.samplesPerChunk
 		}
 	}
 	if len(runs) > 0 {
@@ -1400,17 +1412,39 @@ func readSampleLocations(data []byte, stbl mp4Atom) ([]SampleLocation, error) {
 		}
 	}
 
-	locs := make([]SampleLocation, 0, len(sizes))
+	var sizes []uint32
+	if defaultSize == 0 {
+		sizes = make([]uint32, sampleCount)
+		for i := 0; i < sampleCount; i++ {
+			sizes[i] = binary.BigEndian.Uint32(data[stsz.bodyOff+12+i*4 : stsz.bodyOff+16+i*4])
+		}
+	}
+
+	locs := make([]SampleLocation, 0, min(sampleCount, 4096))
 	sampleIndex := 0
 	for chunkIndex, chunkOffset := range chunkOffsets {
 		currentOffset := chunkOffset
-		for i := 0; i < int(samplesPerChunk[chunkIndex]) && sampleIndex < len(sizes); i++ {
-			size := int(sizes[sampleIndex])
+		for i := uint32(0); i < samplesPerChunk[chunkIndex] && sampleIndex < sampleCount; i++ {
+			sz := defaultSize
+			if defaultSize == 0 {
+				sz = sizes[sampleIndex]
+			}
+			if uint64(sz) > uint64(math.MaxInt) {
+				return nil, fmt.Errorf("sample %d size %d overflows int", sampleIndex+1, sz)
+			}
+			sz64 := int64(sz)
+			if currentOffset < 0 || sz64 > math.MaxInt64-currentOffset {
+				return nil, fmt.Errorf("sample %d offset %d + size %d overflows int64", sampleIndex+1, currentOffset, sz)
+			}
+			if maxFileSize >= 0 && (currentOffset > maxFileSize || sz64 > maxFileSize-currentOffset) {
+				return nil, fmt.Errorf("sample %d (offset %d, %d bytes) exceeds file size %d", sampleIndex+1, currentOffset, sz, maxFileSize)
+			}
+			size := int(sz)
 			locs = append(locs, SampleLocation{Offset: currentOffset, Size: size})
-			currentOffset += int64(size)
+			currentOffset += sz64
 			sampleIndex++
 		}
-		if sampleIndex >= len(sizes) {
+		if sampleIndex >= sampleCount {
 			break
 		}
 	}
@@ -1474,6 +1508,9 @@ func topLevelBoxes(r io.ReaderAt, size int64) (boxRange, []boxRange, error) {
 }
 
 func insideBox(boxes []boxRange, loc SampleLocation) bool {
+	if loc.Offset < 0 || loc.Size < 0 || int64(loc.Size) > math.MaxInt64-loc.Offset {
+		return false
+	}
 	end := loc.Offset + int64(loc.Size)
 	for _, box := range boxes {
 		if loc.Offset >= box.body && end <= box.end {
@@ -1499,6 +1536,9 @@ type sampleWindow struct {
 }
 
 func (w *sampleWindow) read(loc SampleLocation) ([]byte, error) {
+	if loc.Offset < 0 || loc.Size < 0 || loc.Offset > w.size || int64(loc.Size) > w.size-loc.Offset {
+		return nil, io.ErrUnexpectedEOF
+	}
 	end := loc.Offset + int64(loc.Size)
 	if loc.Offset >= w.start && end <= w.start+int64(len(w.buf)) {
 		return w.buf[loc.Offset-w.start : end-w.start], nil

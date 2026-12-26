@@ -29,6 +29,9 @@ const (
 	maxPooledBackupSlabBytes    = 256 << 10
 	maxMetaBoxBytes             = 16 << 20
 	defaultMaxFragmentMdatBytes = 512 << 20
+	maxRefragmentSampleBytes    = 64 << 20
+	maxRefragmentBatchBytes     = 64 << 20
+	maxRefragmentBatchSamples   = 4096
 )
 
 var (
@@ -71,6 +74,63 @@ func growPayloadSlab(buf []byte, payload uint64) []byte {
 		newCap = maxPooledSlabBytes
 	}
 	return make([]byte, need, newCap)
+}
+
+// readPayloadSlab reads exactly payload bytes from r into a reusable slab,
+// enforcing maxBytes and avoiding upfront multi-megabyte allocations on
+// truncated or hostile mdat headers.
+func readPayloadSlab(r io.Reader, buf []byte, payload, maxBytes uint64) ([]byte, error) {
+	if payload > maxBytes || payload > uint64(math.MaxInt) {
+		return buf[:0], fmt.Errorf("mp4: fragment mdat size %d exceeds limit %d", payload, maxBytes)
+	}
+	need := int(payload)
+	if cap(buf) >= need {
+		buf = buf[:need]
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return buf[:0], err
+		}
+		return buf, nil
+	}
+	if need <= streamBufSize {
+		buf = growPayloadSlab(buf, payload)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return buf[:0], err
+		}
+		return buf, nil
+	}
+	// Read the first streamBufSize bytes before committing to a larger buffer so
+	// truncated inputs claiming a multi-megabyte mdat fail without OOM.
+	buf = growPayloadSlab(buf, streamBufSize)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return buf[:0], err
+	}
+	if need <= maxPooledSlabBytes {
+		grown := growPayloadSlab(nil, payload)
+		copy(grown, buf)
+		if _, err := io.ReadFull(r, grown[streamBufSize:need]); err != nil {
+			return grown[:0], err
+		}
+		return grown, nil
+	}
+	// Above the pooled slab cap, grow geometrically as bytes actually arrive.
+	out := make([]byte, streamBufSize, min(need, streamBufSize*2))
+	copy(out, buf)
+	for len(out) < need {
+		rem := need - len(out)
+		step := min(rem, max(len(out), streamBufSize))
+		if cap(out) < len(out)+step {
+			newCap := min(need, max(cap(out)*2, len(out)+step))
+			grown := make([]byte, len(out), newCap)
+			copy(grown, out)
+			out = grown
+		}
+		start := len(out)
+		out = out[:start+step]
+		if _, err := io.ReadFull(r, out[start:]); err != nil {
+			return buf[:0], err
+		}
+	}
+	return out, nil
 }
 
 func acquireBackupSlab(size int) []byte {
@@ -601,8 +661,8 @@ func decryptStreamPassthrough(
 			if moof == nil {
 				return fmt.Errorf("mp4: mdat box without preceding moof (ends @ offset %d)", offset)
 			}
-			mdatBuf = growPayloadSlab(mdatBuf, payload)
-			if _, err := io.ReadFull(br, mdatBuf); err != nil {
+			mdatBuf, err = readPayloadSlab(br, mdatBuf, payload, defaultMaxFragmentMdatBytes)
+			if err != nil {
 				return fmt.Errorf("mp4: read fragment: %w", err)
 			}
 			if err := parseMoofSenc(moof, encInfo); err != nil {
@@ -906,6 +966,9 @@ func decryptStreamRefragment(
 				opts.OnProgress(offset)
 			}
 		default:
+			if payload > math.MaxInt64 {
+				return fmt.Errorf("mp4: invalid box %s payload size %d", hdr.Name, payload)
+			}
 			if _, err := io.CopyN(io.Discard, br, int64(payload)); err != nil {
 				return err
 			}
@@ -922,20 +985,61 @@ type sampleSpan struct {
 }
 
 type refragmenter struct {
-	ctx        context.Context
-	bw         *bufio.Writer
-	flush      func()
-	trackID    uint32
-	every      uint64
-	seq        uint32
-	state      *streamDecryptState
-	encInfo    InitEncryption
-	alacRepair *streamALACRepairer
-	slab       []byte
-	spans      []sampleSpan
-	sampleData [][]byte
-	encs       []SampleEncryption
-	moofBuf    []byte
+	ctx             context.Context
+	bw              *bufio.Writer
+	flush           func()
+	trackID         uint32
+	every           uint64
+	maxBatchBytes   int
+	maxBatchSamples int
+	seq             uint32
+	state           *streamDecryptState
+	encInfo         InitEncryption
+	alacRepair      *streamALACRepairer
+	slab            []byte
+	spans           []sampleSpan
+	sampleData      [][]byte
+	encs            []SampleEncryption
+	moofBuf         []byte
+}
+
+func (f *refragmenter) batchByteLimit() int {
+	if f.maxBatchBytes > 0 {
+		return f.maxBatchBytes
+	}
+	return maxRefragmentBatchBytes
+}
+
+func (f *refragmenter) batchSampleLimit() int {
+	if f.maxBatchSamples > 0 {
+		return f.maxBatchSamples
+	}
+	return maxRefragmentBatchSamples
+}
+
+func growRefragmentSlab(slab []byte, add, maxBytes int) ([]byte, error) {
+	if add < 0 || maxBytes <= 0 || add > math.MaxInt-len(slab) {
+		return nil, errors.New("mp4: refragment slab size overflow")
+	}
+	need := len(slab) + add
+	if need > maxBytes {
+		return nil, fmt.Errorf("mp4: refragment batch size %d exceeds limit %d", need, maxBytes)
+	}
+	if cap(slab) >= need {
+		return slab[:need], nil
+	}
+	var newCap int
+	if cap(slab) > math.MaxInt/2 {
+		newCap = maxBytes
+	} else {
+		newCap = max(cap(slab)*2, need, 128<<10)
+	}
+	if newCap > maxBytes {
+		newCap = maxBytes
+	}
+	grown := make([]byte, need, newCap)
+	copy(grown, slab)
+	return grown, nil
 }
 
 func (f *refragmenter) mdat(r io.Reader, moof *mp4ff.MoofBox, moofSize uint64, hdr mp4ff.BoxHeader, trex *mp4ff.TrexBox) error {
@@ -959,11 +1063,11 @@ func (f *refragmenter) mdat(r io.Reader, moof *mp4ff.MoofBox, moofSize uint64, h
 	hasSenc := rawSenc != nil && (f.encInfo.Scheme == "cenc" || sencCount > 0)
 	if hasSenc {
 		senc = rawSenc
-		totalSamples := 0
+		var totalSamples uint64
 		for _, trun := range traf.Truns {
-			totalSamples += int(trun.SampleCount())
+			totalSamples += uint64(trun.SampleCount())
 		}
-		if sencCount != totalSamples {
+		if uint64(sencCount) != totalSamples {
 			return fmt.Errorf("mp4: senc has %d entries for %d samples", sencCount, totalSamples)
 		}
 	}
@@ -990,6 +1094,10 @@ func (f *refragmenter) mdat(r io.Reader, moof *mp4ff.MoofBox, moofSize uint64, h
 	f.spans = f.spans[:0]
 	f.encs = f.encs[:0]
 
+	batchByteLimit := f.batchByteLimit()
+	batchSampleLimit := f.batchSampleLimit()
+	sampleByteLimit := min(uint64(maxRefragmentSampleBytes), uint64(batchByteLimit))
+
 	for _, trun := range traf.Truns {
 		trun.AddSampleDefaultValues(traf.Tfhd, trex)
 		if trun.HasDataOffset() {
@@ -997,31 +1105,62 @@ func (f *refragmenter) mdat(r io.Reader, moof *mp4ff.MoofBox, moofSize uint64, h
 				return errors.New("mp4: negative trun data_offset")
 			}
 			off := uint64(int64(trun.DataOffset))
-			if off < start+at {
+			if off < start || off-start < at {
 				return errors.New("mp4: samples out of order in mdat")
 			}
-			if _, err := io.CopyN(io.Discard, r, int64(off-start-at)); err != nil {
+			if off-start > payload {
+				return errors.New("mp4: sample offset runs past end of mdat")
+			}
+			skip := off - start - at
+			if skip > math.MaxInt64 {
+				return errors.New("mp4: sample offset skip overflows int64")
+			}
+			if _, err := io.CopyN(io.Discard, r, int64(skip)); err != nil {
 				return err
 			}
 			at = off - start
 		}
 		for _, s := range trun.GetSamples() {
-			if at+uint64(s.Size) > payload {
+			if uint64(s.Size) > payload-at {
 				return errors.New("mp4: sample runs past end of mdat")
 			}
-			sz := int(s.Size)
-			spanOff := len(f.slab)
-			need := spanOff + sz
-			if cap(f.slab) < need {
-				newCap := max(cap(f.slab)*2, need, 128<<10)
-				grown := make([]byte, need, newCap)
-				copy(grown, f.slab)
-				f.slab = grown
-			} else {
-				f.slab = f.slab[:need]
+			if uint64(s.Size) > sampleByteLimit {
+				return fmt.Errorf("mp4: sample size %d exceeds limit %d", s.Size, sampleByteLimit)
 			}
-			if _, err := io.ReadFull(r, f.slab[spanOff:need]); err != nil {
-				return err
+			sz := int(s.Size)
+			if len(f.spans) > 0 && (len(f.spans) >= batchSampleLimit || sz > batchByteLimit-len(f.slab)) {
+				if err := f.emit(desc, encrypted); err != nil {
+					return err
+				}
+				f.slab, f.spans, f.encs, batchDur = f.slab[:0], f.spans[:0], f.encs[:0], 0
+			}
+			spanOff := len(f.slab)
+			if sz > streamBufSize {
+				// Read large samples incrementally so truncated streams claiming
+				// multi-megabyte samples fail without upfront allocation.
+				rem := sz
+				for rem > 0 {
+					step := min(rem, streamBufSize)
+					cur := len(f.slab)
+					grown, err := growRefragmentSlab(f.slab, step, batchByteLimit)
+					if err != nil {
+						return err
+					}
+					f.slab = grown
+					if _, err := io.ReadFull(r, f.slab[cur:cur+step]); err != nil {
+						return err
+					}
+					rem -= step
+				}
+			} else {
+				grown, err := growRefragmentSlab(f.slab, sz, batchByteLimit)
+				if err != nil {
+					return err
+				}
+				f.slab = grown
+				if _, err := io.ReadFull(r, f.slab[spanOff:spanOff+sz]); err != nil {
+					return err
+				}
 			}
 			at += uint64(s.Size)
 			f.spans = append(f.spans, sampleSpan{sample: s, decodeTime: t, off: spanOff, size: sz})
@@ -1045,8 +1184,12 @@ func (f *refragmenter) mdat(r io.Reader, moof *mp4ff.MoofBox, moofSize uint64, h
 			}
 			sampleIdx++
 			t += uint64(s.Dur)
-			batchDur += uint64(s.Dur)
-			if batchDur >= f.every {
+			if uint64(s.Dur) > math.MaxUint64-batchDur {
+				batchDur = math.MaxUint64
+			} else {
+				batchDur += uint64(s.Dur)
+			}
+			if batchDur >= f.every || len(f.slab) >= batchByteLimit || len(f.spans) >= batchSampleLimit {
 				if err := f.emit(desc, encrypted); err != nil {
 					return err
 				}
@@ -1059,6 +1202,9 @@ func (f *refragmenter) mdat(r io.Reader, moof *mp4ff.MoofBox, moofSize uint64, h
 			return err
 		}
 		f.slab, f.spans, f.encs = f.slab[:0], f.spans[:0], f.encs[:0]
+	}
+	if payload-at > math.MaxInt64 {
+		return errors.New("mp4: trailing mdat payload overflows int64")
 	}
 	_, err := io.CopyN(io.Discard, r, int64(payload-at))
 	return err

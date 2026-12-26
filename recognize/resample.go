@@ -129,6 +129,9 @@ func PCMLevel(samples []int16) float32 {
 }
 
 func floatToInt16(v float64) int16 {
+	if math.IsNaN(v) {
+		return 0
+	}
 	if v > 1.0 {
 		v = 1.0
 	} else if v < -1.0 {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"time"
 
@@ -235,9 +236,9 @@ func FragmentMediaOrigin(init *mp4ff.InitSegment, fragBytes []byte) (time.Durati
 		}
 	}
 	pos := uint64(0)
-	for int(pos) < len(fragBytes) {
+	for pos < uint64(len(fragBytes)) {
 		hdr, err := mp4ff.DecodeHeader(bytes.NewReader(fragBytes[pos:]))
-		if err != nil || hdr.Size < uint64(hdr.Hdrlen) || pos+hdr.Size > uint64(len(fragBytes)) {
+		if err != nil || hdr.Size < uint64(hdr.Hdrlen) || hdr.Size > uint64(len(fragBytes))-pos {
 			break
 		}
 		boxEnd := pos + hdr.Size
@@ -280,6 +281,10 @@ func MP4PresentationOrigin(r io.ReadSeeker) (time.Duration, bool) {
 	if r == nil {
 		return 0, false
 	}
+	fileSize, err := r.Seek(0, io.SeekEnd)
+	if err != nil || fileSize < 8 {
+		return 0, false
+	}
 	if _, err := r.Seek(0, io.SeekStart); err != nil {
 		return 0, false
 	}
@@ -294,11 +299,11 @@ func MP4PresentationOrigin(r io.ReadSeeker) (time.Duration, bool) {
 	)
 	for {
 		boxStart, err := r.Seek(0, io.SeekCurrent)
-		if err != nil {
+		if err != nil || boxStart < 0 || boxStart >= fileSize {
 			break
 		}
 		hdr, err := mp4ff.DecodeHeader(r)
-		if err != nil || hdr.Size < uint64(hdr.Hdrlen) {
+		if err != nil || hdr.Size < uint64(hdr.Hdrlen) || hdr.Size > uint64(fileSize-boxStart) {
 			break
 		}
 		boxEnd := boxStart + int64(hdr.Size)
@@ -571,15 +576,33 @@ func extractVideoSEITrack(f *mp4ff.File, trak *mp4ff.TrakBox, r io.ReadSeeker, n
 
 func collectTrackSamples(f *mp4ff.File, trak *mp4ff.TrakBox, r io.ReadSeeker) ([]extractedSample, bool) {
 	var out []extractedSample
+	var fileSize int64
+	if r != nil {
+		if sz, err := r.Seek(0, io.SeekEnd); err == nil && sz > 0 {
+			fileSize = sz
+		}
+	}
 
 	// Progressive MP4 samples from stbl.
 	if trak.Mdia != nil && trak.Mdia.Minf != nil && trak.Mdia.Minf.Stbl != nil {
 		stbl := trak.Mdia.Minf.Stbl
 		if stbl.Stsz != nil && stbl.Stsz.SampleNumber > 0 && stbl.Stts != nil && stbl.Stsc != nil {
-			n := int(stbl.Stsz.SampleNumber)
-			out = make([]extractedSample, 0, n)
+			maxCount := stbl.Stsz.SampleNumber
+			if stbl.Stsz.SampleUniformSize == 0 && uint32(len(stbl.Stsz.SampleSize)) < maxCount {
+				maxCount = uint32(len(stbl.Stsz.SampleSize))
+			}
+			if stbl.Stsz.SampleUniformSize > 0 && fileSize > 0 {
+				if byFile := uint64(fileSize) / uint64(stbl.Stsz.SampleUniformSize); byFile < uint64(maxCount) {
+					maxCount = uint32(byFile)
+				}
+			}
+			const maxSubtitleSamples = 1_000_000
+			if maxCount > maxSubtitleSamples {
+				maxCount = maxSubtitleSamples
+			}
+			out = make([]extractedSample, 0, min(int(maxCount), 4096))
 			var dts int64
-			for nr := uint32(1); nr <= stbl.Stsz.SampleNumber; nr++ {
+			for nr := uint32(1); nr <= maxCount; nr++ {
 				sz := stbl.Stsz.GetSampleSize(int(nr))
 				decTime, dur, err := stbl.Stts.GetDecodeTime(nr)
 				if err != nil {
@@ -595,15 +618,31 @@ func collectTrackSamples(f *mp4ff.File, trak *mp4ff.TrakBox, r io.ReadSeeker) ([
 					continue
 				}
 				chunkOff, err := chunkOffset(stbl, chunkNr)
-				if err != nil {
+				if err != nil || chunkOff > math.MaxInt64 {
 					continue
 				}
 				off := int64(chunkOff)
 				for prev := firstSampleInChunk; prev < int(nr); prev++ {
-					off += int64(stbl.Stsz.GetSampleSize(prev))
+					ps := int64(stbl.Stsz.GetSampleSize(prev))
+					if off > math.MaxInt64-ps {
+						off = -1
+						break
+					}
+					off += ps
 				}
-				buf := make([]byte, sz)
+				if off < 0 || (fileSize > 0 && int64(sz) > fileSize-off) {
+					continue
+				}
+				const maxSampleBytes = 16 << 20
+				if sz > maxSampleBytes {
+					continue
+				}
+				var buf []byte
 				if sz > 0 {
+					if r == nil {
+						continue
+					}
+					buf = make([]byte, sz)
 					if _, err := r.Seek(off, io.SeekStart); err != nil {
 						continue
 					}
@@ -627,13 +666,17 @@ func collectTrackSamples(f *mp4ff.File, trak *mp4ff.TrakBox, r io.ReadSeeker) ([
 	trex := findTrex(f.Moov, trackID)
 	for _, seg := range f.Segments {
 		for _, frag := range seg.Fragments {
-			out = append(out, extractFragmentTrackSamples(frag, trackID, trex, r)...)
+			out = append(out, extractFragmentTrackSamplesBounded(frag, trackID, trex, r, fileSize)...)
 		}
 	}
 	return out, true
 }
 
 func extractFragmentTrackSamples(frag *mp4ff.Fragment, trackID uint32, trex *mp4ff.TrexBox, r io.ReadSeeker) []extractedSample {
+	return extractFragmentTrackSamplesBounded(frag, trackID, trex, r, 0)
+}
+
+func extractFragmentTrackSamplesBounded(frag *mp4ff.Fragment, trackID uint32, trex *mp4ff.TrexBox, r io.ReadSeeker, fileSize int64) []extractedSample {
 	if frag == nil || frag.Moof == nil || frag.Mdat == nil {
 		return nil
 	}
@@ -648,12 +691,22 @@ func extractFragmentTrackSamples(frag *mp4ff.Fragment, trackID uint32, trex *mp4
 		return nil
 	}
 
+	if frag.Moof.StartPos > math.MaxInt64 {
+		return nil
+	}
 	moofStart := int64(frag.Moof.StartPos)
-	mdatPayloadStart := int64(frag.Mdat.StartPos) + int64(frag.Mdat.HeaderSize())
+	mdatHdr := uint64(frag.Mdat.HeaderSize())
+	if frag.Mdat.StartPos > math.MaxInt64 || mdatHdr > math.MaxInt64-frag.Mdat.StartPos {
+		return nil
+	}
+	mdatPayloadStart := int64(frag.Mdat.StartPos + mdatHdr)
 
 	var baseOff int64
 	switch {
 	case target.Tfhd.HasBaseDataOffset():
+		if target.Tfhd.BaseDataOffset > math.MaxInt64 {
+			return nil
+		}
 		baseOff = int64(target.Tfhd.BaseDataOffset)
 	default:
 		baseOff = moofStart
@@ -661,14 +714,26 @@ func extractFragmentTrackSamples(frag *mp4ff.Fragment, trackID uint32, trex *mp4
 
 	var dts int64
 	if target.Tfdt != nil {
-		dts = int64(target.Tfdt.BaseMediaDecodeTime())
+		bdt := target.Tfdt.BaseMediaDecodeTime()
+		if bdt > math.MaxInt64 {
+			dts = math.MaxInt64
+		} else {
+			dts = int64(bdt)
+		}
 	}
 
 	var out []extractedSample
 	curAbs := baseOff
+	curValid := true
 	for _, trun := range target.Truns {
 		if trun.HasDataOffset() {
-			curAbs = baseOff + int64(trun.DataOffset)
+			doff := int64(trun.DataOffset)
+			if (doff > 0 && baseOff > math.MaxInt64-doff) || (doff < 0 && baseOff < math.MinInt64-doff) {
+				curValid = false
+			} else {
+				curAbs = baseOff + doff
+				curValid = curAbs >= 0
+			}
 		}
 		trun.AddSampleDefaultValues(target.Tfhd, trex)
 		for _, smp := range trun.GetSamples() {
@@ -681,13 +746,17 @@ func extractFragmentTrackSamples(frag *mp4ff.Fragment, trackID uint32, trex *mp4
 				}
 			}
 			var data []byte
-			if smp.Size > 0 {
-				rel := curAbs - mdatPayloadStart
+			sz := int64(smp.Size)
+			if curValid && smp.Size > 0 {
 				if len(frag.Mdat.Data) > 0 {
-					if rel >= 0 && rel+int64(smp.Size) <= int64(len(frag.Mdat.Data)) {
-						data = frag.Mdat.Data[rel : rel+int64(smp.Size)]
+					if curAbs >= mdatPayloadStart {
+						rel := curAbs - mdatPayloadStart
+						mdatLen := int64(len(frag.Mdat.Data))
+						if rel <= mdatLen && sz <= mdatLen-rel {
+							data = frag.Mdat.Data[rel : rel+sz]
+						}
 					}
-				} else if r != nil {
+				} else if r != nil && curAbs >= 0 && smp.Size <= 16<<20 && (fileSize <= 0 || (curAbs <= fileSize && sz <= fileSize-curAbs)) {
 					buf := make([]byte, smp.Size)
 					if _, err := r.Seek(curAbs, io.SeekStart); err == nil {
 						if _, err := io.ReadFull(r, buf); err == nil {
@@ -696,13 +765,31 @@ func extractFragmentTrackSamples(frag *mp4ff.Fragment, trackID uint32, trex *mp4
 					}
 				}
 			}
+			var pts int64
+			if cto > 0 && dts > math.MaxInt64-cto {
+				pts = math.MaxInt64
+			} else if cto < 0 && dts < math.MinInt64-cto {
+				pts = math.MinInt64
+			} else {
+				pts = dts + cto
+			}
 			out = append(out, extractedSample{
-				pts:  dts + cto,
+				pts:  pts,
 				dur:  smp.Dur,
 				data: data,
 			})
-			dts += int64(smp.Dur)
-			curAbs += int64(smp.Size)
+			if int64(smp.Dur) <= math.MaxInt64-dts {
+				dts += int64(smp.Dur)
+			} else {
+				dts = math.MaxInt64
+			}
+			if curValid {
+				if sz > math.MaxInt64-curAbs {
+					curValid = false
+				} else {
+					curAbs += sz
+				}
+			}
 		}
 	}
 	return out
@@ -712,7 +799,7 @@ func decodeStandaloneFragments(data []byte) ([]*mp4ff.Fragment, error) {
 	var out []*mp4ff.Fragment
 	var cur *mp4ff.Fragment
 	pos := uint64(0)
-	for int(pos) < len(data) {
+	for pos < uint64(len(data)) {
 		hdr, err := mp4ff.DecodeHeader(bytes.NewReader(data[pos:]))
 		if errors.Is(err, io.EOF) {
 			break
@@ -720,7 +807,7 @@ func decodeStandaloneFragments(data []byte) ([]*mp4ff.Fragment, error) {
 		if err != nil {
 			return nil, err
 		}
-		if hdr.Size < uint64(hdr.Hdrlen) || pos+hdr.Size > uint64(len(data)) {
+		if hdr.Size < uint64(hdr.Hdrlen) || hdr.Size > uint64(len(data))-pos {
 			break
 		}
 		boxEnd := pos + hdr.Size
@@ -737,8 +824,9 @@ func decodeStandaloneFragments(data []byte) ([]*mp4ff.Fragment, error) {
 		case "mdat":
 			if cur != nil {
 				mdat := &mp4ff.MdatBox{
-					StartPos: pos,
-					Data:     data[pos+uint64(hdr.Hdrlen) : boxEnd],
+					StartPos:  pos,
+					LargeSize: hdr.Hdrlen > 8,
+					Data:      data[pos+uint64(hdr.Hdrlen) : boxEnd],
 				}
 				cur.AddChild(mdat)
 				out = append(out, cur)
@@ -890,5 +978,12 @@ func ticksToDuration(ticks int64, timescale uint32) time.Duration {
 	if ticks <= 0 || timescale == 0 {
 		return 0
 	}
-	return time.Duration(float64(ticks) / float64(timescale) * float64(time.Second))
+	ns := float64(ticks) / float64(timescale) * float64(time.Second)
+	if math.IsNaN(ns) || math.IsInf(ns, 0) || ns <= 0 {
+		return 0
+	}
+	if ns >= float64(math.MaxInt64) {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(ns)
 }

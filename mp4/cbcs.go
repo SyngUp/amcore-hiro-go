@@ -153,7 +153,7 @@ func (d *cbcsDecrypter) DecryptSample(sample []byte, enc SampleEncryption) error
 			start := cursor
 			size := int(sub.BytesOfProtectedData)
 			cursor = start + size
-			if start < 0 || size < 0 || cursor > len(sample) {
+			if start < 0 || size < 0 || cursor < start || cursor > len(sample) {
 				return fmt.Errorf("mp4: cbcs subsample exceeds sample length (%d > %d)", cursor, len(sample))
 			}
 			encrypted = append(encrypted, sample[start:cursor]...)
