@@ -107,15 +107,71 @@ func startCapture(opts CaptureOptions) (func(), error) {
 		workletNode   js.Value
 		scriptNode    js.Value
 		silentGain    js.Value
+		endedTrack    js.Value
+		endedHandler  js.Func
+		hasEnded      bool
 		blobURL       string
 		funcs         []js.Func
 	)
 
+	releaseFuncsDeferred := func(rel []js.Func) {
+		if len(rel) == 0 {
+			return
+		}
+		setTimeout := win.Get("setTimeout")
+		if setTimeout.Type() != js.TypeFunction {
+			for _, f := range rel {
+				f.Release()
+			}
+			return
+		}
+		var cb js.Func
+		cb = js.FuncOf(func(_ js.Value, _ []js.Value) any {
+			for _, f := range rel {
+				f.Release()
+			}
+			cb.Release()
+			return nil
+		})
+		setTimeout.Invoke(cb, 0)
+	}
+
 	addFunc := func(fn js.Func) js.Func {
 		mu.Lock()
+		if stopped.Load() {
+			mu.Unlock()
+			releaseFuncsDeferred([]js.Func{fn})
+			return fn
+		}
 		funcs = append(funcs, fn)
 		mu.Unlock()
 		return fn
+	}
+
+	teardownWorklet := func(wn js.Value) {
+		if wn.IsUndefined() || wn.IsNull() {
+			return
+		}
+		port := wn.Get("port")
+		if !port.IsUndefined() && !port.IsNull() {
+			port.Set("onmessage", js.Null())
+			if port.Get("close").Type() == js.TypeFunction {
+				port.Call("close")
+			}
+		}
+		if wn.Get("disconnect").Type() == js.TypeFunction {
+			wn.Call("disconnect")
+		}
+	}
+
+	teardownScript := func(sp js.Value) {
+		if sp.IsUndefined() || sp.IsNull() {
+			return
+		}
+		sp.Set("onaudioprocess", js.Null())
+		if sp.Get("disconnect").Type() == js.TypeFunction {
+			sp.Call("disconnect")
+		}
 	}
 
 	var stopOnce sync.Once
@@ -127,6 +183,9 @@ func startCapture(opts CaptureOptions) (func(), error) {
 		wn := workletNode
 		sp := scriptNode
 		gn := silentGain
+		et := endedTrack
+		eh := endedHandler
+		hadEnded := hasEnded
 		bu := blobURL
 		rel := funcs
 		stream = js.Undefined()
@@ -135,21 +194,26 @@ func startCapture(opts CaptureOptions) (func(), error) {
 		workletNode = js.Undefined()
 		scriptNode = js.Undefined()
 		silentGain = js.Undefined()
+		endedTrack = js.Undefined()
+		endedHandler = js.Func{}
+		hasEnded = false
 		blobURL = ""
 		funcs = nil
 		mu.Unlock()
 
-		if !wn.IsUndefined() && !wn.IsNull() {
-			wn.Call("disconnect")
-		}
-		if !sp.IsUndefined() && !sp.IsNull() {
-			sp.Call("disconnect")
-		}
-		if !sn.IsUndefined() && !sn.IsNull() {
+		// Always detach JS callbacks and close ports before deferring js.Func
+		// release so pre-queued MessagePort/ScriptProcessor events never invoke
+		// a released Go callback.
+		teardownWorklet(wn)
+		teardownScript(sp)
+		if !sn.IsUndefined() && !sn.IsNull() && sn.Get("disconnect").Type() == js.TypeFunction {
 			sn.Call("disconnect")
 		}
-		if !gn.IsUndefined() && !gn.IsNull() {
+		if !gn.IsUndefined() && !gn.IsNull() && gn.Get("disconnect").Type() == js.TypeFunction {
 			gn.Call("disconnect")
+		}
+		if hadEnded && !et.IsUndefined() && !et.IsNull() && et.Get("removeEventListener").Type() == js.TypeFunction {
+			et.Call("removeEventListener", "ended", eh)
 		}
 		if !st.IsUndefined() && !st.IsNull() {
 			tracks := st.Call("getTracks")
@@ -163,9 +227,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 		if bu != "" {
 			win.Get("URL").Call("revokeObjectURL", bu)
 		}
-		for _, f := range rel {
-			f.Release()
-		}
+		releaseFuncsDeferred(rel)
 		if sessionActive.Swap(false) {
 			endCaptureAudioSession()
 		}
@@ -275,13 +337,27 @@ func startCapture(opts CaptureOptions) (func(), error) {
 				}
 				return nil
 			}))
-			aTracks.Index(0).Call("addEventListener", "ended", onEnded)
+			firstAudio := aTracks.Index(0)
+			firstAudio.Call("addEventListener", "ended", onEnded)
+			mu.Lock()
+			if stopped.Load() {
+				mu.Unlock()
+				if firstAudio.Get("removeEventListener").Type() == js.TypeFunction {
+					firstAudio.Call("removeEventListener", "ended", onEnded)
+				}
+				tracks := st.Call("getTracks")
+				for i := range tracks.Length() {
+					tracks.Index(i).Call("stop")
+				}
+				return nil
+			}
+			endedTrack = firstAudio
+			endedHandler = onEnded
+			hasEnded = true
+			mu.Unlock()
 		}
 
 		ac := audioCtxCtor.New()
-		if ac.Get("state").String() == "suspended" {
-			ac.Call("resume")
-		}
 		sr := ac.Get("sampleRate").Int()
 		if sr <= 0 {
 			sr = 48000
@@ -292,6 +368,23 @@ func startCapture(opts CaptureOptions) (func(), error) {
 		gain.Call("connect", ac.Get("destination"))
 
 		mu.Lock()
+		if stopped.Load() {
+			mu.Unlock()
+			if src.Get("disconnect").Type() == js.TypeFunction {
+				src.Call("disconnect")
+			}
+			if gain.Get("disconnect").Type() == js.TypeFunction {
+				gain.Call("disconnect")
+			}
+			tracks := st.Call("getTracks")
+			for i := range tracks.Length() {
+				tracks.Index(i).Call("stop")
+			}
+			if ac.Get("close").Type() == js.TypeFunction {
+				ac.Call("close")
+			}
+			return nil
+		}
 		stream = st
 		audioCtx = ac
 		sourceNode = src
@@ -299,7 +392,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 		mu.Unlock()
 
 		attachScriptFallback := func() {
-			if stopped.Load() {
+			if stopped.Load() || ac.Get("state").String() != "running" {
 				return
 			}
 			var proc js.Value
@@ -341,7 +434,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 			mu.Lock()
 			if stopped.Load() {
 				mu.Unlock()
-				proc.Call("disconnect")
+				teardownScript(proc)
 				return
 			}
 			scriptNode = proc
@@ -349,93 +442,217 @@ func startCapture(opts CaptureOptions) (func(), error) {
 			started.fire()
 		}
 
-		aw := ac.Get("audioWorklet")
-		if aw.IsUndefined() || aw.IsNull() || win.Get("AudioWorkletNode").IsUndefined() {
-			attachScriptFallback()
-			return nil
-		}
-		blobParts := win.Get("Array").New(captureWorkletCode)
-		blob := win.Get("Blob").New(blobParts, map[string]any{"type": "application/javascript"})
-		urlStr := win.Get("URL").Call("createObjectURL", blob).String()
-		mu.Lock()
-		blobURL = urlStr
-		mu.Unlock()
-
-		var (
-			onModOK, onModErr js.Func
-			modReleaseOnce    sync.Once
-		)
-		releaseModFuncs := func() {
-			modReleaseOnce.Do(func() {
-				onModOK.Release()
-				onModErr.Release()
-			})
-		}
-		onModOK = js.FuncOf(func(_ js.Value, _ []js.Value) any {
-			defer releaseModFuncs()
-			if stopped.Load() {
-				return nil
+		startPipeline := func() {
+			if stopped.Load() || ac.Get("state").String() != "running" {
+				return
 			}
-			var wn js.Value
-			var modErr bool
+			aw := ac.Get("audioWorklet")
+			if aw.IsUndefined() || aw.IsNull() || win.Get("AudioWorkletNode").IsUndefined() {
+				attachScriptFallback()
+				return
+			}
+			blobParts := win.Get("Array").New(captureWorkletCode)
+			blob := win.Get("Blob").New(blobParts, map[string]any{"type": "application/javascript"})
+			urlStr := win.Get("URL").Call("createObjectURL", blob).String()
+			mu.Lock()
+			if stopped.Load() {
+				mu.Unlock()
+				win.Get("URL").Call("revokeObjectURL", urlStr)
+				return
+			}
+			blobURL = urlStr
+			mu.Unlock()
+
+			var (
+				onModOK, onModErr js.Func
+				modReleaseOnce    sync.Once
+			)
+			releaseModFuncs := func() {
+				modReleaseOnce.Do(func() {
+					onModOK.Release()
+					onModErr.Release()
+				})
+			}
+			onModOK = js.FuncOf(func(_ js.Value, _ []js.Value) any {
+				defer releaseModFuncs()
+				if stopped.Load() || ac.Get("state").String() != "running" {
+					return nil
+				}
+				var wn js.Value
+				var modErr bool
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							if _, ok := r.(js.Error); ok {
+								modErr = true
+								return
+							}
+							panic(r)
+						}
+					}()
+					wn = win.Get("AudioWorkletNode").New(ac, "amcore-audio-capture")
+				}()
+				if modErr || wn.IsUndefined() || wn.IsNull() {
+					attachScriptFallback()
+					return nil
+				}
+				onMsg := addFunc(js.FuncOf(func(_ js.Value, mArgs []js.Value) any {
+					if stopped.Load() || len(mArgs) == 0 {
+						return nil
+					}
+					deliverFloat32(mArgs[0].Get("data"), sr)
+					return nil
+				}))
+				wn.Get("port").Set("onmessage", onMsg)
+				src.Call("connect", wn)
+				wn.Call("connect", gain)
+				mu.Lock()
+				if stopped.Load() {
+					mu.Unlock()
+					teardownWorklet(wn)
+					return nil
+				}
+				workletNode = wn
+				mu.Unlock()
+				started.fire()
+				return nil
+			})
+			onModErr = js.FuncOf(func(_ js.Value, _ []js.Value) any {
+				defer releaseModFuncs()
+				attachScriptFallback()
+				return nil
+			})
+			var addModErr bool
 			func() {
 				defer func() {
 					if r := recover(); r != nil {
 						if _, ok := r.(js.Error); ok {
-							modErr = true
+							addModErr = true
 							return
 						}
 						panic(r)
 					}
 				}()
-				wn = win.Get("AudioWorkletNode").New(ac, "amcore-audio-capture")
+				aw.Call("addModule", urlStr).Call("then", onModOK, onModErr)
 			}()
-			if modErr || wn.IsUndefined() || wn.IsNull() {
+			if addModErr {
+				releaseModFuncs()
 				attachScriptFallback()
-				return nil
 			}
-			onMsg := addFunc(js.FuncOf(func(_ js.Value, mArgs []js.Value) any {
-				if stopped.Load() || len(mArgs) == 0 {
-					return nil
-				}
-				deliverFloat32(mArgs[0].Get("data"), sr)
-				return nil
-			}))
-			wn.Get("port").Set("onmessage", onMsg)
-			src.Call("connect", wn)
-			wn.Call("connect", gain)
-			mu.Lock()
-			if stopped.Load() {
-				mu.Unlock()
-				wn.Call("disconnect")
-				return nil
+		}
+
+		if state := ac.Get("state").String(); state == "running" {
+			startPipeline()
+			return nil
+		} else if state != "suspended" {
+			stop()
+			if opts.OnError != nil {
+				opts.OnError(errors.New("audio context is not running (" + state + ")"))
 			}
-			workletNode = wn
-			mu.Unlock()
-			started.fire()
 			return nil
-		})
-		onModErr = js.FuncOf(func(_ js.Value, _ []js.Value) any {
-			defer releaseModFuncs()
-			attachScriptFallback()
-			return nil
-		})
-		var addModErr bool
+		}
+
+		// AudioContext starts suspended until resume() resolves and state enters
+		// "running". Never fire OnStarted while audio capture cannot progress.
+		var (
+			resumePromise js.Value
+			resumeCallErr error
+		)
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
-					if _, ok := r.(js.Error); ok {
-						addModErr = true
+					if e, ok := r.(js.Error); ok {
+						resumeCallErr = e
 						return
 					}
 					panic(r)
 				}
 			}()
-			aw.Call("addModule", urlStr).Call("then", onModOK, onModErr)
+			resumePromise = ac.Call("resume")
 		}()
-		if addModErr {
-			releaseModFuncs()
-			attachScriptFallback()
+		if resumeCallErr != nil {
+			if !stopped.Load() {
+				stop()
+				if opts.OnError != nil {
+					opts.OnError(resumeCallErr)
+				}
+			}
+			return nil
+		}
+		if resumePromise.IsUndefined() || resumePromise.IsNull() || resumePromise.Get("then").Type() != js.TypeFunction {
+			if ac.Get("state").String() == "running" {
+				startPipeline()
+				return nil
+			}
+			if !stopped.Load() {
+				stop()
+				if opts.OnError != nil {
+					opts.OnError(errors.New("audio context failed to resume"))
+				}
+			}
+			return nil
+		}
+		var (
+			onResumeOK, onResumeErr js.Func
+			resumeReleaseOnce       sync.Once
+		)
+		releaseResumeFuncs := func() {
+			resumeReleaseOnce.Do(func() {
+				onResumeOK.Release()
+				onResumeErr.Release()
+			})
+		}
+		onResumeOK = js.FuncOf(func(_ js.Value, _ []js.Value) any {
+			defer releaseResumeFuncs()
+			if stopped.Load() {
+				return nil
+			}
+			if ac.Get("state").String() != "running" {
+				stop()
+				if opts.OnError != nil {
+					opts.OnError(errors.New("audio context failed to resume"))
+				}
+				return nil
+			}
+			startPipeline()
+			return nil
+		})
+		onResumeErr = js.FuncOf(func(_ js.Value, args []js.Value) any {
+			defer releaseResumeFuncs()
+			if stopped.Load() {
+				return nil
+			}
+			msg := "audio context resume failed"
+			if len(args) > 0 && !args[0].IsUndefined() && !args[0].IsNull() {
+				msg = args[0].Call("toString").String()
+			}
+			stop()
+			if opts.OnError != nil {
+				opts.OnError(errors.New(msg))
+			}
+			return nil
+		})
+		var resumeThenErr error
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					if e, ok := r.(js.Error); ok {
+						resumeThenErr = e
+						return
+					}
+					panic(r)
+				}
+			}()
+			resumePromise.Call("then", onResumeOK, onResumeErr)
+		}()
+		if resumeThenErr != nil {
+			releaseResumeFuncs()
+			if !stopped.Load() {
+				stop()
+				if opts.OnError != nil {
+					opts.OnError(resumeThenErr)
+				}
+			}
 		}
 		return nil
 	})

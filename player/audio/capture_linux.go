@@ -113,23 +113,42 @@ func startCapture(opts CaptureOptions) (func(), error) {
 
 	started := newCaptureStartGate(opts.OnStarted)
 	var stopped atomic.Bool
+	stopCh := make(chan struct{})
+	startDone := make(chan struct{})
 	done := make(chan struct{})
 	var closeOnce sync.Once
 	stop := func() {
 		closeOnce.Do(func() {
 			stopped.Store(true)
 			started.markStopped()
+			close(stopCh)
 			<-done
 		})
 	}
 
-	// Notify OnStarted once the capture stream is open and strictly before any
-	// OnChunk or OnError callback can fire.
-	started.fire()
+	// Notify OnStarted asynchronously after StartCapture returns stop, while
+	// holding the read loop on startDone so OnStarted strictly precedes any
+	// OnChunk/OnError and calling stop() inside OnStarted cannot deadlock.
+	if opts.OnStarted != nil {
+		go func() {
+			defer close(startDone)
+			started.fire()
+		}()
+	} else {
+		close(startDone)
+	}
 
 	go func() {
 		defer close(done)
 		defer capPulseClose(handle)
+		select {
+		case <-startDone:
+		case <-stopCh:
+			return
+		}
+		if stopped.Load() {
+			return
+		}
 		raw := make([]byte, chunkBytes)
 		for !stopped.Load() {
 			var code int32

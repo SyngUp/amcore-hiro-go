@@ -24,12 +24,14 @@ type CaptureOptions struct {
 	// AppName identifies the application in OS audio mixers (such as PulseAudio
 	// or macOS Core Audio). Defaults to "amcore" when empty.
 	AppName string
-	// OnStarted is invoked at most once when capture has genuinely acquired its
-	// input stream and started recording. On desktop platforms it runs once the
-	// OS capture device starts; on js/wasm it runs asynchronously only after
-	// getDisplayMedia/getUserMedia resolves and the Web Audio capture pipeline
-	// is connected. It is never called on startup failure, permission denial, or
-	// if stop() was called before startup completed.
+	// OnStarted is invoked asynchronously at most once when capture has
+	// genuinely acquired its input stream and is actively recording, strictly
+	// before any OnChunk or OnError callback. StartCapture returns its stop
+	// function without waiting for OnStarted so callbacks may safely coordinate
+	// with and invoke stop(). On js/wasm it fires only after getDisplayMedia or
+	// getUserMedia resolves, AudioContext reaches "running", and the Web Audio
+	// capture pipeline is connected. It is never called on startup failure,
+	// permission denial, or if stop() was called before startup completed.
 	OnStarted func()
 	// OnChunk receives 16 kHz mono signed 16-bit PCM chunks together with a
 	// normalized visual loudness level in [0, 1].

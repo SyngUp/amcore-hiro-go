@@ -69,6 +69,7 @@ func TestLinuxStartCaptureOnStartedOrderingAndErrorSuppression(t *testing.T) {
 			startedCount atomic.Int32
 			chunkBefore  atomic.Bool
 			closedHandle atomic.Bool
+			startedCh    = make(chan struct{}, 1)
 			firstChunk   = make(chan struct{}, 1)
 			readCount    atomic.Int32
 		)
@@ -96,6 +97,7 @@ func TestLinuxStartCaptureOnStartedOrderingAndErrorSuppression(t *testing.T) {
 			Source: CaptureSystem,
 			OnStarted: func() {
 				startedCount.Add(1)
+				startedCh <- struct{}{}
 			},
 			OnChunk: func(pcm []int16, _ float32) {
 				if startedCount.Load() != 1 {
@@ -112,9 +114,7 @@ func TestLinuxStartCaptureOnStartedOrderingAndErrorSuppression(t *testing.T) {
 		if err != nil || stop == nil {
 			t.Fatalf("StartCapture = (stop!=nil:%v, %v), want success", stop != nil, err)
 		}
-		if got := startedCount.Load(); got != 1 {
-			t.Fatalf("OnStarted count immediately after StartCapture = %d, want 1", got)
-		}
+		waitFor(t, "OnStarted callback", startedCh)
 		waitFor(t, "first audio chunk", firstChunk)
 		stop()
 		stop() // idempotent
@@ -126,6 +126,61 @@ func TestLinuxStartCaptureOnStartedOrderingAndErrorSuppression(t *testing.T) {
 		}
 		if !closedHandle.Load() {
 			t.Fatal("capture handle was not closed on stop()")
+		}
+	})
+
+	// Regression test for R3: StartCapture returns stop before OnStarted needs it,
+	// so OnStarted can synchronize on outer stop and call stop() directly without
+	// nil dereference or deadlock, and without delivering any OnChunk.
+	t.Run("OnStarted can coordinate with outer stop and call stop without deadlock", func(t *testing.T) {
+		var (
+			readCalls    atomic.Int32
+			chunkCalls   atomic.Int32
+			closedHandle atomic.Bool
+		)
+		capPulseLoader = func() error { return nil }
+		capPulseOpen = func(*byte, *byte, int32, *byte, *byte, *paSampleSpec, unsafe.Pointer, unsafe.Pointer, *int32) uintptr {
+			return 0x5678
+		}
+		capPulseRead = func(_ uintptr, _ unsafe.Pointer, _ uintptr, _ *int32) int32 {
+			readCalls.Add(1)
+			return 0
+		}
+		capPulseClose = func(h uintptr) {
+			if h == 0x5678 {
+				closedHandle.Store(true)
+			}
+		}
+
+		stopReady := make(chan struct{})
+		stoppedFromCB := make(chan struct{})
+		var stop func()
+		var err error
+		stop, err = StartCapture(CaptureOptions{
+			Source: CaptureMic,
+			OnStarted: func() {
+				<-stopReady
+				stop()
+				close(stoppedFromCB)
+			},
+			OnChunk: func([]int16, float32) {
+				chunkCalls.Add(1)
+			},
+		})
+		if err != nil || stop == nil {
+			t.Fatalf("StartCapture = (stop!=nil:%v, %v), want success", stop != nil, err)
+		}
+		close(stopReady)
+		waitFor(t, "OnStarted to invoke stop()", stoppedFromCB)
+
+		if !closedHandle.Load() {
+			t.Fatal("capture handle was not closed when stop() ran inside OnStarted")
+		}
+		if got := readCalls.Load(); got != 0 {
+			t.Fatalf("capPulseRead called %d times after immediate stop inside OnStarted, want 0", got)
+		}
+		if got := chunkCalls.Load(); got != 0 {
+			t.Fatalf("OnChunk called %d times after immediate stop inside OnStarted, want 0", got)
 		}
 	})
 }

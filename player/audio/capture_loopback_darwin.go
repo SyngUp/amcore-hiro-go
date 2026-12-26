@@ -479,16 +479,29 @@ func startDarwinSystemAudioTap(opts CaptureOptions) (func(), error) {
 	}
 
 	started := newCaptureStartGate(opts.OnStarted)
-	started.fire()
-
+	startDone := make(chan struct{})
 	workerDone := make(chan struct{})
 	stopCh := make(chan struct{})
 	srcRate := resolveTapSampleRate(caReadNominalSampleRate(aggDevID), caReadNominalSampleRate(outputDevID), asbd.sampleRate)
 	resampler := newTapResampler(srcRate)
 	const outChunkTarget = recognize.TargetSampleRate / 20 // 50 ms batches at 16 kHz
 
+	if opts.OnStarted != nil {
+		go func() {
+			defer close(startDone)
+			started.fire()
+		}()
+	} else {
+		close(startDone)
+	}
+
 	go func() {
 		defer close(workerDone)
+		select {
+		case <-startDone:
+		case <-stopCh:
+			return
+		}
 		var (
 			outAccum      []int16
 			lastRateCheck time.Time

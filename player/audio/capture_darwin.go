@@ -150,12 +150,26 @@ func startDarwinMicCapture(opts CaptureOptions) (func(), error) {
 	}
 
 	started := newCaptureStartGate(opts.OnStarted)
-	started.fire()
-
+	startDone := make(chan struct{})
 	stopCh := make(chan struct{})
 	workerDone := make(chan struct{})
+
+	if opts.OnStarted != nil {
+		go func() {
+			defer close(startDone)
+			started.fire()
+		}()
+	} else {
+		close(startDone)
+	}
+
 	go func() {
 		defer close(workerDone)
+		select {
+		case <-startDone:
+		case <-stopCh:
+			return
+		}
 		for {
 			select {
 			case <-stopCh:
