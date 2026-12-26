@@ -99,6 +99,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 	var (
 		stopped       atomic.Bool
 		sessionActive atomic.Bool
+		started       = newCaptureStartGate(opts.OnStarted)
 		mu            sync.Mutex
 		stream        js.Value
 		audioCtx      js.Value
@@ -173,6 +174,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 	stop := func() {
 		stopOnce.Do(func() {
 			stopped.Store(true)
+			started.markStopped()
 			cleanup()
 		})
 	}
@@ -219,8 +221,18 @@ func startCapture(opts CaptureOptions) (func(), error) {
 		constraints = map[string]any{"audio": audioConstraints}
 	}
 
-	var onStream, onStreamErr js.Func
-	onStream = addFunc(js.FuncOf(func(_ js.Value, args []js.Value) any {
+	var (
+		onStream, onStreamErr js.Func
+		settleReleaseOnce     sync.Once
+	)
+	releaseSettleFuncs := func() {
+		settleReleaseOnce.Do(func() {
+			onStream.Release()
+			onStreamErr.Release()
+		})
+	}
+	onStream = js.FuncOf(func(_ js.Value, args []js.Value) any {
+		defer releaseSettleFuncs()
 		if stopped.Load() || len(args) == 0 {
 			if len(args) > 0 && !args[0].IsUndefined() && !args[0].IsNull() {
 				tracks := args[0].Call("getTracks")
@@ -290,7 +302,31 @@ func startCapture(opts CaptureOptions) (func(), error) {
 			if stopped.Load() {
 				return
 			}
-			proc := ac.Call("createScriptProcessor", 4096, 1, 1)
+			var proc js.Value
+			var procErr error
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						if e, ok := r.(js.Error); ok {
+							procErr = e
+							return
+						}
+						panic(r)
+					}
+				}()
+				proc = ac.Call("createScriptProcessor", 4096, 1, 1)
+			}()
+			if procErr != nil || proc.IsUndefined() || proc.IsNull() {
+				stop()
+				if opts.OnError != nil {
+					if procErr != nil {
+						opts.OnError(procErr)
+					} else {
+						opts.OnError(errors.New("Web Audio capture processor unavailable"))
+					}
+				}
+				return
+			}
 			onAudio := addFunc(js.FuncOf(func(_ js.Value, pArgs []js.Value) any {
 				if stopped.Load() || len(pArgs) == 0 {
 					return nil
@@ -303,8 +339,14 @@ func startCapture(opts CaptureOptions) (func(), error) {
 			src.Call("connect", proc)
 			proc.Call("connect", gain)
 			mu.Lock()
+			if stopped.Load() {
+				mu.Unlock()
+				proc.Call("disconnect")
+				return
+			}
 			scriptNode = proc
 			mu.Unlock()
+			started.fire()
 		}
 
 		aw := ac.Get("audioWorklet")
@@ -319,12 +361,39 @@ func startCapture(opts CaptureOptions) (func(), error) {
 		blobURL = urlStr
 		mu.Unlock()
 
-		var onModOK, onModErr js.Func
-		onModOK = addFunc(js.FuncOf(func(_ js.Value, _ []js.Value) any {
+		var (
+			onModOK, onModErr js.Func
+			modReleaseOnce    sync.Once
+		)
+		releaseModFuncs := func() {
+			modReleaseOnce.Do(func() {
+				onModOK.Release()
+				onModErr.Release()
+			})
+		}
+		onModOK = js.FuncOf(func(_ js.Value, _ []js.Value) any {
+			defer releaseModFuncs()
 			if stopped.Load() {
 				return nil
 			}
-			wn := win.Get("AudioWorkletNode").New(ac, "amcore-audio-capture")
+			var wn js.Value
+			var modErr bool
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						if _, ok := r.(js.Error); ok {
+							modErr = true
+							return
+						}
+						panic(r)
+					}
+				}()
+				wn = win.Get("AudioWorkletNode").New(ac, "amcore-audio-capture")
+			}()
+			if modErr || wn.IsUndefined() || wn.IsNull() {
+				attachScriptFallback()
+				return nil
+			}
 			onMsg := addFunc(js.FuncOf(func(_ js.Value, mArgs []js.Value) any {
 				if stopped.Load() || len(mArgs) == 0 {
 					return nil
@@ -336,19 +405,43 @@ func startCapture(opts CaptureOptions) (func(), error) {
 			src.Call("connect", wn)
 			wn.Call("connect", gain)
 			mu.Lock()
+			if stopped.Load() {
+				mu.Unlock()
+				wn.Call("disconnect")
+				return nil
+			}
 			workletNode = wn
 			mu.Unlock()
+			started.fire()
 			return nil
-		}))
-		onModErr = addFunc(js.FuncOf(func(_ js.Value, _ []js.Value) any {
+		})
+		onModErr = js.FuncOf(func(_ js.Value, _ []js.Value) any {
+			defer releaseModFuncs()
 			attachScriptFallback()
 			return nil
-		}))
-		aw.Call("addModule", urlStr).Call("then", onModOK, onModErr)
+		})
+		var addModErr bool
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					if _, ok := r.(js.Error); ok {
+						addModErr = true
+						return
+					}
+					panic(r)
+				}
+			}()
+			aw.Call("addModule", urlStr).Call("then", onModOK, onModErr)
+		}()
+		if addModErr {
+			releaseModFuncs()
+			attachScriptFallback()
+		}
 		return nil
-	}))
+	})
 
-	onStreamErr = addFunc(js.FuncOf(func(_ js.Value, args []js.Value) any {
+	onStreamErr = js.FuncOf(func(_ js.Value, args []js.Value) any {
+		defer releaseSettleFuncs()
 		if stopped.Load() {
 			return nil
 		}
@@ -374,7 +467,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 			opts.OnError(errors.New(msg))
 		}
 		return nil
-	}))
+	})
 
 	if !isSystem {
 		sessionActive.Store(true)
@@ -394,6 +487,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 		mediaDevices.Call(method, constraints).Call("then", onStream, onStreamErr)
 	}()
 	if callErr != nil {
+		releaseSettleFuncs()
 		stop()
 		return nil, callErr
 	}

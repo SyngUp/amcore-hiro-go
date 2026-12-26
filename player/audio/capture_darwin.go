@@ -141,6 +141,17 @@ func startDarwinMicCapture(opts CaptureOptions) (func(), error) {
 		sess.bufs = append(sess.bufs, buf)
 	}
 
+	aqCapActive.Store(sess)
+	if status := aqCapStart(q, 0); status != 0 {
+		sess.stopped.Store(true)
+		aqCapActive.CompareAndSwap(sess, nil)
+		aqCapDispose(q, true)
+		return nil, fmt.Errorf("microphone start failed (check macOS microphone permission, status %d)", status)
+	}
+
+	started := newCaptureStartGate(opts.OnStarted)
+	started.fire()
+
 	stopCh := make(chan struct{})
 	workerDone := make(chan struct{})
 	go func() {
@@ -157,20 +168,11 @@ func startDarwinMicCapture(opts CaptureOptions) (func(), error) {
 		}
 	}()
 
-	aqCapActive.Store(sess)
-	if status := aqCapStart(q, 0); status != 0 {
-		sess.stopped.Store(true)
-		aqCapActive.CompareAndSwap(sess, nil)
-		close(stopCh)
-		<-workerDone
-		aqCapDispose(q, true)
-		return nil, fmt.Errorf("microphone start failed (check macOS microphone permission, status %d)", status)
-	}
-
 	var stopOnce sync.Once
 	stop := func() {
 		stopOnce.Do(func() {
 			sess.stopped.Store(true)
+			started.markStopped()
 			aqCapActive.CompareAndSwap(sess, nil)
 			aqCapStop(q, true)
 			aqCapDispose(q, true)

@@ -468,6 +468,19 @@ func startDarwinSystemAudioTap(opts CaptureOptions) (func(), error) {
 	}
 	sess.procID = procID
 
+	caTapActive.Store(sess)
+	if st := caDeviceStart(aggDevID, procID); st != 0 {
+		sess.stopped.Store(true)
+		caTapActive.CompareAndSwap(sess, nil)
+		caDeviceDestroyIOProcID(aggDevID, procID)
+		caDestroyAggregateDevice(aggDevID)
+		caDestroyProcessTap(tapID)
+		return nil, fmt.Errorf("failed to start system audio tap (check macOS System Audio Recording permission, status %d)", st)
+	}
+
+	started := newCaptureStartGate(opts.OnStarted)
+	started.fire()
+
 	workerDone := make(chan struct{})
 	stopCh := make(chan struct{})
 	srcRate := resolveTapSampleRate(caReadNominalSampleRate(aggDevID), caReadNominalSampleRate(outputDevID), asbd.sampleRate)
@@ -510,22 +523,11 @@ func startDarwinSystemAudioTap(opts CaptureOptions) (func(), error) {
 		}
 	}()
 
-	caTapActive.Store(sess)
-	if st := caDeviceStart(aggDevID, procID); st != 0 {
-		sess.stopped.Store(true)
-		caTapActive.CompareAndSwap(sess, nil)
-		close(stopCh)
-		<-workerDone
-		caDeviceDestroyIOProcID(aggDevID, procID)
-		caDestroyAggregateDevice(aggDevID)
-		caDestroyProcessTap(tapID)
-		return nil, fmt.Errorf("failed to start system audio tap (check macOS System Audio Recording permission, status %d)", st)
-	}
-
 	var stopOnce sync.Once
 	stop := func() {
 		stopOnce.Do(func() {
 			sess.stopped.Store(true)
+			started.markStopped()
 			caTapActive.CompareAndSwap(sess, nil)
 			caDeviceStop(aggDevID, procID)
 			close(stopCh)

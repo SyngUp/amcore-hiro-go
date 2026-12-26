@@ -50,8 +50,24 @@ func canCaptureSystemAudio() bool {
 
 func systemAudioIsTabOnly() bool { return false }
 
+var (
+	capPulseLoader = loadPulseCapture
+	capPulseOpen   = func(server, name *byte, dir int32, dev, streamName *byte, ss *paSampleSpec, cmap, attr unsafe.Pointer, errCode *int32) uintptr {
+		return paCapNew(server, name, dir, dev, streamName, ss, cmap, attr, errCode)
+	}
+	capPulseRead = func(s uintptr, data unsafe.Pointer, n uintptr, errCode *int32) int32 {
+		return paCapRead(s, data, n, errCode)
+	}
+	capPulseClose = func(s uintptr) {
+		paCapFree(s)
+	}
+	capPulseStrerror = func(code int32) string {
+		return paCapStrerror(code)
+	}
+)
+
 func startCapture(opts CaptureOptions) (func(), error) {
-	if err := loadPulseCapture(); err != nil {
+	if err := capPulseLoader(); err != nil {
 		return nil, err
 	}
 	const chunkSamples = recognize.TargetSampleRate / 20 // 50 ms = 800 samples
@@ -83,9 +99,9 @@ func startCapture(opts CaptureOptions) (func(), error) {
 	var errCode int32
 	appC := cstr(opts.appName())
 	streamC := cstr(streamName)
-	handle := paCapNew(nil, appC, paStreamRecord, devPtr, streamC, &spec, nil, unsafe.Pointer(&attr), &errCode)
+	handle := capPulseOpen(nil, appC, paStreamRecord, devPtr, streamC, &spec, nil, unsafe.Pointer(&attr), &errCode)
 	if handle == 0 {
-		msg := paCapStrerror(errCode)
+		msg := capPulseStrerror(errCode)
 		if msg == "" {
 			msg = fmt.Sprintf("pulse error %d", errCode)
 		}
@@ -95,25 +111,31 @@ func startCapture(opts CaptureOptions) (func(), error) {
 		return nil, errors.New("microphone open failed: " + msg)
 	}
 
+	started := newCaptureStartGate(opts.OnStarted)
 	var stopped atomic.Bool
 	done := make(chan struct{})
 	var closeOnce sync.Once
 	stop := func() {
 		closeOnce.Do(func() {
 			stopped.Store(true)
+			started.markStopped()
 			<-done
 		})
 	}
 
+	// Notify OnStarted once the capture stream is open and strictly before any
+	// OnChunk or OnError callback can fire.
+	started.fire()
+
 	go func() {
 		defer close(done)
-		defer paCapFree(handle)
+		defer capPulseClose(handle)
 		raw := make([]byte, chunkBytes)
 		for !stopped.Load() {
 			var code int32
-			if rc := paCapRead(handle, unsafe.Pointer(&raw[0]), uintptr(len(raw)), &code); rc < 0 {
+			if rc := capPulseRead(handle, unsafe.Pointer(&raw[0]), uintptr(len(raw)), &code); rc < 0 {
 				if !stopped.Load() && opts.OnError != nil {
-					msg := paCapStrerror(code)
+					msg := capPulseStrerror(code)
 					if msg == "" {
 						msg = fmt.Sprintf("pulse read error %d", code)
 					}
