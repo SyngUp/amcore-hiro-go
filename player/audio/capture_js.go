@@ -73,7 +73,52 @@ func systemAudioIsTabOnly() bool {
 	return !strings.Contains(ua, "Windows") && !strings.Contains(ua, "CrOS")
 }
 
-var activeCaptureJSFuncs atomic.Int64
+var (
+	activeCaptureJSFuncs atomic.Int64
+
+	// Package-level singleton callbacks allocated once in init() to stop
+	// MediaStreams that resolve after stop() already cancelled a pending
+	// permission/picker prompt. Keeps per-session js.Func growth strictly 0
+	// while ensuring 100% of late-approved tracks are stopped (CSP-safe, no eval).
+	stopLateMicStreamFunc js.Func
+	stopLateSysStreamFunc js.Func
+	noopPromiseRejectFunc js.Func
+)
+
+func stopMediaStreamTracks(st js.Value) {
+	if st.IsUndefined() || st.IsNull() {
+		return
+	}
+	if st.Get("getTracks").Type() != js.TypeFunction {
+		return
+	}
+	tracks := st.Call("getTracks")
+	for i := range tracks.Length() {
+		t := tracks.Index(i)
+		if !t.IsUndefined() && !t.IsNull() && t.Get("stop").Type() == js.TypeFunction {
+			t.Call("stop")
+		}
+	}
+}
+
+func init() {
+	stopLateMicStreamFunc = js.FuncOf(func(_ js.Value, args []js.Value) any {
+		if len(args) > 0 {
+			stopMediaStreamTracks(args[0])
+		}
+		restorePlaybackAudioSessionIfIdle()
+		return nil
+	})
+	stopLateSysStreamFunc = js.FuncOf(func(_ js.Value, args []js.Value) any {
+		if len(args) > 0 {
+			stopMediaStreamTracks(args[0])
+		}
+		return nil
+	})
+	noopPromiseRejectFunc = js.FuncOf(func(_ js.Value, _ []js.Value) any {
+		return nil
+	})
+}
 
 type trackedJSFunc struct {
 	fn   js.Func
@@ -121,8 +166,10 @@ func startCapture(opts CaptureOptions) (func(), error) {
 	var (
 		stopped       atomic.Bool
 		sessionActive atomic.Bool
+		streamHandled atomic.Bool
 		started       = newCaptureStartGate(opts.OnStarted)
 		mu            sync.Mutex
+		mediaPromise  js.Value
 		stream        js.Value
 		audioCtx      js.Value
 		sourceNode    js.Value
@@ -236,6 +283,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 	var stopOnce sync.Once
 	cleanup := func() {
 		mu.Lock()
+		mp := mediaPromise
 		st := stream
 		ac := audioCtx
 		sn := sourceNode
@@ -246,6 +294,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 		eh := endedHandler
 		bu := blobURL
 		rel := funcs
+		mediaPromise = js.Undefined()
 		stream = js.Undefined()
 		audioCtx = js.Undefined()
 		sourceNode = js.Undefined()
@@ -257,6 +306,21 @@ func startCapture(opts CaptureOptions) (func(), error) {
 		blobURL = ""
 		funcs = nil
 		mu.Unlock()
+
+		// If the permission/picker Promise has not delivered a MediaStream yet,
+		// attach a package-level singleton cleanup handler to the original
+		// mediaPromise so any late-approved stream has all tracks stopped without
+		// leaking any per-session js.Func callbacks.
+		if !streamHandled.Load() && !mp.IsUndefined() && !mp.IsNull() && mp.Get("then").Type() == js.TypeFunction {
+			lateStop := stopLateMicStreamFunc
+			if isSystem {
+				lateStop = stopLateSysStreamFunc
+			}
+			func() {
+				defer func() { _ = recover() }()
+				mp.Call("then", lateStop, noopPromiseRejectFunc)
+			}()
+		}
 
 		// Resolve abortPromise first so any pending getDisplayMedia/getUserMedia,
 		// resume(), or addModule() Promise.race handlers settle and release their
@@ -357,12 +421,13 @@ func startCapture(opts CaptureOptions) (func(), error) {
 	}
 	onStream = makeCaptureFunc(func(_ js.Value, args []js.Value) any {
 		defer releaseSettleFuncs()
-		if stopped.Load() || len(args) == 0 || args[0].IsUndefined() || args[0].IsNull() {
-			if len(args) > 0 && !args[0].IsUndefined() && !args[0].IsNull() {
-				tracks := args[0].Call("getTracks")
-				for i := range tracks.Length() {
-					tracks.Index(i).Call("stop")
-				}
+		hasStream := len(args) > 0 && !args[0].IsUndefined() && !args[0].IsNull()
+		if hasStream {
+			streamHandled.Store(true)
+		}
+		if stopped.Load() || !hasStream {
+			if hasStream {
+				stopMediaStreamTracks(args[0])
 			}
 			if !isSystem {
 				restorePlaybackAudioSessionIfIdle()
@@ -723,6 +788,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 
 	onStreamErr = makeCaptureFunc(func(_ js.Value, args []js.Value) any {
 		defer releaseSettleFuncs()
+		streamHandled.Store(true)
 		if stopped.Load() {
 			return nil
 		}
@@ -765,9 +831,14 @@ func startCapture(opts CaptureOptions) (func(), error) {
 				panic(r)
 			}
 		}()
-		raceWithAbort(mediaDevices.Call(method, constraints)).Call("then", onStream.fn, onStreamErr.fn)
+		mp := mediaDevices.Call(method, constraints)
+		mu.Lock()
+		mediaPromise = mp
+		mu.Unlock()
+		raceWithAbort(mp).Call("then", onStream.fn, onStreamErr.fn)
 	}()
 	if callErr != nil {
+		streamHandled.Store(true)
 		releaseSettleFuncs()
 		stop()
 		return nil, callErr
