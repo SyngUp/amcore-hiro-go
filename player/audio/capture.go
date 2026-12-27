@@ -35,14 +35,15 @@ type CaptureOptions struct {
 	// or macOS Core Audio). Defaults to "amcore" when empty.
 	AppName string
 	// OnStarted is invoked at most once when capture has genuinely acquired its
-	// input stream and is actively recording, strictly before any OnChunk or
-	// OnError callback. It receives the same idempotent stop function returned
-	// by StartCapture; OnStarted may run concurrently with StartCapture
+	// input stream and is actively recording, before any OnChunk, OnTimedChunk
+	// or OnError callback. It receives the same idempotent stop function
+	// returned by StartCapture. OnStarted may run concurrently with StartCapture
 	// returning, so callers that want to stop capture from inside OnStarted
 	// should invoke the provided stop parameter directly (or synchronize with
 	// their own lock). On js/wasm it fires asynchronously only after
 	// getDisplayMedia/getUserMedia resolves, AudioContext reaches "running",
-	// and the Web Audio capture pipeline is connected. It is never called on
+	// and either the Web Audio pipeline is connected or the microphone
+	// reader has assembled its first timed chunk. It is never called on
 	// startup failure, permission denial, or if stop() was called before
 	// startup completed.
 	OnStarted func(stop func())
