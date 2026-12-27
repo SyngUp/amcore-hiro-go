@@ -79,3 +79,34 @@ func TestBrowserWaitCanceled(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Map the next context frame into performance time. A clock reading
+// already includes the sink delay, even when the browser also reports it.
+func TestBrowserLivePresentation(t *testing.T) {
+	ac := js.ValueOf(map[string]any{"state": "running", "currentTime": 2.5, "baseLatency": 0.006, "outputLatency": 0.024})
+	d := &browserDevice{b: &browserContext{ac: ac}, rate: 48000, credit: make(chan int, 3)}
+	stamp := js.FuncOf(func(js.Value, []js.Value) any { return map[string]any{"contextTime": 2.45, "performanceTime": 990} })
+	defer stamp.Release()
+	ac.Set("getOutputTimestamp", stamp)
+	if got := d.presentationDelay(1000); got != 40*time.Millisecond {
+		t.Fatalf("clock delay = %v, want 40ms", got)
+	}
+	d.pending = 3
+	d.credit <- 0
+	if got, want := d.presentationDelay(1000), 40*time.Millisecond+frames(2*browserFrames, d.rate); got != want {
+		t.Fatalf("queued delay = %v, want %v", got, want)
+	}
+	d.pending = 0
+	<-d.credit
+	if got := d.presentationDelay(2000); got != 30*time.Millisecond {
+		t.Fatalf("stale timestamp fallback = %s", got)
+	}
+	ac.Delete("getOutputTimestamp")
+	if got := d.presentationDelay(1000); got != 30*time.Millisecond {
+		t.Fatalf("latency fallback = %s", got)
+	}
+	d.b.streamDest = js.ValueOf(map[string]any{})
+	if got := d.presentationDelay(1000); got != 0 {
+		t.Fatalf("applied direct sink delay to media element: %v", got)
+	}
+}

@@ -49,8 +49,8 @@ type CaptureOptions struct {
 	// OnChunk receives 16 kHz mono signed 16-bit PCM chunks together with a
 	// normalized visual loudness level in [0, 1].
 	OnChunk func(pcm []int16, level float32)
-	// OnTimedChunk replaces OnChunk when set. End is currently available
-	// on the macOS microphone. Check End.IsZero before using it.
+	// OnTimedChunk replaces OnChunk when set. Check End.IsZero
+	// before using device time on a macOS or browser microphone.
 	OnTimedChunk func(CaptureChunk)
 	// OnError receives asynchronous stream errors (such as device disconnect,
 	// permission denial, or user-stopped browser audio sharing).
