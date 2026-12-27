@@ -25,10 +25,11 @@ var (
 	pulseLoad sync.Once
 	pulseErr  error
 
-	paSimpleNew   func(server, name *byte, dir int32, dev, stream *byte, spec *paSampleSpec, chmap, attr unsafe.Pointer, err *int32) uintptr
-	paSimpleWrite func(s uintptr, data unsafe.Pointer, bytes uintptr, err *int32) int32
-	paSimpleFree  func(s uintptr)
-	paStrerror    func(err int32) string
+	paSimpleNew     func(server, name *byte, dir int32, dev, stream *byte, spec *paSampleSpec, chmap, attr unsafe.Pointer, err *int32) uintptr
+	paSimpleWrite   func(s uintptr, data unsafe.Pointer, bytes uintptr, err *int32) int32
+	paSimpleLatency func(uintptr, *int32) uint64
+	paSimpleFree    func(s uintptr)
+	paStrerror      func(err int32) string
 
 	alsaLoad sync.Once
 	alsaErr  error
@@ -662,6 +663,7 @@ func openPulse(ahead time.Duration, rate, perWrite int, layout speakerLayout) (d
 		}
 		purego.RegisterLibFunc(&paSimpleNew, lib, "pa_simple_new")
 		purego.RegisterLibFunc(&paSimpleWrite, lib, "pa_simple_write")
+		purego.RegisterLibFunc(&paSimpleLatency, lib, "pa_simple_get_latency")
 		purego.RegisterLibFunc(&paSimpleFree, lib, "pa_simple_free")
 		purego.RegisterLibFunc(&paStrerror, lib, "pa_strerror")
 	})
@@ -699,10 +701,23 @@ func (d *pulseDevice) write(samples []float32) error {
 	return nil
 }
 
+func (d *pulseDevice) nextWriteTime(_ []float32) (time.Time, error) {
+	var code int32
+	return pulsePresentation(paSimpleLatency(d.s, &code)), nil
+}
+
+func pulsePresentation(us uint64) time.Time {
+	if us > uint64(latencyMost.Microseconds()) {
+		return time.Now()
+	}
+	return time.Now().Add(time.Duration(us) * time.Microsecond)
+}
+
 func (d *pulseDevice) close() { paSimpleFree(d.s) }
 
 type alsaDevice struct {
 	pcm        uintptr
+	clockRate  int
 	format     pcmFormat
 	rate, bits int
 	ch         int
@@ -748,7 +763,7 @@ func openALSA(ahead time.Duration, rate int, layout speakerLayout) (device, erro
 		sndPcmClose(pcm)
 		return nil, err
 	}
-	return &alsaDevice{pcm: pcm, ch: ch}, nil
+	return &alsaDevice{pcm: pcm, ch: ch, clockRate: rate}, nil
 }
 
 func (d *alsaDevice) write(samples []float32) error {
@@ -783,6 +798,14 @@ func (d *alsaDevice) write(samples []float32) error {
 		raw = raw[n*width:]
 	}
 	return nil
+}
+
+func (d *alsaDevice) nextWriteTime(_ []float32) (time.Time, error) {
+	n, _ := d.holds()
+	if d.clockRate <= 0 || n > int64(d.clockRate)*int64(latencyMost/time.Second) {
+		return time.Now(), nil
+	}
+	return time.Now().Add(frames(n, d.clockRate)), nil
 }
 
 func (d *alsaDevice) close() { sndPcmClose(d.pcm) }

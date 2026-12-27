@@ -91,7 +91,7 @@ func openHardware(id string, ahead time.Duration, rate, bits int, layout speaker
 		if err := setALSALayout(pcm, layout); err != nil {
 			return nil, err
 		}
-		d := &alsaDevice{pcm: pcm, format: f, rate: rate, bits: bits, ch: ch}
+		d := &alsaDevice{pcm: pcm, clockRate: rate, format: f, rate: rate, bits: bits, ch: ch}
 		pcm = 0
 		return d, nil
 	}

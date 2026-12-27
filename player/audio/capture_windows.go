@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/SyngUp/amcore-hiro-go/recognize"
@@ -18,18 +19,59 @@ var (
 	iidIAudioCaptureClient = guid{0xc8adbd64, 0xe71e, 0x48a0, [8]byte{0xa4, 0xde, 0x18, 0x5c, 0x39, 0x5c, 0xd3, 0x17}}
 	ksDataFormatSubtypePCM = guid{0x00000001, 0x0000, 0x0010, [8]byte{0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}}
 
+	queryCounter               = kernel32.NewProc("QueryPerformanceCounter")
+	queryFrequency             = kernel32.NewProc("QueryPerformanceFrequency")
 	procCoUninitialize         = ole32.NewProc("CoUninitialize")
 	procSetEvent               = kernel32.NewProc("SetEvent")
 	procWaitForMultipleObjects = kernel32.NewProc("WaitForMultipleObjects")
 )
 
 const (
-	eCapture                   = 1
-	speakerFrontCenter         = 0x4
-	audclntStreamFlagsLoopback = 0x00020000
-	audclntBufferFlagSilent    = 0x2
-	waitTimeout                = 0x00000102
+	eCapture                        = 1
+	speakerFrontCenter              = 0x4
+	audclntStreamFlagsLoopback      = 0x00020000
+	audclntBufferFlagTimestampError = 0x4
+	audclntBufferFlagSilent         = 0x2
+	waitTimeout                     = 0x00000102
 )
+
+var counterFrequency = sync.OnceValue(func() uint64 {
+	var hz uint64
+	if ok, _, _ := queryFrequency.Call(uintptr(unsafe.Pointer(&hz))); ok == 0 {
+		return 0
+	}
+	return hz
+})
+
+func qpcTime(stamp uint64) time.Time {
+	hz := counterFrequency()
+	var ticks uint64
+	if ok, _, _ := queryCounter.Call(uintptr(unsafe.Pointer(&ticks))); ok == 0 {
+		return time.Time{}
+	}
+	return qpcAt(time.Now(), ticks, hz, stamp)
+}
+
+// GetBuffer timestamps the first sample in 100 ns units, not raw QPC ticks.
+// Split the conversion so long uptimes cannot overflow the product.
+func qpcAt(now time.Time, ticks, frequency, stamp uint64) time.Time {
+	if stamp == 0 || frequency == 0 {
+		return time.Time{}
+	}
+	const units = 10_000_000
+	current := ticks/frequency*units + ticks%frequency*units/frequency
+	if stamp > current || current-stamp > uint64(latencyMost/(100*time.Nanosecond)) {
+		return time.Time{}
+	}
+	return now.Add(-time.Duration(current-stamp) * 100 * time.Nanosecond)
+}
+
+func packetEnd(start time.Time, n, flags uint32) time.Time {
+	if flags&audclntBufferFlagTimestampError != 0 || start.IsZero() {
+		return time.Time{}
+	}
+	return start.Add(frames(int64(n), recognize.TargetSampleRate))
+}
 
 func canCaptureSystemAudio() bool { return true }
 
@@ -205,7 +247,8 @@ func startCapture(opts CaptureOptions) (func(), error) {
 				}
 				var dataPtr uintptr
 				var numFrames, bufFlags uint32
-				if hr := comCall(capture, 3, uintptr(unsafe.Pointer(&dataPtr)), uintptr(unsafe.Pointer(&numFrames)), uintptr(unsafe.Pointer(&bufFlags)), 0, 0); failed(hr) {
+				var stamp uint64
+				if hr := comCall(capture, 3, uintptr(unsafe.Pointer(&dataPtr)), uintptr(unsafe.Pointer(&numFrames)), uintptr(unsafe.Pointer(&bufFlags)), 0, uintptr(unsafe.Pointer(&stamp))); failed(hr) {
 					if !stopped.Load() && opts.OnError != nil {
 						opts.OnError(fmt.Errorf("audio read failed (0x%08x)", uint32(hr)))
 					}
@@ -220,7 +263,12 @@ func startCapture(opts CaptureOptions) (func(), error) {
 				}
 				comCall(capture, 4, uintptr(numFrames))
 				if len(pcm) > 0 && !stopped.Load() && opts.OnChunk != nil {
-					opts.OnChunk(pcm, recognize.PCMLevel(pcm))
+					level := recognize.PCMLevel(pcm)
+					if opts.OnTimedChunk != nil {
+						opts.OnTimedChunk(CaptureChunk{PCM: pcm, Level: level, End: packetEnd(qpcTime(stamp), numFrames, bufFlags)})
+						continue
+					}
+					opts.OnChunk(pcm, level)
 				}
 			}
 		}

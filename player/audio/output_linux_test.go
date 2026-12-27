@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -725,4 +726,71 @@ func TestLinuxALSANestedOverrideAndXDGPrecedence(t *testing.T) {
 			t.Fatalf("alsaCalls with %s = %d, want 1", inc, got)
 		}
 	}
+}
+
+func TestLinuxLiveOutputDelay(t *testing.T) {
+	// These hooks stand in for native calls. Run serially with backend tests.
+	oldPulse, oldALSA := paSimpleLatency, pcmDelay
+	t.Cleanup(func() { paSimpleLatency, pcmDelay = oldPulse, oldALSA })
+	paSimpleLatency = func(uintptr, *int32) uint64 { return 37500 }
+	pcmDelay = func(_ uintptr, queued *int64) int32 { *queued = 1800; return 0 }
+	check := func(d device, want time.Duration) {
+		t.Helper()
+		c, ok := d.(presentationClock)
+		if !ok {
+			t.Fatalf("%T does not expose its queue", d)
+		}
+		before := time.Now()
+		at, err := c.nextWriteTime(nil)
+		if err != nil || at.Before(before.Add(want)) || at.After(time.Now().Add(want)) {
+			t.Fatalf("%T next write in %v, want %v, err=%v", d, at.Sub(before), want, err)
+		}
+	}
+	check(&pulseDevice{}, 37500*time.Microsecond)
+	check(&alsaDevice{clockRate: 48000}, 37500*time.Microsecond)
+	paSimpleLatency = func(uintptr, *int32) uint64 { return ^uint64(0) }
+	pcmDelay = func(_ uintptr, queued *int64) int32 { *queued = -10; return 0 }
+	check(&pulseDevice{}, 0)
+	check(&alsaDevice{clockRate: 48000}, 0)
+}
+
+// Optional timing requests must never make a working sink look disconnected.
+func TestPulseClockTimeout(t *testing.T) {
+	update, state, unref := paUpdateTiming, paOperationState, paOperationUnref
+	iterate, ctxState, latency := paLoopIterate, paContextState, paLatency
+	t.Cleanup(func() {
+		paUpdateTiming, paOperationState, paOperationUnref = update, state, unref
+		paLoopIterate, paContextState, paLatency = iterate, ctxState, latency
+	})
+	paUpdateTiming = func(uintptr, uintptr, uintptr) uintptr { return 1 }
+	paContextState = func(uintptr) int32 { return 4 }
+	paLatency = func(_ uintptr, us *uint64, _ *int32) int32 { *us = 120000; return 0 }
+	synctest.Test(t, func(t *testing.T) {
+		p := new(nativePulse)
+		var done int32
+		var released int
+		paOperationState = func(uintptr) int32 { return done }
+		paOperationUnref = func(uintptr) { released++ }
+		for _, late := range []bool{false, true} {
+			paLoopIterate = func(uintptr, int32, uintptr) int32 {
+				if late {
+					time.Sleep(35 * time.Millisecond)
+					done = 1
+				}
+				return 0
+			}
+			at, err := p.nextWriteTime(nil)
+			if err != nil || !at.Equal(time.Now()) {
+				t.Errorf("late completion %v: got offset %v, err %v", late, time.Until(at), err)
+			}
+		}
+		done = 0
+		paLoopIterate = func(uintptr, int32, uintptr) int32 { return -1 }
+		if _, err := p.nextWriteTime(nil); !errors.Is(err, ErrDevice) {
+			t.Errorf("lost disconnect error: %v", err)
+		}
+		if released != 3 {
+			t.Errorf("released %d of 3 timing requests", released)
+		}
+	})
 }

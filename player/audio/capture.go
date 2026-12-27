@@ -51,7 +51,7 @@ type CaptureOptions struct {
 	// normalized visual loudness level in [0, 1].
 	OnChunk func(pcm []int16, level float32)
 	// OnTimedChunk replaces OnChunk when set. Check End.IsZero
-	// before using device time on a macOS or browser microphone.
+	// before using sample time. Some devices report only an estimate.
 	OnTimedChunk func(CaptureChunk)
 	// OnError receives asynchronous stream errors (such as device disconnect,
 	// permission denial, or user-stopped browser audio sharing).

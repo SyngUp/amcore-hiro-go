@@ -15,12 +15,14 @@ func resetLinuxCaptureHooks(t *testing.T) {
 	origLoader := capPulseLoader
 	origOpen := capPulseOpen
 	origRead := capPulseRead
+	origLatency := capPulseLatency
 	origClose := capPulseClose
 	origStrerror := capPulseStrerror
 	t.Cleanup(func() {
 		capPulseLoader = origLoader
 		capPulseOpen = origOpen
 		capPulseRead = origRead
+		capPulseLatency = origLatency
 		capPulseClose = origClose
 		capPulseStrerror = origStrerror
 	})
@@ -194,4 +196,94 @@ func TestLinuxStartCaptureOnStartedOrderingAndErrorSuppression(t *testing.T) {
 			t.Fatalf("OnChunk called %d times after direct stop in OnStarted, want 0", got)
 		}
 	})
+}
+
+func mockTimedPulse(t *testing.T) {
+	t.Helper()
+	resetLinuxCaptureHooks(t)
+	capPulseLoader = func() error { return nil }
+	capPulseOpen = func(_, _ *byte, _ int32, _, _ *byte, _ *paSampleSpec, _, attr unsafe.Pointer, _ *int32) uintptr {
+		if (*paBufferAttr)(attr).fragSize >= 1600 {
+			t.Error("server still buffering an entire fingerprint chunk")
+		}
+		return 1
+	}
+	capPulseClose = func(uintptr) {}
+	capPulseRead = func(uintptr, unsafe.Pointer, uintptr, *int32) int32 { return 0 }
+}
+
+// The record latency describes unconsumed audio after read, not a second
+// copy of the 50 ms chunk. Invalid readings must keep the legacy fallback.
+func TestPulseTimedCapture(t *testing.T) {
+	mockTimedPulse(t)
+	var readAt time.Time
+	reads := 0
+	capPulseLatency = func(uintptr, *int32) uint64 {
+		reads++
+		readAt = time.Now()
+		if reads == 1 {
+			return 32000
+		}
+		return ^uint64(0)
+	}
+	type result struct {
+		chunk         CaptureChunk
+		before, after time.Time
+	}
+	got := make(chan result, 2)
+	stop, err := StartCapture(CaptureOptions{Source: CaptureMic, OnTimedChunk: func(c CaptureChunk) {
+		if reads <= 2 {
+			got <- result{c, readAt, time.Now()}
+		} else {
+			time.Sleep(time.Millisecond)
+		}
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	for i := range 2 {
+		select {
+		case r := <-got:
+			if len(r.chunk.PCM) != 800 {
+				t.Fatalf("got %d samples", len(r.chunk.PCM))
+			}
+			if i == 0 {
+				if at := r.chunk.End.Add(32 * time.Millisecond); at.Before(r.before) || at.After(r.after) {
+					t.Fatal("capture timestamp did not exclude server latency")
+				}
+			} else if !r.chunk.End.IsZero() {
+				t.Fatal("invalid latency stamped PCM")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("no timed chunk")
+		}
+	}
+}
+
+// libpulse-simple maps negative monitor latency to zero. Such samples
+// may still be queued for playback, so their presentation time is unknown.
+func TestPulseMonitorClampedLatency(t *testing.T) {
+	mockTimedPulse(t)
+	capPulseLatency = func(uintptr, *int32) uint64 { return 0 }
+	got := make(chan time.Time, 1)
+	stop, err := StartCapture(CaptureOptions{Source: CaptureSystem, OnTimedChunk: func(c CaptureChunk) {
+		select {
+		case got <- c.End:
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	select {
+	case end := <-got:
+		if !end.IsZero() {
+			t.Fatalf("unexpected monitor timestamp %v", end)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no timed chunk")
+	}
 }
