@@ -315,13 +315,24 @@ func TestSearchMappedWithLyricHighlights(t *testing.T) {
 
 func TestSearchSuggestions(t *testing.T) {
 	t.Parallel()
+	// An override applies to one request and leaves the client default intact.
+	requests := []struct{ language, want string }{
+		{"", "ja-JP"},
+		{"en-US", "en-US"},
+		{"", "ja-JP"},
+	}
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
+		i := int(calls.Add(1)) - 1
 		q := r.URL.Query()
 		if r.URL.Path != "/v1/catalog/jp/search/suggestions" || q.Get("term") != "yoas" ||
-			q.Get("kinds") != "terms" || q.Get("limit") != "5" || q.Get("l") != "ja-JP" {
+			q.Get("kinds") != "terms" || q.Get("limit") != "5" {
 			t.Errorf("unexpected suggestions request: %s", r.URL)
+		}
+		if i >= len(requests) {
+			t.Errorf("unexpected extra request: %s", r.URL)
+		} else if got, want := q.Get("l"), requests[i].want; got != want {
+			t.Errorf("request %d with Language %q sent l=%q, want %q", i+1, requests[i].language, got, want)
 		}
 		io.WriteString(w, `{"results":{"suggestions":[
 			{"displayTerm":"yoasobi","searchTerm":"yoasobi"},
@@ -342,11 +353,16 @@ func TestSearchSuggestions(t *testing.T) {
 	if err != nil || len(empty) != 0 || calls.Load() != 0 {
 		t.Fatalf("blank term = %v, %v, calls=%d", empty, err, calls.Load())
 	}
-	got, err := c.SearchSuggestions(t.Context(), "JP", "  yoas  ", SearchSuggestionsOptions{Limit: 5})
-	if err != nil {
-		t.Fatal(err)
+	for _, req := range requests {
+		got, err := c.SearchSuggestions(t.Context(), "JP", "  yoas  ", SearchSuggestionsOptions{Limit: 5, Language: req.language})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 2 || got[0] != "yoasobi" || got[1] != "yoasobi 怪物" {
+			t.Fatalf("suggestions = %v", got)
+		}
 	}
-	if len(got) != 2 || got[0] != "yoasobi" || got[1] != "yoasobi 怪物" {
-		t.Fatalf("suggestions = %v", got)
+	if got := int(calls.Load()); got != len(requests) {
+		t.Fatalf("got %d requests, want %d", got, len(requests))
 	}
 }
