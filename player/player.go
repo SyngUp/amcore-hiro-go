@@ -464,7 +464,7 @@ func (p *Player) startSyncedLocked(parent context.Context, pos int, anchor SyncA
 			}
 		}
 		var act Activation
-		act, err = p.engine.Activate(h, ActivationRequest{Position: startPos, Paused: p.paused, Preseeked: preseeked})
+		act, err = p.engine.Activate(h, ActivationRequest{Position: startPos, Paused: p.paused, Preseeked: preseeked, SyncAnchor: anchor})
 		if err == nil {
 			p.token = act.Token
 			if !p.paused {

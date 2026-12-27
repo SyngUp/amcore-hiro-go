@@ -222,6 +222,8 @@ type voice struct {
 	layout speakerLayout
 	length int64 // frames, or -1
 
+	syncAt time.Time // intended presentation time of the first source frame
+
 	playing bool // as the API sees it
 	active  bool // in voices, which it stays in while fading out
 	snap    bool // starts at its start: no fade in
@@ -287,6 +289,7 @@ type mark struct {
 // reset starts the voice over at frame f of its source, which the caller
 // has moved there.
 func (v *voice) reset(f int64) {
+	v.syncAt = time.Time{}
 	v.cut = false
 	if v.fx != nil {
 		v.fx.processor.Reset()
@@ -302,6 +305,33 @@ func (v *voice) reset(f int64) {
 	}
 	// What it mixed before is not where it is any more, even while heard.
 	v.marks = v.marks[:0]
+}
+
+// alignStart runs under mu once, before the first mix. Never seek a
+// decoder here: another network round trip would invalidate the clock.
+func (v *voice) alignStart(heard time.Time) {
+	at := v.syncAt
+	v.syncAt = time.Time{}
+	if at.IsZero() || !heard.After(at) || v.loop || v.phase != 3 || v.speed != 1 {
+		return
+	}
+	skip := int64(math.Round(heard.Sub(at).Seconds() * v.rate))
+	pos := v.idx + 3
+	if skip <= 0 || (v.length >= 0 && skip >= v.length-pos) {
+		return
+	}
+	switch s := v.src.(type) {
+	case *memSource:
+		s.seek(pos + skip)
+	case *stream:
+		skip = s.skipBuffered(skip, v.writeFloorLocked())
+		if skip <= 0 {
+			return
+		}
+	default:
+		return
+	}
+	v.reset(pos + skip)
 }
 
 // ended reports whether the voice played to the end of its source.

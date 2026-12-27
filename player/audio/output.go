@@ -18,6 +18,13 @@ type device interface {
 	close()
 }
 
+// A presentationClock can start its device with silence and predict when
+// the first frame of the next write will be heard. Called outside mu.
+// A zero time requests reopening a device whose timeline was reset.
+type presentationClock interface {
+	nextWriteTime(scratch []float32) (time.Time, error)
+}
+
 // A flusher is a device that can stop at once: flush fades out what it
 // plays over a few tens of milliseconds and drops what it holds, and what
 // is written next is heard as soon as it is written. It returns how long
@@ -149,6 +156,7 @@ const (
 	stop                // tests mix by hand, or the latency or the device's setting changed
 	rateChanged         // the newest player playing is of another rate
 	flushPending        // a cut raced the check at the top of the output loop
+	needClock           // a live start needs a fresh device timestamp
 	waitForPCM          // wait for the decoder, not a queue of artificial silence
 )
 
@@ -159,7 +167,7 @@ var reopens int
 // mixFor mixes into buf for an output open at latency lat, rate and layout the
 // gen-th time it was told to open, and reports whether anything plays; it
 // mixes nothing, and says why, once the output is to open again.
-func mixFor(buf []float32, lat Latency, rate int, layout speakerLayout, gen int, started, liveLatency bool) (busy bool, why reopen) {
+func mixFor(buf []float32, lat Latency, rate int, layout speakerLayout, gen int, started, liveLatency bool, clock presentationClock, heard time.Time) (busy bool, why reopen) {
 	mu.Lock()
 	defer mu.Unlock()
 	if testMode || (!liveLatency && latency != lat) || reopens != gen {
@@ -172,10 +180,10 @@ func mixFor(buf []float32, lat Latency, rate int, layout speakerLayout, gen int,
 	if wr != rate || wl != layout {
 		return false, rateChanged
 	}
-	return mixIfReadyLocked(buf, started)
+	return mixIfReadyLocked(buf, started, clock, heard)
 }
 
-func mixIfReadyLocked(buf []float32, started bool) (bool, reopen) {
+func mixIfReadyLocked(buf []float32, started bool, clock presentationClock, heard time.Time) (bool, reopen) {
 	if flushes && len(voices) == 1 {
 		v := voices[0]
 		// Don't queue silence behind a successful first write while waiting
@@ -189,6 +197,16 @@ func mixIfReadyLocked(buf []float32, started bool) (bool, reopen) {
 					return false, waitForPCM
 				}
 			}
+		}
+	}
+	// A priming decoder must be able to supply a full write before the
+	// device clock starts. Waiting afterwards would invalidate the timestamp.
+	for _, v := range voices {
+		if v.playing && !v.closed && !v.syncAt.IsZero() {
+			if clock != nil {
+				return false, needClock
+			}
+			v.alignStart(heard)
 		}
 	}
 	return mixLocked(buf), mixing
@@ -406,6 +424,7 @@ func run() {
 		real, written := err == nil, int64(0)
 		idle, idled, checked := time.Duration(0), false, time.Duration(0)
 		per := frames(int64(n), opened)
+		clock, _ := dev.(presentationClock)
 		f, _ := dev.(flusher)
 		ls, _ := dev.(latencySetter)
 		pk, _ := dev.(parker)
@@ -468,7 +487,24 @@ func run() {
 				}
 				parked = false
 			}
-			busy, why := mixFor(buf, lat, rate, requested, gen, pre == nil || !pre.prefilling(), ls != nil)
+			busy, why := mixFor(buf, lat, rate, requested, gen, pre == nil || !pre.prefilling(), ls != nil, clock, time.Time{})
+			if why == needClock {
+				heard, err := clock.nextWriteTime(buf)
+				if err != nil {
+					setDeviceOutputErr(route.id, err)
+					failed = err
+					rewindHeard(0)
+					break
+				}
+				if heard.IsZero() {
+					// Drop only frames held by the old queue. The pending live
+					// voice has not written to it yet and keeps its anchor.
+					rewindHeard(0)
+					break
+				}
+				// A seek, stop or format change may have raced the device start.
+				busy, why = mixFor(buf, lat, rate, requested, gen, pre == nil || !pre.prefilling(), ls != nil, nil, heard)
+			}
 			if why == flushPending {
 				continue
 			}

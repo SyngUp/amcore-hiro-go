@@ -99,12 +99,12 @@ func TestSeekWaitDrainsOnlyStartedOutput(t *testing.T) {
 			held = int64((tc.writes + 1) * tc.n)
 			buf := make([]float32, 2*tc.n)
 			for i := 0; i < tc.writes; i++ {
-				if _, why := mixIfReadyLocked(buf, tc.started); why != mixing {
+				if _, why := mixIfReadyLocked(buf, tc.started, nil, time.Time{}); why != mixing {
 					mu.Unlock()
 					t.Fatalf("write %d: %v", i, why)
 				}
 			}
-			_, why := mixIfReadyLocked(buf, tc.started)
+			_, why := mixIfReadyLocked(buf, tc.started, nil, time.Time{})
 			mixAt = time.Now().Add(-time.Second)
 			mu.Unlock()
 			if why != waitForPCM {

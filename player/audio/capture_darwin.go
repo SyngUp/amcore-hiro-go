@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/SyngUp/amcore-hiro-go/recognize"
@@ -36,11 +37,16 @@ var (
 	aqCapActive   atomic.Pointer[aqCapSession]
 )
 
+type micBuffer struct {
+	pcm      []int16
+	hostTime uint64
+}
+
 type aqCapSession struct {
 	q       uintptr
 	bufs    []*audioQueueBuffer
 	stopped atomic.Bool
-	chunks  chan []int16
+	chunks  chan micBuffer
 }
 
 func loadDarwinMicCapture() error {
@@ -59,7 +65,7 @@ func loadDarwinMicCapture() error {
 
 		// Real-time AudioQueue callback: copy 16-bit PCM into a buffered
 		// channel without blocking so host OnChunk handlers never stall audio.
-		aqCapCallback = purego.NewCallback(func(user, q, bufPtr, startTime, numPackets, packetDescs uintptr) {
+		aqCapCallback = purego.NewCallback(func(user, q, bufPtr uintptr, startTime *audioTimeStamp, numPackets, packetDescs uintptr) {
 			sess := aqCapActive.Load()
 			if sess == nil || sess.q != q || sess.stopped.Load() {
 				return
@@ -82,8 +88,12 @@ func loadDarwinMicCapture() error {
 				for i := range n {
 					pcm[i] = int16(binary.LittleEndian.Uint16(raw[i*2 : i*2+2]))
 				}
+				chunk := micBuffer{pcm: pcm}
+				if startTime != nil && startTime.flags&2 != 0 { // kAudioTimeStampHostTimeValid
+					chunk.hostTime = startTime.hostTime
+				}
 				select {
-				case sess.chunks <- pcm:
+				case sess.chunks <- chunk:
 				default:
 				}
 			}
@@ -126,7 +136,7 @@ func startDarwinMicCapture(opts CaptureOptions) (func(), error) {
 	sess := &aqCapSession{
 		q:      q,
 		bufs:   make([]*audioQueueBuffer, 0, aqCapBuffers),
-		chunks: make(chan []int16, 64),
+		chunks: make(chan micBuffer, 64),
 	}
 	for range aqCapBuffers {
 		var buf *audioQueueBuffer
@@ -147,6 +157,14 @@ func startDarwinMicCapture(opts CaptureOptions) (func(), error) {
 		aqCapActive.CompareAndSwap(sess, nil)
 		aqCapDispose(q, true)
 		return nil, fmt.Errorf("microphone start failed (check macOS microphone permission, status %d)", status)
+	}
+
+	// The mic queue uses the default input. Its timestamps are on the
+	// device timeline, after the input stream's hardware processing.
+	timed := opts.OnTimedChunk != nil && loadCoreAudio() == nil
+	var inputLatency time.Duration
+	if timed {
+		inputLatency = deviceLatency(defaultDevice(kAudioHardwarePropertyDefaultInputDevice), kAudioObjectPropertyScopeInput)
 	}
 
 	started := newCaptureStartGate(opts.OnStarted)
@@ -187,9 +205,17 @@ func startDarwinMicCapture(opts CaptureOptions) (func(), error) {
 			select {
 			case <-stopCh:
 				return
-			case pcm := <-sess.chunks:
-				if !sess.stopped.Load() && opts.OnChunk != nil {
-					opts.OnChunk(pcm, recognize.PCMLevel(pcm))
+			case b := <-sess.chunks:
+				if sess.stopped.Load() || opts.OnChunk == nil {
+					continue
+				}
+				level := recognize.PCMLevel(b.pcm)
+				if timed && b.hostTime != 0 {
+					// The callback timestamp marks the first sample, even for a short buffer.
+					end := hostTimeAt(b.hostTime).Add(frames(int64(len(b.pcm)), recognize.TargetSampleRate) - inputLatency)
+					opts.OnTimedChunk(CaptureChunk{PCM: b.pcm, Level: level, End: end})
+				} else {
+					opts.OnChunk(b.pcm, level)
 				}
 			}
 		}

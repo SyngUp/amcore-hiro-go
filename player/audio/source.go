@@ -431,6 +431,26 @@ func (s *stream) read(dst []float32) (int, bool) {
 	return got / s.keep, ended
 }
 
+// skipBuffered advances a primed stream in place. Preserve enough PCM for
+// the first device write and let the decoder refill behind it.
+func (s *stream) skipBuffered(frames int64, keepFrames int) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.linear || s.seekTo >= 0 || (s.priming && s.n < s.threshold(s.prebuffer) && !s.atEOF) {
+		return 0
+	}
+	frames = min(frames, int64(s.n/s.keep-max(1, keepFrames)))
+	if frames <= 0 {
+		return 0
+	}
+	n := int(frames) * s.keep
+	s.r = (s.r + n) % len(s.ring)
+	s.n -= n
+	s.priming = false
+	s.cond.Signal()
+	return frames
+}
+
 func (s *stream) seek(frame int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

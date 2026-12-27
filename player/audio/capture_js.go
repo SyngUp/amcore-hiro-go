@@ -3,6 +3,7 @@
 package audio
 
 import (
+	"context"
 	"errors"
 	"math"
 	"strings"
@@ -280,6 +281,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 		}
 	}
 
+	trackCtx, cancelTrack := context.WithCancel(context.Background())
 	var stopOnce sync.Once
 	cleanup := func() {
 		mu.Lock()
@@ -326,6 +328,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 		// resume(), or addModule() Promise.race handlers settle and release their
 		// js.Func callbacks on the next microtask.
 		signalAbort()
+		cancelTrack()
 
 		// Always detach JS callbacks and close ports before deferring js.Func
 		// release so pre-queued MessagePort/ScriptProcessor events never invoke
@@ -517,8 +520,24 @@ func startCapture(opts CaptureOptions) (func(), error) {
 		silentGain = gain
 		mu.Unlock()
 
+		// A microphone probe or worklet load can outlive a running context.
+		// Don't leave its tracks open if the fallback can no longer start.
+		checkRunning := func() bool {
+			if stopped.Load() {
+				return false
+			}
+			if state := ac.Get("state").String(); state != "running" {
+				stop()
+				if opts.OnError != nil {
+					opts.OnError(errors.New("audio context is not running (" + state + ")"))
+				}
+				return false
+			}
+			return true
+		}
+
 		attachScriptFallback := func() {
-			if stopped.Load() || ac.Get("state").String() != "running" {
+			if !checkRunning() {
 				return
 			}
 			var proc js.Value
@@ -568,8 +587,8 @@ func startCapture(opts CaptureOptions) (func(), error) {
 			started.fire(stop)
 		}
 
-		startPipeline := func() {
-			if stopped.Load() || ac.Get("state").String() != "running" {
+		startWebAudio := func() {
+			if !checkRunning() {
 				return
 			}
 			aw := ac.Get("audioWorklet")
@@ -601,7 +620,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 			}
 			onModOK = makeCaptureFunc(func(_ js.Value, _ []js.Value) any {
 				defer releaseModFuncs()
-				if stopped.Load() || ac.Get("state").String() != "running" {
+				if !checkRunning() {
 					return nil
 				}
 				var wn js.Value
@@ -670,6 +689,37 @@ func startCapture(opts CaptureOptions) (func(), error) {
 			}
 		}
 
+		startPipeline := func() {
+			if !isSystem && opts.OnTimedChunk != nil && !stopped.Load() {
+				if reader, err := microphoneReader(st); err == nil && reader.Truthy() {
+					go func() {
+						delivering := false
+						err := readMicrophone(trackCtx, reader, func(c CaptureChunk) {
+							if !delivering {
+								started.fire(stop)
+								delivering = true
+							}
+							if !stopped.Load() {
+								opts.OnTimedChunk(c)
+							}
+						})
+						if stopped.Load() {
+							return
+						}
+						if !delivering {
+							startWebAudio()
+							return
+						}
+						stop()
+						if opts.OnError != nil {
+							opts.OnError(err)
+						}
+					}()
+					return
+				}
+			}
+			startWebAudio()
+		}
 		if state := ac.Get("state").String(); state == "running" {
 			startPipeline()
 			return nil

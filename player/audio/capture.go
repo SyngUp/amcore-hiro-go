@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"time"
 )
 
 // CaptureSource selects the live audio input source.
@@ -17,6 +18,15 @@ const (
 	CaptureSystem
 )
 
+// CaptureChunk contains 16 kHz mono PCM and its normalized level. End is
+// the capture time just past the last sample, or zero if the input has
+// no device timestamp. It excludes callback and dispatch delays.
+type CaptureChunk struct {
+	PCM   []int16
+	Level float32
+	End   time.Time
+}
+
 // CaptureOptions configures live 16 kHz mono signed 16-bit PCM audio capture.
 type CaptureOptions struct {
 	// Source selects microphone or system/tab loopback capture.
@@ -25,20 +35,24 @@ type CaptureOptions struct {
 	// or macOS Core Audio). Defaults to "amcore" when empty.
 	AppName string
 	// OnStarted is invoked at most once when capture has genuinely acquired its
-	// input stream and is actively recording, strictly before any OnChunk or
-	// OnError callback. It receives the same idempotent stop function returned
-	// by StartCapture; OnStarted may run concurrently with StartCapture
+	// input stream and is actively recording, before any OnChunk, OnTimedChunk
+	// or OnError callback. It receives the same idempotent stop function
+	// returned by StartCapture. OnStarted may run concurrently with StartCapture
 	// returning, so callers that want to stop capture from inside OnStarted
 	// should invoke the provided stop parameter directly (or synchronize with
 	// their own lock). On js/wasm it fires asynchronously only after
 	// getDisplayMedia/getUserMedia resolves, AudioContext reaches "running",
-	// and the Web Audio capture pipeline is connected. It is never called on
+	// and either the Web Audio pipeline is connected or the microphone
+	// reader has assembled its first timed chunk. It is never called on
 	// startup failure, permission denial, or if stop() was called before
 	// startup completed.
 	OnStarted func(stop func())
 	// OnChunk receives 16 kHz mono signed 16-bit PCM chunks together with a
 	// normalized visual loudness level in [0, 1].
 	OnChunk func(pcm []int16, level float32)
+	// OnTimedChunk replaces OnChunk when set. Check End.IsZero
+	// before using device time on a macOS or browser microphone.
+	OnTimedChunk func(CaptureChunk)
 	// OnError receives asynchronous stream errors (such as device disconnect,
 	// permission denial, or user-stopped browser audio sharing).
 	OnError func(err error)
@@ -106,5 +120,10 @@ func SystemAudioIsTabOnly() bool {
 // idempotent stop function that immediately releases the underlying input
 // device or browser media tracks.
 func StartCapture(opts CaptureOptions) (stop func(), err error) {
+	if cb := opts.OnTimedChunk; cb != nil {
+		opts.OnChunk = func(pcm []int16, level float32) {
+			cb(CaptureChunk{PCM: pcm, Level: level})
+		}
+	}
 	return startCapture(opts)
 }

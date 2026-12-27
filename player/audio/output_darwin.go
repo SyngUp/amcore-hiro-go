@@ -142,6 +142,7 @@ type aqDevice struct {
 	swapSurrounds bool
 	queued        int // buffers enqueued before the queue started
 	started       bool
+	flushed       bool // the original frame count no longer matches queue time
 	timer         *time.Timer
 
 	// latency is how long after the system's device is given a frame it
@@ -164,8 +165,7 @@ type aqDevice struct {
 func (d *aqDevice) smoothClock() bool { return true }
 func (d *aqDevice) prefilling() bool  { return !d.started }
 
-// audioTimeStamp is Core Audio's AudioTimeStamp, of which only the sample
-// time is read.
+// audioTimeStamp is Core Audio's AudioTimeStamp.
 type audioTimeStamp struct {
 	sampleTime float64
 	hostTime   uint64
@@ -272,7 +272,7 @@ func openQueue(ahead time.Duration, rate int, layout speakerLayout, id uint32, p
 	}
 	if loadCoreAudio() == nil {
 		// Of the device as it is now: the output opens again on another.
-		d.latency = deviceLatency(id)
+		d.latency = deviceLatency(id, kAudioObjectPropertyScopeOutput)
 	}
 	if st := audioQueueNewOutput(&desc, aqCallback, 0, 0, 0, 0, &d.q); st != 0 {
 		return nil, 0, fmt.Errorf("audio: AudioQueueNewOutput failed (OSStatus %d)", st)
@@ -356,6 +356,56 @@ func (d *aqDevice) write(samples []float32) error {
 	return nil
 }
 
+// The queue time is relative to the first enqueued frame. Start a cold
+// queue on short silent buffers so even the first music buffer can be
+// scheduled against its actual timeline, including a future queue start.
+func (d *aqDevice) nextWriteTime(scratch []float32) (time.Time, error) {
+	// AudioQueueReset drops queued frames but preserves the old clock.
+	// Reopen only if a subsequent live start needs that clock.
+	if d.flushed {
+		return time.Time{}, nil
+	}
+	cold := !d.started
+	if cold {
+		// Keep the normal buffer count but shorten each silent write. This
+		// leaves the decoder's primed audio available for the first music write.
+		silence := scratch[:min(d.rate/64, d.bufFrames)*d.ch]
+		clear(silence)
+		for !d.started {
+			if err := d.write(silence); err != nil {
+				return time.Time{}, err
+			}
+		}
+	}
+	// AudioQueueStart can return before the timeline exists. Retry only
+	// while the primed audio leaves enough time to submit the next write.
+	started := time.Now()
+	deadline := started.Add(min(30*time.Millisecond, frames(d.sent, d.rate)/2))
+	var stamp audioTimeStamp
+	for {
+		if audioQueueGetCurrentTime(d.q, 0, &stamp, nil) == 0 && stamp.flags&1 != 0 {
+			now := time.Now()
+			if stamp.flags&2 != 0 && stamp.hostTime != 0 && loadCoreAudio() == nil {
+				now = hostTimeAt(stamp.hostTime)
+			}
+			ahead := (float64(d.sent) - stamp.sampleTime) / float64(d.rate)
+			if ahead >= 0 && ahead < 1 {
+				return now.Add(time.Duration(ahead*float64(time.Second)) + d.latency), nil
+			}
+		}
+		if !cold {
+			// If a running clock becomes unavailable, sent includes the entire
+			// session. Only the outstanding device buffer is still ahead.
+			held, _ := d.holds()
+			return started.Add(frames(held, d.rate)), nil
+		}
+		if time.Now().After(deadline) {
+			return started.Add(frames(d.sent, d.rate) + d.latency), nil
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // flushRamp is how long the queue takes to fade out before it stops at
 // once: long enough not to click, short enough to feel like a button.
 const flushRamp = 30 * time.Millisecond
@@ -386,6 +436,7 @@ func (d *aqDevice) flush() (time.Duration, error) {
 	audioQueueSetParameter(d.q, kAudioQueueParamVolumeRampTime, 0)
 	audioQueueSetParameter(d.q, kAudioQueueParamVolume, 1)
 	d.started, d.queued = false, 0
+	d.flushed = true
 	// Its timeline no longer starts with what was written: it holds what
 	// it measured, or what the queue before did.
 	d.sure = true
@@ -410,6 +461,7 @@ type audioObjectPropertyAddress struct {
 const (
 	kAudioObjectSystemObject                        = 1
 	kAudioObjectPropertyScopeGlobal                 = 0x676C6F62 // 'glob'
+	kAudioHardwarePropertyDefaultInputDevice        = 0x64496e20 // 'dIn '
 	kAudioHardwarePropertyDefaultOutputDevice       = 0x644F7574 // 'dOut'
 	kAudioDevicePropertyNominalSampleRate           = 0x6E737274 // 'nsrt'
 	kAudioDevicePropertyAvailableNominalSampleRates = 0x6E737223 // 'nsr#'
@@ -419,6 +471,8 @@ var (
 	caLoad sync.Once
 	caErr  error
 
+	audioGetCurrentHostTime        func() uint64
+	audioConvertHostTimeToNanos    func(uint64) uint64
 	audioObjectGetPropertyDataSize func(id uint32, addr *audioObjectPropertyAddress, qualSize uint32, qual uintptr, size *uint32) int32
 	audioObjectGetPropertyData     func(id uint32, addr *audioObjectPropertyAddress, qualSize uint32, qual uintptr, size *uint32, data unsafe.Pointer) int32
 	audioObjectSetPropertyData     func(id uint32, addr *audioObjectPropertyAddress, qualSize uint32, qual uintptr, size uint32, data unsafe.Pointer) int32
@@ -437,6 +491,8 @@ func loadCoreAudio() error {
 			caErr = err
 			return
 		}
+		purego.RegisterLibFunc(&audioGetCurrentHostTime, lib, "AudioGetCurrentHostTime")
+		purego.RegisterLibFunc(&audioConvertHostTimeToNanos, lib, "AudioConvertHostTimeToNanos")
 		purego.RegisterLibFunc(&audioObjectGetPropertyDataSize, lib, "AudioObjectGetPropertyDataSize")
 		purego.RegisterLibFunc(&audioObjectGetPropertyData, lib, "AudioObjectGetPropertyData")
 		purego.RegisterLibFunc(&audioObjectSetPropertyData, lib, "AudioObjectSetPropertyData")
@@ -444,15 +500,23 @@ func loadCoreAudio() error {
 	return caErr
 }
 
+// Map Core Audio host ticks onto Go's monotonic clock without assuming a
+// shared epoch or that a tick is one nanosecond. Requires loadCoreAudio.
+func hostTimeAt(ticks uint64) time.Time {
+	now := time.Now()
+	current := audioGetCurrentHostTime()
+	return now.Add(time.Duration(audioConvertHostTimeToNanos(ticks)) - time.Duration(audioConvertHostTimeToNanos(current)))
+}
+
 func globalAddress(selector uint32) *audioObjectPropertyAddress {
 	return &audioObjectPropertyAddress{selector, kAudioObjectPropertyScopeGlobal, 0}
 }
 
-// defaultOutput returns the system's output device, or 0.
-func defaultOutput() uint32 {
+// defaultDevice returns the system input or output device, or 0.
+func defaultDevice(selector uint32) uint32 {
 	var id uint32
 	size := uint32(unsafe.Sizeof(id))
-	if audioObjectGetPropertyData(kAudioObjectSystemObject, globalAddress(kAudioHardwarePropertyDefaultOutputDevice), 0, 0, &size, unsafe.Pointer(&id)) != 0 {
+	if audioObjectGetPropertyData(kAudioObjectSystemObject, globalAddress(selector), 0, 0, &size, unsafe.Pointer(&id)) != 0 {
 		return 0
 	}
 	return id
@@ -526,6 +590,7 @@ func setDeviceRate(dev uint32, rate int) {
 }
 
 const (
+	kAudioObjectPropertyScopeInput   = 0x696e7074 // 'inpt'
 	kAudioObjectPropertyScopeOutput  = 0x6F757470 // 'outp'
 	kAudioDevicePropertyLatency      = 0x6C746E63 // 'ltnc'
 	kAudioDevicePropertySafetyOffset = 0x73616674 // 'saft'
@@ -533,10 +598,10 @@ const (
 	kAudioStreamPropertyLatency      = 0x6C746E63 // 'ltnc'
 )
 
-// deviceLatency returns how long after the device is given a frame it is
-// heard: its latency, its safety offset and its first output stream's
-// latency, which it reports in frames at its rate (reportedLatency).
-func deviceLatency(dev uint32) time.Duration {
+// Core Audio reports device and stream latency in hardware frames.
+// Output also reserves a safety offset. On input the callback timestamp
+// already identifies the sampled buffer, independent of when we read it.
+func deviceLatency(dev, scope uint32) time.Duration {
 	if dev == 0 {
 		return 0
 	}
@@ -548,9 +613,11 @@ func deviceLatency(dev uint32) time.Duration {
 		}
 		return v
 	}
-	total := frames(dev, kAudioDevicePropertyLatency, kAudioObjectPropertyScopeOutput) +
-		frames(dev, kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeOutput)
-	streams := &audioObjectPropertyAddress{kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput, 0}
+	total := frames(dev, kAudioDevicePropertyLatency, scope)
+	if scope == kAudioObjectPropertyScopeOutput {
+		total += frames(dev, kAudioDevicePropertySafetyOffset, scope)
+	}
+	streams := &audioObjectPropertyAddress{kAudioDevicePropertyStreams, scope, 0}
 	var size uint32
 	if audioObjectGetPropertyDataSize(dev, streams, 0, 0, &size) == 0 && size >= 4 {
 		ids := make([]uint32, size/4)
@@ -567,7 +634,7 @@ func outputDevice() uint32 {
 	if loadCoreAudio() != nil {
 		return 0
 	}
-	return defaultOutput()
+	return defaultDevice(kAudioHardwarePropertyDefaultOutputDevice)
 }
 
 func restoreDeviceRate() {

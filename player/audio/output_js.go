@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"syscall/js"
 	"time"
@@ -642,6 +643,48 @@ func (d *browserDevice) setParked(paused bool) {
 func (d *browserDevice) smoothClock() bool { return true }
 func (d *browserDevice) holds() (int64, bool) {
 	return int64(max(d.pending-len(d.credit), 0) * browserFrames), false
+}
+
+// nextWriteTime is used once for a live start. Measure before posting
+// PCM, excluding credits already returned by the rendering thread.
+func (d *browserDevice) nextWriteTime(_ []float32) (at time.Time, err error) {
+	defer browserError(&err)
+	now := time.Now()
+	return now.Add(d.presentationDelay(js.Global().Get("performance").Call("now").Float())), nil
+}
+
+func (d *browserDevice) presentationDelay(performanceMS float64) time.Duration {
+	held, _ := d.holds()
+	queued := frames(held, d.rate)
+	ac := d.b.ac
+	if d.b.streamDest.Truthy() || ac.Get("state").String() != "running" {
+		// WebKit plays through a separate media element. The context's
+		// destination clock does not timestamp that sink.
+		return queued
+	}
+	// Project the next render frame onto getOutputTimestamp's performance
+	// clock. Both baseLatency and outputLatency are already in that mapping.
+	if ac.Get("getOutputTimestamp").Type() == js.TypeFunction {
+		stamp := ac.Call("getOutputTimestamp")
+		if stamp.Truthy() {
+			ctx, wall := stamp.Get("contextTime"), stamp.Get("performanceTime")
+			if ctx.Type() == js.TypeNumber && wall.Type() == js.TypeNumber && wall.Float() > 0 && ctx.Float() > 0 {
+				delay := ac.Get("currentTime").Float() - ctx.Float() + (wall.Float()-performanceMS)/1000
+				if delay > 0 && delay <= latencyMost.Seconds() {
+					return queued + time.Duration(math.Round(delay*float64(time.Second)))
+				}
+			}
+		}
+	}
+	// Before the first timestamp or on engines without one, use only
+	// latency estimates reported for the current destination.
+	var delay float64
+	for _, prop := range []string{"baseLatency", "outputLatency"} {
+		if v := ac.Get(prop); v.Type() == js.TypeNumber && v.Float() > 0 && v.Float() <= latencyMost.Seconds() {
+			delay += v.Float()
+		}
+	}
+	return queued + time.Duration(math.Round(delay*float64(time.Second)))
 }
 
 func (d *browserDevice) write(samples []float32) (err error) {
