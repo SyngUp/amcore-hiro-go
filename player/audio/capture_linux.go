@@ -61,6 +61,9 @@ var (
 	capPulseRead = func(s uintptr, data unsafe.Pointer, n uintptr, errCode *int32) int32 {
 		return paCapRead(s, data, n, errCode)
 	}
+	capPulseLatency = func(s uintptr, errCode *int32) uint64 {
+		return paCapLatency(s, errCode)
+	}
 	capPulseClose = func(s uintptr) {
 		paCapFree(s)
 	}
@@ -180,7 +183,10 @@ func startCapture(opts CaptureOptions) (func(), error) {
 			if opts.OnTimedChunk != nil {
 				// Record latency after read excludes samples already returned.
 				var end time.Time
-				if us := paCapLatency(handle, &code); us <= uint64(latencyMost.Microseconds()) {
+				// The simple API also reports zero for monitor audio that
+				// has not played yet. Leave its presentation time unknown.
+				us := capPulseLatency(handle, &code)
+				if us <= uint64(latencyMost.Microseconds()) && (us != 0 || opts.Source != CaptureSystem) {
 					end = time.Now().Add(-time.Duration(us) * time.Microsecond)
 				}
 				opts.OnTimedChunk(CaptureChunk{PCM: pcm, Level: recognize.PCMLevel(pcm), End: end})

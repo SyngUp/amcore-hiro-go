@@ -130,6 +130,10 @@ func (p *nativePulse) pump(ctx context.Context, deadline time.Time) error {
 	if time.Now().After(deadline) {
 		return fmt.Errorf("%w: PulseAudio timed out", ErrDevice)
 	}
+	return p.iterate()
+}
+
+func (p *nativePulse) iterate() error {
 	n := paLoopIterate(p.loop, 0, 0)
 	if n < 0 || paContextState(p.c) > 4 || (p.s != 0 && paStreamState(p.s) > 2) {
 		return ErrDevice
@@ -293,17 +297,16 @@ func (p *nativePulse) nextWriteTime(_ []float32) (time.Time, error) {
 	}
 	defer paOperationUnref(op)
 	until := time.Now().Add(30 * time.Millisecond)
-	for paOperationState(op) == 0 {
-		if time.Now().After(until) {
-			return time.Now(), nil
-		}
-		if err := p.pump(context.Background(), until); err != nil {
+	// Missing the optional clock deadline is not a device failure. Only
+	// propagate actual errors from the main loop, context or stream.
+	for paOperationState(op) == 0 && time.Now().Before(until) {
+		if err := p.iterate(); err != nil {
 			return time.Time{}, err
 		}
 	}
 	var us uint64
 	var neg int32
-	if paOperationState(op) != 1 || paLatency(p.s, &us, &neg) < 0 || neg != 0 {
+	if !time.Now().Before(until) || paOperationState(op) != 1 || paLatency(p.s, &us, &neg) < 0 || neg != 0 {
 		return time.Now(), nil
 	}
 	return pulsePresentation(us), nil

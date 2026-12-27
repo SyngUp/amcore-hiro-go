@@ -15,12 +15,14 @@ func resetLinuxCaptureHooks(t *testing.T) {
 	origLoader := capPulseLoader
 	origOpen := capPulseOpen
 	origRead := capPulseRead
+	origLatency := capPulseLatency
 	origClose := capPulseClose
 	origStrerror := capPulseStrerror
 	t.Cleanup(func() {
 		capPulseLoader = origLoader
 		capPulseOpen = origOpen
 		capPulseRead = origRead
+		capPulseLatency = origLatency
 		capPulseClose = origClose
 		capPulseStrerror = origStrerror
 	})
@@ -196,12 +198,9 @@ func TestLinuxStartCaptureOnStartedOrderingAndErrorSuppression(t *testing.T) {
 	})
 }
 
-// The record latency describes unconsumed audio after read, not a second
-// copy of the 50 ms chunk. Invalid readings must keep the legacy fallback.
-func TestPulseTimedCapture(t *testing.T) {
+func mockTimedPulse(t *testing.T) {
+	t.Helper()
 	resetLinuxCaptureHooks(t)
-	old := paCapLatency
-	t.Cleanup(func() { paCapLatency = old })
 	capPulseLoader = func() error { return nil }
 	capPulseOpen = func(_, _ *byte, _ int32, _, _ *byte, _ *paSampleSpec, _, attr unsafe.Pointer, _ *int32) uintptr {
 		if (*paBufferAttr)(attr).fragSize >= 1600 {
@@ -211,9 +210,15 @@ func TestPulseTimedCapture(t *testing.T) {
 	}
 	capPulseClose = func(uintptr) {}
 	capPulseRead = func(uintptr, unsafe.Pointer, uintptr, *int32) int32 { return 0 }
+}
+
+// The record latency describes unconsumed audio after read, not a second
+// copy of the 50 ms chunk. Invalid readings must keep the legacy fallback.
+func TestPulseTimedCapture(t *testing.T) {
+	mockTimedPulse(t)
 	var readAt time.Time
 	reads := 0
-	paCapLatency = func(uintptr, *int32) uint64 {
+	capPulseLatency = func(uintptr, *int32) uint64 {
 		reads++
 		readAt = time.Now()
 		if reads == 1 {
@@ -253,5 +258,32 @@ func TestPulseTimedCapture(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("no timed chunk")
 		}
+	}
+}
+
+// libpulse-simple maps negative monitor latency to zero. Such samples
+// may still be queued for playback, so their presentation time is unknown.
+func TestPulseMonitorClampedLatency(t *testing.T) {
+	mockTimedPulse(t)
+	capPulseLatency = func(uintptr, *int32) uint64 { return 0 }
+	got := make(chan time.Time, 1)
+	stop, err := StartCapture(CaptureOptions{Source: CaptureSystem, OnTimedChunk: func(c CaptureChunk) {
+		select {
+		case got <- c.End:
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	select {
+	case end := <-got:
+		if !end.IsZero() {
+			t.Fatalf("unexpected monitor timestamp %v", end)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no timed chunk")
 	}
 }

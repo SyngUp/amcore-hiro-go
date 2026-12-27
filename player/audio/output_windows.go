@@ -301,23 +301,17 @@ func (d *wasapiDevice) nextWriteTime(buf []float32) (time.Time, error) {
 	cold := d.sent == 0 && len(buf) > 0 && d.bits == 0
 	if cold {
 		clear(buf)
-		// Each write is at most 10 ms. Preserve at least one write when waiting.
-		for range 6 {
+		// Reserve space for the first music block even on small endpoints.
+		block := len(buf) / d.ch
+		for range min(6, int(d.frames)/block-1) {
 			if err := d.write(buf); err != nil {
 				return time.Time{}, err
 			}
 		}
 	}
-	var padding uint32
-	if hr := comCall(d.client, 6, uintptr(unsafe.Pointer(&padding))); failed(hr) {
-		return time.Time{}, hresult("IAudioClient.GetCurrentPadding", hr)
-	}
-	if padding > d.frames {
-		return time.Now(), nil
-	}
-	at := time.Now().Add(frames(int64(padding), d.rate))
-	if d.sent == 0 {
-		return at, nil
+	at, err := d.paddingTime()
+	if err != nil || d.sent == 0 {
+		return at, err
 	}
 	var clock uintptr
 	if hr := comCall(d.client, 14, uintptr(unsafe.Pointer(&iidIAudioClock)), uintptr(unsafe.Pointer(&clock))); failed(hr) || clock == 0 {
@@ -329,15 +323,23 @@ func (d *wasapiDevice) nextWriteTime(buf []float32) (time.Time, error) {
 		return at, nil
 	}
 	deadline := time.Now().Add(min(40*time.Millisecond, time.Until(at)-10*time.Millisecond))
+	var hr uintptr
 	for {
-		hr := comCall(clock, 4, uintptr(unsafe.Pointer(&pos)), uintptr(unsafe.Pointer(&stamp)))
-		if hr == 0 && pos != 0 {
+		hr = comCall(clock, 4, uintptr(unsafe.Pointer(&pos)), uintptr(unsafe.Pointer(&stamp)))
+		if (hr == 0 && pos != 0) || failed(hr) || !cold || !time.Now().Before(deadline) {
 			break
 		}
-		if failed(hr) || !cold || time.Now().After(deadline) {
-			return at, nil
-		}
 		time.Sleep(time.Millisecond)
+	}
+	// The endpoint may have stalled or drained during the clock probe.
+	if cold {
+		at, err = d.paddingTime()
+		if err != nil {
+			return time.Time{}, err
+		}
+	}
+	if hr != 0 || pos == 0 {
+		return at, nil
 	}
 	when := qpcTime(stamp)
 	if when.IsZero() {
@@ -346,6 +348,17 @@ func (d *wasapiDevice) nextWriteTime(buf []float32) (time.Time, error) {
 	// Position and frequency share device units, which may be bytes or frames.
 	// After an underrun the device can have advanced beyond submitted PCM.
 	return wasapiPresentation(at, when, d.sent, d.rate, pos, freq), nil
+}
+
+func (d *wasapiDevice) paddingTime() (time.Time, error) {
+	var padding uint32
+	if hr := comCall(d.client, 6, uintptr(unsafe.Pointer(&padding))); failed(hr) {
+		return time.Time{}, hresult("IAudioClient.GetCurrentPadding", hr)
+	}
+	if padding > d.frames {
+		return time.Now(), nil
+	}
+	return time.Now().Add(frames(int64(padding), d.rate)), nil
 }
 
 func wasapiPresentation(fallback, when time.Time, sent int64, rate int, pos, freq uint64) time.Time {

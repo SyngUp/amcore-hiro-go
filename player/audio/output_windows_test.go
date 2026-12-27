@@ -112,3 +112,72 @@ func TestWASAPIDeviceClockProjection(t *testing.T) {
 		t.Fatal("an underrun discarded the padding estimate")
 	}
 }
+
+// Model a shared endpoint that starts consuming audio before its device
+// clock becomes available. The first music buffer must still fit and the
+// fallback has to use the remaining padding at the end of the probe.
+func TestWASAPIColdClockFallback(t *testing.T) {
+	type object struct{ methods *[15]uintptr }
+	var pin runtime.Pinner
+	defer pin.Unpin()
+	makeObject := func() uintptr {
+		o := &object{new([15]uintptr)}
+		pin.Pin(o)
+		pin.Pin(o.methods)
+		return uintptr(unsafe.Pointer(o))
+	}
+	client, render, clock := makeObject(), makeObject(), makeObject()
+	methods := func(p uintptr) *[15]uintptr { return (*object)(native(p)).methods }
+	const block = 480
+	var buf [block * 2]float32
+	pin.Pin(&buf)
+	var pending, writes, queries int
+	var sampled time.Time
+	methods(client)[6] = syscall.NewCallback(func(this, dst uintptr) uintptr {
+		*(*uint32)(native(dst)) = uint32(pending)
+		sampled = time.Now()
+		return 0
+	})
+	methods(client)[14] = syscall.NewCallback(func(this, iid, dst uintptr) uintptr {
+		*(*uintptr)(native(dst)) = clock
+		return 0
+	})
+	methods(render)[3] = syscall.NewCallback(func(this, count, dst uintptr) uintptr {
+		*(*uintptr)(native(dst)) = uintptr(unsafe.Pointer(&buf[0]))
+		return 0
+	})
+	methods(render)[4] = syscall.NewCallback(func(this, count, flags uintptr) uintptr {
+		writes++
+		pending += int(count)
+		return 0
+	})
+	methods(clock)[2] = syscall.NewCallback(func(uintptr) uintptr { return 0 })
+	methods(clock)[3] = syscall.NewCallback(func(this, dst uintptr) uintptr {
+		*(*uint64)(native(dst)) = 48000
+		return 0
+	})
+	methods(clock)[4] = syscall.NewCallback(func(this, pos, stamp uintptr) uintptr {
+		queries++
+		pending = block
+		if queries == 1 {
+			return 0 // still at position zero
+		}
+		return 0x80004005 // no usable clock
+	})
+	for _, blocks := range []int{1, 4, 25} {
+		pending, writes, queries = 0, 0, 0
+		d := &wasapiDevice{client: client, render: render, pinned: true, ch: 2, rate: 48000, frames: uint32(blocks * block)}
+		at, err := d.nextWriteTime(make([]float32, block*2))
+		if err != nil || writes >= blocks {
+			t.Errorf("%d blocks: silent writes=%d, err=%v", blocks, writes, err)
+			continue
+		}
+		if blocks > 1 && queries == 0 {
+			t.Errorf("%d blocks: skipped device clock", blocks)
+		}
+		delay := frames(int64(pending), d.rate)
+		if at.Before(sampled.Add(delay)) || at.After(time.Now().Add(delay)) {
+			t.Errorf("%d blocks: used stale padding, projected %v for %v queued", blocks, at.Sub(sampled), delay)
+		}
+	}
+}
