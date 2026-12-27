@@ -182,6 +182,8 @@ jobs:
         with:
           phase: wait
           save: 'false'
+      - name: Check retry behavior on a small Go workspace
+        run: bash scripts/test-ci-rerun.sh
       - name: Test all modules with -race in parallel (workspace)
         env:
           CI_RERUN_FAILS: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '1' || '0' }}
