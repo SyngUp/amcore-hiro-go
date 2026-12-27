@@ -19,14 +19,16 @@ import (
 )
 
 const (
-	replayMinYear           = 2015
-	replayMaxYear           = 2999
-	replayMaxSongsViewLimit = 100
-	replayMaxOtherViewLimit = 30
-	replayShareWidth        = 1080
-	replayShareHeight       = 1920
-	replayShareFormat       = "png"
-	replayNextURLPathPrefix = "/v1/me/music-summaries/"
+	replayMinYear                        = 2015
+	replayMaxYear                        = 2999
+	replayMaxSongsViewLimit              = 100
+	replayMaxOtherViewLimit              = 30
+	replayShareWidth                     = 1080
+	replayShareHeight                    = 1920
+	replayShareFormat                    = "png"
+	replayNextURLPathPrefix              = "/v1/me/music-summaries/"
+	replayPrivatePlaylistBatchSize       = 25
+	replayPrivatePlaylistFallbackWorkers = 4
 )
 
 // ReplayOptions configures Replay summary and index requests.
@@ -210,6 +212,7 @@ type ReplayPlaylistRef struct {
 	ArtworkColors    ampapi.ArtworkColors
 	SuperHeroWideURL string
 	SuperHeroTallURL string
+	SquareVideoURL   string
 	WideVideoURL     string
 	TallVideoURL     string
 	VideoPreviewURL  string
@@ -746,6 +749,7 @@ func (c *Client) ReplayYear(ctx context.Context, mediaUserToken string, year int
 	if hiErr != nil {
 		if isDowngradableHighlightsError(hiErr) {
 			page.HighlightsPartial = true
+			c.enrichReplayPrivatePlaylists(ctx, mediaUserToken, opts.Storefront, lang, replayPeriodPlaylistEntries(&page))
 			return page, nil
 		}
 		return ReplayPeriod{}, hiErr
@@ -755,11 +759,14 @@ func (c *Client) ReplayYear(ctx context.Context, mediaUserToken string, year int
 	if err != nil {
 		if errors.Is(err, ErrReplayUnavailable) {
 			page.HighlightsPartial = true
+			c.enrichReplayPrivatePlaylists(ctx, mediaUserToken, opts.Storefront, lang, replayPeriodPlaylistEntries(&page))
 			return page, nil
 		}
 		return ReplayPeriod{}, err
 	}
-	return mergeReplayPeriods(page, highlights), nil
+	out := mergeReplayPeriods(page, highlights)
+	c.enrichReplayPrivatePlaylists(ctx, mediaUserToken, opts.Storefront, lang, replayPeriodPlaylistEntries(&out))
+	return out, nil
 }
 
 // ReplayMonth fetches one monthly Replay summary (/v1/me/music-summaries/month-{Y}-{M}).
@@ -797,7 +804,8 @@ func (c *Client) ReplayMonth(ctx context.Context, mediaUserToken string, year, m
 		"limit[top-stations]":                    {"10"},
 		"limit[" + milestoneView + "]":           {"25"},
 	}
-	if lang := c.resolveReplayLanguage(ctx, opts.Language, opts.Storefront); lang != "" {
+	lang := c.resolveReplayLanguage(ctx, opts.Language, opts.Storefront)
+	if lang != "" {
 		params.Set("l", lang)
 	}
 
@@ -810,7 +818,12 @@ func (c *Client) ReplayMonth(ctx context.Context, mediaUserToken string, year, m
 	}, &doc); err != nil {
 		return ReplayPeriod{}, err
 	}
-	return parseReplayPeriod(&doc)
+	out, err := parseReplayPeriod(&doc)
+	if err != nil {
+		return ReplayPeriod{}, err
+	}
+	c.enrichReplayPrivatePlaylists(ctx, mediaUserToken, opts.Storefront, lang, replayPeriodPlaylistEntries(&out))
+	return out, nil
 }
 
 // ReplayAllTime fetches the user's All-Time Replay summary (/v1/me/music-summaries/all-time).
@@ -834,7 +847,8 @@ func (c *Client) ReplayAllTime(ctx context.Context, mediaUserToken string, opts 
 		"limit[top-albums]":                {"10"},
 		"limit[top-artists]":               {"10"},
 	}
-	if lang := c.resolveReplayLanguage(ctx, opts.Language, opts.Storefront); lang != "" {
+	lang := c.resolveReplayLanguage(ctx, opts.Language, opts.Storefront)
+	if lang != "" {
 		params.Set("l", lang)
 	}
 
@@ -847,7 +861,12 @@ func (c *Client) ReplayAllTime(ctx context.Context, mediaUserToken string, opts 
 	}, &doc); err != nil {
 		return ReplayPeriod{}, err
 	}
-	return parseReplayPeriod(&doc)
+	out, err := parseReplayPeriod(&doc)
+	if err != nil {
+		return ReplayPeriod{}, err
+	}
+	c.enrichReplayPrivatePlaylists(ctx, mediaUserToken, opts.Storefront, lang, replayPeriodPlaylistEntries(&out))
+	return out, nil
 }
 
 // ReplayViewPage fetches one paginated page of a Replay view
@@ -959,6 +978,9 @@ func (c *Client) ReplayViewPage(ctx context.Context, mediaUserToken, periodID, v
 		return out, nil
 	}
 	out.Items = doc.parseViewEntries(doc.Data, effectiveOffset)
+	if view == "top-playlists" {
+		c.enrichReplayPrivatePlaylists(ctx, mediaUserToken, opts.Storefront, params.Get("l"), replayEntryPointers(out.Items))
+	}
 	return out, nil
 }
 
@@ -1079,6 +1101,241 @@ func (c *Client) ReplayShareAsset(ctx context.Context, mediaUserToken, periodID 
 		Width:       replayShareWidth,
 		Height:      replayShareHeight,
 	}, nil
+}
+
+// ---------------------------------------------------------------------------
+// Private Playlist Artwork Enrichment
+// ---------------------------------------------------------------------------
+
+type replayPlaylistArtwork struct {
+	URL    string
+	Colors ampapi.ArtworkColors
+}
+
+type replayCatalogPlaylistWire struct {
+	ID         string `json:"id"`
+	Attributes struct {
+		Artwork *replayArtwork `json:"artwork"`
+	} `json:"attributes"`
+	Relationships struct {
+		Library struct {
+			Data []struct {
+				Attributes struct {
+					Artwork *replayArtwork `json:"artwork"`
+				} `json:"attributes"`
+			} `json:"data"`
+		} `json:"library"`
+	} `json:"relationships"`
+}
+
+type replayCatalogPlaylistDoc struct {
+	Data []replayCatalogPlaylistWire `json:"data"`
+}
+
+func replayPeriodPlaylistEntries(p *ReplayPeriod) []*ReplayEntry {
+	if p == nil {
+		return nil
+	}
+	var out []*ReplayEntry
+	if p.TopPlaylists != nil {
+		out = append(out, replayEntryPointers(p.TopPlaylists.Items)...)
+	}
+	if p.YearComparison != nil {
+		for i := range p.YearComparison.Cards {
+			card := &p.YearComparison.Cards[i]
+			if card.Current != nil {
+				out = append(out, card.Current)
+			}
+			if card.Prior != nil {
+				out = append(out, card.Prior)
+			}
+		}
+	}
+	return out
+}
+
+func replayEntryPointers(items []ReplayEntry) []*ReplayEntry {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]*ReplayEntry, len(items))
+	for i := range items {
+		out[i] = &items[i]
+	}
+	return out
+}
+
+func extractReplayCatalogPlaylistArtwork(pl replayCatalogPlaylistWire) (replayPlaylistArtwork, bool) {
+	for _, lib := range pl.Relationships.Library.Data {
+		if lib.Attributes.Artwork == nil {
+			continue
+		}
+		if u := normalizeReplayArtworkURL(lib.Attributes.Artwork.URL, false); u != "" {
+			return replayPlaylistArtwork{
+				URL:    u,
+				Colors: lib.Attributes.Artwork.colors(),
+			}, true
+		}
+	}
+	if pl.Attributes.Artwork != nil {
+		if u := normalizeReplayArtworkURL(pl.Attributes.Artwork.URL, false); u != "" {
+			return replayPlaylistArtwork{
+				URL:    u,
+				Colors: pl.Attributes.Artwork.colors(),
+			}, true
+		}
+	}
+	return replayPlaylistArtwork{}, false
+}
+
+// enrichReplayPrivatePlaylists performs best-effort artwork resolution for
+// user-created (pl.u-*) playlists whose Replay summary entries omit artwork.
+// It queries /v1/catalog/{storefront}/playlists?ids=...&include=library in
+// chunks of 25 and falls back to bounded per-ID lookups for any unresolved IDs.
+// Errors are never propagated to the caller; work stops early on ctx cancellation.
+func (c *Client) enrichReplayPrivatePlaylists(ctx context.Context, mediaUserToken, storefront, lang string, entries []*ReplayEntry) {
+	sf := strings.ToLower(strings.TrimSpace(storefront))
+	if c == nil || c.api == nil || sf == "" || !ampapi.ValidStorefront(sf) || strings.TrimSpace(mediaUserToken) == "" || ctx.Err() != nil {
+		return
+	}
+
+	byID := make(map[string][]*ReplayEntry)
+	ids := make([]string, 0)
+	for _, entry := range entries {
+		if entry == nil {
+			continue
+		}
+		id := strings.TrimSpace(entry.Item.ID)
+		if !strings.HasPrefix(id, "pl.u-") || strings.TrimSpace(entry.Item.ArtworkURL) != "" {
+			continue
+		}
+		if _, seen := byID[id]; !seen {
+			ids = append(ids, id)
+		}
+		byID[id] = append(byID[id], entry)
+	}
+	if len(ids) == 0 {
+		return
+	}
+
+	lang = strings.TrimSpace(lang)
+	resolved := make(map[string]replayPlaylistArtwork, len(ids))
+
+	for start := 0; start < len(ids); start += replayPrivatePlaylistBatchSize {
+		if ctx.Err() != nil {
+			break
+		}
+		chunk := ids[start:min(start+replayPrivatePlaylistBatchSize, len(ids))]
+		params := url.Values{
+			"ids":     {strings.Join(chunk, ",")},
+			"include": {"library"},
+		}
+		if lang != "" {
+			params.Set("l", lang)
+		}
+		var doc replayCatalogPlaylistDoc
+		if err := c.api.DoJSON(ctx, ampapi.RequestOptions{
+			Method:         http.MethodGet,
+			PathOrURL:      fmt.Sprintf("/v1/catalog/%s/playlists", sf),
+			Query:          params,
+			MediaUserToken: mediaUserToken,
+		}, &doc); err != nil {
+			continue
+		}
+		for _, pl := range doc.Data {
+			plID := strings.TrimSpace(pl.ID)
+			if _, want := byID[plID]; !want {
+				continue
+			}
+			if art, ok := extractReplayCatalogPlaylistArtwork(pl); ok {
+				resolved[plID] = art
+			}
+		}
+	}
+
+	if ctx.Err() == nil {
+		unresolved := make([]string, 0, max(0, len(ids)-len(resolved)))
+		for _, id := range ids {
+			if _, ok := resolved[id]; !ok {
+				unresolved = append(unresolved, id)
+			}
+		}
+		if len(unresolved) > 0 {
+			results := make([]replayPlaylistArtwork, len(unresolved))
+			workers := min(replayPrivatePlaylistFallbackWorkers, len(unresolved))
+			jobs := make(chan int, len(unresolved))
+			for i := range unresolved {
+				jobs <- i
+			}
+			close(jobs)
+
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for range workers {
+				go func() {
+					defer wg.Done()
+					for idx := range jobs {
+						if ctx.Err() != nil {
+							return
+						}
+						if art, ok := c.fetchSingleReplayPlaylistArtwork(ctx, mediaUserToken, sf, lang, unresolved[idx]); ok {
+							results[idx] = art
+						}
+					}
+				}()
+			}
+			wg.Wait()
+
+			for i, art := range results {
+				if art.URL != "" {
+					resolved[unresolved[i]] = art
+				}
+			}
+		}
+	}
+
+	for _, id := range ids {
+		art, ok := resolved[id]
+		if !ok || art.URL == "" {
+			continue
+		}
+		for _, entry := range byID[id] {
+			entry.Item.ArtworkURL = art.URL
+			if entry.Item.ArtworkColors == (ampapi.ArtworkColors{}) {
+				entry.Item.ArtworkColors = art.Colors
+			}
+		}
+	}
+}
+
+func (c *Client) fetchSingleReplayPlaylistArtwork(ctx context.Context, mediaUserToken, sf, lang, id string) (replayPlaylistArtwork, bool) {
+	params := url.Values{
+		"include": {"library"},
+	}
+	if lang != "" {
+		params.Set("l", lang)
+	}
+	var doc replayCatalogPlaylistDoc
+	if err := c.api.DoJSON(ctx, ampapi.RequestOptions{
+		Method:         http.MethodGet,
+		PathOrURL:      fmt.Sprintf("/v1/catalog/%s/playlists/%s", sf, url.PathEscape(id)),
+		Query:          params,
+		MediaUserToken: mediaUserToken,
+	}, &doc); err != nil {
+		return replayPlaylistArtwork{}, false
+	}
+	for _, pl := range doc.Data {
+		if plID := strings.TrimSpace(pl.ID); plID != "" && plID != id {
+			continue
+		}
+		if art, ok := extractReplayCatalogPlaylistArtwork(pl); ok {
+			return art, true
+		}
+	}
+	if len(doc.Data) > 0 {
+		return extractReplayCatalogPlaylistArtwork(doc.Data[0])
+	}
+	return replayPlaylistArtwork{}, false
 }
 
 // ---------------------------------------------------------------------------
@@ -1939,7 +2196,8 @@ func (d *replayDocument) parsePlaylistRef(rel *replayRelationship) *ReplayPlayli
 			ref.SuperHeroTallURL = normalizeReplayArtworkURL(t.URL, false)
 		}
 	}
-	_, wide, tall, preview := extractEditorialVideos(a.EditorialVideo)
+	square, wide, tall, preview := extractEditorialVideos(a.EditorialVideo)
+	ref.SquareVideoURL = square
 	ref.WideVideoURL = wide
 	ref.TallVideoURL = tall
 	ref.VideoPreviewURL = normalizeReplayArtworkURL(preview, false)
@@ -2160,6 +2418,7 @@ func mergePlaylistRef(page, hi *ReplayPlaylistRef) *ReplayPlaylistRef {
 	}
 	cp.SuperHeroWideURL = firstNonEmpty(cp.SuperHeroWideURL, hi.SuperHeroWideURL)
 	cp.SuperHeroTallURL = firstNonEmpty(cp.SuperHeroTallURL, hi.SuperHeroTallURL)
+	cp.SquareVideoURL = firstNonEmpty(cp.SquareVideoURL, hi.SquareVideoURL)
 	cp.WideVideoURL = firstNonEmpty(cp.WideVideoURL, hi.WideVideoURL)
 	cp.TallVideoURL = firstNonEmpty(cp.TallVideoURL, hi.TallVideoURL)
 	cp.VideoPreviewURL = firstNonEmpty(cp.VideoPreviewURL, hi.VideoPreviewURL)

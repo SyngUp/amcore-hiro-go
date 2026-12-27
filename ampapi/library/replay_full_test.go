@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -945,6 +946,11 @@ func TestReplayArtworkTemplateNormalizationAndTextCleaning(t *testing.T) {
 				want:     "https://is1-ssl.mzstatic.com/image/thumb/share-asset/{w}x{h}bb.png",
 			},
 			{
+				raw:      "https://store-039.blobstore.apple.com/itms2-assets-massilia-039001/Purple221/v4/12/34/56/image?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=abc%2F20261227&X-Amz-Signature=deadbeef",
+				isArtist: false,
+				want:     "https://store-039.blobstore.apple.com/itms2-assets-massilia-039001/Purple221/v4/12/34/56/image?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=abc%2F20261227&X-Amz-Signature=deadbeef",
+			},
+			{
 				raw:      "",
 				isArtist: true,
 				want:     "",
@@ -1093,6 +1099,502 @@ func TestReplayArtworkTemplateNormalizationAndTextCleaning(t *testing.T) {
 		if got.YearComparison == nil || got.YearComparison.Title != "年度 对比" ||
 			len(got.YearComparison.Cards) != 1 || got.YearComparison.Cards[0].Title != "最爱歌曲 比较" {
 			t.Fatalf("unexpected YearComparison titles: %+v", got.YearComparison)
+		}
+	})
+}
+
+func TestReplayPlaylistRefSquareVideoAndMerge(t *testing.T) {
+	t.Parallel()
+
+	t.Run("prefers motionSquareVideo1x1 over motionDetailSquare without mixing WideVideoURL", func(t *testing.T) {
+		t.Parallel()
+		const payload = `{
+			"data": [{"id":"year-2026","type":"music-summaries"}],
+			"resources": {
+				"music-summaries": {
+					"year-2026": {
+						"id":"year-2026","type":"music-summaries",
+						"attributes":{"period":"year","year":2026,"name":"2026"},
+						"relationships":{"playlist":{"data":[{"id":"pl.rp-2026","type":"playlists"}]}}
+					}
+				},
+				"playlists": {
+					"pl.rp-2026": {
+						"id":"pl.rp-2026","type":"playlists",
+						"attributes":{
+							"name":"Replay 2026",
+							"playlistType":"replay",
+							"editorialVideo":{
+								"motionSquareVideo1x1":{"video":"https://vid/sq-1x1.m3u8","previewFrame":{"url":"https://img/sq/{w}x{h}{c}.{f}"}},
+								"motionDetailSquare":{"video":"https://vid/sq-detail.m3u8","previewFrame":{"url":"https://img/detail/{w}x{h}{c}.{f}"}},
+								"motionWideVideo21x9":{"video":"https://vid/wide-21x9.m3u8","previewFrame":{"url":"https://img/wide/{w}x{h}{c}.{f}"}},
+								"motionTallVideo3x4":{"video":"https://vid/tall-3x4.m3u8"}
+							}
+						}
+					}
+				}
+			}
+		}`
+		var doc replayDocument
+		if err := json.Unmarshal([]byte(payload), &doc); err != nil {
+			t.Fatal(err)
+		}
+		got, err := parseReplayPeriod(&doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Playlist == nil {
+			t.Fatal("expected non-nil Playlist")
+		}
+		if got.Playlist.SquareVideoURL != "https://vid/sq-1x1.m3u8" {
+			t.Errorf("SquareVideoURL = %q, want motionSquareVideo1x1 URL", got.Playlist.SquareVideoURL)
+		}
+		if got.Playlist.WideVideoURL != "https://vid/wide-21x9.m3u8" {
+			t.Errorf("WideVideoURL = %q, want motionWideVideo21x9 URL", got.Playlist.WideVideoURL)
+		}
+		if got.Playlist.TallVideoURL != "https://vid/tall-3x4.m3u8" {
+			t.Errorf("TallVideoURL = %q, want motionTallVideo3x4 URL", got.Playlist.TallVideoURL)
+		}
+		if got.Playlist.VideoPreviewURL != "https://img/sq/{w}x{h}bb.jpg" {
+			t.Errorf("VideoPreviewURL = %q, want normalized square preview frame", got.Playlist.VideoPreviewURL)
+		}
+	})
+
+	t.Run("falls back to motionDetailSquare when motionSquareVideo1x1 is absent", func(t *testing.T) {
+		t.Parallel()
+		const payload = `{
+			"data": [{"id":"year-2026","type":"music-summaries"}],
+			"resources": {
+				"music-summaries": {
+					"year-2026": {
+						"id":"year-2026","type":"music-summaries",
+						"attributes":{"period":"year","year":2026,"name":"2026"},
+						"relationships":{"playlist":{"data":[{"id":"pl.rp-2026","type":"playlists"}]}}
+					}
+				},
+				"playlists": {
+					"pl.rp-2026": {
+						"id":"pl.rp-2026","type":"playlists",
+						"attributes":{
+							"name":"Replay 2026",
+							"editorialVideo":{
+								"motionDetailSquare":{"video":"https://vid/sq-detail.m3u8"},
+								"motionWideVideo21x9":{"video":"https://vid/wide-21x9.m3u8"}
+							}
+						}
+					}
+				}
+			}
+		}`
+		var doc replayDocument
+		if err := json.Unmarshal([]byte(payload), &doc); err != nil {
+			t.Fatal(err)
+		}
+		got, err := parseReplayPeriod(&doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Playlist == nil || got.Playlist.SquareVideoURL != "https://vid/sq-detail.m3u8" || got.Playlist.WideVideoURL != "https://vid/wide-21x9.m3u8" {
+			t.Fatalf("unexpected playlist videos: %+v", got.Playlist)
+		}
+	})
+
+	t.Run("mergePlaylistRef preserves SquareVideoURL independently from WideVideoURL", func(t *testing.T) {
+		t.Parallel()
+		pageOnlyWide := &ReplayPlaylistRef{
+			ID:           "pl.rp-2026",
+			WideVideoURL: "https://vid/wide-21x9.m3u8",
+		}
+		hiOnlySquare := &ReplayPlaylistRef{
+			ID:             "pl.rp-2026",
+			SquareVideoURL: "https://vid/sq-1x1.m3u8",
+			TallVideoURL:   "https://vid/tall-3x4.m3u8",
+		}
+		merged := mergePlaylistRef(pageOnlyWide, hiOnlySquare)
+		if merged.SquareVideoURL != "https://vid/sq-1x1.m3u8" || merged.WideVideoURL != "https://vid/wide-21x9.m3u8" || merged.TallVideoURL != "https://vid/tall-3x4.m3u8" {
+			t.Fatalf("unexpected merged playlist videos: %+v", merged)
+		}
+
+		// Page SquareVideoURL takes precedence over Highlights SquareVideoURL.
+		pageWithSquare := &ReplayPlaylistRef{
+			ID:             "pl.rp-2026",
+			SquareVideoURL: "https://vid/page-sq.m3u8",
+			WideVideoURL:   "https://vid/page-wide.m3u8",
+		}
+		mergedPref := mergePlaylistRef(pageWithSquare, hiOnlySquare)
+		if mergedPref.SquareVideoURL != "https://vid/page-sq.m3u8" || mergedPref.WideVideoURL != "https://vid/page-wide.m3u8" {
+			t.Fatalf("expected page SquareVideoURL precedence, got %+v", mergedPref)
+		}
+
+		// WideVideoURL alone must never spill into SquareVideoURL.
+		wideOnly := mergePlaylistRef(pageOnlyWide, &ReplayPlaylistRef{ID: "pl.rp-2026"})
+		if wideOnly.SquareVideoURL != "" || wideOnly.WideVideoURL != "https://vid/wide-21x9.m3u8" {
+			t.Fatalf("unexpected cross-contamination between wide and square video URLs: %+v", wideOnly)
+		}
+	})
+}
+
+func TestReplayPrivatePlaylistArtworkEnrichment(t *testing.T) {
+	t.Parallel()
+
+	const signedBlobURL = "https://store-039.blobstore.apple.com/itms2-assets-massilia-039001/Purple221/v4/aa/bb/cc/image?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=cred%2F20261227&X-Amz-Signature=deadbeef01"
+	const signedPriorURL = "https://store-040.blobstore.apple.com/itms2-assets-massilia-040001/Purple221/v4/dd/ee/ff/image?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=cafebabe02"
+
+	t.Run("ReplayYear batch enriches TopPlaylists and YearComparison preserving signed URLs and skipping existing art", func(t *testing.T) {
+		t.Parallel()
+		var (
+			batchCalls  atomic.Int32
+			singleCalls atomic.Int32
+			gotBatchIDs string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/storefronts/us":
+				io.WriteString(w, `{"data":[{"id":"us","attributes":{"name":"United States","defaultLanguageTag":"en-US","supportedLanguageTags":["en-US"]}}]}`)
+			case "/v1/me/music-summaries/year-2026":
+				if r.URL.Query().Get("format[resources]") == "map" {
+					io.WriteString(w, `{
+						"data": [{"id":"year-2026","type":"music-summaries"}],
+						"resources": {
+							"music-summaries": {
+								"year-2026": {
+									"id":"year-2026","type":"music-summaries",
+									"attributes":{"period":"year","year":2026,"name":"2026","listenTimeInMinutes":9000},
+									"views": {
+										"top-playlists": {
+											"attributes":{"title":"Top Playlists"},
+											"meta":{"count":4},
+											"data":[
+												{"id":"sum-pl-blob","type":"playlist-period-summaries"},
+												{"id":"sum-pl-cat","type":"playlist-period-summaries"},
+												{"id":"sum-pl-existing","type":"playlist-period-summaries"},
+												{"id":"sum-pl-rp","type":"playlist-period-summaries"}
+											]
+										},
+										"year-summary-comparison": {
+											"attributes":{"title":"Compare","year":"2026","priorYear":"2025"},
+											"meta":{"comparisonOrder":[{"type":"playlist-period-summaries","title":"Top Playlist"}]},
+											"data":[
+												{"id":"sum-pl-blob","type":"playlist-period-summaries"},
+												{"id":"sum-pl-prior","type":"playlist-period-summaries"}
+											]
+										}
+									}
+								}
+							},
+							"playlist-period-summaries": {
+								"sum-pl-blob":     {"id":"sum-pl-blob","type":"playlist-period-summaries","attributes":{"year":"2026","listenTimeInMinutes":600},"relationships":{"playlist":{"data":[{"id":"pl.u-blob","type":"playlists"}]}}},
+								"sum-pl-cat":      {"id":"sum-pl-cat","type":"playlist-period-summaries","attributes":{"year":"2026","listenTimeInMinutes":400},"relationships":{"playlist":{"data":[{"id":"pl.u-catfallback","type":"playlists"}]}}},
+								"sum-pl-existing": {"id":"sum-pl-existing","type":"playlist-period-summaries","attributes":{"year":"2026","listenTimeInMinutes":300},"relationships":{"playlist":{"data":[{"id":"pl.u-existing","type":"playlists"}]}}},
+								"sum-pl-rp":       {"id":"sum-pl-rp","type":"playlist-period-summaries","attributes":{"year":"2026","listenTimeInMinutes":200},"relationships":{"playlist":{"data":[{"id":"pl.rp-2026","type":"playlists"}]}}},
+								"sum-pl-prior":    {"id":"sum-pl-prior","type":"playlist-period-summaries","attributes":{"year":"2025","listenTimeInMinutes":500},"relationships":{"playlist":{"data":[{"id":"pl.u-prior","type":"playlists"}]}}}
+							},
+							"playlists": {
+								"pl.u-blob":        {"id":"pl.u-blob","type":"playlists","attributes":{"name":"My Blob Mix","playlistType":"user-shared"}},
+								"pl.u-catfallback": {"id":"pl.u-catfallback","type":"playlists","attributes":{"name":"Catalog Fallback Mix","playlistType":"user-shared"}},
+								"pl.u-existing":    {"id":"pl.u-existing","type":"playlists","attributes":{"name":"Already Covered","playlistType":"user-shared","artwork":{"url":"https://img/existing","bgColor":"aaaaaa"}}},
+								"pl.rp-2026":       {"id":"pl.rp-2026","type":"playlists","attributes":{"name":"Replay 2026","playlistType":"replay"}},
+								"pl.u-prior":       {"id":"pl.u-prior","type":"playlists","attributes":{"name":"Prior Year Mix","playlistType":"user-shared"}}
+							}
+						}
+					}`)
+					return
+				}
+				// Highlights payload omits top-playlists artwork too.
+				io.WriteString(w, `{"data":[{"id":"year-2026","type":"music-summaries","attributes":{"period":"year","year":2026,"name":"2026"}}]}`)
+			case "/v1/catalog/us/playlists":
+				batchCalls.Add(1)
+				if r.Header.Get("Media-User-Token") != "mut-token" {
+					t.Errorf("missing Media-User-Token on batch playlist lookup: %q", r.Header.Get("Media-User-Token"))
+				}
+				q := r.URL.Query()
+				if q.Get("include") != "library" || q.Get("l") != "en-US" {
+					t.Errorf("unexpected batch playlist query: %s", r.URL.RawQuery)
+				}
+				gotBatchIDs = q.Get("ids")
+				fmt.Fprintf(w, `{
+					"data": [
+						{
+							"id": "pl.u-blob",
+							"attributes": {"artwork": {"url": "https://img/catalog-should-not-win/{w}x{h}{c}.{f}", "bgColor": "999999"}},
+							"relationships": {"library": {"data": [{"attributes": {"artwork": {"url": %q, "bgColor": "112233", "textColor1": "ffffff"}}}]}}
+						},
+						{
+							"id": "pl.u-catfallback",
+							"attributes": {"artwork": {"url": "https://is1-ssl.mzstatic.com/image/thumb/Music221/{w}x{h}{c}.{f}", "bgColor": "445566"}},
+							"relationships": {"library": {"data": []}}
+						},
+						{
+							"id": "pl.u-prior",
+							"relationships": {"library": {"data": [{"attributes": {"artwork": {"url": %q, "bgColor": "223344"}}}]}}
+						}
+					]
+				}`, signedBlobURL, signedPriorURL)
+			default:
+				if strings.HasPrefix(r.URL.Path, "/v1/catalog/us/playlists/") {
+					singleCalls.Add(1)
+				}
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		c := newTestLibraryClient(t, srv.URL)
+		got, err := c.ReplayYear(t.Context(), "mut-token", 2026, ReplayOptions{Storefront: "US", Language: "en-US"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if batchCalls.Load() != 1 || singleCalls.Load() != 0 {
+			t.Fatalf("expected 1 batch call and 0 single calls, got batch=%d single=%d", batchCalls.Load(), singleCalls.Load())
+		}
+		if gotBatchIDs != "pl.u-blob,pl.u-catfallback,pl.u-prior" {
+			t.Fatalf("batch ids = %q, want deduplicated missing pl.u-* IDs only", gotBatchIDs)
+		}
+		if got.TopPlaylists == nil || len(got.TopPlaylists.Items) != 4 {
+			t.Fatalf("unexpected TopPlaylists: %+v", got.TopPlaylists)
+		}
+		// pl.u-blob: signed URL verbatim + library colors win over catalog fallback.
+		blobItem := got.TopPlaylists.Items[0].Item
+		if blobItem.ArtworkURL != signedBlobURL || blobItem.ArtworkColors.BgColor != "112233" || blobItem.ArtworkColors.TextColor1 != "ffffff" {
+			t.Fatalf("unexpected pl.u-blob item: %+v", blobItem)
+		}
+		// pl.u-catfallback: catalog attributes.artwork normalized + colors.
+		catItem := got.TopPlaylists.Items[1].Item
+		if catItem.ArtworkURL != "https://is1-ssl.mzstatic.com/image/thumb/Music221/{w}x{h}bb.jpg" || catItem.ArtworkColors.BgColor != "445566" {
+			t.Fatalf("unexpected pl.u-catfallback item: %+v", catItem)
+		}
+		// pl.u-existing: untouched.
+		existingItem := got.TopPlaylists.Items[2].Item
+		if existingItem.ArtworkURL != "https://img/existing" || existingItem.ArtworkColors.BgColor != "aaaaaa" {
+			t.Fatalf("pl.u-existing should remain untouched: %+v", existingItem)
+		}
+		// pl.rp-2026: skipped.
+		if got.TopPlaylists.Items[3].Item.ArtworkURL != "" {
+			t.Fatalf("pl.rp-2026 should not be enriched: %+v", got.TopPlaylists.Items[3].Item)
+		}
+		// YearComparison cards (Current=pl.u-blob deduplicated, Prior=pl.u-prior).
+		if got.YearComparison == nil || len(got.YearComparison.Cards) != 1 {
+			t.Fatalf("unexpected YearComparison: %+v", got.YearComparison)
+		}
+		card := got.YearComparison.Cards[0]
+		if card.Current == nil || card.Current.Item.ArtworkURL != signedBlobURL || card.Current.Item.ArtworkColors.BgColor != "112233" {
+			t.Fatalf("unexpected YearComparison Current: %+v", card.Current)
+		}
+		if card.Prior == nil || card.Prior.Item.ArtworkURL != signedPriorURL || card.Prior.Item.ArtworkColors.BgColor != "223344" {
+			t.Fatalf("unexpected YearComparison Prior: %+v", card.Prior)
+		}
+	})
+
+	t.Run("ReplayViewPage top-playlists falls back to bounded per-ID lookup when batch fails", func(t *testing.T) {
+		t.Parallel()
+		var (
+			batchCalls  atomic.Int32
+			inFlight    atomic.Int32
+			maxInFlight atomic.Int32
+			mu          sync.Mutex
+			singleHits  []string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/storefronts/jp":
+				io.WriteString(w, `{"data":[{"id":"jp","attributes":{"name":"Japan","defaultLanguageTag":"ja-JP","supportedLanguageTags":["ja-JP"]}}]}`)
+			case "/v1/me/music-summaries/year-2026/view/top-playlists":
+				io.WriteString(w, `{
+					"data": [
+						{"id":"p1","type":"playlist-period-summaries","attributes":{"playCount":50},"relationships":{"playlist":{"data":[{"id":"pl.u-1","type":"playlists","attributes":{"name":"P1"}}]}} },
+						{"id":"p2","type":"playlist-period-summaries","attributes":{"playCount":40},"relationships":{"playlist":{"data":[{"id":"pl.u-2","type":"playlists","attributes":{"name":"P2"}}]}} },
+						{"id":"p3","type":"playlist-period-summaries","attributes":{"playCount":30},"relationships":{"playlist":{"data":[{"id":"pl.u-3","type":"playlists","attributes":{"name":"P3"}}]}} },
+						{"id":"p4","type":"playlist-period-summaries","attributes":{"playCount":20},"relationships":{"playlist":{"data":[{"id":"pl.u-4","type":"playlists","attributes":{"name":"P4"}}]}} },
+						{"id":"p5","type":"playlist-period-summaries","attributes":{"playCount":10},"relationships":{"playlist":{"data":[{"id":"pl.u-5","type":"playlists","attributes":{"name":"P5"}}]}} },
+						{"id":"p6","type":"playlist-period-summaries","attributes":{"playCount":5}, "relationships":{"playlist":{"data":[{"id":"pl.u-deleted","type":"playlists","attributes":{"name":"Deleted"}}]}} }
+					]
+				}`)
+			case "/v1/catalog/jp/playlists":
+				batchCalls.Add(1)
+				// Whole batch rejected because pl.u-deleted no longer exists.
+				w.WriteHeader(http.StatusNotFound)
+				io.WriteString(w, `{"errors":[{"status":"404","title":"Resource Not Found"}]}`)
+			default:
+				if id, ok := strings.CutPrefix(r.URL.Path, "/v1/catalog/jp/playlists/"); ok {
+					cur := inFlight.Add(1)
+					for {
+						prev := maxInFlight.Load()
+						if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+							break
+						}
+					}
+					time.Sleep(15 * time.Millisecond)
+					inFlight.Add(-1)
+
+					if r.URL.Query().Get("include") != "library" || r.Header.Get("Media-User-Token") != "mut-token" {
+						t.Errorf("unexpected per-ID request: path=%s query=%s token=%q", r.URL.Path, r.URL.RawQuery, r.Header.Get("Media-User-Token"))
+					}
+					mu.Lock()
+					singleHits = append(singleHits, id)
+					mu.Unlock()
+
+					if id == "pl.u-deleted" {
+						w.WriteHeader(http.StatusNotFound)
+						io.WriteString(w, `{"errors":[{"status":"404"}]}`)
+						return
+					}
+					artURL := fmt.Sprintf("https://store-039.blobstore.apple.com/assets/%s/image?X-Amz-Signature=sig-%s", id, id)
+					fmt.Fprintf(w, `{"data":[{"id":%q,"relationships":{"library":{"data":[{"attributes":{"artwork":{"url":%q,"bgColor":"102030"}}}]}}}]}`, id, artURL)
+					return
+				}
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		c := newTestLibraryClient(t, srv.URL)
+		view, err := c.ReplayViewPage(t.Context(), "mut-token", "year-2026", "top-playlists", ReplayViewOptions{
+			Storefront: "jp",
+			Language:   "ja-JP",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if batchCalls.Load() != 1 {
+			t.Fatalf("expected 1 failed batch call, got %d", batchCalls.Load())
+		}
+		if maxInFlight.Load() > replayPrivatePlaylistFallbackWorkers {
+			t.Fatalf("per-ID fallback concurrency %d exceeded cap %d", maxInFlight.Load(), replayPrivatePlaylistFallbackWorkers)
+		}
+		if len(singleHits) != 6 {
+			t.Fatalf("expected 6 per-ID fallback calls, got %d (%v)", len(singleHits), singleHits)
+		}
+		if len(view.Items) != 6 {
+			t.Fatalf("expected 6 items, got %d", len(view.Items))
+		}
+		for i := range 5 {
+			wantID := fmt.Sprintf("pl.u-%d", i+1)
+			wantURL := fmt.Sprintf("https://store-039.blobstore.apple.com/assets/%s/image?X-Amz-Signature=sig-%s", wantID, wantID)
+			if view.Items[i].Item.ArtworkURL != wantURL || view.Items[i].Item.ArtworkColors.BgColor != "102030" {
+				t.Errorf("item[%d] (%s) = %+v, want URL %q", i, wantID, view.Items[i].Item, wantURL)
+			}
+		}
+		if view.Items[5].Item.ArtworkURL != "" {
+			t.Errorf("deleted playlist should retain empty artwork URL, got %q", view.Items[5].Item.ArtworkURL)
+		}
+	})
+
+	t.Run("partial batch resolves only remaining missing IDs via per-ID fallback and chunks >25 IDs", func(t *testing.T) {
+		t.Parallel()
+		var (
+			mu         sync.Mutex
+			batchSizes []int
+			singleIDs  []string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/me/music-summaries/year-2026/view/top-playlists":
+				var items []string
+				for i := 1; i <= 27; i++ {
+					items = append(items, fmt.Sprintf(`{"id":"s%d","type":"playlist-period-summaries","attributes":{"playCount":%d},"relationships":{"playlist":{"data":[{"id":"pl.u-%02d","type":"playlists","attributes":{"name":"Mix %d"}}]}}}`, i, 100-i, i, i))
+				}
+				fmt.Fprintf(w, `{"data":[%s]}`, strings.Join(items, ","))
+			case "/v1/catalog/us/playlists":
+				ids := strings.Split(r.URL.Query().Get("ids"), ",")
+				mu.Lock()
+				batchSizes = append(batchSizes, len(ids))
+				mu.Unlock()
+				var data []string
+				for _, id := range ids {
+					// Leave pl.u-03 without library/catalog artwork so only it falls back.
+					if id == "pl.u-03" {
+						data = append(data, fmt.Sprintf(`{"id":%q,"relationships":{"library":{"data":[]}}}`, id))
+						continue
+					}
+					data = append(data, fmt.Sprintf(`{"id":%q,"relationships":{"library":{"data":[{"attributes":{"artwork":{"url":"https://img/batch/%s"}}}]}}}`, id, id))
+				}
+				fmt.Fprintf(w, `{"data":[%s]}`, strings.Join(data, ","))
+			default:
+				if id, ok := strings.CutPrefix(r.URL.Path, "/v1/catalog/us/playlists/"); ok {
+					mu.Lock()
+					singleIDs = append(singleIDs, id)
+					mu.Unlock()
+					fmt.Fprintf(w, `{"data":[{"id":%q,"relationships":{"library":{"data":[{"attributes":{"artwork":{"url":"https://img/single/%s"}}}]}}}]}`, id, id)
+					return
+				}
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		c := newTestLibraryClient(t, srv.URL)
+		view, err := c.ReplayViewPage(t.Context(), "mut-token", "year-2026", "top-playlists", ReplayViewOptions{
+			Storefront: "us",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(batchSizes, []int{25, 2}) {
+			t.Fatalf("batch chunk sizes = %v, want [25 2]", batchSizes)
+		}
+		if !slices.Equal(singleIDs, []string{"pl.u-03"}) {
+			t.Fatalf("single fallback IDs = %v, want [pl.u-03]", singleIDs)
+		}
+		if view.Items[2].Item.ArtworkURL != "https://img/single/pl.u-03" {
+			t.Fatalf("pl.u-03 artwork = %q, want single fallback URL", view.Items[2].Item.ArtworkURL)
+		}
+		if view.Items[26].Item.ArtworkURL != "https://img/batch/pl.u-27" {
+			t.Fatalf("pl.u-27 artwork = %q, want batch URL", view.Items[26].Item.ArtworkURL)
+		}
+	})
+
+	t.Run("enrichment errors never fail Replay calls and empty storefront skips extra calls", func(t *testing.T) {
+		t.Parallel()
+		var catalogCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/v1/me/music-summaries/month-2026-11":
+				io.WriteString(w, `{
+					"data":[{"id":"month-2026-11","type":"music-summaries"}],
+					"resources":{
+						"music-summaries":{"month-2026-11":{
+							"id":"month-2026-11","type":"music-summaries",
+							"attributes":{"period":"month","year":2026,"month":11,"name":"November","listenTimeInMinutes":1200},
+							"views":{"top-playlists":{"data":[{"id":"mp1","type":"playlist-period-summaries"}]}}
+						}},
+						"playlist-period-summaries":{"mp1":{"id":"mp1","type":"playlist-period-summaries","attributes":{"playCount":12},"relationships":{"playlist":{"data":[{"id":"pl.u-err","type":"playlists"}]}}}},
+						"playlists":{"pl.u-err":{"id":"pl.u-err","type":"playlists","attributes":{"name":"Err Mix","playlistType":"user-shared"}}}
+					}
+				}`)
+			case strings.HasPrefix(r.URL.Path, "/v1/catalog/"):
+				catalogCalls.Add(1)
+				w.WriteHeader(http.StatusInternalServerError)
+				io.WriteString(w, `{"errors":[{"status":"500"}]}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		c := newTestLibraryClient(t, srv.URL)
+
+		// Empty storefront: zero extra network calls.
+		mNoSF, err := c.ReplayMonth(t.Context(), "mut-token", 2026, 11, ReplayOptions{})
+		if err != nil {
+			t.Fatalf("ReplayMonth without storefront failed: %v", err)
+		}
+		if catalogCalls.Load() != 0 {
+			t.Fatalf("expected 0 catalog calls with empty storefront, got %d", catalogCalls.Load())
+		}
+		if mNoSF.TopPlaylists == nil || len(mNoSF.TopPlaylists.Items) != 1 || mNoSF.TopPlaylists.Items[0].Item.Name != "Err Mix" {
+			t.Fatalf("unexpected ReplayMonth without storefront: %+v", mNoSF)
+		}
+
+		// Storefront present, catalog returns 500 on batch and per-ID: ReplayMonth still succeeds.
+		mErr, err := c.ReplayMonth(t.Context(), "mut-token", 2026, 11, ReplayOptions{Storefront: "us"})
+		if err != nil {
+			t.Fatalf("ReplayMonth must not fail when enrichment errors, got: %v", err)
+		}
+		if catalogCalls.Load() != 2 {
+			t.Fatalf("expected 1 batch + 1 per-ID attempt on 500, got %d", catalogCalls.Load())
+		}
+		if mErr.TopPlaylists == nil || len(mErr.TopPlaylists.Items) != 1 || mErr.TopPlaylists.Items[0].Item.ArtworkURL != "" {
+			t.Fatalf("unexpected ReplayMonth after failed enrichment: %+v", mErr)
 		}
 	})
 }
