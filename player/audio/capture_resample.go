@@ -92,7 +92,13 @@ func (r *tapResampler) Push(in []float32) []int16 {
 	}
 
 	r.buf = append(r.buf, in...)
-	limit := float64(len(r.buf)) - float64(r.halfWidth)
+	return r.emit(len(r.buf) - r.halfWidth)
+}
+
+// emit filters through the requested source boundary. Live capture waits
+// for lookahead. A finite file can drain the final half-window at EOF.
+func (r *tapResampler) emit(endFrame int) []int16 {
+	limit := float64(endFrame)
 	if r.phase >= limit {
 		return nil
 	}

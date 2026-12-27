@@ -1,6 +1,7 @@
 package player
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -80,6 +81,7 @@ func TestDecodeClipTo16kFormats(t *testing.T) {
 	}{
 		{"alac_m4a", ".m4a", []string{"-c:a", "alac"}},
 		{"aac_m4a", ".m4a", []string{"-c:a", "aac", "-b:a", "128k"}},
+		{"aac_adts", ".aac", []string{"-c:a", "aac", "-b:a", "128k"}},
 		{"flac", ".flac", []string{"-c:a", "flac"}},
 		{"mp3", ".mp3", []string{"-c:a", "libmp3lame", "-b:a", "128k"}},
 	} {
@@ -101,6 +103,60 @@ func TestDecodeClipTo16kFormats(t *testing.T) {
 			if len(got) < 3*recognize.TargetSampleRate {
 				t.Fatalf("%s decoded too few samples: %d", tc.name, len(got))
 			}
+			streamed, err := DecodeFileTo16k(t.Context(), bytes.NewReader(raw), int64(len(raw)))
+			if err != nil || len(streamed) < 3*recognize.TargetSampleRate || recognize.PCMLevel(streamed) == 0 {
+				t.Fatalf("stream %s: %d samples, err=%v", tc.name, len(streamed), err)
+			}
 		})
+	}
+}
+
+func TestDecodeFileTo16kHiResFLAC(t *testing.T) {
+	t.Parallel()
+	const rate = 96000
+	raw, samples := makeTestFLAC(t, testFLACSpec{
+		sampleRate: rate, channels: 2, bitDepth: 24, frames: rate * recognize.MinClipSeconds,
+	})
+	got, err := DecodeFileTo16k(t.Context(), bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := recognize.DownmixAndResampleTo16k(samples, 2, rate)
+	if len(got) != len(want) {
+		t.Fatalf("minimum length clip: %d samples, want %d", len(got), len(want))
+	}
+	for i := range got {
+		if delta := int(got[i]) - int(want[i]); delta < -1 || delta > 1 {
+			t.Fatalf("sample %d = %d, want %d", i, got[i], want[i])
+		}
+	}
+}
+
+type cancelFileReader struct {
+	*bytes.Reader
+	cancel context.CancelFunc
+}
+
+func (r cancelFileReader) ReadAt(p []byte, off int64) (int, error) {
+	if off >= 44 {
+		r.cancel()
+	}
+	return r.Reader.ReadAt(p, off)
+}
+
+func TestDecodeFileTo16kLargeFileAndCancel(t *testing.T) {
+	t.Parallel()
+	// A large trailing chunk must not be read or counted as audio.
+	wav := buildClipTestWAV(44100, 2, 3)
+	const size = 150 << 20
+	got, err := DecodeFileTo16k(t.Context(), bytes.NewReader(wav), size)
+	if err != nil || len(got) != 3*recognize.TargetSampleRate {
+		t.Fatalf("large WAV: %d samples, err=%v", len(got), err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r := cancelFileReader{bytes.NewReader(wav), cancel}
+	if got, err := DecodeFileTo16k(ctx, r, size); !errors.Is(err, context.Canceled) || got != nil {
+		t.Fatalf("canceled mid-read: %d samples, err=%v", len(got), err)
 	}
 }
