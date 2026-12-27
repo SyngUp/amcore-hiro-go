@@ -113,15 +113,22 @@ func TestDecodeClipTo16kFormats(t *testing.T) {
 
 func TestDecodeFileTo16kHiResFLAC(t *testing.T) {
 	t.Parallel()
+	for _, channels := range []int{2, 6} {
+		checkHiResFLAC(t, channels)
+	}
+}
+
+func checkHiResFLAC(t *testing.T, channels int) {
+	t.Helper()
 	const rate = 96000
 	raw, samples := makeTestFLAC(t, testFLACSpec{
-		sampleRate: rate, channels: 2, bitDepth: 24, frames: rate * recognize.MinClipSeconds,
+		sampleRate: rate, channels: channels, bitDepth: 24, frames: rate * recognize.MinClipSeconds,
 	})
 	got, err := DecodeFileTo16k(t.Context(), bytes.NewReader(raw), int64(len(raw)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := recognize.DownmixAndResampleTo16k(samples, 2, rate)
+	want := recognize.DownmixAndResampleTo16k(samples, channels, rate)
 	if len(got) != len(want) {
 		t.Fatalf("minimum length clip: %d samples, want %d", len(got), len(want))
 	}

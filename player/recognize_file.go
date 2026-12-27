@@ -54,7 +54,7 @@ func openClipDecoder(r *io.SectionReader) (audio.Decoder, error) {
 		return nil, err
 	}
 	if isFLACClip(head[:]) {
-		return newFLACDecoder(r)
+		return newFLACDecoderWithLimit(r, audio.MaxChannels)
 	}
 	// MyGo recognizes WAV, MP4 and ADTS (including ID3-prefixed AAC).
 	dec, _, err := mygoaudio.NewDecoder(r)

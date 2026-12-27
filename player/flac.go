@@ -259,11 +259,16 @@ type flacDecoder struct {
 	info     flac.StreamInfo
 	seekable bool
 	raw      []byte
-	rem      [8]byte // at most 2ch * 4 bytes - 1 trailing partial frame bytes
+	rem      [audio.MaxChannels * 4]byte // trailing partial PCM frame
 	remLen   int
 }
 
 func newFLACDecoder(r io.ReadSeeker) (*flacDecoder, error) {
+	return newFLACDecoderWithLimit(r, 2)
+}
+
+// Playback accepts mono and stereo. File recognition mixes all channels down.
+func newFLACDecoderWithLimit(r io.ReadSeeker, maxChannels int) (*flacDecoder, error) {
 	seekable := true
 	if df, ok := r.(*downloadFile); ok {
 		sr := flacSeekReader{downloadFile: df}
@@ -275,7 +280,7 @@ func newFLACDecoder(r io.ReadSeeker) (*flacDecoder, error) {
 		return nil, err
 	}
 	info := dec.Info()
-	if info.SampleRate <= 0 || info.Channels < 1 || info.Channels > 2 {
+	if info.SampleRate <= 0 || info.Channels < 1 || info.Channels > maxChannels {
 		return nil, errors.New("player: unsupported flac stream format")
 	}
 	return &flacDecoder{
