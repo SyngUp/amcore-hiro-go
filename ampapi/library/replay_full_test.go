@@ -481,7 +481,7 @@ func TestReplayYearParallelMergeAndWireQuirks(t *testing.T) {
 	if len(got.EditorialTags) != 1 || got.EditorialTags[0].Tag != "focusing" || got.EditorialTags[0].Frequency != 8 {
 		t.Fatalf("unexpected EditorialTags: %+v", got.EditorialTags)
 	}
-	if got.HighlightReel == nil || got.HighlightReel.CTATitle != "Highlight Reel" || got.HighlightReel.DesktopArtwork.Width != 1180 {
+	if got.HighlightReel == nil || got.HighlightReel.Title != "Replay your year." || got.HighlightReel.CTATitle != "Highlight Reel" || got.HighlightReel.DesktopArtwork.Width != 1180 {
 		t.Fatalf("unexpected HighlightReel: %+v", got.HighlightReel)
 	}
 	if got.Playlist == nil || got.Playlist.ID != "pl.rp-year" || got.Playlist.PlaylistType != "replay" || got.Playlist.WideVideoURL != "https://vid/wide.m3u8" || got.Playlist.SuperHeroWideURL != "https://img/wide" {
@@ -912,4 +912,187 @@ func TestAmpapiResourceAdditiveFieldsPreserveIntValue(t *testing.T) {
 	if a.PlaylistType != "replay" || a.Value != 1 || len(a.Previews) != 1 || a.Previews[0].URL != "https://audio-ssl.itunes.apple.com/preview.m4a" {
 		t.Fatalf("unexpected decoded attributes: %+v", a)
 	}
+}
+
+func TestReplayArtworkTemplateNormalizationAndTextCleaning(t *testing.T) {
+	t.Parallel()
+
+	t.Run("helpers", func(t *testing.T) {
+		t.Parallel()
+		artCases := []struct {
+			raw      string
+			isArtist bool
+			want     string
+		}{
+			{
+				raw:      "https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages221/{w}x{h}{c}.{f}",
+				isArtist: true,
+				want:     "https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages221/{w}x{h}cc.jpg",
+			},
+			{
+				raw:      "https://is1-ssl.mzstatic.com/image/thumb/Music221/{w}x{h}{c}.{f}",
+				isArtist: false,
+				want:     "https://is1-ssl.mzstatic.com/image/thumb/Music221/{w}x{h}bb.jpg",
+			},
+			{
+				raw:      "https://is1-ssl.mzstatic.com/image/thumb/gen/{w}x{h}AMRply.MAG01.{f}?sig=1",
+				isArtist: false,
+				want:     "https://is1-ssl.mzstatic.com/image/thumb/gen/{w}x{h}AMRply.MAG01.png?sig=1",
+			},
+			{
+				raw:      "https://is1-ssl.mzstatic.com/image/thumb/share-asset/{w}x{h}{c}.{f}",
+				isArtist: false,
+				want:     "https://is1-ssl.mzstatic.com/image/thumb/share-asset/{w}x{h}bb.png",
+			},
+			{
+				raw:      "",
+				isArtist: true,
+				want:     "",
+			},
+		}
+		for _, tc := range artCases {
+			if got := normalizeReplayArtworkURL(tc.raw, tc.isArtist); got != tc.want {
+				t.Errorf("normalizeReplayArtworkURL(%q, %v) = %q, want %q", tc.raw, tc.isArtist, got, tc.want)
+			}
+		}
+
+		textCases := []struct {
+			in   string
+			want string
+		}{
+			{"<mark>最爱歌曲</mark>\n比较", "最爱歌曲 比较"},
+			{`<mark>最爱歌曲</mark>\n比较`, "最爱歌曲 比较"},
+			{"<mark>Replay</mark> your year.", "Replay your year."},
+			{"  <mark>Top\r\nArtist</mark>  <br/>  Comparison  ", "Top Artist Comparison"},
+			{"", ""},
+		}
+		for _, tc := range textCases {
+			if got := cleanReplayText(tc.in); got != tc.want {
+				t.Errorf("cleanReplayText(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("parsed replay year fields", func(t *testing.T) {
+		t.Parallel()
+		const payload = `{
+			"data": [{"id":"year-2026","type":"music-summaries"}],
+			"resources": {
+				"music-summaries": {
+					"year-2026": {
+						"id": "year-2026",
+						"type": "music-summaries",
+						"attributes": {"period":"year","year":2026,"name":"2026","listenTimeInMinutes":5000},
+						"meta": {
+							"highlightReel": {
+								"title": "<mark>2026</mark>\n音乐回忆",
+								"ctaTitle": "Watch",
+								"artwork": {
+									"desktopFlavor": {"url":"https://img/desk/{w}x{h}{c}.{f}"},
+									"mobileFlavor":  {"url":"https://img/mob/{w}x{h}AMRply.HR01.{f}"}
+								}
+							}
+						},
+						"relationships": {
+							"playlist": {"data":[{"id":"pl.rp-2026","type":"playlists"}]}
+						},
+						"views": {
+							"top-artists": {"data":[{"id":"sa-1","type":"artist-period-summaries"}]},
+							"top-songs":   {"data":[{"id":"ss-1","type":"song-period-summaries"}]},
+							"year-summary-comparison": {
+								"attributes": {"title":"<mark>年度</mark>\\n对比","year":"2026","priorYear":"2025"},
+								"meta": {"comparisonOrder":[{"type":"song-period-summaries","title":"<mark>最爱歌曲</mark>\n比较"}]},
+								"data": [{"id":"ss-1","type":"song-period-summaries"}]
+							},
+							"achieved-and-in-progress-milestones": {
+								"data": [{"id":"ms-1","type":"music-summaries-milestones"}]
+							}
+						}
+					}
+				},
+				"artist-period-summaries": {
+					"sa-1": {"id":"sa-1","type":"artist-period-summaries","attributes":{"listenTimeInMinutes":900},"relationships":{"artist":{"data":[{"id":"ar-1","type":"artists"}]}}}
+				},
+				"song-period-summaries": {
+					"ss-1": {"id":"ss-1","type":"song-period-summaries","attributes":{"playCount":50,"year":"2026"},"relationships":{"song":{"data":[{"id":"s-1","type":"songs"}]}}}
+				},
+				"artists": {
+					"ar-1": {
+						"id":"ar-1","type":"artists",
+						"attributes":{
+							"name":"Artist One",
+							"artwork":{"url":"https://img/artist/{w}x{h}{c}.{f}"},
+							"editorialVideo":{"motionArtistSquare1x1":{"video":"https://vid/a.m3u8","previewFrame":{"url":"https://img/vp/{w}x{h}{c}.{f}"}}}
+						}
+					}
+				},
+				"songs": {
+					"s-1": {"id":"s-1","type":"songs","attributes":{"name":"Song One","artwork":{"url":"https://img/song/{w}x{h}{c}.{f}"}}}
+				},
+				"playlists": {
+					"pl.rp-2026": {
+						"id":"pl.rp-2026","type":"playlists",
+						"attributes":{
+							"name":"Replay 2026",
+							"artwork":{"url":"https://img/pl/{w}x{h}{c}.{f}"},
+							"editorialArtwork":{
+								"superHeroWide":{"url":"https://img/wide/{w}x{h}{c}.{f}"},
+								"superHeroTall":{"url":"https://img/tall/{w}x{h}{c}.{f}"}
+							}
+						}
+					}
+				},
+				"music-summaries-milestones": {
+					"ms-1": {
+						"id":"ms-1","type":"music-summaries-milestones",
+						"attributes":{
+							"kind":"listen-time","status":"achieved","value":"100000",
+							"artwork":{
+								"darkFlavor":{"url":"https://img/ms/{w}x{h}AMRply.MAG01.{f}"},
+								"lightFlavor":{"url":"https://img/ms/{w}x{h}AMRply.MAG01L.{f}"}
+							}
+						}
+					}
+				}
+			}
+		}`
+
+		var doc replayDocument
+		if err := json.Unmarshal([]byte(payload), &doc); err != nil {
+			t.Fatal(err)
+		}
+		got, err := parseReplayPeriod(&doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.HighlightReel == nil || got.HighlightReel.Title != "2026 音乐回忆" ||
+			got.HighlightReel.DesktopArtwork.URL != "https://img/desk/{w}x{h}bb.jpg" ||
+			got.HighlightReel.MobileArtwork.URL != "https://img/mob/{w}x{h}AMRply.HR01.png" {
+			t.Fatalf("unexpected HighlightReel: %+v", got.HighlightReel)
+		}
+		if got.TopArtists == nil || len(got.TopArtists.Items) != 1 ||
+			got.TopArtists.Items[0].Item.ArtworkURL != "https://img/artist/{w}x{h}cc.jpg" ||
+			got.TopArtists.Items[0].Item.VideoPreviewURL != "https://img/vp/{w}x{h}bb.jpg" {
+			t.Fatalf("unexpected TopArtists artwork: %+v", got.TopArtists)
+		}
+		if got.TopSongs == nil || len(got.TopSongs.Items) != 1 ||
+			got.TopSongs.Items[0].Item.ArtworkURL != "https://img/song/{w}x{h}bb.jpg" {
+			t.Fatalf("unexpected TopSongs artwork: %+v", got.TopSongs)
+		}
+		if got.Playlist == nil ||
+			got.Playlist.ArtworkURL != "https://img/pl/{w}x{h}bb.jpg" ||
+			got.Playlist.SuperHeroWideURL != "https://img/wide/{w}x{h}bb.jpg" ||
+			got.Playlist.SuperHeroTallURL != "https://img/tall/{w}x{h}bb.jpg" {
+			t.Fatalf("unexpected Playlist artwork: %+v", got.Playlist)
+		}
+		if got.Milestones == nil || len(got.Milestones.Milestones) != 1 ||
+			got.Milestones.Milestones[0].ArtworkDarkURL != "https://img/ms/{w}x{h}AMRply.MAG01.png" ||
+			got.Milestones.Milestones[0].ArtworkLightURL != "https://img/ms/{w}x{h}AMRply.MAG01L.png" {
+			t.Fatalf("unexpected Milestones artwork: %+v", got.Milestones)
+		}
+		if got.YearComparison == nil || got.YearComparison.Title != "年度 对比" ||
+			len(got.YearComparison.Cards) != 1 || got.YearComparison.Cards[0].Title != "最爱歌曲 比较" {
+			t.Fatalf("unexpected YearComparison titles: %+v", got.YearComparison)
+		}
+	})
 }

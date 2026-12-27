@@ -1604,16 +1604,18 @@ func parseReplayPeriod(doc *replayDocument) (ReplayPeriod, error) {
 		}
 		if hr := root.Meta.HighlightReel; hr != nil {
 			meta := &ReplayHighlightReelMeta{
-				Title:    hr.Title,
+				Title:    cleanReplayText(hr.Title),
 				CTATitle: hr.CTATitle,
 				URL:      hr.URL,
 			}
 			if hr.Artwork != nil {
 				if hr.Artwork.DesktopFlavor != nil {
 					meta.DesktopArtwork = *hr.Artwork.DesktopFlavor
+					meta.DesktopArtwork.URL = normalizeReplayArtworkURL(meta.DesktopArtwork.URL, false)
 				}
 				if hr.Artwork.MobileFlavor != nil {
 					meta.MobileArtwork = *hr.Artwork.MobileFlavor
+					meta.MobileArtwork.URL = normalizeReplayArtworkURL(meta.MobileArtwork.URL, false)
 				}
 			}
 			p.HighlightReel = meta
@@ -1840,7 +1842,7 @@ func (d *replayDocument) parseYearComparison(vw *replayViewWire) *ReplayYearComp
 	}
 	comp := &ReplayYearComparison{}
 	if vw.Attributes != nil {
-		comp.Title = vw.Attributes.Title
+		comp.Title = cleanReplayText(vw.Attributes.Title)
 		comp.Year = int(vw.Attributes.Year)
 		comp.PriorYear = int(vw.Attributes.PriorYear)
 	}
@@ -1895,7 +1897,7 @@ func (d *replayDocument) parseYearComparison(vw *replayViewWire) *ReplayYearComp
 		}
 		comp.Cards = append(comp.Cards, ReplayComparisonCard{
 			Type:    spec.Type,
-			Title:   spec.Title,
+			Title:   cleanReplayText(spec.Title),
 			Current: p.current,
 			Prior:   p.prior,
 		})
@@ -1926,21 +1928,21 @@ func (d *replayDocument) parsePlaylistRef(rel *replayRelationship) *ReplayPlayli
 		ref.Title = rel.Meta.Title
 	}
 	if a.Artwork != nil {
-		ref.ArtworkURL = a.Artwork.URL
+		ref.ArtworkURL = normalizeReplayArtworkURL(a.Artwork.URL, false)
 		ref.ArtworkColors = a.Artwork.colors()
 	}
 	if a.EditorialArtwork != nil {
 		if w := a.EditorialArtwork["superHeroWide"]; w != nil {
-			ref.SuperHeroWideURL = w.URL
+			ref.SuperHeroWideURL = normalizeReplayArtworkURL(w.URL, false)
 		}
 		if t := a.EditorialArtwork["superHeroTall"]; t != nil {
-			ref.SuperHeroTallURL = t.URL
+			ref.SuperHeroTallURL = normalizeReplayArtworkURL(t.URL, false)
 		}
 	}
 	_, wide, tall, preview := extractEditorialVideos(a.EditorialVideo)
 	ref.WideVideoURL = wide
 	ref.TallVideoURL = tall
-	ref.VideoPreviewURL = preview
+	ref.VideoPreviewURL = normalizeReplayArtworkURL(preview, false)
 	return ref
 }
 
@@ -1970,10 +1972,10 @@ func parseMilestone(res *replayResource) ReplayMilestone {
 	}
 	if a.Artwork != nil {
 		if a.Artwork.DarkFlavor != nil {
-			m.ArtworkDarkURL = a.Artwork.DarkFlavor.URL
+			m.ArtworkDarkURL = normalizeReplayArtworkURL(a.Artwork.DarkFlavor.URL, false)
 		}
 		if a.Artwork.LightFlavor != nil {
-			m.ArtworkLightURL = a.Artwork.LightFlavor.URL
+			m.ArtworkLightURL = normalizeReplayArtworkURL(a.Artwork.LightFlavor.URL, false)
 		}
 	}
 	return m
@@ -2025,12 +2027,12 @@ func (d *replayDocument) parseMediaRef(ref *replayResource, fallbackType string)
 		SquareVideoURL:  square,
 		WideVideoURL:    wide,
 		TallVideoURL:    tall,
-		VideoPreviewURL: videoPreview,
+		VideoPreviewURL: normalizeReplayArtworkURL(videoPreview, false),
 		GenreNames:      slices.Clone(a.GenreNames),
 		InFavorites:     a.InFavorites,
 	}
 	if a.Artwork != nil {
-		out.ArtworkURL = a.Artwork.URL
+		out.ArtworkURL = normalizeReplayArtworkURL(a.Artwork.URL, out.Type == "artists")
 		out.ArtworkColors = a.Artwork.colors()
 	}
 	for _, p := range a.Previews {
@@ -2317,6 +2319,33 @@ func mergeMediaRef(primary, secondary ReplayMediaRef) ReplayMediaRef {
 	out.InFavorites = out.InFavorites || secondary.InFavorites
 	out.Unavailable = out.Unavailable && secondary.Unavailable
 	return out
+}
+
+func normalizeReplayArtworkURL(raw string, isArtist bool) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	crop := "bb"
+	if isArtist {
+		crop = "cc"
+	}
+	format := "jpg"
+	if strings.Contains(raw, "AMRply.") || strings.Contains(raw, "share-asset") {
+		format = "png"
+	}
+	return strings.NewReplacer("{c}", crop, "{f}", format).Replace(raw)
+}
+
+func cleanReplayText(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, `\n`, " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = ampapi.StripHTML(s)
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func mergeSortedInts(a, b []int) []int {
