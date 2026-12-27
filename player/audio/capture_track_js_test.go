@@ -54,10 +54,23 @@ func TestTimedMicPacketBoundary(t *testing.T) {
 	if delta := chunks[1].End.Sub(chunks[0].End); delta < 49*time.Millisecond || delta > 51*time.Millisecond {
 		t.Fatalf("time between chunks = %v", delta)
 	}
-	frame := source.Call("frame", 39)
-	frame.Set("timestamp", 1e15)
-	if _, err := m.appendFrame(frame); err == nil || source.Get("closed").Int() != 39 {
-		t.Fatal("incompatible clock was accepted or leaked a frame")
+	// A transient delay after startup must not abort capture. The third
+	// chunk ends on a late packet, the fourth has a fresh timestamp again.
+	for i := 38; i < 75; i++ {
+		frame := source.Call("frame", i)
+		if i == 56 {
+			frame.Set("timestamp", frame.Get("timestamp").Float()-2e6)
+		}
+		c, err := m.appendFrame(frame)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(c.PCM) > 0 {
+			chunks = append(chunks, c)
+		}
+	}
+	if len(chunks) != 4 || len(chunks[2].PCM) != 800 || !chunks[2].End.IsZero() || chunks[3].End.IsZero() || source.Get("closed").Int() != 75 {
+		t.Fatal("a late microphone frame interrupted audio or prevented clock recovery")
 	}
 }
 
@@ -90,6 +103,12 @@ func TestTimedMicStopsPendingRead(t *testing.T) {
 // A processor may accept the track but report timestamps from a different
 // epoch. Release its reader and use the existing pipeline on the same mic.
 func TestTimedMicFallsBackToWebAudio(t *testing.T) {
+	t.Run("running", func(t *testing.T) { testTimedMicFallback(t, false) })
+	t.Run("interrupted", func(t *testing.T) { testTimedMicFallback(t, true) })
+}
+
+func testTimedMicFallback(t *testing.T, interrupt bool) {
+	t.Helper()
 	ctrl := installMockCaptureEnv(t, `
 const nav = Object.getOwnPropertyDescriptor(globalThis,"navigator");
 const oldAC=globalThis.AudioContext, oldProcessor=globalThis.MediaStreamTrackProcessor;
@@ -105,26 +124,41 @@ Object.defineProperty(globalThis,"navigator",{configurable:true,value:{mediaDevi
 globalThis.MediaStreamTrackProcessor=class {
  constructor(){this.readable={getReader:()=>({
   read:async()=>({done:false,value:{numberOfFrames:128,numberOfChannels:1,sampleRate:48000,timestamp:1e15,close(){state.closed++}}}),
-  cancel:async()=>{state.canceled++}
+  cancel:async()=>{state.canceled++; if (state.interrupt) state.context.state="interrupted"}
  })}}
 };
 globalThis.AudioContext=class {
- constructor(){this.state="running";this.sampleRate=48000;this.destination={}}
+ constructor(){state.context=this;this.state="running";this.sampleRate=48000;this.destination={}}
  createMediaStreamSource(){return {connect(){},disconnect(){}}}
  createGain(){return {gain:{},connect(){},disconnect(){}}}
  createScriptProcessor(){return node={connect(){},disconnect(){}}}
  close(){this.state="closed"}
 };
 return state;`)
+	ctrl.Set("interrupt", interrupt)
 	ready := make(chan struct{}, 1)
+	failed := make(chan error, 1)
 	chunks := make(chan CaptureChunk, 1)
-	stop, err := StartCapture(CaptureOptions{Source: CaptureMic, OnStarted: func(func()) { ready <- struct{}{} }, OnTimedChunk: func(c CaptureChunk) { chunks <- c }})
+	stop, err := StartCapture(CaptureOptions{
+		Source:       CaptureMic,
+		OnStarted:    func(func()) { ready <- struct{}{} },
+		OnTimedChunk: func(c CaptureChunk) { chunks <- c },
+		OnError:      func(err error) { failed <- err },
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer stop()
 	select {
+	case err := <-failed:
+		if !interrupt || err == nil || ctrl.Get("stopped").Int() != 1 || ctrl.Get("context").Get("state").String() != "closed" {
+			t.Fatalf("unexpected fallback failure or microphone still open: %v", err)
+		}
+		return
 	case <-ready:
+		if interrupt {
+			t.Fatal("started with an interrupted context")
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("no Web Audio fallback")
 	}

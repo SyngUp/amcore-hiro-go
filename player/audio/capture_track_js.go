@@ -5,7 +5,6 @@ package audio
 import (
 	"context"
 	"errors"
-	"math"
 	"syscall/js"
 	"time"
 	"unsafe"
@@ -31,9 +30,10 @@ func microphoneReader(stream js.Value) (reader js.Value, err error) {
 }
 
 type micFrames struct {
-	rate    int
-	samples []float32
-	buffer  js.Value
+	rate      int
+	samples   []float32
+	buffer    js.Value
+	delivered bool
 }
 
 // Read one mono frame and keep exactly 50 ms per signature chunk. The
@@ -48,7 +48,8 @@ func (m *micFrames) appendFrame(frame js.Value) (chunk CaptureChunk, err error) 
 	timestamp := frame.Get("timestamp").Float()
 	now := time.Now()
 	age := js.Global().Get("performance").Call("now").Float() - timestamp/1000 - float64(n)*1000/float64(rate)
-	if math.IsNaN(age) || age < -1 || age > 1000 {
+	validTime := age >= -1 && age <= 1000
+	if !validTime && !m.delivered {
 		return chunk, errors.New("audio: microphone clock is not page-relative")
 	}
 	if m.rate == 0 {
@@ -66,7 +67,13 @@ func (m *micFrames) appendFrame(frame js.Value) (chunk CaptureChunk, err error) 
 	}
 	pcm := recognize.ResampleMonoTo16k(m.samples[:size], rate)
 	m.samples = m.samples[:copy(m.samples, m.samples[size:])]
-	end := now.Add(-time.Duration(age*float64(time.Millisecond)) - frames(int64(len(m.samples)), rate))
+	// A late frame after startup can still contain valid audio. Only the
+	// frame containing the chunk boundary is needed to timestamp its end.
+	var end time.Time
+	if validTime {
+		end = now.Add(-time.Duration(age*float64(time.Millisecond)) - frames(int64(len(m.samples)), rate))
+	}
+	m.delivered = true
 	return CaptureChunk{PCM: pcm, Level: recognize.PCMLevel(pcm), End: end}, nil
 }
 

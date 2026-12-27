@@ -520,8 +520,24 @@ func startCapture(opts CaptureOptions) (func(), error) {
 		silentGain = gain
 		mu.Unlock()
 
+		// A microphone probe or worklet load can outlive a running context.
+		// Don't leave its tracks open if the fallback can no longer start.
+		checkRunning := func() bool {
+			if stopped.Load() {
+				return false
+			}
+			if state := ac.Get("state").String(); state != "running" {
+				stop()
+				if opts.OnError != nil {
+					opts.OnError(errors.New("audio context is not running (" + state + ")"))
+				}
+				return false
+			}
+			return true
+		}
+
 		attachScriptFallback := func() {
-			if stopped.Load() || ac.Get("state").String() != "running" {
+			if !checkRunning() {
 				return
 			}
 			var proc js.Value
@@ -572,7 +588,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 		}
 
 		startWebAudio := func() {
-			if stopped.Load() || ac.Get("state").String() != "running" {
+			if !checkRunning() {
 				return
 			}
 			aw := ac.Get("audioWorklet")
@@ -604,7 +620,7 @@ func startCapture(opts CaptureOptions) (func(), error) {
 			}
 			onModOK = makeCaptureFunc(func(_ js.Value, _ []js.Value) any {
 				defer releaseModFuncs()
-				if stopped.Load() || ac.Get("state").String() != "running" {
+				if !checkRunning() {
 					return nil
 				}
 				var wn js.Value
