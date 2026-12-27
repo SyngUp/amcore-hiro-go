@@ -174,6 +174,11 @@ type EditorialVideoClip struct {
 	PreviewFrame *Artwork `json:"previewFrame"`
 }
 
+// Preview holds a 30-second audio or video preview URL on a catalog resource.
+type Preview struct {
+	URL string `json:"url,omitempty"`
+}
+
 // Link represents a labeled link on editorial elements.
 type Link struct {
 	Label string `json:"label"`
@@ -261,6 +266,8 @@ type Attributes struct {
 	EditorialNotes      *EditorialNotes `json:"editorialNotes"`
 	PlainEditorialNotes *EditorialNotes `json:"plainEditorialNotes"`
 	CuratorName         string          `json:"curatorName"`
+	PlaylistType        string          `json:"playlistType,omitempty"`
+	Previews            []Preview       `json:"previews,omitempty"`
 	TrackCount          int             `json:"trackCount"`
 	CanEdit             bool            `json:"canEdit"`
 	CanDelete           *bool           `json:"canDelete"`
