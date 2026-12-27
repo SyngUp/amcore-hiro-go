@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"time"
 )
 
 // CaptureSource selects the live audio input source.
@@ -16,6 +17,15 @@ const (
 	// browsers where full-system loopback is unavailable).
 	CaptureSystem
 )
+
+// CaptureChunk contains 16 kHz mono PCM and its normalized level. End is
+// the capture time just past the last sample, or zero if the input has
+// no device timestamp. It excludes callback and dispatch delays.
+type CaptureChunk struct {
+	PCM   []int16
+	Level float32
+	End   time.Time
+}
 
 // CaptureOptions configures live 16 kHz mono signed 16-bit PCM audio capture.
 type CaptureOptions struct {
@@ -39,6 +49,9 @@ type CaptureOptions struct {
 	// OnChunk receives 16 kHz mono signed 16-bit PCM chunks together with a
 	// normalized visual loudness level in [0, 1].
 	OnChunk func(pcm []int16, level float32)
+	// OnTimedChunk replaces OnChunk when set. End is currently available
+	// on the macOS microphone. Check End.IsZero before using it.
+	OnTimedChunk func(CaptureChunk)
 	// OnError receives asynchronous stream errors (such as device disconnect,
 	// permission denial, or user-stopped browser audio sharing).
 	OnError func(err error)
@@ -106,5 +119,10 @@ func SystemAudioIsTabOnly() bool {
 // idempotent stop function that immediately releases the underlying input
 // device or browser media tracks.
 func StartCapture(opts CaptureOptions) (stop func(), err error) {
+	if cb := opts.OnTimedChunk; cb != nil {
+		opts.OnChunk = func(pcm []int16, level float32) {
+			cb(CaptureChunk{PCM: pcm, Level: level})
+		}
+	}
 	return startCapture(opts)
 }

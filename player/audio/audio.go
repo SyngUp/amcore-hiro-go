@@ -356,6 +356,14 @@ func (p *Player) PlayFadeIn(d time.Duration) { _ = p.Start(max(d, 0)) }
 // Start is PlayFadeIn with a synchronous error for an incompatible or
 // occupied exclusive output. A zero duration starts without a fade.
 func (p *Player) Start(fadeIn time.Duration) error {
+	return p.StartSynced(fadeIn, time.Time{})
+}
+
+// StartSynced is Start for a freshly positioned live follow-along track.
+// at is when the current source frame should be heard. On outputs with
+// a presentation clock, the first write skips already decoded frames
+// elapsed during device startup. A zero at disables this correction.
+func (p *Player) StartSynced(fadeIn time.Duration, at time.Time) error {
 	mu.Lock()
 	defer mu.Unlock()
 	v := p.v
@@ -385,6 +393,12 @@ func (p *Player) Start(fadeIn time.Duration) error {
 		v.reset(0)
 	}
 	v.playing = true
+	v.syncAt = at
+	if !at.IsZero() {
+		// A previous track may still be flushing. None of this freshly
+		// positioned stream was in that queue, so do not rewind its decoder.
+		v.cut = true
+	}
 	if fadeIn > 0 {
 		v.snap = false
 		v.fadeIn = true
@@ -416,6 +430,7 @@ func (p *Player) Pause() {
 	mu.Lock()
 	defer mu.Unlock()
 	p.v.playing = false
+	p.v.syncAt = time.Time{}
 	if t := p.v.link; t != nil {
 		t.next.v.playing = false
 	}
@@ -437,6 +452,7 @@ func (p *Player) PauseAtOnce() bool {
 		return false
 	}
 	v.playing = false
+	v.syncAt = time.Time{}
 	v.fadeInDur = 0
 	if t := v.link; t != nil {
 		t.next.v.playing = false

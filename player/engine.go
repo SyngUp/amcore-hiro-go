@@ -187,6 +187,8 @@ type ActivationRequest struct {
 	// Preseeked reports that the handle's audio.Player was already positioned
 	// and buffered at Position before Activate, avoiding a redundant Seek.
 	Preseeked bool
+	// SyncAnchor keeps a preseeked live start aligned through device startup.
+	SyncAnchor SyncAnchor
 }
 
 // Activation is what changing the active track did, including where the track
@@ -1363,7 +1365,11 @@ func (e *Engine) Activate(h *TrackHandle, req ActivationRequest) (Activation, er
 		if fades && req.Position > 0 {
 			fadeIn = FadeIn
 		}
-		if err := h.Player.Start(fadeIn); err != nil {
+		var at time.Time
+		if req.Preseeked && req.Position > 0 && req.SyncAnchor.IsLive() {
+			at = req.SyncAnchor.At.Add(req.Position - req.SyncAnchor.Offset)
+		}
+		if err := h.Player.StartSynced(fadeIn, at); err != nil {
 			e.mu.Lock()
 			if e.cur == h && e.curToken == token {
 				e.playing = false
