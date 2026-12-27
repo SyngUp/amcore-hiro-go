@@ -32,6 +32,8 @@ var (
 	paPlay                       func(uintptr, *byte, *paBufferAttr, uint32, uintptr, uintptr) int32
 	paStreamState                func(uintptr) int32
 	paStreamSink                 func(uintptr) string
+	paUpdateTiming               func(uintptr, uintptr, uintptr) uintptr
+	paLatency                    func(uintptr, *uint64, *int32) int32
 	paWritable                   func(uintptr) uintptr
 	paWrite                      func(uintptr, unsafe.Pointer, uintptr, uintptr, int64, int32) int32
 	paStop                       func(uintptr) int32
@@ -83,6 +85,8 @@ func loadNativePulse() error {
 		purego.RegisterLibFunc(&paPlay, l, "pa_stream_connect_playback")
 		purego.RegisterLibFunc(&paStreamState, l, "pa_stream_get_state")
 		purego.RegisterLibFunc(&paStreamSink, l, "pa_stream_get_device_name")
+		purego.RegisterLibFunc(&paUpdateTiming, l, "pa_stream_update_timing_info")
+		purego.RegisterLibFunc(&paLatency, l, "pa_stream_get_latency")
 		purego.RegisterLibFunc(&paWritable, l, "pa_stream_writable_size")
 		purego.RegisterLibFunc(&paWrite, l, "pa_stream_write")
 		purego.RegisterLibFunc(&paStop, l, "pa_stream_disconnect")
@@ -280,6 +284,31 @@ func (p *nativePulse) write(samples []float32) error {
 	}
 	return nil
 }
+
+// Refresh once at the live boundary, without polling during ordinary playback.
+func (p *nativePulse) nextWriteTime(_ []float32) (time.Time, error) {
+	op := paUpdateTiming(p.s, 0, 0)
+	if op == 0 {
+		return time.Now(), nil
+	}
+	defer paOperationUnref(op)
+	until := time.Now().Add(30 * time.Millisecond)
+	for paOperationState(op) == 0 {
+		if time.Now().After(until) {
+			return time.Now(), nil
+		}
+		if err := p.pump(context.Background(), until); err != nil {
+			return time.Time{}, err
+		}
+	}
+	var us uint64
+	var neg int32
+	if paOperationState(op) != 1 || paLatency(p.s, &us, &neg) < 0 || neg != 0 {
+		return time.Now(), nil
+	}
+	return pulsePresentation(us), nil
+}
+
 func (p *nativePulse) smoothClock() bool { return true }
 func (p *nativePulse) outputStatus() OutputStatus {
 	return OutputStatus{Backend: "pulse", Format: "float32"}

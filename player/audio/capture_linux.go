@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/SyngUp/amcore-hiro-go/recognize"
@@ -25,6 +26,7 @@ var (
 
 	paCapNew      func(server, name *byte, dir int32, dev, streamName *byte, ss *paSampleSpec, cmap, attr unsafe.Pointer, errCode *int32) uintptr
 	paCapRead     func(s uintptr, data unsafe.Pointer, n uintptr, errCode *int32) int32
+	paCapLatency  func(uintptr, *int32) uint64
 	paCapFree     func(s uintptr)
 	paCapStrerror func(code int32) string
 )
@@ -37,6 +39,7 @@ func loadPulseCapture() error {
 			return
 		}
 		purego.RegisterLibFunc(&paCapNew, lib, "pa_simple_new")
+		purego.RegisterLibFunc(&paCapLatency, lib, "pa_simple_get_latency")
 		purego.RegisterLibFunc(&paCapRead, lib, "pa_simple_read")
 		purego.RegisterLibFunc(&paCapFree, lib, "pa_simple_free")
 		purego.RegisterLibFunc(&paCapStrerror, lib, "pa_strerror")
@@ -89,6 +92,11 @@ func startCapture(opts CaptureOptions) (func(), error) {
 		devPtr     *byte
 		streamName = "Audio Capture"
 	)
+	// Ask the server for 10 ms fragments without changing the 50 ms
+	// recognition window. A large fragment can also raise the PipeWire quantum.
+	if opts.OnTimedChunk != nil {
+		attr.fragSize = 2 * recognize.TargetSampleRate / 100
+	}
 	if opts.Source == CaptureSystem {
 		// PipeWire and PulseAudio 15+ route @DEFAULT_MONITOR@ to the active
 		// default output sink's loopback monitor without extra permissions.
@@ -169,7 +177,14 @@ func startCapture(opts CaptureOptions) (func(), error) {
 			for i := range chunkSamples {
 				pcm[i] = int16(binary.LittleEndian.Uint16(raw[i*2 : i*2+2]))
 			}
-			if opts.OnChunk != nil {
+			if opts.OnTimedChunk != nil {
+				// Record latency after read excludes samples already returned.
+				var end time.Time
+				if us := paCapLatency(handle, &code); us <= uint64(latencyMost.Microseconds()) {
+					end = time.Now().Add(-time.Duration(us) * time.Microsecond)
+				}
+				opts.OnTimedChunk(CaptureChunk{PCM: pcm, Level: recognize.PCMLevel(pcm), End: end})
+			} else if opts.OnChunk != nil {
 				opts.OnChunk(pcm, recognize.PCMLevel(pcm))
 			}
 		}

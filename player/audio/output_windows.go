@@ -25,6 +25,7 @@ var (
 	clsidMMDeviceEnumerator   = guid{0xbcde0395, 0xe52f, 0x467c, [8]byte{0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e}}
 	iidIMMDeviceEnumerator    = guid{0xa95664d2, 0x9614, 0x4f35, [8]byte{0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6}}
 	iidIAudioClient           = guid{0x1cb9ad4c, 0xdbfa, 0x4c32, [8]byte{0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2}}
+	iidIAudioClock            = guid{0xcd63314f, 0x3fba, 0x4a1b, [8]byte{0x81, 0x2c, 0xef, 0x96, 0x35, 0x87, 0x28, 0xe7}}
 	iidIAudioRenderClient     = guid{0xf294acfc, 0x3146, 0x4483, [8]byte{0xa7, 0xbf, 0xad, 0xdc, 0xa7, 0xc2, 0x60, 0xe2}}
 	ksDataFormatSubtypeFloat  = guid{0x00000003, 0x0000, 0x0010, [8]byte{0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}}
 	ole32                     = syscall.NewLazyDLL("ole32.dll")
@@ -108,6 +109,7 @@ type wasapiDevice struct {
 	buffer                     []byte
 	enumerator, client, render uintptr
 	event                      uintptr
+	sent                       int64
 	frames                     uint32 // the client's buffer
 	id                         string // the device's endpoint ID
 	checked                    time.Time
@@ -292,6 +294,72 @@ func (d *wasapiDevice) initializeClient(dev, mode, flags, duration uintptr, form
 	return nil
 }
 
+// A cold shared stream can report zero position until the first frames
+// reach the endpoint. Keep its queue fed with silence while the clock
+// starts. Never use the configured maximum latency as a measurement.
+func (d *wasapiDevice) nextWriteTime(buf []float32) (time.Time, error) {
+	cold := d.sent == 0 && len(buf) > 0 && d.bits == 0
+	if cold {
+		clear(buf)
+		// Each write is at most 10 ms. Preserve at least one write when waiting.
+		for range 6 {
+			if err := d.write(buf); err != nil {
+				return time.Time{}, err
+			}
+		}
+	}
+	var padding uint32
+	if hr := comCall(d.client, 6, uintptr(unsafe.Pointer(&padding))); failed(hr) {
+		return time.Time{}, hresult("IAudioClient.GetCurrentPadding", hr)
+	}
+	if padding > d.frames {
+		return time.Now(), nil
+	}
+	at := time.Now().Add(frames(int64(padding), d.rate))
+	if d.sent == 0 {
+		return at, nil
+	}
+	var clock uintptr
+	if hr := comCall(d.client, 14, uintptr(unsafe.Pointer(&iidIAudioClock)), uintptr(unsafe.Pointer(&clock))); failed(hr) || clock == 0 {
+		return at, nil
+	}
+	defer release(clock)
+	var freq, pos, stamp uint64
+	if comCall(clock, 3, uintptr(unsafe.Pointer(&freq))) != 0 || freq == 0 {
+		return at, nil
+	}
+	deadline := time.Now().Add(min(40*time.Millisecond, time.Until(at)-10*time.Millisecond))
+	for {
+		hr := comCall(clock, 4, uintptr(unsafe.Pointer(&pos)), uintptr(unsafe.Pointer(&stamp)))
+		if hr == 0 && pos != 0 {
+			break
+		}
+		if failed(hr) || !cold || time.Now().After(deadline) {
+			return at, nil
+		}
+		time.Sleep(time.Millisecond)
+	}
+	when := qpcTime(stamp)
+	if when.IsZero() {
+		return at, nil
+	}
+	// Position and frequency share device units, which may be bytes or frames.
+	// After an underrun the device can have advanced beyond submitted PCM.
+	return wasapiPresentation(at, when, d.sent, d.rate, pos, freq), nil
+}
+
+func wasapiPresentation(fallback, when time.Time, sent int64, rate int, pos, freq uint64) time.Time {
+	ahead := float64(sent)/float64(rate) - float64(pos)/float64(freq)
+	if ahead <= 0 || ahead > latencyMost.Seconds() {
+		return fallback
+	}
+	at := when.Add(time.Duration(ahead * float64(time.Second)))
+	if at.After(fallback) {
+		return at
+	}
+	return fallback
+}
+
 func (d *wasapiDevice) write(samples []float32) error {
 	ch := d.ch
 	if ch <= 0 {
@@ -329,6 +397,7 @@ func (d *wasapiDevice) write(samples []float32) error {
 	if hr := comCall(d.render, 4, uintptr(n), 0); failed(hr) {
 		return hresult("IAudioRenderClient.ReleaseBuffer", hr)
 	}
+	d.sent += int64(n)
 	// The default output changing (headphones plugged in, a choice in
 	// Settings) moves a shared stream nowhere: open the new one.
 	if !d.pinned && time.Since(d.checked) > 500*time.Millisecond {

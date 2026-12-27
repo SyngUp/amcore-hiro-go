@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"syscall"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -54,5 +55,60 @@ func TestWASAPIAlignedRetry(t *testing.T) {
 	}
 	if released != 1 || activated != 1 || initialized != 1 || duration != 116100 || period != 0 || mode != 1 || flags != 0 || actual != format {
 		t.Fatalf("releases=%d opens=%d calls=%d duration=%d period=%d mode=%d flags=%d format=%+v", released, activated, initialized, duration, period, mode, flags, actual)
+	}
+}
+
+func TestWASAPIPacketClock(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	// 24 MHz after 100 days, with a 25 ms backlog and a 10 ms packet.
+	const ticks = uint64(100*86400)*24_000_000 + 600000
+	const stamp = uint64(100*86400) * 10_000_000
+	if end := packetEnd(qpcAt(now, ticks, 24_000_000, stamp), 160, 0); end.Sub(now) != -15*time.Millisecond {
+		t.Fatalf("end offset %s", end.Sub(now))
+	}
+	for _, s := range []uint64{0, stamp - 40_000_000, stamp + 300000} {
+		if !packetEnd(qpcAt(now, ticks, 24_000_000, s), 160, 0).IsZero() {
+			t.Fatal("accepted invalid QPC")
+		}
+	}
+	if !packetEnd(qpcAt(now, ticks, 24_000_000, stamp), 160, 4).IsZero() {
+		t.Fatal("accepted timestamp error")
+	}
+}
+
+func TestWASAPIQueuedTime(t *testing.T) {
+	t.Parallel()
+	type object struct{ methods *[7]uintptr }
+	c := &object{new([7]uintptr)}
+	var pin runtime.Pinner
+	pin.Pin(c)
+	pin.Pin(c.methods)
+	defer pin.Unpin()
+	c.methods[6] = syscall.NewCallback(func(this, ptr uintptr) uintptr { *(*uint32)(native(ptr)) = 1440; return 0 })
+	d := &wasapiDevice{client: uintptr(unsafe.Pointer(c)), frames: 12000, rate: 48000}
+	clock, ok := any(d).(presentationClock)
+	if !ok {
+		t.Fatal("no WASAPI clock")
+	}
+	before := time.Now()
+	at, err := clock.nextWriteTime(nil)
+	if err != nil || at.Before(before.Add(30*time.Millisecond)) || at.After(time.Now().Add(30*time.Millisecond)) {
+		t.Fatalf("presentation %v, %v", at.Sub(before), err)
+	}
+}
+
+func TestWASAPIDeviceClockProjection(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	fallback := now.Add(40 * time.Millisecond)
+	// 48 kHz stereo float, position in bytes. A 5 ms old reading puts
+	// the audible boundary 75 ms ahead, including the 40 ms of padding.
+	at := wasapiPresentation(fallback, now.Add(-5*time.Millisecond), 48000, 48000, 353280, 384000)
+	if delta := at.Sub(now) - 75*time.Millisecond; delta < -time.Nanosecond || delta > time.Nanosecond {
+		t.Fatalf("error %s", delta)
+	}
+	if at := wasapiPresentation(fallback, now, 48000, 48000, 400000, 384000); !at.Equal(fallback) {
+		t.Fatal("an underrun discarded the padding estimate")
 	}
 }

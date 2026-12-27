@@ -726,3 +726,29 @@ func TestLinuxALSANestedOverrideAndXDGPrecedence(t *testing.T) {
 		}
 	}
 }
+
+func TestLinuxLiveOutputDelay(t *testing.T) {
+	// These hooks stand in for native calls. Run serially with backend tests.
+	oldPulse, oldALSA := paSimpleLatency, pcmDelay
+	t.Cleanup(func() { paSimpleLatency, pcmDelay = oldPulse, oldALSA })
+	paSimpleLatency = func(uintptr, *int32) uint64 { return 37500 }
+	pcmDelay = func(_ uintptr, queued *int64) int32 { *queued = 1800; return 0 }
+	check := func(d device, want time.Duration) {
+		t.Helper()
+		c, ok := d.(presentationClock)
+		if !ok {
+			t.Fatalf("%T does not expose its queue", d)
+		}
+		before := time.Now()
+		at, err := c.nextWriteTime(nil)
+		if err != nil || at.Before(before.Add(want)) || at.After(time.Now().Add(want)) {
+			t.Fatalf("%T next write in %v, want %v, err=%v", d, at.Sub(before), want, err)
+		}
+	}
+	check(&pulseDevice{}, 37500*time.Microsecond)
+	check(&alsaDevice{clockRate: 48000}, 37500*time.Microsecond)
+	paSimpleLatency = func(uintptr, *int32) uint64 { return ^uint64(0) }
+	pcmDelay = func(_ uintptr, queued *int64) int32 { *queued = -10; return 0 }
+	check(&pulseDevice{}, 0)
+	check(&alsaDevice{clockRate: 48000}, 0)
+}
