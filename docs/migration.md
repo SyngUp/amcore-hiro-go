@@ -25,6 +25,7 @@ Public `ampapi` gate, flight and cache types remain compatible. New code can imp
 
 ### In-process and browser output
 
+- For local file recognition, use `player.DecodeFileTo16k(ctx, file, size)` with an open file and its byte size. The caller owns the file and sets the size limit. This streams up to five minutes into 16 kHz mono PCM for `recognize.EncodeWindows`. For in-memory clips and browser Web Audio, keep using `player.DecodeClipTo16k`.
 - File playback and live radio now use MyGo for AAC. Remove imports of `player/heaac` and the `noheaac` build tag. For HE-AAC (SBR or parametric stereo), select the same MyGo fork as [player/go.mod](../player/go.mod) in the **application** module. Go does not inherit dependency replacements:
 
   ```sh
