@@ -119,6 +119,10 @@ func TestSyncStartSurvivesPreviousFlush(t *testing.T) {
 	}
 }
 
+type resetClockDevice struct{ *clockedDevice }
+
+func (d resetClockDevice) flush() (time.Duration, error) { return 0, nil }
+
 func TestSyncStartReopensResetTimeline(t *testing.T) {
 	at := time.Now()
 	reset := &clockedDevice{loggedDevice: newLoggedDevice()}
@@ -126,24 +130,64 @@ func TestSyncStartReopensResetTimeline(t *testing.T) {
 	var opens atomic.Int32
 	outputTo(t, func(int) device {
 		if opens.Add(1) == 1 {
-			return reset
+			return resetClockDevice{reset}
 		}
 		return fresh
 	})
 	samples := rising(defaultRate)
+	clear(samples[defaultRate*3/10-3 : defaultRate*3/10+3])
 	p := NewSound(defaultRate, 1, samples).NewPlayer()
 	defer p.Close()
+	// Pause the old voice during the last write. A stale timeline drops
+	// the old device buffer, so its fade must not leak into the fresh one.
+	old := NewSound(defaultRate, 1, samples).NewPlayer()
+	defer old.Close()
+	old.Play()
+	reset.waitWrites(t, 3)
+	<-reset.park
+	old.Pause()
 	p.Seek(200 * time.Millisecond)
-	if err := p.StartSynced(0, at); err != nil {
+	err := p.StartSynced(0, at)
+	reset.resume <- struct{}{}
+	if err != nil {
 		t.Fatal(err)
 	}
 	fresh.waitWrites(t, 1)
-	if reset.count() != 0 || reset.calls.Load() != 1 || fresh.calls.Load() != 1 {
+	if reset.calls.Load() != 1 || fresh.calls.Load() != 1 {
 		t.Fatalf("stale writes=%d clock calls=%d/%d", reset.count(), reset.calls.Load(), fresh.calls.Load())
 	}
 	b := fresh.first()
+	if b[0] != 0 {
+		t.Fatalf("old fade leaked into first frame after a queue reset: %g", b[0])
+	}
 	want := samples[defaultRate*3/10+len(b)/2-1]
 	if got := b[len(b)-2]; got != want {
 		t.Fatalf("reopened at %v, want %v", got, want)
+	}
+}
+
+func TestSyncClockWaitsForFirstPacket(t *testing.T) {
+	setup(t)
+	defer setup(t)
+	s := &stream{channels: 2, keep: 2, ring: make([]float32, defaultRate*2), seekTo: -1}
+	s.cond.L = &s.mu
+	p := newPlayer(s, defaultRate, 2, defaultRate)
+	at := time.Now()
+	if err := p.StartSynced(0, at); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	prior := flushes
+	flushes = true
+	defer func() { flushes = prior }()
+	buf := make([]float32, 1024*outChannels)
+	clock := &clockedDevice{}
+	if _, why := mixIfReadyLocked(buf, false, clock, time.Time{}); why != waitForPCM || p.v.syncAt.IsZero() {
+		t.Fatalf("empty ring requested a clock or lost the anchor: reason=%v", why)
+	}
+	s.n = len(s.ring)
+	if _, why := mixIfReadyLocked(buf, false, clock, time.Time{}); why != needClock {
+		t.Fatalf("no clock requested for primed start: reason=%v", why)
 	}
 }

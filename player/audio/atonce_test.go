@@ -73,6 +73,13 @@ func outputTo(t *testing.T, open func(rate int) device) {
 		opens.Add(1)
 		d := tracked{open(rate), &closes}
 		if c, ok := d.device.(presentationClock); ok {
+			if f, ok := d.device.(flusher); ok {
+				return struct {
+					tracked
+					presentationClock
+					flusher
+				}{d, c, f}, nullFrames(rate), nil
+			}
 			return struct {
 				tracked
 				presentationClock

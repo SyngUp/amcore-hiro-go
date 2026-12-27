@@ -180,18 +180,10 @@ func mixFor(buf []float32, lat Latency, rate int, layout speakerLayout, gen int,
 	if wr != rate || wl != layout {
 		return false, rateChanged
 	}
-	for _, v := range voices {
-		if v.playing && !v.closed && !v.syncAt.IsZero() {
-			if clock != nil {
-				return false, needClock
-			}
-			v.alignStart(heard)
-		}
-	}
-	return mixIfReadyLocked(buf, started)
+	return mixIfReadyLocked(buf, started, clock, heard)
 }
 
-func mixIfReadyLocked(buf []float32, started bool) (bool, reopen) {
+func mixIfReadyLocked(buf []float32, started bool, clock presentationClock, heard time.Time) (bool, reopen) {
 	if flushes && len(voices) == 1 {
 		v := voices[0]
 		// Don't queue silence behind a successful first write while waiting
@@ -205,6 +197,16 @@ func mixIfReadyLocked(buf []float32, started bool) (bool, reopen) {
 					return false, waitForPCM
 				}
 			}
+		}
+	}
+	// A priming decoder must be able to supply a full write before the
+	// device clock starts. Waiting afterwards would invalidate the timestamp.
+	for _, v := range voices {
+		if v.playing && !v.closed && !v.syncAt.IsZero() {
+			if clock != nil {
+				return false, needClock
+			}
+			v.alignStart(heard)
 		}
 	}
 	return mixLocked(buf), mixing
@@ -495,7 +497,10 @@ func run() {
 					break
 				}
 				if heard.IsZero() {
-					break // reopen without consuming the live start
+					// Drop only frames held by the old queue. The pending live
+					// voice has not written to it yet and keeps its anchor.
+					rewindHeard(0)
+					break
 				}
 				// A seek, stop or format change may have raced the device start.
 				busy, why = mixFor(buf, lat, rate, requested, gen, pre == nil || !pre.prefilling(), ls != nil, nil, heard)
