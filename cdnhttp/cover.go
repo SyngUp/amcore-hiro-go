@@ -44,6 +44,11 @@ const (
 // on slow or unresponsive CDN edges without silently downgrading resolution.
 var ErrCoverTimeout = errors.New("cdnhttp: cover fetch timed out")
 
+// ErrCoverTooLarge reports that a cover response exceeded
+// [CoverFetchOptions.MaxBytes], either via its Content-Length header or while
+// reading the response body.
+var ErrCoverTooLarge = errors.New("cdnhttp: cover response exceeded size limit")
+
 // CoverEventKind classifies live progress notifications emitted by [FetchCover].
 type CoverEventKind string
 
@@ -147,6 +152,24 @@ func (e coverHTTPError) urlUnavailable() bool {
 		e.statusCode != http.StatusTooManyRequests
 }
 
+type coverTooLargeError struct {
+	limit  int64
+	length int64
+}
+
+func (e coverTooLargeError) Error() string {
+	if e.length > 0 {
+		return fmt.Sprintf("cdnhttp: cover response (%d bytes) exceeded limit of %d bytes", e.length, e.limit)
+	}
+	return fmt.Sprintf("cdnhttp: cover response exceeded limit of %d bytes", e.limit)
+}
+
+func (e coverTooLargeError) Unwrap() error { return ErrCoverTooLarge }
+
+// NonRetryable prevents outer retry wrappers from repeating a deterministic
+// size-limit rejection against the same cover URL.
+func (coverTooLargeError) NonRetryable() bool { return true }
+
 type coverTimeoutError struct {
 	size  string
 	cause error
@@ -187,6 +210,9 @@ func WrapCoverTimeout(size string, cause error) error {
 //
 // Explicit 4xx responses (excluding 408/429) fall back to the next candidate in
 // urls only when all attempts for that candidate return explicit 4xx.
+// Responses exceeding [CoverFetchOptions.MaxBytes] fail fast without retrying
+// the oversized URL and likewise advance to the next smaller candidate (or
+// return a non-retryable error wrapping [ErrCoverTooLarge] when none fit).
 // Network timeouts, body stalls, and transient 5xx
 // errors NEVER silently downgrade to later candidate URLs: instead FetchCover
 // hedges onto an alternate edge IP after HedgeDelay (default 3s), retries the
@@ -242,6 +268,11 @@ func FetchCoverWithPolicy(ctx context.Context, edge *EdgeTransport, urls []strin
 		var httpErr coverHTTPError
 		if errors.As(fetchErr, &httpErr) && httpErr.urlUnavailable() {
 			// Confirmed explicit 4xx (not 408/429); try next candidate URL.
+			continue
+		}
+		if errors.Is(fetchErr, ErrCoverTooLarge) {
+			// Confirmed oversized rendition (e.g. an >64 MiB original master);
+			// try the next smaller candidate URL without retrying this one.
 			continue
 		}
 		// Timeout, stall, 5xx, 408, 429, or network error: NEVER silently
@@ -406,10 +437,17 @@ func coverClient(edge *EdgeTransport, opts CoverFetchOptions) *http.Client {
 	}
 }
 
-// Prefer timeout evidence, then any other transient failure, over explicit
+// Prefer confirmed size-limit rejections (deterministic HTTP 200 payload size),
+// then timeout evidence, then any other transient failure, over explicit
 // unavailability. This reduction covers the entire candidate, including retries.
 func coverFailure(prev, next error) error {
-	if prev == nil || isCoverTransientTimeout(next) {
+	if prev == nil {
+		return next
+	}
+	if errors.Is(prev, ErrCoverTooLarge) {
+		return prev
+	}
+	if errors.Is(next, ErrCoverTooLarge) || isCoverTransientTimeout(next) {
 		return next
 	}
 	var status coverHTTPError
@@ -617,11 +655,20 @@ func fetchCoverURL(
 			}
 			// An actual failure isn't evidence of two concurrently stalled routes.
 			timer = nil
+			if errors.Is(res.err, ErrCoverTooLarge) {
+				// Payload size exceeding MaxBytes is deterministic for this URL;
+				// stop any concurrent hedge so it does not download the same
+				// oversized body.
+				cancelRace(errCoverHedgeLost)
+			}
 			if active > 0 || budgetCtx.Err() != nil {
 				continue
 			}
 			var status coverHTTPError
 			if errors.As(err, &status) && status.urlUnavailable() {
+				continue
+			}
+			if errors.Is(err, ErrCoverTooLarge) {
 				continue
 			}
 			if budget.remaining() <= min(time.Second, opts.TotalBudget/5) {
@@ -738,6 +785,9 @@ func fetchCoverAttempt(
 		}
 		return nil, "", coverHTTPError{statusCode: resp.StatusCode, status: resp.Status}
 	}
+	if opts.MaxBytes > 0 && resp.ContentLength > opts.MaxBytes {
+		return nil, "", coverTooLargeError{limit: opts.MaxBytes, length: resp.ContentLength}
+	}
 	if resp.StatusCode == http.StatusOK {
 		a.startBody(resp.ContentLength)
 	}
@@ -779,8 +829,8 @@ func readCoverBodyWithStall(
 	for {
 		n, err := body.Read(chunk)
 		if n > 0 {
-			if int64(buf.Len()+n) > limit {
-				return nil, fmt.Errorf("cdnhttp: cover response exceeded limit of %d bytes", limit)
+			if limit > 0 && int64(buf.Len()+n) > limit {
+				return nil, coverTooLargeError{limit: limit}
 			}
 			buf.Write(chunk[:n])
 			a.progress(n)

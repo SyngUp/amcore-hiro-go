@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -256,4 +259,164 @@ func TestFetchCover4xxFallbackRequiresBothHedgeEdges(t *testing.T) {
 	if err != nil || string(data) != "FALLBACK-OK" {
 		t.Fatalf("both-404 fallback = (%q, %v), want (FALLBACK-OK, nil)", data, err)
 	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type countingReadCloser struct {
+	r     io.Reader
+	reads atomic.Int64
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.reads.Add(int64(n))
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error { return nil }
+
+func TestFetchCoverTooLargeFastFailsAndFallsBack(t *testing.T) {
+	t.Parallel()
+
+	t.Run("content-length fast-fail skips body read, avoids retry, falls back", func(t *testing.T) {
+		t.Parallel()
+		var origHits, fallbackHits atomic.Int32
+		origBody := &countingReadCloser{r: bytes.NewReader(make([]byte, 4096))}
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/0x0ss.png":
+					origHits.Add(1)
+					hdr := make(http.Header)
+					hdr.Set("Content-Type", "image/png")
+					hdr.Set("Content-Length", strconv.Itoa(100*1024*1024))
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Status:        "200 OK",
+						Header:        hdr,
+						ContentLength: 100 * 1024 * 1024,
+						Body:          origBody,
+						Request:       r,
+					}, nil
+				case "/5000x5000bb.png":
+					fallbackHits.Add(1)
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Status:        "200 OK",
+						Header:        http.Header{"Content-Type": []string{"image/png"}},
+						ContentLength: int64(len("PNG-5000")),
+						Body:          io.NopCloser(strings.NewReader("PNG-5000")),
+						Request:       r,
+					}, nil
+				default:
+					return &http.Response{
+						StatusCode: http.StatusNotFound,
+						Status:     "404 Not Found",
+						Body:       io.NopCloser(strings.NewReader("")),
+						Request:    r,
+					}, nil
+				}
+			}),
+		}
+
+		data, ct, err := FetchCover(context.Background(), nil, []string{
+			"https://example.invalid/0x0ss.png",
+			"https://example.invalid/5000x5000bb.png",
+		}, CoverFetchOptions{
+			MaxBytes:       1024,
+			HTTPClient:     client,
+			TotalBudget:    2 * time.Second,
+			AttemptTimeout: 500 * time.Millisecond,
+		})
+		if err != nil || string(data) != "PNG-5000" || ct != "image/png" {
+			t.Fatalf("FetchCover() = (%q, %q, %v), want (PNG-5000, image/png, nil)", data, ct, err)
+		}
+		if origHits.Load() != 1 {
+			t.Fatalf("oversized original URL hit %d times, want 1 (no retries)", origHits.Load())
+		}
+		if origBody.reads.Load() != 0 {
+			t.Fatalf("read %d body bytes after oversized Content-Length, want 0", origBody.reads.Load())
+		}
+		if fallbackHits.Load() != 1 {
+			t.Fatalf("fallback URL hit %d times, want 1", fallbackHits.Load())
+		}
+	})
+
+	t.Run("chunked oversized body avoids retry and falls back", func(t *testing.T) {
+		t.Parallel()
+		var origHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/0x0ss.png" {
+				origHits.Add(1)
+				w.Header().Set("Content-Type", "image/png")
+				fl, _ := w.(http.Flusher)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(bytes.Repeat([]byte("A"), 2048))
+				if fl != nil {
+					fl.Flush()
+				}
+				return
+			}
+			w.Header().Set("Content-Type", "image/png")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("SMALL-OK"))
+		}))
+		defer srv.Close()
+
+		data, _, err := FetchCover(context.Background(), nil, []string{
+			srv.URL + "/0x0ss.png",
+			srv.URL + "/5000x5000bb.png",
+		}, CoverFetchOptions{
+			MaxBytes:       512,
+			HTTPClient:     srv.Client(),
+			TotalBudget:    2 * time.Second,
+			AttemptTimeout: 500 * time.Millisecond,
+		})
+		if err != nil || string(data) != "SMALL-OK" {
+			t.Fatalf("chunked fallback = (%q, %v), want (SMALL-OK, nil)", data, err)
+		}
+		if origHits.Load() != 1 {
+			t.Fatalf("chunked oversized URL hit %d times, want 1 (no retries)", origHits.Load())
+		}
+	})
+
+	t.Run("all oversized returns non-retryable ErrCoverTooLarge without retries", func(t *testing.T) {
+		t.Parallel()
+		var hits atomic.Int32
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				hits.Add(1)
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Status:        "200 OK",
+					Header:        http.Header{"Content-Type": []string{"image/png"}},
+					ContentLength: 4096,
+					Body:          io.NopCloser(bytes.NewReader(make([]byte, 4096))),
+					Request:       r,
+				}, nil
+			}),
+		}
+
+		_, _, err := FetchCover(context.Background(), nil, []string{
+			"https://example.invalid/0x0ss.png",
+		}, CoverFetchOptions{
+			MaxBytes:       1024,
+			HTTPClient:     client,
+			TotalBudget:    2 * time.Second,
+			AttemptTimeout: 500 * time.Millisecond,
+		})
+		if !errors.Is(err, ErrCoverTooLarge) {
+			t.Fatalf("err = %v, want errors.Is(_, ErrCoverTooLarge)", err)
+		}
+		var nonRetry interface{ NonRetryable() bool }
+		if !errors.As(err, &nonRetry) || !nonRetry.NonRetryable() {
+			t.Fatalf("err %T (%v) must implement NonRetryable() == true", err, err)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("single oversized URL hit %d times, want 1", hits.Load())
+		}
+	})
 }
