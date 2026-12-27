@@ -185,131 +185,107 @@ run_race_module() {
   fi
 
   local json_log="${log_prefix}.json"
-  local plan_file="${log_prefix}.plan"
   local test_rc=0
   (cd "$ROOT/$mod" && GOWORK="$GOWORK_FILE" go test -race -json ./...) >"$json_log" 2>&1 || test_rc=$?
 
-  python3 - "$json_log" "$plan_file" "$test_rc" <<'PY'
-import json, re, sys
+  # Keep planning and retries in one process. An eligible failure must not
+  # cross the shell's errexit boundary as a nonzero "plan ready" exit code.
+  GOWORK="$GOWORK_FILE" python3 - "$json_log" "$test_rc" "$RERUN_FAILS" "$ROOT/$mod" "$mod" <<'PY'
+import json
+import re
+import subprocess
+import sys
+from collections import defaultdict
 
-json_log, plan_file, test_rc = sys.argv[1], sys.argv[2], int(sys.argv[3])
-NON_RETRYABLE_RE = re.compile(r"(?:WARNING:\s*DATA RACE|panic:\s*test timed out|fatal error:|SIGQUIT:|SIGSEGV:|SIGABRT:)")
+json_log, test_rc, retries, cwd, module = sys.argv[1:]
+NON_RETRYABLE_RE = re.compile(r"WARNING:\s*DATA RACE|panic:|fatal error:|SIGQUIT:|SIGSEGV:|SIGABRT:")
 
-pkg_failed = set()
-pkg_passed = []
-pkg_tests_failed = {}
-pkg_tests_pending = {}
-pkg_outputs = {}
-raw_non_json = []
 
-with open(json_log, "r", encoding="utf-8", errors="replace") as fh:
-    for line in fh:
-        s = line.strip()
-        if not s:
-            continue
+def results(lines, phase):
+    failed, passed = set(), {}
+    failures = defaultdict(set)
+    passes = defaultdict(set)
+    pending = defaultdict(set)
+    output = defaultdict(list)
+    for line in lines:
         try:
-            ev = json.loads(s)
-        except Exception:
-            raw_non_json.append(line)
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            output[""].append(line)
             continue
         pkg = ev.get("Package", "")
-        test = ev.get("Test", "")
-        action = ev.get("Action", "")
-        out = ev.get("Output", "")
-        if out:
-            if pkg:
-                pkg_outputs.setdefault(pkg, []).append(out)
-            else:
-                raw_non_json.append(out)
-        if test and pkg:
+        name = ev.get("Test", "")
+        action = ev.get("Action")
+        if ev.get("Output"):
+            output[pkg].append(ev["Output"])
+        if name:
             if action == "run":
-                pkg_tests_pending.setdefault(pkg, set()).add(test)
+                pending[pkg].add(name)
             elif action in ("pass", "fail", "skip"):
-                pkg_tests_pending.setdefault(pkg, set()).discard(test)
-        if action == "pass" and not test and pkg:
-            elapsed = ev.get("Elapsed", 0.0)
-            pkg_passed.append((pkg, elapsed))
-        elif action == "fail":
-            if test:
-                if "/" not in test:
-                    pkg_tests_failed.setdefault(pkg, []).append(test)
-            elif pkg:
-                pkg_failed.add(pkg)
+                pending[pkg].discard(name)
+            if action == "fail":
+                failures[pkg].add(name)
+            elif action == "pass":
+                passes[pkg].add(name)
+        elif pkg and action == "pass":
+            passed[pkg] = ev.get("Elapsed", 0.0)
+        elif pkg and action == "fail":
+            failed.add(pkg)
 
-for line in raw_non_json:
-    sys.stdout.write(line)
+    # Decide for the entire invocation before retrying any one package.
+    for pkg, chunks in output.items():
+        if pkg in failed or not pkg:
+            if pkg:
+                print(f"--- {phase} failure output: {pkg} ---", file=sys.stderr)
+            sys.stderr.writelines(chunks)
+    for pkg in sorted(failed):
+        if pending[pkg]:
+            sys.exit(f"[ci-check] incomplete/hung test(s) in {pkg}: {', '.join(sorted(pending[pkg]))}; refusing rerun")
+        if not any("/" not in name for name in failures[pkg]):
+            sys.exit(f"[ci-check] package-level failure without test name in {pkg}; refusing rerun")
+    for pkg in [*sorted(failed), ""]:
+        match = NON_RETRYABLE_RE.search("".join(output[pkg]))
+        if match:
+            sys.exit(f"[ci-check] non-retryable diagnostic ({match[0]}) in {pkg or 'raw output'}; refusing rerun")
+    return failed, passed, failures, passes
 
-if test_rc == 0:
-    for pkg, elapsed in pkg_passed:
+
+with open(json_log, encoding="utf-8", errors="replace") as log:
+    failed, passed, required, _ = results(log, "initial")
+if int(test_rc) == 0:
+    for pkg, elapsed in passed.items():
         print(f"ok  \t{pkg}\t{elapsed:.3f}s")
     sys.exit(0)
+if not failed:
+    sys.exit(1)
 
-for pkg in sorted(pkg_failed):
-    sys.stderr.write(f"--- initial failure output: {pkg} ---\n")
-    for out in pkg_outputs.get(pkg, []):
-        sys.stderr.write(out)
-
-# Only allow rerun when every failed package completed cleanly with named test failures
-# (never mask data races, timeouts, hung/incomplete tests, build errors, or TestMain crashes).
-if not pkg_failed:
-    sys.exit(2)
-if NON_RETRYABLE_RE.search("".join(raw_non_json)):
-    sys.stderr.write("[ci-check] non-retryable diagnostic in raw output; refusing rerun\n")
-    sys.exit(2)
-for pkg in sorted(pkg_failed):
-    pkg_out = "".join(pkg_outputs.get(pkg, []))
-    m = NON_RETRYABLE_RE.search(pkg_out)
-    if m:
-        sys.stderr.write(f"[ci-check] non-retryable diagnostic ({m.group(0)}) in {pkg}; refusing rerun\n")
-        sys.exit(2)
-    incomplete = sorted(pkg_tests_pending.get(pkg, set()))
-    if incomplete:
-        sys.stderr.write(f"[ci-check] incomplete/hung test(s) in {pkg}: {', '.join(incomplete)}; refusing rerun\n")
-        sys.exit(2)
-    if not pkg_tests_failed.get(pkg):
-        sys.stderr.write(f"[ci-check] package-level failure without test name in {pkg}; refusing rerun\n")
-        sys.exit(2)
-
-with open(plan_file, "w", encoding="utf-8") as out_f:
-    for pkg in sorted(pkg_failed):
-        tests = sorted(set(pkg_tests_failed[pkg]))
-        regex = "^(" + "|".join(re.escape(t) for t in tests) + ")$"
-        out_f.write(f"{pkg}\t{regex}\t{','.join(tests)}\n")
-sys.exit(1)
-PY
-  local parse_rc=$?
-  if (( parse_rc == 0 )); then
-    return 0
-  fi
-  if (( parse_rc != 1 )); then
-    return 1
-  fi
-
-  local flaky_summary=()
-  while IFS=$'\t' read -r pkg regex tests_csv; do
-    [ -z "$pkg" ] && continue
-    local passed=0
-    local attempt
-    for (( attempt = 1; attempt <= RERUN_FAILS; attempt++ )); do
-      echo "[ci-check] rerunning failed test(s) in $pkg (attempt $attempt/$RERUN_FAILS): $tests_csv"
-      if (cd "$ROOT/$mod" && GOWORK="$GOWORK_FILE" go test -race -count=1 -run "$regex" "$pkg"); then
-        passed=1
+recovered = []
+for pkg in sorted(failed):
+    # Let Go run the entire parent, then demand a pass for every failed path.
+    tests = sorted(name for name in required[pkg] if "/" not in name)
+    regex = "^(" + "|".join(map(re.escape, tests)) + ")$"
+    names = ",".join(tests)
+    for attempt in range(1, int(retries) + 1):
+        print(f"[ci-check] rerunning failed test(s) in {pkg} (attempt {attempt}/{retries}): {names}", flush=True)
+        run = subprocess.run(
+            ["go", "test", "-race", "-json", "-count=1", "-run", regex, pkg],
+            cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
+        )
+        still_failed, complete, _, passes = results(run.stdout.splitlines(keepends=True), "retry")
+        if run.returncode:
+            if pkg not in still_failed:
+                sys.exit(1)
+            continue
+        missing = required[pkg] - passes[pkg]
+        if missing or pkg not in complete:
+            sys.exit(f"[ci-check] missing pass in {pkg}: {', '.join(sorted(missing)) or 'package'}")
+        recovered.append(f"{pkg}:{names}")
         break
-      fi
-    done
-    if (( passed == 0 )); then
-      echo "[ci-check] rerun still failed in $pkg: $tests_csv" >&2
-      return 1
-    fi
-    flaky_summary+=("${pkg}:${tests_csv}")
-  done < "$plan_file"
+    else:
+        sys.exit(f"[ci-check] rerun still failed in {pkg}: {names}")
 
-  if (( ${#flaky_summary[@]} > 0 )); then
-    local joined
-    joined=$(IFS=', '; echo "${flaky_summary[*]}")
-    echo "::warning title=Flaky test on main::Reran flaky test(s) passed in module '${mod}': ${joined}"
-  fi
-  return 0
+print(f"::warning title=Flaky test on main::Reran flaky test(s) passed in module '{module}': {', '.join(recovered)}")
+PY
 }
 
 run_race() {
