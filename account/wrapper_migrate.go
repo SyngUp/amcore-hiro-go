@@ -125,16 +125,55 @@ type wrapperIdentityDoc struct {
 }
 
 // ReadWrapperDir reads and validates a complete legacy wrapper data directory
-// without modifying the source directory.
+// without modifying the source directory. When dir is a wrapper parent
+// directory rather than the data directory itself, it automatically checks
+// data/ and rootfs/data/ subdirectories.
 func ReadWrapperDir(dir string) (*WrapperData, error) {
 	return readWrapperDirAt(dir, time.Now())
+}
+
+func resolveWrapperDataDir(root string) string {
+	hasAll := func(dir string) bool {
+		for _, rel := range wrapperRequiredFiles {
+			if !isRegularFile(filepath.Join(dir, filepath.FromSlash(rel))) {
+				return false
+			}
+		}
+		return true
+	}
+	hasAny := func(dir string) bool {
+		for _, rel := range wrapperRequiredFiles {
+			if isRegularFile(filepath.Join(dir, filepath.FromSlash(rel))) {
+				return true
+			}
+		}
+		return false
+	}
+	if hasAny(root) {
+		return root
+	}
+	candidates := []string{
+		filepath.Join(root, "data"),
+		filepath.Join(root, "rootfs", "data"),
+	}
+	for _, cand := range candidates {
+		if hasAll(cand) {
+			return cand
+		}
+	}
+	for _, cand := range candidates {
+		if hasAny(cand) {
+			return cand
+		}
+	}
+	return root
 }
 
 func readWrapperDirAt(dir string, now time.Time) (*WrapperData, error) {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	root := expandWrapperPath(dir)
+	root := resolveWrapperDataDir(expandWrapperPath(dir))
 
 	var missing []string
 	for _, rel := range wrapperRequiredFiles {

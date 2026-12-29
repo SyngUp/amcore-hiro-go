@@ -19,6 +19,7 @@ type AudioStreamInfo struct {
 	BitDepth   int
 	SampleRate int
 	Channels   int
+	Duration   time.Duration // Track/movie duration from mdhd/mvhd, 0 when unavailable
 }
 
 // VideoStreamInfo summarizes container-level video stream parameters extracted
@@ -586,30 +587,45 @@ func readAudioEntriesAt(r io.ReaderAt, size int64) ([]AudioStreamInfo, error) {
 		return nil, errors.New("mp4: missing moov box")
 	}
 
-	var entries []AudioStreamInfo
+	var (
+		movieDurSec float64
+		entries     []AudioStreamInfo
+	)
 	moovStart := moov.start + moov.headerSize
 	moovEnd := moov.start + moov.size
 	for off := moovStart; off < moovEnd; {
-		trakStart, trakEnd, trakHdr, ok, err := nextMP4BoxAt(r, off, moovEnd)
+		childStart, childEnd, childHdr, ok, err := nextMP4BoxAt(r, off, moovEnd)
 		if err != nil {
 			return nil, fmt.Errorf("mp4: read boxes: %w", err)
 		}
 		if !ok {
 			break
 		}
-		off = trakEnd
+		off = childEnd
 		var typ [4]byte
-		if _, err := r.ReadAt(typ[:], trakStart+4); err != nil {
+		if _, err := r.ReadAt(typ[:], childStart+4); err != nil {
 			return nil, fmt.Errorf("mp4: read boxes: %w", err)
 		}
-		if string(typ[:]) != "trak" {
-			continue
+		switch string(typ[:]) {
+		case "mvhd":
+			if dur, ok := readHeaderDurationAt(r, childStart+childHdr, childEnd); ok && dur > 0 {
+				movieDurSec = dur
+			}
+		case "trak":
+			trakEntries, err := readTrakAudioEntriesAt(r, childStart+childHdr, childEnd)
+			if err != nil {
+				return nil, fmt.Errorf("mp4: read boxes: %w", err)
+			}
+			entries = append(entries, trakEntries...)
 		}
-		trakEntries, err := readTrakAudioEntriesAt(r, trakStart+trakHdr, trakEnd)
-		if err != nil {
-			return nil, fmt.Errorf("mp4: read boxes: %w", err)
+	}
+	if movieDurSec > 0 {
+		movieDur := safeDurationFromSeconds(movieDurSec)
+		for i := range entries {
+			if entries[i].Duration <= 0 {
+				entries[i].Duration = movieDur
+			}
 		}
-		entries = append(entries, trakEntries...)
 	}
 	return entries, nil
 }
@@ -629,6 +645,12 @@ func readTrakAudioEntriesAt(r io.ReaderAt, start, end int64) ([]AudioStreamInfo,
 		}
 		if string(h[:]) != "soun" {
 			return nil, nil
+		}
+	}
+	var trackDur time.Duration
+	if mdhdStart, mdhdEnd, mdhdHdr, hasMdhd, err := findMP4ChildBoxAt(r, mdiaStart+mdiaHdr, mdiaEnd, "mdhd"); err == nil && hasMdhd {
+		if durSec, ok := readHeaderDurationAt(r, mdhdStart+mdhdHdr, mdhdEnd); ok && durSec > 0 {
+			trackDur = safeDurationFromSeconds(durSec)
 		}
 	}
 	minfStart, minfEnd, minfHdr, ok, err := findMP4ChildBoxAt(r, mdiaStart+mdiaHdr, mdiaEnd, "minf")
@@ -668,7 +690,7 @@ func readTrakAudioEntriesAt(r io.ReaderAt, start, end int64) ([]AudioStreamInfo,
 		if _, err := r.ReadAt(typ[:], eStart+4); err != nil {
 			return nil, err
 		}
-		info := AudioStreamInfo{Codec: string(typ[:])}
+		info := AudioStreamInfo{Codec: string(typ[:]), Duration: trackDur}
 		// AudioSampleEntry fixed body (28 bytes after box header):
 		//   16..18: channelcount (uint16)
 		//   18..20: samplesize / bit depth (uint16)
