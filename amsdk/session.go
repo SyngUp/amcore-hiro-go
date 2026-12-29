@@ -1,6 +1,3 @@
-// Package amsdk assembles native Apple Music services for applications. It
-// depends only on the root module. A player can use Client.HTTPClient to open
-// returned streams without a local listener.
 package amsdk
 
 import (

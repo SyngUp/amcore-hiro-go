@@ -1,6 +1,3 @@
-// Package lyrics parses Apple Music TTML (and plain-text) lyrics into a
-// structured AST, renders LRC and word-level enhanced LRC (ELRC), and provides
-// player-side timing/language helpers.
 package lyrics
 
 import (

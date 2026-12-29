@@ -1,6 +1,5 @@
-// Package pcm holds the types shared across this module to describe decoded
-// audio: the sample format, the channel layout, and the planar sample buffers
-// a decoder writes into.
+// Decoded audio descriptors: sample format, channel layout, and planar float32
+// sample buffers, adapted from gravity-zero/ac3go's pcm package.
 //
 // The decoder works in float32 internally and hands out planar buffers, one
 // plane per channel, because that is what the transform stage produces and
@@ -9,6 +8,7 @@
 //
 // Buffers are meant to be allocated once and reused: a Planes value sized for
 // the largest frame a stream can produce is enough for the whole stream.
+
 package eac3
 
 import (

@@ -1,15 +1,15 @@
-// Package ac3 decodes AC-3 audio as specified in ETSI TS 102 366.
+// AC-3 syncinfo and bit stream information (BSI) header parsing per ETSI TS
+// 102 366, adapted from gravity-zero/ac3go's ac3 package.
 //
-// This package parses the two headers every syncframe opens with: syncinfo,
-// which says how long the frame is and at what rate it plays, and the bit
-// stream information, which says how many channels it carries and how to mix
-// and level them. Field names follow the spec, so the code reads next to the
-// document.
+// Every syncframe opens with syncinfo (frame length and sample rate) and BSI
+// (channel layout, mixing, and levels). Field names follow the spec, so the
+// code reads next to the document.
 //
-// An AC-3 syncframe is self contained on the bit stream side: it needs no
+// An AC-3 syncframe is self-contained on the bit stream side: it needs no
 // state from the frame before it to be parsed. Nothing here allocates once the
 // caller supplies a Header to fill, so a stream can be walked with a single
 // Header value reused frame after frame.
+
 package eac3
 
 import (
