@@ -39,6 +39,7 @@ type Format struct {
 	Codec       string         `json:"codec"`
 	SampleRate  int            `json:"sampleRate"`
 	BitDepth    int            `json:"bitDepth"`
+	BitRate     int            `json:"bitRate,omitempty"`
 }
 
 // Qualities are Apple Music's audio levels, worst first.
@@ -120,6 +121,7 @@ func TrackRequestFromStream(key, trackID string, st *playback.Stream) TrackReque
 			Codec:      st.Codec,
 			SampleRate: st.SampleRate,
 			BitDepth:   st.BitDepth,
+			BitRate:    st.BitRate,
 		},
 	}
 	if st.Quality == "live" {

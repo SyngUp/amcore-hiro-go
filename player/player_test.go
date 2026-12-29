@@ -913,3 +913,71 @@ func TestPrimeSyncedPositionLeadsSlowSeek(t *testing.T) {
 		t.Fatalf("primeSyncedPosition landed at %v, want within 40ms of %v (diff=%v)", pos, want, diff)
 	}
 }
+
+func TestPlayerNilOptionsAndRefreshPrefetch(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		quality = "high"
+		aheadQ  []string
+	)
+	session := newSongSession(t)
+	session.resolve = func(_ context.Context, r playback.Request) error {
+		if r.ID == "2" {
+			if !r.Ahead {
+				t.Errorf("expected track 2 resolve to stay speculative (Ahead=true)")
+			}
+			mu.Lock()
+			aheadQ = append(aheadQ, r.Quality)
+			mu.Unlock()
+		}
+		return nil
+	}
+
+	p, err := New(session, nil, WithEngineOptions(nil), WithQualityFor(func(amsdk.Song) (string, playback.QualityPolicy) {
+		mu.Lock()
+		defer mu.Unlock()
+		return quality, playback.QualityPolicy{}
+	}), nil)
+	if err != nil {
+		t.Fatalf("New with nil options: %v", err)
+	}
+	p.Engine().SetVolume(0)
+
+	if err := p.SetRepeat(RepeatAll); err != nil {
+		t.Fatalf("SetRepeat: %v", err)
+	}
+	if err := p.Play(t.Context(), amsdk.Song{CatalogID: "1"}, amsdk.Song{CatalogID: "2"}); err != nil {
+		t.Fatalf("Play: %v", err)
+	}
+	waitScheduled(t, p)
+	oldKey := p.Engine().AheadKey()
+
+	mu.Lock()
+	quality = "lossless"
+	mu.Unlock()
+
+	if err := p.RefreshPrefetch(); err != nil {
+		t.Fatalf("RefreshPrefetch: %v", err)
+	}
+	if got := p.State().Repeat; got != RepeatAll {
+		t.Fatalf("Repeat changed to %v, want RepeatAll", got)
+	}
+	waitFor(t, "refreshed prefetch", 4*time.Second, func() bool {
+		e := p.Engine()
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		return e.ahead != nil && e.ahead.next != nil && e.ahead.key != oldKey
+	})
+
+	mu.Lock()
+	gotQualities := slices.Clone(aheadQ)
+	mu.Unlock()
+	if !slices.Equal(gotQualities, []string{"high", "lossless"}) {
+		t.Fatalf("ahead prefetch qualities = %v, want [high lossless]", gotQualities)
+	}
+
+	p.Close()
+	if err := p.RefreshPrefetch(); !errors.Is(err, amsdk.ErrClosed) {
+		t.Fatalf("RefreshPrefetch on closed player = %v, want amsdk.ErrClosed", err)
+	}
+}

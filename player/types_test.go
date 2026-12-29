@@ -41,7 +41,7 @@ func TestTrackRequestFromStream(t *testing.T) {
 	if req.URL != st.URL || req.Quality != "hires" || req.ExpectedDuration != st.Duration {
 		t.Fatalf("unexpected stream fields: %+v", req)
 	}
-	if req.Format.Codec != "alac" || req.Format.SampleRate != 96000 || req.Format.BitDepth != 24 {
+	if req.Format.Codec != "alac" || req.Format.SampleRate != 96000 || req.Format.BitDepth != 24 || req.Format.BitRate != 3200000 {
 		t.Fatalf("unexpected format: %+v", req.Format)
 	}
 	if req.Info == nil || req.Info.Gain != -6.0 || req.Info.AlbumGain != -4.0 || !req.Info.NoAtmos || req.Info.Size != 42000000 {

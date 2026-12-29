@@ -44,7 +44,7 @@ func TestSignalPathDistinguishesSourceFromDecodedFormat(t *testing.T) {
 	defer server.Close()
 	e := NewEngine(Events{})
 	defer e.Close()
-	h, err := e.OpenTrack(t.Context(), TrackRequest{URL: server.URL + "/not-for-logs", TrackID: "one", Info: &StreamInfo{Codec: "alac", BitDepth: 24, SampleRate: 96000, Quality: "lossless", RequestedQuality: "hires", FallbackReason: "rate"}})
+	h, err := e.OpenTrack(t.Context(), TrackRequest{URL: server.URL + "/not-for-logs", TrackID: "one", Info: &StreamInfo{Codec: "alac", BitDepth: 24, SampleRate: 96000, BitRate: 3200000, Quality: "lossless", RequestedQuality: "hires", FallbackReason: "rate"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +52,7 @@ func TestSignalPathDistinguishesSourceFromDecodedFormat(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := e.SignalPath()
-	if !path.Verified || path.Decoded.Codec != "aac" || path.Decoded.SampleRate != 44100 || path.Decoded.BitDepth != 0 || path.Source.SampleRate != 96000 ||
+	if !path.Verified || path.Decoded.Codec != "aac" || path.Decoded.SampleRate != 44100 || path.Decoded.BitDepth != 0 || path.Source.SampleRate != 96000 || path.Source.BitRate != 3200000 ||
 		path.Quality != "lossless" || path.RequestedQuality != "hires" || path.BitPerfect {
 		t.Fatalf("unexpected path %+v", path)
 	}
@@ -60,8 +60,30 @@ func TestSignalPathDistinguishesSourceFromDecodedFormat(t *testing.T) {
 		t.Fatalf("accepted AAC: %v", err)
 	}
 	raw, err := json.Marshal(path)
-	if err != nil || strings.Contains(string(raw), "not-for-logs") {
-		t.Fatalf("unsafe diagnostic: %s %v", raw, err)
+	if err != nil || strings.Contains(string(raw), "not-for-logs") || !strings.Contains(string(raw), `"bitRate":3200000`) {
+		t.Fatalf("unsafe or incomplete diagnostic: %s %v", raw, err)
+	}
+}
+
+func TestNewEngineNilOptionsAndSignalPathBitRate(t *testing.T) {
+	e := NewEngine(Events{}, nil, WithFades(), nil)
+	defer e.Close()
+	if !e.fades {
+		t.Fatal("expected non-nil option to apply alongside nil options")
+	}
+	h := silentHandle("br", 48000)
+	h.Info = &StreamInfo{BitRate: 256000}
+	if _, err := e.Activate(h, ActivationRequest{Paused: true}); err != nil {
+		t.Fatal(err)
+	}
+	path := e.SignalPath()
+	if path.Source.BitRate != 256000 {
+		t.Fatalf("Source.BitRate = %d, want 256000", path.Source.BitRate)
+	}
+	// Zero BitRate must be omitted in JSON via omitempty.
+	raw, err := json.Marshal(Format{Codec: "aac", SampleRate: 44100})
+	if err != nil || strings.Contains(string(raw), "bitRate") {
+		t.Fatalf("zero Format.BitRate should be omitted: %s %v", raw, err)
 	}
 }
 

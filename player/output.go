@@ -213,6 +213,9 @@ func (e *Engine) SignalPath() SignalPath {
 	path.PCM = "float32"
 	if h.Info != nil {
 		path.RequestedQuality, path.Quality, path.FallbackReason = h.Info.RequestedQuality, h.Info.Quality, h.Info.FallbackReason
+		if h.Info.BitRate > 0 {
+			path.Source.BitRate = h.Info.BitRate
+		}
 	}
 	path.Gain, path.Speed = h.Player.Volume(), h.Player.Speed()
 	out := path.Output

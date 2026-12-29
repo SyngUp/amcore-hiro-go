@@ -638,7 +638,9 @@ func NewEngine(events Events, opts ...EngineOption) *Engine {
 		spatialTuning: spatial.Tuning{HeightScale: 1},
 	}
 	for _, opt := range opts {
-		opt(e)
+		if opt != nil {
+			opt(e)
+		}
 	}
 	if e.spatialLayout != spatial.Binaural {
 		e.headTracker = nil
@@ -1194,7 +1196,7 @@ func (e *Engine) decodeTrack(ctx context.Context, req TrackRequest, dl *Download
 	dec.setRebufferBitRate(st.BitRate)
 	stream := Watch(dec, nil, nil)
 	dec.setStarved(stream.Starved)
-	source := Format{Codec: st.Codec, SampleRate: st.SampleRate, BitDepth: st.BitDepth}
+	source := Format{Codec: st.Codec, SampleRate: st.SampleRate, BitDepth: st.BitDepth, BitRate: st.BitRate}
 	if source.Codec == "" {
 		source.Codec = req.Format.Codec
 	}
@@ -1203,6 +1205,9 @@ func (e *Engine) decodeTrack(ctx context.Context, req TrackRequest, dl *Download
 	}
 	if source.BitDepth == 0 {
 		source.BitDepth = req.Format.BitDepth
+	}
+	if source.BitRate == 0 {
+		source.BitRate = req.Format.BitRate
 	}
 	format := Format{Codec: source.Codec, SampleRate: dec.SampleRate(), Channels: dec.Channels()}
 	var spatialStream *spatial.Stream
