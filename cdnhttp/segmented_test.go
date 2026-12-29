@@ -757,4 +757,22 @@ func TestSegmentedDownloaderRedactedHTTPErrors(t *testing.T) {
 	if _, err := dl.DownloadToMemory(t.Context(), srv.URL+"/truncated?accessKey="+secret, int64(len(payload)), nil); err == nil || strings.Contains(err.Error(), secret) {
 		t.Fatalf("truncated error leaked or nil: %v", err)
 	}
+
+	// 4) Transport errors from client.Do must redact signed URLs while preserving the error chain.
+	eofClient := &http.Client{
+		Transport: segmentedRoundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, io.ErrUnexpectedEOF
+		}),
+	}
+	eofDL := NewSegmentedDownloader(SegmentedOptions{Client: eofClient})
+	_, err = eofDL.DownloadToMemory(t.Context(), "https://cdn.example.invalid/audio.m4a?accessKey="+secret, 0, nil)
+	if !errors.Is(err, io.ErrUnexpectedEOF) || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "accessKey") {
+		t.Fatalf("transport error = %v, want io.ErrUnexpectedEOF without secret", err)
+	}
+}
+
+type segmentedRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn segmentedRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return fn(r)
 }

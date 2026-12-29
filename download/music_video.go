@@ -265,10 +265,8 @@ func nativeMusicVideoHLS(ctx context.Context, c MusicVideoClient, adamID string,
 
 	audioCache := make(map[string]cachedAudioPlaylist)
 	materials := make(map[string]musicVideoKeyMaterial)
-	mediaHC := classicHTTPClient(hc)
-	if mediaHC.Transport != hc.Transport {
-		defer mediaHC.CloseIdleConnections()
-	}
+	mediaHC, closeMediaHC := classicHTTPClient(hc)
+	defer closeMediaHC()
 	var lastErr error
 
 	for _, pair := range pairs {
@@ -590,10 +588,8 @@ func nativeMusicVideoClassicFallback(
 		clone.Jar = nil
 		hc = &clone
 	}
-	assetHC := classicHTTPClient(hc)
-	if hc == nil || assetHC.Transport != hc.Transport {
-		defer assetHC.CloseIdleConnections()
-	}
+	assetHC, closeAssetHC := classicHTTPClient(hc)
+	defer closeAssetHC()
 	headers := map[string]string{"User-Agent": c.CDNHeaders()["User-Agent"]}
 	for k, v := range opts.Headers {
 		headers[k] = v

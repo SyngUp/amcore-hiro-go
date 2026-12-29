@@ -13,6 +13,7 @@ import (
 
 	"github.com/SyngUp/amcore-hiro-go/cdnhttp/stream"
 	"github.com/SyngUp/amcore-hiro-go/playback"
+	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
 
 // ErrStreamChanged prevents splicing unrelated representations into a decoder
@@ -66,7 +67,16 @@ func RefreshStream(r StreamResolver, req playback.Request, original *playback.St
 }
 
 func (d *Download) fetch(ctx context.Context, url string, opts DownloadOptions) error {
-	retries := min(cmp.Or(opts.Recovery.Retries, 2), 5)
+	var retries int
+	switch {
+	case opts.Recovery.Retries < 0:
+		retries = 0
+	case opts.Recovery.Retries == 0:
+		retries = 2
+	default:
+		retries = min(opts.Recovery.Retries, 5)
+	}
+	retries = schedule.EffectiveMaxRetries(ctx, retries)
 	buf := make([]byte, 64<<10)
 	var etag string
 	for attempt := 0; ; attempt++ {

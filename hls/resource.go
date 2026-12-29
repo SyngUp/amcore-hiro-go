@@ -133,7 +133,7 @@ func StreamResourceWithOptions(ctx context.Context, rawURL string, br *ByteRange
 		if errors.Is(context.Cause(reqCtx), ErrVideoStalled) {
 			return fmt.Errorf("hls: fetch %s: %w", host, ErrVideoStalled)
 		}
-		return err
+		return errtext.Media(err)
 	}
 	defer resp.Body.Close()
 

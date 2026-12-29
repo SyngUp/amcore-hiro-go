@@ -309,4 +309,21 @@ func TestFetchResourceStallTimeout(t *testing.T) {
 	if err != nil || string(got) != strings.Repeat("ok", 6) {
 		t.Fatalf("trickle-ok = (%q, %v), want 12 bytes", got, err)
 	}
+
+	// Transport errors from hc.Do must redact signed query strings while preserving io.ErrUnexpectedEOF.
+	eofClient := &http.Client{
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, io.ErrUnexpectedEOF
+		}),
+	}
+	_, err = FetchResource(t.Context(), eofClient, "https://cdn.example.invalid/seg.m4s?accessKey="+secret, nil)
+	if !errors.Is(err, io.ErrUnexpectedEOF) || strings.Contains(err.Error(), secret) {
+		t.Fatalf("transport error = %v, want io.ErrUnexpectedEOF without secret", err)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return fn(r)
 }

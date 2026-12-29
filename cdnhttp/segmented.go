@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
 	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
 
@@ -728,7 +729,7 @@ func (t *rangeTransfer) attempt(ctx context.Context) error {
 
 	resp, err := t.client.Do(req)
 	if err != nil {
-		return err
+		return errtext.Media(err)
 	}
 	defer resp.Body.Close()
 
@@ -2108,7 +2109,7 @@ func (t *rangeTransfer) fetchRangeSlice(
 
 	resp, err := t.client.Do(req)
 	if err != nil {
-		return rangeFetchResult{retryable: ctx.Err() == nil, err: err}
+		return rangeFetchResult{retryable: ctx.Err() == nil, err: errtext.Media(err)}
 	}
 	defer resp.Body.Close()
 

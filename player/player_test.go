@@ -981,3 +981,64 @@ func TestPlayerNilOptionsAndRefreshPrefetch(t *testing.T) {
 		t.Fatalf("RefreshPrefetch on closed player = %v, want amsdk.ErrClosed", err)
 	}
 }
+
+type failingAheadSession struct {
+	*songSession
+	failURL      string
+	mu           sync.Mutex
+	resolveAhead []bool
+}
+
+func (s *failingAheadSession) Resolve(ctx context.Context, r playback.Request) (*playback.Stream, error) {
+	if r.ID == "2" {
+		s.mu.Lock()
+		s.resolveAhead = append(s.resolveAhead, r.Ahead)
+		s.mu.Unlock()
+		return &playback.Stream{
+			URL:        s.failURL,
+			CacheScope: s.Scope().AudioKey(r.Policy, r.Quality),
+			Type:       "m4a",
+			Quality:    r.Quality,
+			Codec:      "aac",
+		}, nil
+	}
+	return s.songSession.Resolve(ctx, r)
+}
+
+func TestPrefetchDisablesMediaRecoveryRetriesAndForegroundRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{"http_403", http.StatusForbidden},
+		{"http_503", http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mediaHits atomic.Int32
+			failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				mediaHits.Add(1)
+				w.WriteHeader(tc.status)
+			}))
+			defer failSrv.Close()
+
+			base := newSongSession(t)
+			sess := &failingAheadSession{songSession: base, failURL: failSrv.URL}
+			p := newTestPlayer(t, sess, WithRetry(2, nil))
+			if err := p.Play(t.Context(), amsdk.Song{CatalogID: "1"}, amsdk.Song{CatalogID: "2"}); err != nil {
+				t.Fatalf("Play: %v", err)
+			}
+			waitFor(t, "ahead failure recorded", 4*time.Second, func() bool {
+				return p.State().AheadErr != nil
+			})
+			if got := mediaHits.Load(); got != 1 {
+				t.Fatalf("prefetch media requests = %d, want 1 (zero media recovery retries)", got)
+			}
+			sess.mu.Lock()
+			gotAhead := slices.Clone(sess.resolveAhead)
+			sess.mu.Unlock()
+			if !slices.Equal(gotAhead, []bool{true}) {
+				t.Fatalf("prefetch resolve Ahead flags = %v, want [true] (must not escalate to foreground refresh)", gotAhead)
+			}
+		})
+	}
+}

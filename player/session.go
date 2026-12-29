@@ -73,9 +73,15 @@ func (e *Engine) prepareSong(ctx, lifetime context.Context, s Session, key strin
 		track.CacheID = probe.CacheID // custom sessions may omit the redundant scope
 		if st.Quality != "live" {
 			track.Quality = req.Quality // the lookup uses the ask, not the returned rendition
-			track.Recovery = recovery
-			if track.Recovery.Refresh == nil {
-				track.Recovery.Refresh = RefreshStream(s, req, st)
+			if req.Ahead {
+				// Speculative prefetch must perform zero extra media retries
+				// and must not escalate into a foreground Resolve refresh.
+				track.Recovery = Recovery{Retries: -1}
+			} else {
+				track.Recovery = recovery
+				if track.Recovery.Refresh == nil {
+					track.Recovery.Refresh = RefreshStream(s, req, st)
+				}
 			}
 		}
 		h, err = e.PrepareTrack(ctx, lifetime, track)

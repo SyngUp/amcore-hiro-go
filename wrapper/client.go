@@ -299,6 +299,17 @@ func (e *ReplyError) NotFound() bool {
 	return e != nil && (e.HTTPStatus == http.StatusNotFound || e.Code == http.StatusNotFound)
 }
 
+// RateLimited reports whether the upstream replied with HTTP/code 429.
+func (e *ReplyError) RateLimited() bool {
+	return e != nil && (e.HTTPStatus == http.StatusTooManyRequests || e.Code == http.StatusTooManyRequests)
+}
+
+// Cooldown reports whether the upstream requested backpressure (HTTP/code 429
+// or a positive Retry-After duration).
+func (e *ReplyError) Cooldown() bool {
+	return e != nil && (e.RateLimited() || e.RetryAfter > 0)
+}
+
 // RetryDelay exposes the upstream Retry-After duration when provided.
 func (e *ReplyError) RetryDelay() time.Duration {
 	if e == nil {
@@ -1778,13 +1789,23 @@ func (c *Client) keyFor(ctx context.Context, adamID, keyURI string, needed bool)
 }
 
 func (c *Client) fetchKey(ctx context.Context, adamID, keyURI string, needed <-chan struct{}) (*fairplay.Key, error) {
-	maxRetries := schedule.EffectiveMaxRetries(ctx, len(c.retryDelays))
+	maxRetries := func() int {
+		if needed != nil {
+			select {
+			case <-needed:
+			default:
+				// Unpromoted speculative PrefetchKeys: zero extra retries (Contract #2).
+				return 0
+			}
+		}
+		return schedule.EffectiveMaxRetries(ctx, len(c.retryDelays))
+	}
 	for attempt := 0; ; attempt++ {
 		k, err := c.fetchKeyOnce(ctx, adamID, keyURI, needed)
 		if err == nil {
 			return k, nil
 		}
-		if attempt >= maxRetries || !keyRetryable(err) || ctx.Err() != nil {
+		if attempt >= maxRetries() || !keyRetryable(err) || ctx.Err() != nil {
 			return nil, fmt.Errorf("fetch remote key for %s (attempt %d): %w", keyURI, attempt+1, err)
 		}
 		timer := time.NewTimer(c.keyRetryDelay(attempt, err))

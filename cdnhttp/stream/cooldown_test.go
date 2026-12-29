@@ -2,7 +2,6 @@ package stream
 
 import (
 	"context"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 )
 
 func TestRangeRetriesRespectCooldown(t *testing.T) {
@@ -26,13 +25,12 @@ func TestRangeRetriesRespectCooldown(t *testing.T) {
 	defer cancel()
 	p := &parallelRangeBody{url: srv.URL, client: srv.Client(), ctx: ctx}
 	_, err := p.fetchChunk(0, 42)
-	var e ampapi.RequestError
-	if !errors.As(err, &e) || e.RetryAfter != time.Minute || calls.Load() != 1 {
+	if e, ok := mediahttp.Cooldown(err); !ok || e.StatusCode != 429 || e.RetryAfter != time.Minute || calls.Load() != 1 {
 		t.Fatalf("parallel: calls=%d, %v", calls.Load(), err)
 	}
 	b := &resumingBody{url: srv.URL, client: srv.Client(), ctx: ctx, body: http.NoBody, end: -1}
 	err = b.resume(io.ErrUnexpectedEOF)
-	if !errors.As(err, &e) || e.RetryAfter != time.Minute || calls.Load() != 2 {
+	if e, ok := mediahttp.Cooldown(err); !ok || e.StatusCode != 429 || e.RetryAfter != time.Minute || calls.Load() != 2 {
 		t.Fatalf("resume: calls=%d, %v", calls.Load(), err)
 	}
 }

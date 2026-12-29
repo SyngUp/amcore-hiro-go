@@ -620,11 +620,13 @@ func readAudioEntriesAt(r io.ReaderAt, size int64) ([]AudioStreamInfo, error) {
 		}
 	}
 	if movieDurSec > 0 {
+		// Prefer movie presentation duration (mvhd) over coded media duration
+		// (mdhd) so edit-list trimmed encoder priming samples (e.g. 1024-sample
+		// AAC priming) do not inflate reported playback duration; fall back to
+		// track mdhd only when mvhd is absent or zero.
 		movieDur := safeDurationFromSeconds(movieDurSec)
 		for i := range entries {
-			if entries[i].Duration <= 0 {
-				entries[i].Duration = movieDur
-			}
+			entries[i].Duration = movieDur
 		}
 	}
 	return entries, nil

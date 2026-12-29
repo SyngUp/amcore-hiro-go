@@ -67,6 +67,10 @@ func Diagnose(err error) Diagnostic {
 	var he *helperHTTPError
 	var pe *Error
 	var ae ampapi.PlaybackError
+	var mse interface {
+		HTTPStatus() int
+		RetryDelay() time.Duration
+	}
 	var ne net.Error
 	d := Diagnostic{Code: DiagInternal}
 	if errors.As(err, &pe) {
@@ -92,6 +96,11 @@ func Diagnose(err error) Diagnostic {
 		if re.UserTokenRejected() {
 			d.Code = DiagSignIn
 		} else if re.NotFound() {
+			d.Code = DiagUnavailable
+		}
+	case errors.As(err, &mse) && mse != nil:
+		d.Status, d.RetryAfter = mse.HTTPStatus(), mse.RetryDelay()
+		if d.Status == http.StatusNotFound || d.Status == http.StatusGone {
 			d.Code = DiagUnavailable
 		}
 	case errors.As(err, &he):

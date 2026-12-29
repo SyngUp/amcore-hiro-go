@@ -1191,4 +1191,28 @@ func TestReadWrapperDirAutoDescendsDataAndRootfsData(t *testing.T) {
 			t.Fatalf("err = %v, want missing: DEV_TOKEN", err)
 		}
 	})
+
+	t.Run("rejects_symlinked_data_subdir_overlapping_target", func(t *testing.T) {
+		t.Parallel()
+		dst := t.TempDir()
+		nestedData := filepath.Join(dst, "real-data")
+		makeWrapperFixtureDir(t, nestedData, false)
+		sentinel := filepath.Join(nestedData, "keep.txt")
+		if err := os.WriteFile(sentinel, []byte("preserve"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		srcParent := t.TempDir()
+		if err := os.Symlink(nestedData, filepath.Join(srcParent, "data")); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+
+		_, err := MigrateWrapper(srcParent, dst, WrapperMigrateOptions{Overwrite: true})
+		if err == nil || !strings.Contains(err.Error(), "must not overlap") {
+			t.Fatalf("MigrateWrapperDir err = %v, want overlap rejection", err)
+		}
+		if got, rerr := os.ReadFile(sentinel); rerr != nil || string(got) != "preserve" {
+			t.Fatalf("source file inside target was damaged: got=%q err=%v", got, rerr)
+		}
+	})
 }

@@ -687,3 +687,34 @@ func TestNativeClassicFallbackUsesErrDecryptNotStringMatch(t *testing.T) {
 		t.Fatalf("non-decrypt error must abort without fallback: hits720=%d hits1080=%d", hits720.Load(), hits1080.Load())
 	}
 }
+
+type nonComparableRoundTripper func(*http.Request) (*http.Response, error)
+
+func (fn nonComparableRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	return fn(r)
+}
+
+func TestClassicHTTPClientHandlesNonComparableRoundTripper(t *testing.T) {
+	t.Parallel()
+	// Function-typed http.RoundTripper values panic on == / != comparison.
+	base := &http.Client{
+		Timeout: 30 * time.Second,
+		Transport: nonComparableRoundTripper(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+		}),
+	}
+	mediaHC, cleanup := classicHTTPClient(base)
+	defer cleanup()
+	if mediaHC.Timeout != 0 {
+		t.Fatalf("mediaHC.Timeout = %v, want 0", mediaHC.Timeout)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://example.invalid/media", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := mediaHC.Do(req)
+	if err != nil {
+		t.Fatalf("mediaHC.Do with non-comparable RoundTripper: %v", err)
+	}
+	_ = resp.Body.Close()
+}

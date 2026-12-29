@@ -11,6 +11,8 @@ import (
 
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/cdnhttp"
+	"github.com/SyngUp/amcore-hiro-go/hls"
 )
 
 func TestMediaFailureCanCrossModuleBoundary(t *testing.T) {
@@ -41,10 +43,18 @@ func TestDiagnosePreservesCausesWithoutPayloads(t *testing.T) {
 		{ampapi.RequestError{StatusCode: 429, Body: "private", RetryAfter: 3 * time.Second}, Diagnostic{Code: DiagRateLimited, Retryable: true, Status: 429, RetryAfter: 3 * time.Second}},
 		{&Error{Code: DiagUnavailable, Err: &ampapi.RequestError{StatusCode: 503}}, Diagnostic{Code: DiagNetwork, Status: 503, Retryable: true}},
 		{&Error{Code: "private", Op: "private", Message: "private"}, Diagnostic{Code: DiagInternal}},
+		{HTTPFailure(&http.Response{StatusCode: http.StatusForbidden}), Diagnostic{Code: DiagInternal, Status: http.StatusForbidden}},
+		{&cdnhttp.HTTPError{Op: "download", Host: "cdn.example", StatusCode: http.StatusTooManyRequests, RetryAfter: 5 * time.Second}, Diagnostic{Code: DiagRateLimited, Retryable: true, Status: http.StatusTooManyRequests, RetryAfter: 5 * time.Second}},
+		{&cdnhttp.HTTPError{Op: "download", Host: "cdn.example", StatusCode: http.StatusServiceUnavailable}, Diagnostic{Code: DiagNetwork, Retryable: true, Status: http.StatusServiceUnavailable}},
+		{&hls.HTTPStatusError{Op: "hls: fetch", Host: "cdn.example", StatusCode: http.StatusTooManyRequests, RetryAfter: 9 * time.Second}, Diagnostic{Code: DiagRateLimited, Retryable: true, Status: http.StatusTooManyRequests, RetryAfter: 9 * time.Second}},
+		{&hls.HTTPStatusError{Op: "hls: fetch", Host: "cdn.example", StatusCode: http.StatusServiceUnavailable}, Diagnostic{Code: DiagNetwork, Retryable: true, Status: http.StatusServiceUnavailable}},
 	} {
 		if got := Diagnose(fmt.Errorf("wrapped: %w", tc.err)); got != tc.want {
 			t.Fatalf("got %+v want %+v", got, tc.want)
 		}
+	}
+	if ampapi.IsUserTokenRejected(HTTPFailure(&http.Response{StatusCode: http.StatusForbidden})) {
+		t.Fatal("HTTPFailure(403) must not trip ampapi.IsUserTokenRejected")
 	}
 
 	// Verify exported constant wire values remain verbatim.

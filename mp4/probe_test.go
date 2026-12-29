@@ -73,29 +73,35 @@ func TestProbeAudioInfoDuration(t *testing.T) {
 		wantDur       time.Duration
 	}{
 		{
-			name:    "mdhd_v0_wins_over_mvhd",
-			mdhd:    buildTestBox("mdhd", buildDurationHeaderPayload(0, 48000, 48000*180+24000)), // 180.5s
-			mvhd:    buildTestBox("mvhd", buildDurationHeaderPayload(0, 1000, 200_000)),          // 200s
-			wantDur: 180*time.Second + 500*time.Millisecond,
+			name:    "aac_priming_mvhd_wins_over_mdhd",
+			mdhd:    buildTestBox("mdhd", buildDurationHeaderPayload(0, 48000, 48000*10+1024)), // 10.021333s coded w/ priming
+			mvhd:    buildTestBox("mvhd", buildDurationHeaderPayload(0, 1000, 10_000)),         // 10.000s presentation
+			wantDur: 10 * time.Second,
 		},
 		{
-			name:    "mdhd_v1_64bit_duration",
-			mdhd:    buildTestBox("mdhd", buildDurationHeaderPayload(1, 96000, 96000*245)), // 245s
-			mvhd:    buildTestBox("mvhd", buildDurationHeaderPayload(0, 1000, 100_000)),
-			wantDur: 245 * time.Second,
-		},
-		{
-			name:    "fallback_to_mvhd_when_mdhd_zero",
-			mdhd:    buildTestBox("mdhd", buildDurationHeaderPayload(0, 48000, 0)),
-			mvhd:    buildTestBox("mvhd", buildDurationHeaderPayload(0, 1000, 192_345)),
-			wantDur: 192345 * time.Millisecond,
-		},
-		{
-			name:          "fallback_to_mvhd_after_trak_when_mdhd_missing",
-			mdhd:          nil,
+			name:          "mvhd_after_trak_wins_over_mdhd",
+			mdhd:          buildTestBox("mdhd", buildDurationHeaderPayload(0, 48000, 48000*62)),
 			mvhd:          buildTestBox("mvhd", buildDurationHeaderPayload(0, 1000, 61_250)),
 			mvhdAfterTrak: true,
 			wantDur:       61250 * time.Millisecond,
+		},
+		{
+			name:    "fallback_to_mdhd_v0_when_mvhd_zero",
+			mdhd:    buildTestBox("mdhd", buildDurationHeaderPayload(0, 48000, 48000*180+24000)), // 180.5s
+			mvhd:    buildTestBox("mvhd", buildDurationHeaderPayload(0, 1000, 0)),
+			wantDur: 180*time.Second + 500*time.Millisecond,
+		},
+		{
+			name:    "fallback_to_mdhd_v1_when_mvhd_missing",
+			mdhd:    buildTestBox("mdhd", buildDurationHeaderPayload(1, 96000, 96000*245)), // 245s
+			mvhd:    nil,
+			wantDur: 245 * time.Second,
+		},
+		{
+			name:    "fallback_to_mdhd_when_mvhd_unknown_sentinel",
+			mdhd:    buildTestBox("mdhd", buildDurationHeaderPayload(0, 48000, 48000*90)),
+			mvhd:    buildTestBox("mvhd", buildDurationHeaderPayload(0, 1000, 0xFFFFFFFF)),
+			wantDur: 90 * time.Second,
 		},
 		{
 			name:    "fallback_to_mvhd_when_mdhd_unknown_sentinel",

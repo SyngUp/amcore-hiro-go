@@ -552,8 +552,10 @@ func MigrateWrapper(srcDir, dstDir string, opts WrapperMigrateOptions) (*Wrapper
 	}
 
 	srcResolved := resolvePathWithSymlinks(srcAbs)
+	dataDir := resolveWrapperDataDir(srcResolved)
+	dataResolved := resolvePathWithSymlinks(dataDir)
 	dstResolved := resolvePathWithSymlinks(dstAbs)
-	if pathsOverlap(srcResolved, dstResolved) {
+	if pathsOverlap(srcResolved, dstResolved) || pathsOverlap(dataResolved, dstResolved) {
 		return nil, errors.New("account: wrapper source and target state directories must not overlap")
 	}
 
@@ -570,7 +572,7 @@ func MigrateWrapper(srcDir, dstDir string, opts WrapperMigrateOptions) (*Wrapper
 		return nil, errors.New("account: could not publish migrated state directory")
 	}
 
-	bundle, err := convertWrapperDirAt(srcResolved, now)
+	bundle, err := convertWrapperDirAt(dataResolved, now)
 	if err != nil {
 		return nil, err
 	}

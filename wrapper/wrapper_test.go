@@ -444,11 +444,24 @@ func TestKeyRetry408And429AndMaxRetriesGuardrail(t *testing.T) {
 		t.Fatalf("Retry-After: 2 ignored: calls=%d within 80ms, want 1", calls.Load())
 	}
 
-	// Verify RetryDelay() is populated on returned *ReplyError when MaxRetries(0) stops immediately.
+	// Verify RetryDelay() and RateLimited()/Cooldown() are populated on returned *ReplyError.
 	calls.Store(0)
 	_, err = c.MVFairPlayKey(noRetryCtx, "200", "skd://itunes.apple.com/MV1/ra-field", MVKeyOptions{})
 	var re *ReplyError
-	if !errors.As(err, &re) || re.RetryDelay() != 2*time.Second {
-		t.Fatalf("expected *ReplyError with RetryDelay()=2s, got %v (%+v)", err, re)
+	if !errors.As(err, &re) || re.RetryDelay() != 2*time.Second || !re.RateLimited() || !re.Cooldown() {
+		t.Fatalf("expected *ReplyError with RetryDelay()=2s RateLimited=true Cooldown=true, got %v (%+v)", err, re)
+	}
+
+	// Verify 429 without Retry-After still reports RateLimited()==true and Cooldown()==true,
+	// and PrefetchKeys with a plain context executes 0 retries (1 request only).
+	retryAfterHeader.Store("")
+	calls.Store(0)
+	err = c.PrefetchKeys(t.Context(), "100", []string{"skd://itunes.apple.com/P1/prefetch-plain"})
+	re = nil
+	if !errors.As(err, &re) || !re.RateLimited() || !re.Cooldown() {
+		t.Fatalf("PrefetchKeys 429 err = %v (%+v), want RateLimited && Cooldown", err, re)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("PrefetchKeys plain ctx calls = %d, want 1 (zero extra retries)", calls.Load())
 	}
 }

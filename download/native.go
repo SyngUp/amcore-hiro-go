@@ -190,10 +190,8 @@ func native(ctx context.Context, c nativeClient, adamID, quality string, dst Fil
 		}
 		return nil, err
 	}
-	mediaHC := classicHTTPClient(hc)
-	if mediaHC.Transport != hc.Transport {
-		defer mediaHC.CloseIdleConnections()
-	}
+	mediaHC, closeMediaHC := classicHTTPClient(hc)
+	defer closeMediaHC()
 	n, err := dst.save(ctx, func(out *os.File) error {
 		transfer, cancel := context.WithCancel(ctx)
 		defer cancel()
@@ -397,10 +395,8 @@ func nativeClassic(ctx context.Context, c nativeClient, cc classicTrackClient, a
 	if err != nil {
 		return nil, disp, false, err
 	}
-	assetHC := classicHTTPClient(hc)
-	if hc == nil || assetHC.Transport != hc.Transport {
-		defer assetHC.CloseIdleConnections()
-	}
+	assetHC, closeAssetHC := classicHTTPClient(hc)
+	defer closeAssetHC()
 	var lastErr error
 	for _, asset := range ordered {
 		if err := ctx.Err(); err != nil {
@@ -522,38 +518,46 @@ const (
 	classicDownloadTrials       = 3
 )
 
-func classicHTTPClient(hc *http.Client) *http.Client {
+func classicHTTPClient(hc *http.Client) (*http.Client, func()) {
+	noop := func() {}
 	if hc == nil {
+		var tr *http.Transport
 		if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
-			trClone := base.Clone()
-			if trClone.ResponseHeaderTimeout == 0 {
-				trClone.ResponseHeaderTimeout = 30 * time.Second
+			tr = base.Clone()
+			if tr.ResponseHeaderTimeout == 0 {
+				tr.ResponseHeaderTimeout = 30 * time.Second
 			}
-			return &http.Client{Transport: trClone}
+		} else {
+			tr = &http.Transport{ResponseHeaderTimeout: 30 * time.Second}
 		}
-		return &http.Client{
-			Transport: &http.Transport{ResponseHeaderTimeout: 30 * time.Second},
-		}
+		cl := &http.Client{Transport: tr}
+		return cl, cl.CloseIdleConnections
 	}
 	clone := *hc
 	clone.Jar = nil
 	// Clear the whole-request API timeout so large media bodies are not
 	// cut off mid-transfer, while preserving header timeout on cloned transports.
 	clone.Timeout = 0
+	clonedTransport := false
 	if tr, ok := hc.Transport.(*http.Transport); ok && tr != nil {
 		if tr.ResponseHeaderTimeout == 0 {
 			trClone := tr.Clone()
 			trClone.ResponseHeaderTimeout = 30 * time.Second
 			clone.Transport = trClone
+			clonedTransport = true
 		}
 	} else if hc.Transport == nil {
 		if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil && base.ResponseHeaderTimeout == 0 {
 			trClone := base.Clone()
 			trClone.ResponseHeaderTimeout = 30 * time.Second
 			clone.Transport = trClone
+			clonedTransport = true
 		}
 	}
-	return &clone
+	if clonedTransport {
+		return &clone, clone.CloseIdleConnections
+	}
+	return &clone, noop
 }
 
 func fetchClassicAsset(ctx context.Context, hc *http.Client, rawURL string, headers map[string]string, expectedSize int64, progress func(written, total int64)) ([]byte, error) {
