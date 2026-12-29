@@ -13,8 +13,9 @@ import (
 
 // MediaSegment is one contiguous fMP4 range. Duration is EXTINF in seconds.
 type MediaSegment struct {
-	Offset, Length int64
-	Duration       float64
+	Offset   int64   `json:"offset"`
+	Length   int64   `json:"length"`
+	Duration float64 `json:"duration"`
 }
 
 // IndexedMedia describes a single-file VOD with a previously fetched init
@@ -29,18 +30,24 @@ type IndexedMedia struct {
 	Transform func(context.Context, io.Writer, io.Reader) error
 }
 
-func (m IndexedMedia) valid() bool {
-	end := int64(len(m.Init.Data))
-	if end == 0 || m.Client == nil || m.URL == "" || m.Transform == nil || len(m.Segments) == 0 {
+const maxBindInitBytes = 256 << 10
+
+func (m IndexedMedia) segmentsValid(initLen, total int64) bool {
+	if initLen <= 0 || total <= initLen || m.Client == nil || m.URL == "" || m.Transform == nil || len(m.Segments) == 0 {
 		return false
 	}
+	end := initLen
 	for _, s := range m.Segments {
-		if s.Offset != end || s.Length <= 0 || s.Length > m.Init.Total-end || !(s.Duration > 0) || math.IsInf(s.Duration, 1) {
+		if s.Offset != end || s.Length <= 0 || s.Length > total-end || !(s.Duration > 0) || math.IsInf(s.Duration, 1) {
 			return false
 		}
 		end += s.Length
 	}
-	return end == m.Init.Total
+	return end == total
+}
+
+func (m IndexedMedia) valid() bool {
+	return m.segmentsValid(int64(len(m.Init.Data)), m.Init.Total)
 }
 
 // OpenStream returns nil for incomplete or non-contiguous indexes; the host
@@ -78,6 +85,34 @@ func (m IndexedMedia) Bind(ctx context.Context, ranges io.Reader) (io.Reader, *I
 	}
 	idx := &Index{ctx: ctx, index: &m, ranges: r}
 	return progressReader{r, &idx.consumed}, idx
+}
+
+// BindPrefixed binds an existing native transfer whose init bytes have not
+// been pre-fetched into m.Init. When ranges is a byte-0 parallel range stream
+// whose total matches m.Segments, it reads only the leading init range from
+// ranges, preserves those bytes at the start of the returned reader, and
+// attaches the seek index. Non-range streams or mismatched layouts are
+// returned untouched with a nil index.
+func (m IndexedMedia) BindPrefixed(ctx context.Context, ranges io.Reader) (io.Reader, *Index, error) {
+	if len(m.Init.Data) > 0 {
+		r, idx := m.Bind(ctx, ranges)
+		return r, idx, nil
+	}
+	p, ok := ranges.(*parallelRangeBody)
+	if !ok || len(m.Segments) == 0 {
+		return ranges, nil, nil
+	}
+	initLen := m.Segments[0].Offset
+	if initLen > maxBindInitBytes || !m.segmentsValid(initLen, p.total) {
+		return ranges, nil, nil
+	}
+	initData := make([]byte, initLen)
+	if _, err := io.ReadFull(p, initData); err != nil {
+		return nil, nil, err
+	}
+	m.Init = Prefix{Data: initData, Total: p.total, ETag: p.etag}
+	idx := &Index{ctx: ctx, index: &m, ranges: p}
+	return progressReader{io.MultiReader(bytes.NewReader(initData), p), &idx.consumed}, idx, nil
 }
 
 // Progress returns the share of the primary source consumed, not seek traffic.

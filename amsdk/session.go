@@ -14,6 +14,7 @@ import (
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/amhelper"
 	"github.com/SyngUp/amcore-hiro-go/cache"
+	"github.com/SyngUp/amcore-hiro-go/cdnhttp/stream"
 	"github.com/SyngUp/amcore-hiro-go/playback"
 )
 
@@ -226,6 +227,13 @@ func (t *sessionTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 type sessionBody struct {
 	io.ReadCloser
 	done func()
+}
+
+func (b *sessionBody) PlaybackIndex() *stream.Index {
+	if indexed, ok := b.ReadCloser.(interface{ PlaybackIndex() *stream.Index }); ok {
+		return indexed.PlaybackIndex()
+	}
+	return nil
 }
 
 func (b *sessionBody) Close() error { defer b.done(); return b.ReadCloser.Close() }

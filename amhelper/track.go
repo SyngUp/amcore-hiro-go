@@ -290,18 +290,19 @@ type trackStore struct {
 }
 
 type keptTrack struct {
-	MediaURL      string    `json:"media"`
-	Keys          []string  `json:"keys"`
-	PrefetchFirst bool      `json:"prefetchFirst,omitempty"`
-	Verified      bool      `json:"verified,omitempty"`
-	Codec         string    `json:"codec,omitempty"`
-	BitRate       int       `json:"bitRate,omitempty"`
-	SampleRate    int       `json:"rate"`
-	BitDepth      int       `json:"bits"`
-	Bandwidth     int       `json:"bandwidth"`
-	Seconds       float64   `json:"seconds,omitempty"`
-	Loudness      *Loudness `json:"loudness,omitempty"`
-	At            time.Time `json:"at"`
+	Segments      []stream.MediaSegment `json:"segments,omitempty"`
+	MediaURL      string                `json:"media"`
+	Keys          []string              `json:"keys"`
+	PrefetchFirst bool                  `json:"prefetchFirst,omitempty"`
+	Verified      bool                  `json:"verified,omitempty"`
+	Codec         string                `json:"codec,omitempty"`
+	BitRate       int                   `json:"bitRate,omitempty"`
+	SampleRate    int                   `json:"rate"`
+	BitDepth      int                   `json:"bits"`
+	Bandwidth     int                   `json:"bandwidth"`
+	Seconds       float64               `json:"seconds,omitempty"`
+	Loudness      *Loudness             `json:"loudness,omitempty"`
+	At            time.Time             `json:"at"`
 }
 
 func (s *trackStore) load() map[string]cachedTrack {
@@ -318,13 +319,14 @@ func (s *trackStore) load() map[string]cachedTrack {
 		return out
 	}
 	for k, t := range kept {
-		if time.Since(t.At) < trackTTL && t.MediaURL != "" && len(t.Keys) > 0 && t.Loudness != nil && t.Loudness.Album != nil {
+		if time.Since(t.At) < trackTTL && t.MediaURL != "" && len(t.Keys) > 0 && t.Loudness != nil && t.Loudness.Album != nil && len(t.Segments) > 0 {
 			codec := t.Codec
 			if codec == "" {
 				codec = "alac"
 			}
 			out[k] = cachedTrack{
 				t: Track{
+					segments:      t.Segments,
 					MediaURL:      t.MediaURL,
 					Keys:          t.Keys,
 					PrefetchFirst: t.PrefetchFirst,
@@ -370,6 +372,7 @@ func (s *trackStore) save(all func() map[string]cachedTrack) {
 				continue
 			}
 			kept[k] = keptTrack{
+				Segments:      c.t.segments,
 				MediaURL:      c.t.MediaURL,
 				Keys:          c.t.Keys,
 				PrefetchFirst: c.t.PrefetchFirst,
