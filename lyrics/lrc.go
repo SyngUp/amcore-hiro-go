@@ -206,31 +206,62 @@ func hasAnyTimedSegment(segments []TextSegment) bool {
 	return false
 }
 
+func normalizeBCP47Tag(tag string) string {
+	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(tag)), "_", "-")
+}
+
+func isASCIIAlpha4(s string) bool {
+	if len(s) != 4 {
+		return false
+	}
+	for i := 0; i < 4; i++ {
+		if s[i] < 'a' || s[i] > 'z' {
+			return false
+		}
+	}
+	return true
+}
+
 // selectLocalizedTrack picks the first track matching langPrefix (case-insensitive
-// BCP-47 prefix such as "zh" matching "zh-Hans"), or the first track when langPrefix
-// is empty. When langPrefix is non-empty and no track matches, returns nil.
+// BCP-47 tag with "_" normalized to "-"), or the first track when langPrefix is
+// empty. Matching proceeds in three tiers:
+//  1. full tag exact or prefix match (e.g. "zh-hans-cn")
+//  2. lang-script match when the second subtag is a 4-letter script (e.g. "zh-hans")
+//  3. primary language subtag fallback (e.g. "zh")
+//
+// When langPrefix is non-empty and no track matches, returns nil.
 func selectLocalizedTrack(tracks []LocalizedTrack, langPrefix string) *LocalizedTrack {
 	if len(tracks) == 0 {
 		return nil
 	}
-	prefix := strings.ToLower(strings.TrimSpace(langPrefix))
+	prefix := normalizeBCP47Tag(langPrefix)
 	if prefix == "" {
 		return &tracks[0]
 	}
-	// Exact prefix match (e.g. "zh" matches "zh" or "zh-hans"; "zh-hans" matches "zh-hans-cn").
-	for i := range tracks {
-		lang := strings.ToLower(strings.TrimSpace(tracks[i].Lang))
-		if lang == prefix || strings.HasPrefix(lang, prefix+"-") {
-			return &tracks[i]
-		}
-	}
-	// Fallback to base primary subtag match (e.g. "zh-Hans-CN" matches "zh-Hans" or "zh").
-	if base, _, ok := strings.Cut(prefix, "-"); ok && base != "" {
+	matchPrefix := func(target string) *LocalizedTrack {
 		for i := range tracks {
-			lang := strings.ToLower(strings.TrimSpace(tracks[i].Lang))
-			if lang == base || strings.HasPrefix(lang, base+"-") {
+			lang := normalizeBCP47Tag(tracks[i].Lang)
+			if lang == target || strings.HasPrefix(lang, target+"-") {
 				return &tracks[i]
 			}
+		}
+		return nil
+	}
+	// 1. Full tag exact/prefix match (e.g. "zh-hans-cn").
+	if t := matchPrefix(prefix); t != nil {
+		return t
+	}
+	// 2. lang-script match when the 2nd subtag is 4 ASCII letters (ISO 15924 script).
+	parts := strings.Split(prefix, "-")
+	if len(parts) >= 3 && parts[0] != "" && isASCIIAlpha4(parts[1]) {
+		if t := matchPrefix(parts[0] + "-" + parts[1]); t != nil {
+			return t
+		}
+	}
+	// 3. Base primary language fallback (e.g. "zh-Hans-CN" -> "zh").
+	if len(parts) >= 2 && parts[0] != "" {
+		if t := matchPrefix(parts[0]); t != nil {
+			return t
 		}
 	}
 	return nil

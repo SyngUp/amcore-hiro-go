@@ -32,16 +32,17 @@ type Config struct {
 
 // Client supports concurrent accounts without mutating the manager's default.
 type Client struct {
-	mu       sync.Mutex
-	manager  *amcore.Manager
-	owned    bool
-	account  string
-	cache    string
-	http     *http.Client
-	sessions map[string]*Session
-	hints    *playback.HintStore
-	closed   bool
-	closeErr error
+	mu        sync.Mutex
+	manager   *amcore.Manager
+	owned     bool
+	account   string
+	cache     string
+	http      *http.Client
+	sessions  map[string]*Session
+	hints     *playback.HintStore
+	closed    bool
+	closeDone chan struct{}
+	closeErr  error
 }
 
 // Open loads existing accounts. It never provisions a device or starts a login.
@@ -75,6 +76,9 @@ func (c *Client) route(req *http.Request) (http.RoundTripper, error) {
 		return nil, ErrClosed
 	}
 	for _, s := range c.sessions {
+		if !s.Ready() {
+			continue
+		}
 		if strings.HasPrefix(req.URL.Scheme+"://"+req.URL.Host+req.URL.EscapedPath(), s.BaseURL()+"/") {
 			return s.http.Transport, nil
 		}
@@ -146,6 +150,13 @@ func (c *Client) Session(ctx context.Context) (*Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	var stale []*Session
+	defer func() {
+		for _, old := range stale {
+			_ = old.Close()
+		}
+	}()
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
@@ -168,6 +179,14 @@ func (c *Client) Session(ctx context.Context) (*Session, error) {
 	s, err := c.openNativeSession(scope)
 	if err != nil {
 		return nil, err
+	}
+	if scope.AccountID != "" {
+		for k, old := range c.sessions {
+			if k != key && old.scope.AccountID == scope.AccountID {
+				delete(c.sessions, k)
+				stale = append(stale, old)
+			}
+		}
 	}
 	c.sessions[key] = s
 	return s, nil
@@ -220,17 +239,38 @@ func (c *Client) Warm(ctx context.Context, req playback.Request) error {
 // Close closes sessions and any manager created by Open.
 func (c *Client) Close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.closed {
-		c.closed = true
-		for _, s := range c.sessions {
-			c.closeErr = errors.Join(c.closeErr, s.Close())
+	if c.closed {
+		done := c.closeDone
+		c.mu.Unlock()
+		if done != nil {
+			<-done
 		}
-		c.sessions = nil
-		c.hints.Clear()
-		if c.owned {
-			c.closeErr = errors.Join(c.closeErr, c.manager.Close())
-		}
+		return c.closeErr
 	}
+	c.closed = true
+	done := make(chan struct{})
+	c.closeDone = done
+	sessions := make([]*Session, 0, len(c.sessions))
+	for _, s := range c.sessions {
+		sessions = append(sessions, s)
+	}
+	c.sessions = nil
+	owned := c.owned
+	mgr := c.manager
+	hints := c.hints
+	c.mu.Unlock()
+
+	var errs []error
+	for _, s := range sessions {
+		errs = append(errs, s.Close())
+	}
+	if hints != nil {
+		hints.Clear()
+	}
+	if owned && mgr != nil {
+		errs = append(errs, mgr.Close())
+	}
+	c.closeErr = errors.Join(errs...)
+	close(done)
 	return c.closeErr
 }

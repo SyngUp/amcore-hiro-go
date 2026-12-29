@@ -236,6 +236,9 @@ func (e RequestError) Error() string {
 // NotFound reports whether Apple returned HTTP 404.
 func (e RequestError) NotFound() bool { return e.StatusCode == http.StatusNotFound }
 
+// RateLimited reports whether Apple returned HTTP 429 Too Many Requests.
+func (e RequestError) RateLimited() bool { return e.StatusCode == http.StatusTooManyRequests }
+
 // UserTokenRejected reports whether Apple rejected credentials with HTTP 401 or 403.
 func (e RequestError) UserTokenRejected() bool {
 	return e.StatusCode == http.StatusUnauthorized || e.StatusCode == http.StatusForbidden
@@ -276,6 +279,24 @@ func (NonRetryableError) NonRetryable() bool { return true }
 func IsNotFound(err error) bool {
 	var marker interface{ NotFound() bool }
 	return errors.As(err, &marker) && marker.NotFound()
+}
+
+// IsRateLimited reports whether err (or a wrapped error) is an HTTP 429
+// Too Many Requests response, returning its Retry-After delay when known.
+func IsRateLimited(err error) (time.Duration, bool) {
+	var re RequestError
+	if errors.As(err, &re) && re.RateLimited() {
+		return re.RetryAfter, true
+	}
+	var marker interface{ RateLimited() bool }
+	if errors.As(err, &marker) && marker.RateLimited() {
+		var delayed interface{ RetryDelay() time.Duration }
+		if errors.As(err, &delayed) {
+			return delayed.RetryDelay(), true
+		}
+		return 0, true
+	}
+	return 0, false
 }
 
 // IsUserTokenRejected reports whether err (or a wrapped error) indicates Apple

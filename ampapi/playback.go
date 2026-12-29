@@ -563,7 +563,7 @@ func (c *Client) SongLyricsWithHint(ctx context.Context, storefront, songID, med
 }
 
 func (c *Client) fetchSongLyricsEndpoint(ctx context.Context, mediaUserToken, storefront, id, subPath string, params url.Values) (string, error) {
-	endpoint := fmt.Sprintf("%s/v1/catalog/%s/songs/%s/%s", c.apiBase, storefront, id, subPath)
+	endpoint := fmt.Sprintf("%s/v1/catalog/%s/songs/%s/%s", c.apiBase, url.PathEscape(storefront), url.PathEscape(id), url.PathEscape(subPath))
 	var out struct {
 		Data []struct {
 			Attributes struct {

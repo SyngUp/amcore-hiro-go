@@ -3,6 +3,7 @@ package playback
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -232,5 +233,58 @@ func TestQualityCandidates(t *testing.T) {
 	cs = candidatesFor(splitQuality("atmos-speakers"), audioInfo{}, false)
 	if len(cs) != 3 || cs[0].quality != "atmos-downmix" || cs[1].hlsKind != "aac" || cs[2].hlsKind != "he" {
 		t.Fatalf("atmos candidates %+v", cs)
+	}
+}
+
+func TestResolverCloseCancelsInFlightPrepare(t *testing.T) {
+	t.Parallel()
+	started := make(chan struct{})
+	reqCanceled := make(chan struct{})
+	var startOnce sync.Once
+	r, ts := testResolver(t, func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/s/prepare/100" {
+			startOnce.Do(func() { close(started) })
+			<-req.Context().Done()
+			close(reqCanceled)
+			return
+		}
+		http.NotFound(w, req)
+	}, nil)
+	defer ts.Close()
+
+	req := Request{ID: "100", Kind: KindCatalog, Quality: "high"}
+	errCh := make(chan error, 2)
+	go func() {
+		_, err := r.Resolve(context.Background(), req)
+		errCh <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight prepare did not start")
+	}
+
+	// Second waiter joins the same in-flight prepare call.
+	go func() {
+		_, err := r.Resolve(context.Background(), req)
+		errCh <- err
+	}()
+
+	r.Close()
+
+	select {
+	case <-reqCanceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Resolver.Close() did not cancel in-flight prepare request context")
+	}
+	for range 2 {
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Resolve after Close err = %v, want context.Canceled", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Resolve did not unwind after Resolver.Close()")
+		}
 	}
 }

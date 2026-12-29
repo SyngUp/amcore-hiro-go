@@ -686,7 +686,7 @@ func (c *Client) SongMetadata(ctx context.Context, storefront, id string) (Song,
 		"include": {"albums,artists"},
 		"extend":  {"extendedAssetUrls"},
 	})
-	endpoint := fmt.Sprintf("%s/v1/catalog/%s/songs/%s", c.apiBase, storefront, id)
+	endpoint := fmt.Sprintf("%s/v1/catalog/%s/songs/%s", c.apiBase, url.PathEscape(storefront), url.PathEscape(id))
 	if err := c.get(ctx, endpoint, params, &resp); err != nil {
 		return Song{}, err
 	}
@@ -734,7 +734,7 @@ func (c *Client) SongsBatch(ctx context.Context, storefront string, ids []string
 			"include": {"albums,artists"},
 			"extend":  {"extendedAssetUrls"},
 		})
-		endpoint := fmt.Sprintf("%s/v1/catalog/%s/songs", c.apiBase, storefront)
+		endpoint := fmt.Sprintf("%s/v1/catalog/%s/songs", c.apiBase, url.PathEscape(storefront))
 		if err := c.get(ctx, endpoint, params, &resp); err != nil {
 			return nil, err
 		}
@@ -839,7 +839,7 @@ func (c *Client) Album(ctx context.Context, storefront, id string) (Collection, 
 	if c.includeMusicVideos {
 		params.Set("include[music-videos]", "artists")
 	}
-	endpoint := fmt.Sprintf("%s/v1/catalog/%s/albums/%s", c.apiBase, storefront, id)
+	endpoint := fmt.Sprintf("%s/v1/catalog/%s/albums/%s", c.apiBase, url.PathEscape(storefront), url.PathEscape(id))
 	if err := c.get(ctx, endpoint, params, &resp); err != nil {
 		return Collection{}, err
 	}
@@ -858,7 +858,7 @@ func (c *Client) AlbumsBatch(ctx context.Context, storefront string, ids []strin
 	if len(unique) == 0 {
 		return out, nil
 	}
-	endpoint := fmt.Sprintf("%s/v1/catalog/%s/albums", c.apiBase, storefront)
+	endpoint := fmt.Sprintf("%s/v1/catalog/%s/albums", c.apiBase, url.PathEscape(storefront))
 	for start := 0; start < len(unique); start += maxAlbumBatchSize {
 		chunk := unique[start:min(start+maxAlbumBatchSize, len(unique))]
 		var resp struct {
@@ -979,7 +979,7 @@ func (c *Client) Playlist(ctx context.Context, storefront, id, mediaUserToken st
 	if c.includeMusicVideos {
 		params.Set("include[music-videos]", "artists")
 	}
-	endpoint := fmt.Sprintf("%s/v1/catalog/%s/playlists/%s", c.apiBase, storefront, id)
+	endpoint := fmt.Sprintf("%s/v1/catalog/%s/playlists/%s", c.apiBase, url.PathEscape(storefront), url.PathEscape(id))
 	if err := c.get(ctx, endpoint, params, &resp); err != nil {
 		return Collection{}, err
 	}
@@ -1014,7 +1014,7 @@ func (c *Client) PlaylistSummary(ctx context.Context, storefront, id, mediaUserT
 		Data []rawPlaylist `json:"data"`
 	}
 	params := c.catalogQuery(url.Values{})
-	endpoint := fmt.Sprintf("%s/v1/catalog/%s/playlists/%s", c.apiBase, storefront, id)
+	endpoint := fmt.Sprintf("%s/v1/catalog/%s/playlists/%s", c.apiBase, url.PathEscape(storefront), url.PathEscape(id))
 	if err := c.get(ctx, endpoint, params, &resp); err != nil {
 		return Collection{}, err
 	}
@@ -1032,7 +1032,7 @@ func (c *Client) libraryPlaylistArtworkURL(ctx context.Context, storefront, id, 
 	var resp struct {
 		Data []rawPlaylist `json:"data"`
 	}
-	endpoint := fmt.Sprintf("%s/v1/catalog/%s/playlists/%s", c.apiBase, storefront, id)
+	endpoint := fmt.Sprintf("%s/v1/catalog/%s/playlists/%s", c.apiBase, url.PathEscape(storefront), url.PathEscape(id))
 	params := c.catalogQuery(url.Values{"include": {"library"}})
 	if err := c.getWithUserToken(ctx, endpoint, params, mediaUserToken, &resp); err != nil {
 		return ""
@@ -1053,7 +1053,7 @@ func (c *Client) Artist(ctx context.Context, storefront, id string) (Artist, err
 	var resp struct {
 		Data []rawArtist `json:"data"`
 	}
-	endpoint := fmt.Sprintf("%s/v1/catalog/%s/artists/%s", c.apiBase, storefront, id)
+	endpoint := fmt.Sprintf("%s/v1/catalog/%s/artists/%s", c.apiBase, url.PathEscape(storefront), url.PathEscape(id))
 	if err := c.get(ctx, endpoint, c.catalogQuery(url.Values{}), &resp); err != nil {
 		return Artist{}, err
 	}
@@ -1070,7 +1070,7 @@ func (c *Client) ArtistAlbums(ctx context.Context, storefront, id string) (Artis
 		Data []rawArtist `json:"data"`
 	}
 	params := c.catalogQuery(url.Values{"include": {"albums"}})
-	endpoint := fmt.Sprintf("%s/v1/catalog/%s/artists/%s", c.apiBase, storefront, id)
+	endpoint := fmt.Sprintf("%s/v1/catalog/%s/artists/%s", c.apiBase, url.PathEscape(storefront), url.PathEscape(id))
 	if err := c.get(ctx, endpoint, params, &resp); err != nil {
 		return ArtistAlbums{}, err
 	}
@@ -1100,7 +1100,7 @@ func (c *Client) ArtistAlbumsPage(ctx context.Context, storefront, id string, of
 	if offset > 0 {
 		params.Set("offset", strconv.Itoa(offset))
 	}
-	endpoint := fmt.Sprintf("%s/v1/catalog/%s/artists/%s/albums", c.apiBase, storefront, id)
+	endpoint := fmt.Sprintf("%s/v1/catalog/%s/artists/%s/albums", c.apiBase, url.PathEscape(storefront), url.PathEscape(id))
 	var resp rawAlbumPage
 	if err := c.get(ctx, endpoint, params, &resp); err != nil {
 		if offset > 0 && IsNotFound(err) {
@@ -1161,7 +1161,7 @@ func (c *Client) ArtistDiscography(ctx context.Context, storefront, id string, v
 		Data []rawArtist `json:"data"`
 	}
 	params := c.catalogQuery(url.Values{"views": {strings.Join(viewNames, ",")}})
-	endpoint := fmt.Sprintf("%s/v1/catalog/%s/artists/%s", c.apiBase, storefront, id)
+	endpoint := fmt.Sprintf("%s/v1/catalog/%s/artists/%s", c.apiBase, url.PathEscape(storefront), url.PathEscape(id))
 	if err := c.get(ctx, endpoint, params, &resp); err != nil {
 		return ArtistDiscography{}, err
 	}
@@ -1314,7 +1314,7 @@ func (c *Client) Station(ctx context.Context, storefront, id string) (StationInf
 			} `json:"attributes"`
 		} `json:"data"`
 	}
-	endpoint := fmt.Sprintf("%s/v1/catalog/%s/stations/%s", c.apiBase, storefront, id)
+	endpoint := fmt.Sprintf("%s/v1/catalog/%s/stations/%s", c.apiBase, url.PathEscape(storefront), url.PathEscape(id))
 	if err := c.get(ctx, endpoint, c.catalogQuery(url.Values{}), &resp); err != nil {
 		return StationInfo{}, err
 	}
@@ -1397,7 +1397,7 @@ func (c *Client) fetchResourceMotionArtwork(ctx context.Context, storefront, res
 			} `json:"attributes"`
 		} `json:"data"`
 	}
-	endpoint := fmt.Sprintf("%s/v1/catalog/%s/%s/%s", c.apiBase, storefront, resourceType, id)
+	endpoint := fmt.Sprintf("%s/v1/catalog/%s/%s/%s", c.apiBase, url.PathEscape(storefront), url.PathEscape(resourceType), url.PathEscape(id))
 	params := c.catalogQuery(url.Values{"extend": {"editorialVideo"}})
 	if err := c.get(ctx, endpoint, params, &out); err != nil {
 		return MotionArtwork{}, fmt.Errorf("fetch motion artwork: %w", err)
@@ -1487,7 +1487,7 @@ func (c *Client) MotionArtworkBatch(ctx context.Context, storefront, kind string
 		var doc Document
 		err := c.DoJSON(ctx, RequestOptions{
 			Method:    http.MethodGet,
-			PathOrURL: fmt.Sprintf("/v1/catalog/%s/%s", storefront, resPath),
+			PathOrURL: fmt.Sprintf("/v1/catalog/%s/%s", url.PathEscape(storefront), url.PathEscape(resPath)),
 			Query:     q,
 		}, &doc)
 		if err != nil {

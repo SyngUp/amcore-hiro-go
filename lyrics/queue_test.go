@@ -173,3 +173,31 @@ func TestQueueRetryAfterInFlightFailure(t *testing.T) {
 		}
 	})
 }
+
+func TestQueueNilContextAndNilLookupGuards(t *testing.T) {
+	t.Parallel()
+
+	// nil ctx + nil lookup must not panic on Update/Current/Wait (both Queue and RemoteQueue).
+	for _, q := range []*Queue{NewQueue(nil, nil, nil), NewRemoteQueue(nil, nil, nil)} {
+		if hit := q.Update(Playback{SongID: "1", AheadID: "2", Language: "en"}); hit != nil {
+			t.Fatalf("nil-lookup Update returned hit = %v, want nil", hit)
+		}
+		if id, lines, err := q.Current(); id != "" || lines != nil || err != nil {
+			t.Fatalf("nil-lookup Current = (%q, %v, %v), want empty", id, lines, err)
+		}
+		q.Wait()
+	}
+
+	// nil ctx with valid lookup falls back to context.Background().
+	var called atomic.Int32
+	q := NewQueue(nil, func(ctx context.Context, id, lang string) ([]ResolvedLine, error) {
+		called.Add(1)
+		return []ResolvedLine{{Text: id + ":" + lang}}, nil
+	}, nil)
+	q.Update(Playback{SongID: "42", Language: "zh-Hans"})
+	q.Wait()
+	id, lines, err := q.Current()
+	if called.Load() != 1 || err != nil || id != "42" || len(lines) != 1 || lines[0].Text != "42:zh-Hans" {
+		t.Fatalf("nil-ctx Queue = (calls=%d id=%q lines=%v err=%v)", called.Load(), id, lines, err)
+	}
+}
