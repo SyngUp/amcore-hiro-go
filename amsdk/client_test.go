@@ -13,6 +13,7 @@ import (
 
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/amhelper"
+	"github.com/SyngUp/amcore-hiro-go/cdnhttp/stream"
 	"github.com/SyngUp/amcore-hiro-go/download"
 	"github.com/SyngUp/amcore-hiro-go/internal/teststate"
 	"github.com/SyngUp/amcore-hiro-go/playback"
@@ -244,5 +245,60 @@ func TestClientRejectsChangedStorefrontDuringBind(t *testing.T) {
 	bound, err := s.native.Info()
 	if err != nil || bound.ID != "one" || bound.Region != "jp" {
 		t.Fatalf("binding followed the default: %v", err)
+	}
+}
+
+type stubIndexedBody struct {
+	io.ReadCloser
+	index *stream.Index
+}
+
+func (b *stubIndexedBody) PlaybackIndex() *stream.Index { return b.index }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestSessionTransportPreservesPlaybackIndex(t *testing.T) {
+	t.Parallel()
+	want := &stream.Index{}
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var body io.ReadCloser = io.NopCloser(strings.NewReader("ok"))
+		if strings.HasSuffix(r.URL.Path, "/indexed") {
+			body = &stubIndexedBody{ReadCloser: body, index: want}
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: body, Request: r}, nil
+	})
+	s, err := NewSession(SessionConfig{
+		Playback: playback.Config{MediaUserToken: func(context.Context, bool) (string, error) { return "test", nil }},
+		Start:    func(amhelper.Config) (Host, error) { return testHost{rt}, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	res, err := s.HTTPClient().Get(s.BaseURL() + "/indexed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	indexed, ok := res.Body.(interface{ PlaybackIndex() *stream.Index })
+	if !ok || indexed.PlaybackIndex() != want {
+		t.Fatalf("indexed response lost PlaybackIndex: ok=%v got=%p want=%p", ok, func() *stream.Index {
+			if ok {
+				return indexed.PlaybackIndex()
+			}
+			return nil
+		}(), want)
+	}
+
+	plain, err := s.HTTPClient().Get(s.BaseURL() + "/plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plain.Body.Close()
+	if p, ok := plain.Body.(interface{ PlaybackIndex() *stream.Index }); ok && p.PlaybackIndex() != nil {
+		t.Fatalf("plain response unexpectedly exposed PlaybackIndex %p", p.PlaybackIndex())
 	}
 }

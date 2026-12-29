@@ -1866,3 +1866,157 @@ expiring.mp4
 		t.Fatal("redirect to .m4p was unexpectedly followed")
 	}
 }
+
+func TestCachedTrackPersistsSegmentsAndBindsIndexWithoutPrefix(t *testing.T) {
+	t.Parallel()
+	pt1 := make([]byte, 256+7)
+	pt1[0] = 0x20
+	for i := 3; i < len(pt1); i++ {
+		pt1[i] = byte(i*17 + 3)
+	}
+	pt2 := make([]byte, 256+7)
+	pt2[0] = 0x20
+	for i := 3; i < len(pt2); i++ {
+		pt2[i] = byte(i*29 + 11)
+	}
+	prefKey, ct1 := encryptCBCS(t, bytes.Repeat([]byte{0x12}, 16), bytes.Repeat([]byte{0x34}, 16), pt1)
+	trackKey, ct2 := encryptCBCS(t, bytes.Repeat([]byte{0x56}, 16), bytes.Repeat([]byte{0x78}, 16), pt2)
+	mp4Data, headLen := buildTwoKeyFairPlayMP4(t, ct1, ct2, 12)
+	seg1Len := (len(mp4Data) - headLen) / 2
+	seg2Off := headLen + seg1Len
+	seg2Len := len(mp4Data) - seg2Off
+
+	master := `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-44100-16",NAME="ALAC44",SAMPLE-RATE=44100,BIT-DEPTH=16
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1000000,BANDWIDTH=1100000,AUDIO="audio-alac-stereo-44100-16"
+alac44.m3u8
+`
+	mediaM3U8 := fmt.Sprintf(`#EXTM3U
+#EXT-X-TARGETDURATION:15
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="%s",KEYFORMAT="com.apple.streamingkeydelivery"
+#EXT-X-MAP:URI="song.mp4",BYTERANGE="%d@0"
+#EXTINF:1.1,
+#EXT-X-BYTERANGE:%d@%d
+song.mp4
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://itunes.apple.com/2001/c23",KEYFORMAT="com.apple.streamingkeydelivery"
+#EXTINF:1.1,
+#EXT-X-BYTERANGE:%d@%d
+song.mp4
+#EXT-X-ENDLIST
+`, hls.PrefetchKey, headLen, seg1Len, headLen, seg2Len, seg2Off)
+
+	mockCDN := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/master.m3u8":
+			_, _ = w.Write([]byte(master))
+		case "/alac44.m3u8":
+			_, _ = w.Write([]byte(mediaM3U8))
+		case "/song.mp4":
+			w.Header().Set("ETag", `"S1"`)
+			// Return a partial leading chunk so stream.Open(..., nil) uses parallelRangeBody.
+			if r.Header.Get("Range") == "bytes=0-1048575" || r.Header.Get("Range") == "bytes=0-262143" {
+				r.Header.Set("Range", fmt.Sprintf("bytes=0-%d", headLen+seg1Len-1))
+			}
+			http.ServeContent(w, r, "song.mp4", time.Time{}, bytes.NewReader(mp4Data))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockCDN.Close()
+
+	eng := &hookEngine{
+		fakeEngine: fakeEngine{
+			ready:   true,
+			regions: []string{"us"},
+			m3u8URL: "https://aod.itunes.apple.com/master.m3u8",
+		},
+		keyFn: func(_ context.Context, _, uri string) (*fairplay.Key, error) {
+			if uri == hls.PrefetchKey {
+				return prefKey, nil
+			}
+			return trackKey, nil
+		},
+	}
+
+	// Verify trackStore persists segments and drops legacy entries missing segments.
+	cacheDir := t.TempDir()
+	now := time.Now()
+	legacy := map[string]keptTrack{
+		"legacy": {
+			MediaURL: "https://aod.itunes.apple.com/song.mp4",
+			Keys:     []string{hls.PrefetchKey},
+			Codec:    "alac",
+			Loudness: &Loudness{Album: &Loudness{LKFS: -14}},
+			At:       now,
+		},
+		"2001/0/0": {
+			Segments: []stream.MediaSegment{
+				{Offset: int64(headLen), Length: int64(seg1Len), Duration: 1.1},
+				{Offset: int64(seg2Off), Length: int64(seg2Len), Duration: 1.1},
+			},
+			MediaURL:      "https://aod.itunes.apple.com/song.mp4",
+			Keys:          []string{hls.PrefetchKey, "skd://itunes.apple.com/2001/c23"},
+			PrefetchFirst: true,
+			Verified:      true,
+			Codec:         "alac",
+			SampleRate:    44100,
+			BitDepth:      16,
+			Seconds:       2.2,
+			Loudness:      &Loudness{Album: &Loudness{LKFS: -14}},
+			At:            now,
+		},
+	}
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cacheDir, "tracks.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := StartInProcess(Config{Engine: eng, Cache: cacheDir, Apple: mockCDN.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	if _, ok := srv.inner.tracks.get("legacy"); ok {
+		t.Fatal("legacy tracks.json entry without segments should not be loaded")
+	}
+
+	// Serve /song directly from disk-loaded tracks.json with an empty in-memory prefix cache.
+	client := &http.Client{Transport: srv.RoundTripper()}
+	songRes, err := client.Get(srv.BaseURL() + "/song/2001.m4a")
+	if err != nil || songRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET /song/2001.m4a = (%v, %v)", songRes, err)
+	}
+	defer songRes.Body.Close()
+
+	indexed, ok := songRes.Body.(interface{ PlaybackIndex() *stream.Index })
+	if !ok || indexed.PlaybackIndex() == nil {
+		t.Fatal("disk-cached /song without in-memory prefix lost its segment index")
+	}
+	offset, base := indexed.PlaybackIndex().Locate(60000, 0, 44100)
+	if offset != int64(seg2Off) || base != 48510 {
+		t.Fatalf("Locate(60000) = (%d, %d), want (%d, 48510)", offset, base, seg2Off)
+	}
+	preview, err := indexed.PlaybackIndex().OpenPreview(t.Context(), offset)
+	if err != nil {
+		t.Fatalf("OpenPreview: %v", err)
+	}
+	previewBytes, err := io.ReadAll(preview)
+	_ = preview.Close()
+	if err != nil || len(previewBytes) == 0 {
+		t.Fatalf("OpenPreview read = %d bytes, err=%v", len(previewBytes), err)
+	}
+	if _, err := mp4ff.DecodeFile(bytes.NewReader(previewBytes)); err != nil {
+		t.Fatalf("OpenPreview produced invalid fMP4: %v", err)
+	}
+	primaryBytes, err := io.ReadAll(songRes.Body)
+	if err != nil || len(primaryBytes) == 0 {
+		t.Fatalf("primary read = %d bytes, err=%v", len(primaryBytes), err)
+	}
+	if _, err := mp4ff.DecodeFile(bytes.NewReader(primaryBytes)); err != nil {
+		t.Fatalf("primary stream produced invalid fMP4: %v", err)
+	}
+}

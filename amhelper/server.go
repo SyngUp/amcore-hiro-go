@@ -1090,14 +1090,30 @@ func (s *server) song(eng FairPlayEngine, w http.ResponseWriter, r *http.Request
 			})
 	}
 	var input io.Reader = body
-	if pipe, ok := w.(*pipeResponseWriter); ok && !t.Classic && prefix != nil && len(t.segments) > 1 {
+	if pipe, ok := w.(*pipeResponseWriter); ok && !t.Classic && len(t.segments) > 1 {
 		initLen := t.segments[0].Offset
-		if initLen > 0 && initLen <= int64(len(prefix.Data)) {
-			init := *prefix
-			init.Data = init.Data[:initLen]
-			media := stream.IndexedMedia{Client: s.cdn, URL: t.MediaURL, Init: init, Segments: t.segments,
-				Transform: func(ctx context.Context, w io.Writer, r io.Reader) error { return transform(ctx, w, r, func() {}, nil) }}
-			input, pipe.index = media.Bind(ctx, body)
+		if initLen > 0 {
+			media := stream.IndexedMedia{
+				Client:   s.cdn,
+				URL:      t.MediaURL,
+				Segments: t.segments,
+				Transform: func(ctx context.Context, w io.Writer, r io.Reader) error {
+					return transform(ctx, w, r, func() {}, nil)
+				},
+			}
+			if prefix != nil && initLen <= int64(len(prefix.Data)) {
+				init := *prefix
+				init.Data = init.Data[:initLen]
+				media.Init = init
+				input, pipe.index = media.Bind(ctx, body)
+			} else {
+				var bindErr error
+				input, pipe.index, bindErr = media.BindPrefixed(ctx, body)
+				if bindErr != nil {
+					fail(w, bindErr)
+					return
+				}
+			}
 		}
 	}
 	w.Header().Set("Content-Type", "audio/mp4")
