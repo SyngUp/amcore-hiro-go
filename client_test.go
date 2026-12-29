@@ -1,7 +1,9 @@
 package amcore
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/account"
+	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
 
@@ -62,5 +65,37 @@ func TestStoreRequestRetryCap(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestSongLyricsPreservesRefreshSessionExpiredError(t *testing.T) {
+	t.Parallel()
+	c := restoredTokenClient(t, time.Now())
+	c.session.Storefront = "143441"
+	c.store.Profile().Storefront = "143441"
+	c.http.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("store refresh: %w", ErrSessionExpired)
+	})
+	c.amp = ampapi.NewClient(ampapi.Config{
+		HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusForbidden,
+				Status:     "403 Forbidden",
+				Request:    r,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		})},
+		DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) {
+			return "dev", time.Now().Add(time.Hour), nil
+		},
+	})
+
+	_, err := c.SongLyrics(t.Context(), "123456", LyricsOptions{})
+	if !errors.Is(err, ErrSessionExpired) {
+		t.Fatalf("SongLyrics err = %v, want wrapped ErrSessionExpired", err)
+	}
+	if !ampapi.IsUserTokenRejected(err) {
+		t.Fatalf("SongLyrics err = %v, want wrapped 403 rejection", err)
 	}
 }

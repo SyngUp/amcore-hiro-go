@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -638,4 +640,85 @@ func TestLoginPreservesUnreadableDevice(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(d, "identity.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("created a new login identity")
 	}
+}
+
+func TestStartLoginAndSubmitTwoFactorPreserveInnerErrors(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		ctx  func() (context.Context, context.CancelFunc)
+		want error
+	}{
+		{
+			name: "canceled",
+			ctx: func() (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				return ctx, cancel
+			},
+			want: context.Canceled,
+		},
+		{
+			name: "deadline_exceeded",
+			ctx: func() (context.Context, context.CancelFunc) {
+				return context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+			},
+			want: context.DeadlineExceeded,
+		},
+	} {
+		t.Run("StartLogin_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			m, err := Open(t.TempDir(), ManagerOptions{
+				HTTPClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					return nil, req.Context().Err()
+				})},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+
+			ctx, cancel := tc.ctx()
+			defer cancel()
+			_, err = m.StartLogin(ctx, "user@example.com", "secret-pw")
+			if !errors.Is(err, ErrAuthenticationFailed) {
+				t.Fatalf("StartLogin err = %v, want ErrAuthenticationFailed", err)
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("StartLogin err = %v, want wrapped %v", err, tc.want)
+			}
+			if !strings.HasPrefix(err.Error(), ErrAuthenticationFailed.Error()+": ") {
+				t.Fatalf("StartLogin err text = %q, want %q prefix", err.Error(), ErrAuthenticationFailed.Error()+": ")
+			}
+		})
+	}
+
+	t.Run("SubmitTwoFactor_preserves_inner_error", func(t *testing.T) {
+		t.Parallel()
+		m, err := Open(t.TempDir(), ManagerOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.Close()
+
+		sentinel := errors.New("upstream transport reset")
+		id := AccountID("twofa@example.com")
+		m.logins[id] = &pendingLogin{
+			id:       id,
+			username: "twofa@example.com",
+			password: []byte("pw"),
+			created:  time.Now(),
+			loginFn: func(context.Context, string, string, string) (*account.StoreSession, error) {
+				return nil, fmt.Errorf("store rpc: %w", sentinel)
+			},
+		}
+		_, err = m.SubmitTwoFactor(t.Context(), id, "123456")
+		if !errors.Is(err, ErrAuthenticationFailed) || !errors.Is(err, sentinel) {
+			t.Fatalf("SubmitTwoFactor err = %v, want both ErrAuthenticationFailed and sentinel", err)
+		}
+		if err.Error() != ErrAuthenticationFailed.Error()+": store rpc: upstream transport reset" {
+			t.Fatalf("SubmitTwoFactor err text = %q", err.Error())
+		}
+	})
 }

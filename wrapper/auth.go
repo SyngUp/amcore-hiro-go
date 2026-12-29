@@ -62,12 +62,78 @@ func RedactAddress(raw string) string {
 	if raw == "" {
 		return ""
 	}
-	u, err := url.Parse(raw)
-	if err != nil || u.User == nil {
+	hasScheme := strings.Contains(raw, "://")
+	hasNetPath := strings.HasPrefix(raw, "//")
+	candidate := raw
+	if !hasScheme && !hasNetPath {
+		candidate = "http://" + raw
+	}
+	if u, err := url.Parse(candidate); err == nil {
+		if u.User != nil {
+			u.User = nil
+			out := strings.TrimRight(u.String(), "/")
+			if !hasScheme && !hasNetPath {
+				out = strings.TrimPrefix(out, "http://")
+			}
+			return out
+		}
+		if hasScheme || hasNetPath {
+			return raw
+		}
+		// Schemeless input parsed with no userinfo (e.g. "wrapper.lan:12340").
+		if !strings.Contains(raw, "@") {
+			return raw
+		}
+	}
+	return redactMalformedAddress(raw)
+}
+
+func redactMalformedAddress(raw string) string {
+	if !strings.Contains(raw, "@") {
 		return raw
 	}
-	u.User = nil
-	return strings.TrimRight(u.String(), "/")
+	prefix := ""
+	rest := raw
+	if idx := strings.Index(raw, "://"); idx >= 0 && isValidSchemePrefix(raw[:idx]) {
+		prefix = raw[:idx+3]
+		rest = raw[idx+3:]
+	} else if strings.HasPrefix(raw, "//") {
+		prefix = "//"
+		rest = raw[2:]
+	}
+	authEnd := strings.IndexAny(rest, "/?#")
+	auth := rest
+	tail := ""
+	if authEnd >= 0 {
+		auth = rest[:authEnd]
+		tail = rest[authEnd:]
+	}
+	if at := strings.LastIndex(auth, "@"); at >= 0 {
+		return strings.TrimRight(prefix+auth[at+1:]+tail, "/")
+	}
+	if at := strings.LastIndex(rest, "@"); at >= 0 {
+		return strings.TrimRight(prefix+rest[at+1:], "/")
+	}
+	return "<redacted>"
+}
+
+func isValidSchemePrefix(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if i == 0 {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+				return false
+			}
+			continue
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return true
 }
 
 func effectivePort(scheme, port string) string {

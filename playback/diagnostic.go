@@ -24,6 +24,20 @@ func RedactURLs(err error) error { return errtext.Media(err) }
 // The caller still owns the body.
 func HTTPFailure(res *http.Response) error { return mediahttp.Failure(res) }
 
+// Diagnostic.Code values returned by [Diagnose].
+const (
+	DiagSignIn      = "signIn"
+	DiagSetup       = "setup"
+	DiagUnavailable = "unavailable"
+	DiagUnsupported = "unsupported"
+	DiagQuality     = "quality"
+	DiagRateLimited = "rateLimited"
+	DiagNetwork     = "network"
+	DiagTimeout     = "timeout"
+	DiagCanceled    = "canceled"
+	DiagInternal    = "internal"
+)
+
 // Diagnostic is a credential-free classification for UI, logs and retry
 // decisions. The original error stays with the caller for errors.Is/As.
 type Diagnostic struct {
@@ -41,10 +55,10 @@ func Diagnose(err error) Diagnostic {
 		return Diagnostic{}
 	}
 	if errors.Is(err, context.Canceled) {
-		return Diagnostic{Code: "canceled"}
+		return Diagnostic{Code: DiagCanceled}
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return Diagnostic{Code: "timeout", Retryable: true}
+		return Diagnostic{Code: DiagTimeout, Retryable: true}
 	}
 	if code := amcore.ErrorCategory(err); code != "" {
 		return Diagnostic{Code: code, Region: errors.Is(err, amcore.ErrRegionalUnavailable)}
@@ -54,59 +68,59 @@ func Diagnose(err error) Diagnostic {
 	var pe *Error
 	var ae ampapi.PlaybackError
 	var ne net.Error
-	d := Diagnostic{Code: "internal"}
+	d := Diagnostic{Code: DiagInternal}
 	if errors.As(err, &pe) {
 		d.Region = pe.Region
 		switch pe.Code {
-		case "signIn", "setup", "unavailable", "unsupported", "internal", "quality", "rateLimited", "network", "timeout", "canceled":
+		case DiagSignIn, DiagSetup, DiagUnavailable, DiagUnsupported, DiagInternal, DiagQuality, DiagRateLimited, DiagNetwork, DiagTimeout, DiagCanceled:
 			d.Code = pe.Code
 		}
 	}
 	switch {
 	case errors.Is(err, ErrQualityUnavailable), errors.Is(err, hls.ErrCodecNotFound):
-		d.Code = "quality"
+		d.Code = DiagQuality
 	case errors.Is(err, ampapi.ErrInvalidMediaUserToken):
-		d.Code = "signIn"
+		d.Code = DiagSignIn
 	case errors.As(err, &ae):
-		d.Code = "unavailable"
+		d.Code = DiagUnavailable
 		d.Region = ae.UnavailableInRegion()
 		if ae.UserTokenRejected() {
-			d.Code = "signIn"
+			d.Code = DiagSignIn
 		}
 	case errors.As(err, &re):
 		d.Status, d.RetryAfter = re.StatusCode, re.RetryAfter
 		if re.UserTokenRejected() {
-			d.Code = "signIn"
+			d.Code = DiagSignIn
 		} else if re.NotFound() {
-			d.Code = "unavailable"
+			d.Code = DiagUnavailable
 		}
 	case errors.As(err, &he):
 		d.Status, d.RetryAfter = he.status, he.retryAfter
 		switch he.code {
-		case "signIn", "account", "engine":
-			d.Code = "signIn"
-		case "setup":
-			d.Code = "setup"
+		case DiagSignIn, "account", "engine":
+			d.Code = DiagSignIn
+		case DiagSetup:
+			d.Code = DiagSetup
 		case "region":
-			d.Code, d.Region = "unavailable", true
+			d.Code, d.Region = DiagUnavailable, true
 		case "noAudio", "noALAC", "audioLimit":
 			if he.status == http.StatusNotFound && he.retryAfter == 0 {
-				d.Code = "quality"
+				d.Code = DiagQuality
 			}
 		}
 	case errors.As(err, &ne), errors.Is(err, io.ErrUnexpectedEOF):
-		d.Code, d.Retryable = "network", true
+		d.Code, d.Retryable = DiagNetwork, true
 	}
-	if d.Region || d.Code == "signIn" || d.Code == "setup" || d.Code == "quality" || d.Code == "unsupported" {
+	if d.Region || d.Code == DiagSignIn || d.Code == DiagSetup || d.Code == DiagQuality || d.Code == DiagUnsupported {
 		return d
 	}
 	switch {
 	case d.Status == http.StatusTooManyRequests:
-		d.Code, d.Retryable = "rateLimited", true
+		d.Code, d.Retryable = DiagRateLimited, true
 	case d.Status == http.StatusRequestTimeout:
-		d.Code, d.Retryable = "timeout", true
+		d.Code, d.Retryable = DiagTimeout, true
 	case d.Status >= 500 && d.Status < 600:
-		d.Code, d.Retryable = "network", true
+		d.Code, d.Retryable = DiagNetwork, true
 	}
 	return d
 }

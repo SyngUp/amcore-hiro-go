@@ -1,6 +1,7 @@
 package download
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,7 +13,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 	"github.com/SyngUp/amcore-hiro-go/playback"
 )
 
@@ -81,5 +84,111 @@ func TestExclusiveCommitRacingWriters(t *testing.T) {
 	wg.Wait()
 	if success.Load() != 1 {
 		t.Fatalf("committed %d writers", success.Load())
+	}
+}
+
+func TestStreamHonorsOpenHook(t *testing.T) {
+	t.Parallel()
+
+	payload := []byte("opened-stream-audio")
+	var gotHeader string
+	var openCalls atomic.Int32
+	st := &playback.Stream{
+		Quality: "lossless",
+		Headers: http.Header{"X-Custom": {"from-stream"}},
+		Size:    int64(len(payload)),
+		Open: func(ctx context.Context, hdr http.Header) (*http.Response, error) {
+			openCalls.Add(1)
+			gotHeader = hdr.Get("X-Custom")
+			// Mutate cloned header to verify st.Headers is not aliased.
+			hdr.Set("X-Custom", "mutated")
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: int64(len(payload)),
+				Body:          io.NopCloser(bytes.NewReader(payload)),
+			}, nil
+		},
+	}
+
+	var progWritten, progTotal int64
+	dst := File{
+		Path: filepath.Join(t.TempDir(), "open.m4a"),
+		Progress: func(w, tot int64) {
+			progWritten, progTotal = w, tot
+		},
+	}
+	// Empty st.URL and nil http.Client must succeed when st.Open is provided.
+	res, err := Stream(t.Context(), nil, st, dst)
+	if err != nil {
+		t.Fatalf("Stream(Open): %v", err)
+	}
+	if openCalls.Load() != 1 || gotHeader != "from-stream" || st.Headers.Get("X-Custom") != "from-stream" {
+		t.Fatalf("Open header/call mismatch: calls=%d got=%q orig=%q", openCalls.Load(), gotHeader, st.Headers.Get("X-Custom"))
+	}
+	if res.Bytes != int64(len(payload)) || progWritten != int64(len(payload)) || progTotal != int64(len(payload)) {
+		t.Fatalf("res=%+v prog=(%d/%d)", res, progWritten, progTotal)
+	}
+	got, err := os.ReadFile(dst.Path)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("file content = %q, err=%v", got, err)
+	}
+
+	// Open takes precedence over URL when both are populated.
+	var urlHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		urlHits.Add(1)
+		_, _ = w.Write([]byte("wrong-url-body"))
+	}))
+	defer srv.Close()
+
+	stBoth := &playback.Stream{
+		URL:     srv.URL,
+		Quality: "high",
+		Size:    int64(len(payload)),
+		Open: func(context.Context, http.Header) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: int64(len(payload)),
+				Body:          io.NopCloser(bytes.NewReader(payload)),
+			}, nil
+		},
+	}
+	dstBoth := File{Path: filepath.Join(t.TempDir(), "precedence.m4a")}
+	if _, err := Stream(t.Context(), srv.Client(), stBoth, dstBoth); err != nil {
+		t.Fatalf("Stream(Open+URL): %v", err)
+	}
+	if urlHits.Load() != 0 {
+		t.Fatalf("Open must take precedence over URL, got %d URL hits", urlHits.Load())
+	}
+
+	// Non-200 from Open preserves mediahttp.Cooldown, and truncated body returns io.ErrUnexpectedEOF.
+	st429 := &playback.Stream{
+		Quality: "high",
+		Open: func(context.Context, http.Header) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Header:     http.Header{"Retry-After": {"11"}},
+				Body:       io.NopCloser(bytes.NewReader(nil)),
+			}, nil
+		},
+	}
+	_, err = Stream(t.Context(), nil, st429, File{Path: filepath.Join(t.TempDir(), "cool.m4a")})
+	if cool, ok := mediahttp.Cooldown(err); !ok || cool.StatusCode != http.StatusTooManyRequests || cool.RetryAfter != 11*time.Second {
+		t.Fatalf("Open 429 cooldown = (%+v, %v), err=%v", cool, ok, err)
+	}
+
+	stShort := &playback.Stream{
+		Quality: "high",
+		Size:    10,
+		Open: func(context.Context, http.Header) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: 10,
+				Body:          io.NopCloser(bytes.NewReader([]byte("short"))),
+			}, nil
+		},
+	}
+	if _, err := Stream(t.Context(), nil, stShort, File{Path: filepath.Join(t.TempDir(), "short.m4a")}); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("Open short body err = %v, want io.ErrUnexpectedEOF", err)
 	}
 }

@@ -2009,7 +2009,7 @@ func (m *Manager) StartLogin(ctx context.Context, username, password string) (Lo
 	}
 	devID, idErr := resolveLoginIdentity(acctDir, user, profile)
 	if idErr != nil {
-		return LoginResult{}, fmt.Errorf("%w: %v", ErrAuthenticationFailed, idErr)
+		return LoginResult{}, fmt.Errorf("%w: %w", ErrAuthenticationFailed, idErr)
 	}
 
 	var (
@@ -2069,7 +2069,7 @@ func (m *Manager) StartLogin(ctx context.Context, username, password string) (Lo
 			(strings.Contains(err.Error(), "AMD-Action::SM") || strings.Contains(err.Error(), "AMD-Action::RP")) {
 			_ = os.Remove(filepath.Join(acctDir, "device.json"))
 		}
-		return LoginResult{}, fmt.Errorf("%w: %v", ErrAuthenticationFailed, err)
+		return LoginResult{}, fmt.Errorf("%w: %w", ErrAuthenticationFailed, err)
 	}
 	if profile == nil {
 		// Fallback to explicit GSA/GSD provisioning only if login succeeded
@@ -2217,7 +2217,7 @@ func (m *Manager) SubmitTwoFactor(ctx context.Context, loginID, code string) (Lo
 		if ctx.Err() != nil {
 			return LoginResult{}, ctx.Err()
 		}
-		return LoginResult{}, fmt.Errorf("%w: %v", ErrAuthenticationFailed, err)
+		return LoginResult{}, fmt.Errorf("%w: %w", ErrAuthenticationFailed, err)
 	}
 	// Wipe the plaintext password immediately, but keep pending registered
 	// (busy=true) until finalizeAccountChecked commits under m.mu so any

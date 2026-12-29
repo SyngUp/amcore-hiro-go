@@ -314,6 +314,10 @@ func TestErrorCategory(t *testing.T) {
 		{"subscription inactive", ErrSubscriptionInactive, ErrorCategorySetup},
 		{"credentials unusable", ErrCredentialsUnusable, ErrorCategorySetup},
 		{"account limit", ErrAccountLimit, ErrorCategorySetup},
+		{"credential locked", ErrCredentialLocked, ErrorCategorySetup},
+		{"account credential locked wrapped", fmt.Errorf("open: %w", account.ErrCredentialLocked), ErrorCategorySetup},
+		{"credential corrupt", ErrCredentialCorrupt, ErrorCategorySetup},
+		{"account credential corrupt wrapped", fmt.Errorf("open: %w", account.ErrCredentialCorrupt), ErrorCategorySetup},
 		{"regional unavailable", fmt.Errorf("dispatch: %w", ErrRegionalUnavailable), ErrorCategoryUnavailable},
 	}
 

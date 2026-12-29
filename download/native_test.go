@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -523,5 +524,166 @@ func TestFetchClassicAssetRetrySizeCapAndProgress(t *testing.T) {
 	}
 	if _, err := fetchClassicAsset(t.Context(), srv.Client(), srv.URL+"/oversize", nil, 10, nil); err == nil {
 		t.Fatal("expected error when classic asset exceeds expectedSize")
+	}
+}
+
+func TestNativeHLSBodyClearsClientTimeoutAndKeepsPlaylistAndContextTimeouts(t *testing.T) {
+	t.Parallel()
+
+	audio, initLen := nativeTestAudio(t)
+	audioBytes := audio.Bytes()
+	const contentKey = "skd://itunes.apple.com/P123/s1/e1/c22"
+
+	var slowPlaylist atomic.Bool
+	var slowMediaDelay atomic.Int64 // milliseconds
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/master.m3u8":
+			if slowPlaylist.Load() {
+				select {
+				case <-time.After(300 * time.Millisecond):
+				case <-r.Context().Done():
+					return
+				}
+			}
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-STREAM-INF:AUDIO=\"audio-stereo-256\"\nmedia.m3u8\n")
+		case "/media.m3u8":
+			fmt.Fprintf(w, "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"%s\"\n#EXT-X-MAP:URI=\"file.mp4\",BYTERANGE=\"%d@0\"\n#EXTINF:1,\n#EXT-X-BYTERANGE:%d@%d\nfile.mp4\n",
+				contentKey, initLen, len(audioBytes)-initLen, initLen)
+		case "/file.mp4":
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(audioBytes)))
+			w.WriteHeader(http.StatusOK)
+			half := len(audioBytes) / 2
+			_, _ = w.Write(audioBytes[:half])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			if d := time.Duration(slowMediaDelay.Load()) * time.Millisecond; d > 0 {
+				select {
+				case <-time.After(d):
+				case <-r.Context().Done():
+					return
+				}
+			}
+			_, _ = w.Write(audioBytes[half:])
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	hc := srv.Client()
+	hc.Timeout = 80 * time.Millisecond
+
+	// 1) Slow media body (160ms > Client.Timeout 80ms) must SUCCEED because body client clears Timeout = 0.
+	slowMediaDelay.Store(160)
+	c := &nativeTestClient{Client: hc, master: srv.URL + "/master.m3u8"}
+	dst := File{Path: filepath.Join(t.TempDir(), "slow-body.m4a")}
+	if res, err := native(t.Context(), c, "123", "aac", dst); err != nil || res.Bytes == 0 {
+		t.Fatalf("slow HLS body failed despite Timeout=0: res=%+v err=%v", res, err)
+	}
+
+	// 2) Caller ctx deadline (50ms) must still abort slow media body cleanly.
+	slowMediaDelay.Store(400)
+	ctxShort, cancelShort := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancelShort()
+	if _, err := native(ctxShort, c, "123", "aac", File{Path: filepath.Join(t.TempDir(), "ctx-deadline.m4a")}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("caller ctx deadline err = %v, want context.DeadlineExceeded", err)
+	}
+
+	// 3) Playlist fetch keeps bounded Client.Timeout (80ms) and fails when playlist stalls 300ms.
+	slowPlaylist.Store(true)
+	slowMediaDelay.Store(0)
+	if _, err := native(t.Context(), c, "123", "aac", File{Path: filepath.Join(t.TempDir(), "slow-pl.m4a")}); err == nil {
+		t.Fatal("expected slow playlist fetch to hit Client.Timeout")
+	}
+}
+
+func TestNativeClassicFallbackUsesErrDecryptNotStringMatch(t *testing.T) {
+	t.Parallel()
+
+	seed, err := classic.NewClassicSeedContext(classic.SeedContextOptions{
+		FallbackSeed: bytes.Repeat([]byte{0x22}, 384),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vidKey := bytes.Repeat([]byte{0x11}, 16)
+	vidIV := bytes.Repeat([]byte{0x22}, 16)
+	trackKeys := map[string]classic.TrackKey{"video": {Key: vidKey, IV: vidIV}}
+	classicPlain := append(bytes.Repeat([]byte("H"), 16), bytes.Repeat([]byte("V"), 64)...)
+	validMP4 := makeEncryptedClassicMP4(t, vidKey, vidIV, classicPlain)
+	corruptMP4 := []byte("corrupt-not-mp4-container")
+
+	var hits1080, hits720 atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/bad-1080.m4v":
+			hits1080.Add(1)
+			_, _ = w.Write(corruptMP4)
+		case "/good-720.m4v":
+			hits720.Add(1)
+			_, _ = w.Write(validMP4)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1) 1080p fails decryption with classic.ErrDecrypt -> nativeClassic tries 720p and succeeds.
+	disp := &amcore.DispatchResult{
+		Title: "Native Classic",
+		ClassicAssets: []classic.ClassicAsset{
+			{Flavor: "1080p", URL: srv.URL + "/bad-1080.m4v", FileSize: int64(len(corruptMP4)), TrackKeys: trackKeys},
+			{Flavor: "720p", URL: srv.URL + "/good-720.m4v", FileSize: int64(len(validMP4)), TrackKeys: trackKeys},
+		},
+	}
+	cl := &classicReviewClient{
+		nativeTestClient: &nativeTestClient{Client: srv.Client()},
+		seed:             seed,
+		first:            disp,
+	}
+	outPath := filepath.Join(t.TempDir(), "native-classic.m4v")
+	res, err := native(t.Context(), cl, "123", "best", File{Path: outPath})
+	if err != nil {
+		t.Fatalf("nativeClassic ErrDecrypt fallback failed: %v", err)
+	}
+	if res.Bytes <= 0 || hits1080.Load() != 1 || hits720.Load() != 1 {
+		t.Fatalf("fallback res=%+v hits=(%d,%d)", res, hits1080.Load(), hits720.Load())
+	}
+
+	// 2) File I/O error (os.ErrExist on a path containing "classic:") must abort immediately
+	// without falling back to the second flavor.
+	hits1080.Store(0)
+	hits720.Store(0)
+	dispTwo := &amcore.DispatchResult{
+		Title: "Exist Classic",
+		ClassicAssets: []classic.ClassicAsset{
+			{Flavor: "1080p", URL: srv.URL + "/good-720.m4v", FileSize: int64(len(validMP4)), TrackKeys: trackKeys},
+			{Flavor: "720p", URL: srv.URL + "/bad-1080.m4v", FileSize: int64(len(corruptMP4)), TrackKeys: trackKeys},
+		},
+	}
+	clExist := &classicReviewClient{
+		nativeTestClient: &nativeTestClient{Client: srv.Client()},
+		seed:             seed,
+		first:            dispTwo,
+	}
+	subDir := "classic:"
+	if runtime.GOOS == "windows" {
+		subDir = "classic-dir"
+	}
+	classicDir := filepath.Join(t.TempDir(), subDir)
+	if err := os.MkdirAll(classicDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	existing := filepath.Join(classicDir, "out.m4v")
+	if err := os.WriteFile(existing, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := native(t.Context(), clExist, "123", "best", File{Path: existing}); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("existing file err = %v, want os.ErrExist", err)
+	}
+	if hits720.Load() != 1 || hits1080.Load() != 0 {
+		t.Fatalf("non-decrypt error must abort without fallback: hits720=%d hits1080=%d", hits720.Load(), hits1080.Load())
 	}
 }

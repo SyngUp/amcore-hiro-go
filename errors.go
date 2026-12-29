@@ -64,7 +64,9 @@ func ErrorCategory(err error) string {
 	case errors.Is(err, ErrDeviceLimitReached),
 		errors.Is(err, ErrSubscriptionInactive),
 		errors.Is(err, ErrCredentialsUnusable),
-		errors.Is(err, ErrAccountLimit):
+		errors.Is(err, ErrAccountLimit),
+		errors.Is(err, ErrCredentialLocked),
+		errors.Is(err, ErrCredentialCorrupt):
 		return ErrorCategorySetup
 	case errors.Is(err, ErrRegionalUnavailable):
 		return ErrorCategoryUnavailable

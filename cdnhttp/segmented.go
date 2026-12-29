@@ -606,7 +606,7 @@ func (d *SegmentedDownloader) DownloadToFile(ctx context.Context, rawURL, destPa
 		return snapshotResult(done.Total), nil
 	}
 	sink.abortStream(ErrStreamReset)
-	return snapshotResult(0), fmt.Errorf("cdnhttp: download %s returned an invalid range response", rawURL)
+	return snapshotResult(0), fmt.Errorf("cdnhttp: download %s returned an invalid range response", errorHostLabel(rawURL))
 }
 
 type rangeSink interface {
@@ -739,7 +739,7 @@ func (t *rangeTransfer) attempt(ctx context.Context) error {
 		start, end, parsedTotal, ok := parseContentRange(resp.Header.Get("Content-Range"))
 		if !ok || start != offset || (resp.ContentLength >= 0 && resp.ContentLength != end-start+1) ||
 			(t.meta.Total > 0 && t.meta.Total != parsedTotal) || t.meta.ObjectChanged(resp.Header) {
-			return &resumeRejectedError{fmt.Sprintf("cdnhttp: download %s returned invalid resume range %q", t.uri, resp.Header.Get("Content-Range"))}
+			return &resumeRejectedError{fmt.Sprintf("cdnhttp: download %s returned invalid resume range %q", errorHostLabel(t.uri), resp.Header.Get("Content-Range"))}
 		}
 		total = parsedTotal
 		rangeStart, rangeEnd = start, end
@@ -754,7 +754,7 @@ func (t *rangeTransfer) attempt(ctx context.Context) error {
 			}
 			return nil
 		}
-		return &resumeRejectedError{fmt.Sprintf("cdnhttp: download %s could not resume at byte %d", t.uri, offset)}
+		return &resumeRejectedError{fmt.Sprintf("cdnhttp: download %s could not resume at byte %d", errorHostLabel(t.uri), offset)}
 	case offset > 0 && resp.StatusCode == http.StatusOK:
 		if err := t.sink.Truncate(); err != nil {
 			return err
@@ -764,23 +764,23 @@ func (t *rangeTransfer) attempt(ctx context.Context) error {
 		total = responseContentLength(resp.Header)
 	case offset > 0:
 		drainResponseBody(resp.Body)
-		return fmt.Errorf("cdnhttp: download %s range request failed: %s", t.uri, resp.Status)
+		return NewHTTPError("cdnhttp: range", t.uri, resp, offset, -1)
 	case resp.StatusCode == http.StatusPartialContent:
 		start, end, parsedTotal, ok := parseContentRange(resp.Header.Get("Content-Range"))
 		if !ok || start != 0 || (resp.ContentLength >= 0 && resp.ContentLength != end-start+1) {
-			return fmt.Errorf("cdnhttp: download %s returned invalid Content-Range %q", t.uri, resp.Header.Get("Content-Range"))
+			return fmt.Errorf("cdnhttp: download %s returned invalid Content-Range %q", errorHostLabel(t.uri), resp.Header.Get("Content-Range"))
 		}
 		total = parsedTotal
 		rangeStart, rangeEnd = start, end
-	case resp.StatusCode >= 300:
+	case resp.StatusCode < 200 || resp.StatusCode >= 300:
 		drainResponseBody(resp.Body)
-		return fmt.Errorf("cdnhttp: download %s failed: %s", t.uri, resp.Status)
+		return NewHTTPError("cdnhttp: download", t.uri, resp, -1, -1)
 	default:
 		total = responseContentLength(resp.Header)
 	}
 
 	if t.maxTotal > 0 && total > t.maxTotal {
-		return fmt.Errorf("cdnhttp: download %s exceeds max size: %d bytes (max %d)", t.uri, total, t.maxTotal)
+		return fmt.Errorf("cdnhttp: download %s exceeds max size: %d bytes (max %d)", errorHostLabel(t.uri), total, t.maxTotal)
 	}
 	t.meta = ResumeState{
 		Version:      ResumeStateVersion,
@@ -810,10 +810,10 @@ func (t *rangeTransfer) attempt(ctx context.Context) error {
 		resumable, transferErr = t.readBody(reqCtx, cancel, resp.Body, total)
 	}
 	if transferErr == nil && rangeEnd >= 0 && t.sink.Len()-offset != rangeEnd-rangeStart+1 {
-		transferErr = fmt.Errorf("cdnhttp: download %s returned %d range bytes, want %d", t.uri, t.sink.Len()-offset, rangeEnd-rangeStart+1)
+		transferErr = fmt.Errorf("cdnhttp: download %s returned %d range bytes, want %d", errorHostLabel(t.uri), t.sink.Len()-offset, rangeEnd-rangeStart+1)
 	}
 	if transferErr == nil && total > 0 && t.sink.Len() != total {
-		transferErr = fmt.Errorf("cdnhttp: download %s ended at %d of %d bytes", t.uri, t.sink.Len(), total)
+		transferErr = fmt.Errorf("cdnhttp: download %s ended at %d of %d bytes", errorHostLabel(t.uri), t.sink.Len(), total)
 	}
 	if transferErr != nil {
 		return &bodyError{err: transferErr, resumable: resumable}
@@ -853,7 +853,7 @@ func (t *rangeTransfer) readBody(reqCtx context.Context, cancel context.CancelCa
 		}
 		if readErr != nil {
 			if errors.Is(context.Cause(reqCtx), ErrTransferStalled) {
-				return true, fmt.Errorf("cdnhttp: download %s stalled (no data for %s): %w", t.uri, t.stall, ErrTransferStalled)
+				return true, fmt.Errorf("cdnhttp: download %s stalled (no data for %s): %w", errorHostLabel(t.uri), t.stall, ErrTransferStalled)
 			}
 			return true, readErr
 		}
@@ -1565,7 +1565,7 @@ func (t *rangeTransfer) readSegmented(
 						primaryHedge.wait()
 					}
 					stopPrimaryStall()
-					truncErr := fmt.Errorf("cdnhttp: download %s ended at %d of %d bytes", t.uri, offset+int64(primaryIdx)*chunkSize+got, total)
+					truncErr := fmt.Errorf("cdnhttp: download %s ended at %d of %d bytes", errorHostLabel(t.uri), offset+int64(primaryIdx)*chunkSize+got, total)
 					fail(truncErr, true)
 					return true, truncErr
 				}
@@ -1602,7 +1602,7 @@ func (t *rangeTransfer) readSegmented(
 				}
 				stopPrimaryStall()
 				if errors.Is(context.Cause(primaryCtx), ErrTransferStalled) {
-					stallErr := fmt.Errorf("cdnhttp: download %s stalled (no data for %s): %w", t.uri, primaryStall, ErrTransferStalled)
+					stallErr := fmt.Errorf("cdnhttp: download %s stalled (no data for %s): %w", errorHostLabel(t.uri), primaryStall, ErrTransferStalled)
 					fail(stallErr, true)
 					return true, stallErr
 				}
@@ -1637,7 +1637,7 @@ func (t *rangeTransfer) readSegmented(
 			if !reachedEOF && !primaryHedgedWin && primaryCtx.Err() == nil {
 				var extra [1]byte
 				if n, rErr := primaryBody.Read(extra[:]); n > 0 {
-					overErr := fmt.Errorf("cdnhttp: download %s returned more than %d bytes", t.uri, total)
+					overErr := fmt.Errorf("cdnhttp: download %s returned more than %d bytes", errorHostLabel(t.uri), total)
 					fail(overErr, true)
 					return true, overErr
 				} else if rErr != nil && rErr != io.EOF {
@@ -1945,22 +1945,6 @@ func segmentRetryBackoff(attempt int, retryAfter time.Duration) time.Duration {
 	return delay
 }
 
-func parseRetryAfter(value string) time.Duration {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return 0
-	}
-	if secs, err := strconv.Atoi(value); err == nil && secs > 0 {
-		return time.Duration(secs) * time.Second
-	}
-	if when, err := http.ParseTime(value); err == nil {
-		if d := time.Until(when); d > 0 {
-			return d
-		}
-	}
-	return 0
-}
-
 func (t *rangeTransfer) fetchSegmentOnce(
 	ctx context.Context,
 	idx int,
@@ -2137,7 +2121,7 @@ func (t *rangeTransfer) fetchRangeSlice(
 			return rangeFetchResult{
 				err: &segmentRejectedError{
 					disableSegmentation: true,
-					message:             fmt.Sprintf("cdnhttp: download %s returned invalid segment Content-Range %q (want bytes %d-%d/%d)", t.uri, resp.Header.Get("Content-Range"), start, end, total),
+					message:             fmt.Sprintf("cdnhttp: download %s returned invalid segment Content-Range %q (want bytes %d-%d/%d)", errorHostLabel(t.uri), resp.Header.Get("Content-Range"), start, end, total),
 				},
 			}
 		}
@@ -2146,7 +2130,7 @@ func (t *rangeTransfer) fetchRangeSlice(
 			return rangeFetchResult{
 				err: &segmentRejectedError{
 					disableSegmentation: false,
-					message:             fmt.Sprintf("cdnhttp: download %s representation changed during segmented transfer", t.uri),
+					message:             fmt.Sprintf("cdnhttp: download %s representation changed during segmented transfer", errorHostLabel(t.uri)),
 				},
 			}
 		}
@@ -2155,26 +2139,19 @@ func (t *rangeTransfer) fetchRangeSlice(
 		return rangeFetchResult{
 			err: &segmentRejectedError{
 				disableSegmentation: !changed,
-				message:             fmt.Sprintf("cdnhttp: download %s returned 200 OK for segment range bytes=%d-%d", t.uri, start, end),
+				message:             fmt.Sprintf("cdnhttp: download %s returned 200 OK for segment range bytes=%d-%d", errorHostLabel(t.uri), start, end),
 			},
 		}
-	case http.StatusTooManyRequests, http.StatusRequestTimeout,
-		http.StatusInternalServerError, http.StatusBadGateway,
-		http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+	default:
 		if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable) && onBackpressure != nil {
 			onBackpressure()
 		}
-		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+		he := NewHTTPError("cdnhttp: segment", t.uri, resp, start, end)
 		drainResponseBody(resp.Body)
 		return rangeFetchResult{
-			retryable:  true,
-			retryAfter: retryAfter,
-			err:        fmt.Errorf("cdnhttp: download %s segment %d-%d failed: %s", t.uri, start, end, resp.Status),
-		}
-	default:
-		drainResponseBody(resp.Body)
-		return rangeFetchResult{
-			err: fmt.Errorf("cdnhttp: download %s segment %d-%d failed: %s", t.uri, start, end, resp.Status),
+			retryable:  he.Retryable(),
+			retryAfter: he.RetryAfter,
+			err:        he,
 		}
 	}
 
@@ -2215,7 +2192,7 @@ func (t *rangeTransfer) fetchRangeSlice(
 			if errors.Is(context.Cause(reqCtx), ErrTransferStalled) {
 				return rangeFetchResult{
 					retryable: true,
-					err:       fmt.Errorf("cdnhttp: download %s segment %d-%d stalled (no data for %s): %w", t.uri, start, end, chunkStall, ErrTransferStalled),
+					err:       fmt.Errorf("cdnhttp: download %s segment %d-%d stalled (no data for %s): %w", errorHostLabel(t.uri), start, end, chunkStall, ErrTransferStalled),
 				}
 			}
 			return rangeFetchResult{retryable: ctx.Err() == nil, err: readErr}
@@ -2224,14 +2201,14 @@ func (t *rangeTransfer) fetchRangeSlice(
 	if got != expectedLen {
 		return rangeFetchResult{
 			retryable: true,
-			err:       fmt.Errorf("cdnhttp: download %s segment %d-%d truncated at %d of %d bytes", t.uri, start, end, got, expectedLen),
+			err:       fmt.Errorf("cdnhttp: download %s segment %d-%d truncated at %d of %d bytes", errorHostLabel(t.uri), start, end, got, expectedLen),
 		}
 	}
 	var extra [1]byte
 	if n, rErr := resp.Body.Read(extra[:]); n > 0 {
 		return rangeFetchResult{
 			retryable: true,
-			err:       fmt.Errorf("cdnhttp: download %s segment %d-%d returned extra bytes past %d", t.uri, start, end, expectedLen),
+			err:       fmt.Errorf("cdnhttp: download %s segment %d-%d returned extra bytes past %d", errorHostLabel(t.uri), start, end, expectedLen),
 		}
 	} else if rErr != nil && rErr != io.EOF {
 		return rangeFetchResult{retryable: true, err: rErr}
@@ -2247,7 +2224,7 @@ type memorySink struct {
 
 func (s *memorySink) Write(p []byte) (int, error) {
 	if s.limit > 0 && int64(s.buf.Len())+int64(len(p)) > s.limit {
-		return 0, fmt.Errorf("cdnhttp: download %s exceeded in-memory limit of %d bytes", s.uri, s.limit)
+		return 0, fmt.Errorf("cdnhttp: download %s exceeded in-memory limit of %d bytes", errorHostLabel(s.uri), s.limit)
 	}
 	return s.buf.Write(p)
 }

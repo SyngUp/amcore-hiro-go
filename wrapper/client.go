@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -69,6 +70,7 @@ const (
 	PrefetchAdamID = "0"
 
 	maxReplyBytes        = 16 << 20
+	maxKeyRetryAfter     = 30 * time.Second
 	playbackWaitTimeouts = 10
 	prefetchSubpriority  = 1 << 40
 )
@@ -280,6 +282,7 @@ type ReplyError struct {
 	HTTPStatus int
 	Code       int
 	Msg        string
+	RetryAfter time.Duration
 }
 
 func (e *ReplyError) Error() string {
@@ -296,10 +299,27 @@ func (e *ReplyError) NotFound() bool {
 	return e != nil && (e.HTTPStatus == http.StatusNotFound || e.Code == http.StatusNotFound)
 }
 
+// RetryDelay exposes the upstream Retry-After duration when provided.
+func (e *ReplyError) RetryDelay() time.Duration {
+	if e == nil {
+		return 0
+	}
+	return e.RetryAfter
+}
+
 func (e *ReplyError) clientFault() bool {
+	if e == nil {
+		return false
+	}
+	if e.HTTPStatus == http.StatusRequestTimeout || e.HTTPStatus == http.StatusTooManyRequests {
+		return false
+	}
 	status := e.Code
 	if status == 0 {
 		status = e.HTTPStatus
+	}
+	if status == http.StatusRequestTimeout || status == http.StatusTooManyRequests {
+		return false
 	}
 	return status >= 400 && status < 500
 }
@@ -438,7 +458,9 @@ func NewClient(cfg Config, options ...ClientOption) (*Client, error) {
 		c.token = func() string { return staticTok }
 	}
 	for _, opt := range options {
-		opt(c)
+		if opt != nil {
+			opt(c)
+		}
 	}
 	if c.userAgent == "" {
 		c.userAgent = DefaultUserAgent()
@@ -581,11 +603,12 @@ func (c *Client) call(ctx context.Context, method, endpoint string, query url.Va
 		return nil, fmt.Errorf("read remote wrapper %s reply: %w", endpoint, err)
 	}
 	var env envelope
+	retryAfter := parseWrapperRetryAfter(resp.Header.Get("Retry-After"))
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return nil, &ReplyError{Endpoint: endpoint, HTTPStatus: resp.StatusCode, Msg: snippet(raw)}
+		return nil, &ReplyError{Endpoint: endpoint, HTTPStatus: resp.StatusCode, Msg: snippet(raw), RetryAfter: retryAfter}
 	}
 	if env.Code != 0 || resp.StatusCode != http.StatusOK {
-		return nil, &ReplyError{Endpoint: endpoint, HTTPStatus: resp.StatusCode, Code: env.Code, Msg: env.Msg}
+		return nil, &ReplyError{Endpoint: endpoint, HTTPStatus: resp.StatusCode, Code: env.Code, Msg: env.Msg, RetryAfter: retryAfter}
 	}
 	return env.Data, nil
 }
@@ -1130,15 +1153,16 @@ func (c *Client) MVFairPlayKey(ctx context.Context, adamID, keyURI string, opts 
 }
 
 func (c *Client) fetchMVKey(ctx context.Context, adamID, keyURI, keyServer, keyCert, region string) (*fairplay.Key, error) {
+	maxRetries := schedule.EffectiveMaxRetries(ctx, len(c.retryDelays))
 	for attempt := 0; ; attempt++ {
 		k, err := c.fetchMVKeyOnce(ctx, adamID, keyURI, keyServer, keyCert, region)
 		if err == nil {
 			return k, nil
 		}
-		if attempt >= len(c.retryDelays) || !keyRetryable(err) || ctx.Err() != nil {
+		if attempt >= maxRetries || !keyRetryable(err) || ctx.Err() != nil {
 			return nil, fmt.Errorf("fetch remote MV key for %s (attempt %d): %w", keyURI, attempt+1, err)
 		}
-		timer := time.NewTimer(c.retryDelays[attempt])
+		timer := time.NewTimer(c.keyRetryDelay(attempt, err))
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -1754,15 +1778,16 @@ func (c *Client) keyFor(ctx context.Context, adamID, keyURI string, needed bool)
 }
 
 func (c *Client) fetchKey(ctx context.Context, adamID, keyURI string, needed <-chan struct{}) (*fairplay.Key, error) {
+	maxRetries := schedule.EffectiveMaxRetries(ctx, len(c.retryDelays))
 	for attempt := 0; ; attempt++ {
 		k, err := c.fetchKeyOnce(ctx, adamID, keyURI, needed)
 		if err == nil {
 			return k, nil
 		}
-		if attempt >= len(c.retryDelays) || !keyRetryable(err) || ctx.Err() != nil {
+		if attempt >= maxRetries || !keyRetryable(err) || ctx.Err() != nil {
 			return nil, fmt.Errorf("fetch remote key for %s (attempt %d): %w", keyURI, attempt+1, err)
 		}
-		timer := time.NewTimer(c.retryDelays[attempt])
+		timer := time.NewTimer(c.keyRetryDelay(attempt, err))
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -2005,6 +2030,41 @@ func keyRetryable(err error) bool {
 		return false
 	}
 	return true
+}
+
+func (c *Client) keyRetryDelay(attempt int, err error) time.Duration {
+	delay := c.retryDelays[attempt]
+	var reply *ReplyError
+	if errors.As(err, &reply) && reply.RetryAfter > 0 {
+		ra := min(reply.RetryAfter, maxKeyRetryAfter)
+		if ra > delay {
+			delay = ra
+		}
+	}
+	return delay
+}
+
+func parseWrapperRetryAfter(value string) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	if secs, err := strconv.ParseInt(value, 10, 64); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		const maxSecs = math.MaxInt64 / int64(time.Second)
+		if secs > maxSecs {
+			return time.Duration(math.MaxInt64)
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if when, err := http.ParseTime(value); err == nil {
+		if d := time.Until(when); d > 0 {
+			return d
+		}
+	}
+	return 0
 }
 
 // --- Single-flight LRU keyCache ---

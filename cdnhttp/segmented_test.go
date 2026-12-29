@@ -674,4 +674,87 @@ func TestSegmentedDownloaderPreservesChunkRetriesOnExhaustedError(t *testing.T) 
 	if res.ChunkRetries < 2 {
 		t.Fatalf("ChunkRetries on failed transfer = %d, want >= 2", res.ChunkRetries)
 	}
+	var he *HTTPError
+	if !errors.As(err, &he) || he.StatusCode != http.StatusServiceUnavailable || he.RangeStart < 0 {
+		t.Fatalf("expected typed *HTTPError 503 with range, got %T: %v", err, err)
+	}
+}
+
+func TestSegmentedDownloaderRedactedHTTPErrors(t *testing.T) {
+	t.Parallel()
+
+	const secret = "SECRET_SIGNED_ACCESS_KEY_XYZ"
+	payload := deterministicPayload(256 << 10)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/primary-403":
+			w.Header().Set("Retry-After", "8")
+			w.WriteHeader(http.StatusForbidden)
+		case "/resume-429":
+			if r.Header.Get("Range") != "" {
+				w.Header().Set("Retry-After", "13")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+		case "/oversize":
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+		case "/truncated":
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload[:1024])
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dl := NewSegmentedDownloader(SegmentedOptions{
+		Client:   srv.Client(),
+		PerTrack: 1,
+	})
+
+	// 1) Primary non-2xx returns *HTTPError without leaking signed query string.
+	_, err := dl.DownloadToFile(t.Context(), srv.URL+"/primary-403?accessKey="+secret, filepath.Join(t.TempDir(), "p403.mp4"), DownloadOptions{})
+	var he *HTTPError
+	if !errors.As(err, &he) || he.StatusCode != http.StatusForbidden || he.RetryAfter != 8*time.Second || he.RangeStart != -1 {
+		t.Fatalf("primary 403 err = %v (%+v)", err, he)
+	}
+	if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "accessKey") {
+		t.Fatalf("primary 403 leaked signed URL: %v", err)
+	}
+
+	// 2) Resume Range non-2xx returns *HTTPError with offset RangeStart and RetryAfter.
+	dest := filepath.Join(t.TempDir(), "resume.mp4")
+	resumeURL := srv.URL + "/resume-429?accessKey=" + secret
+	if err := os.WriteFile(dest, payload[:4096], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveResumeState(dest+".json", ResumeState{
+		SourceHash: SourceFingerprint(resumeURL),
+		ETag:       `"v1"`,
+		Total:      int64(len(payload)),
+		Synced:     4096,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = dl.DownloadToFile(t.Context(), resumeURL, dest, DownloadOptions{})
+	he = nil
+	if !errors.As(err, &he) || he.StatusCode != http.StatusTooManyRequests || he.RetryAfter != 13*time.Second || he.RangeStart != 4096 || he.RangeEnd != -1 {
+		t.Fatalf("resume 429 err = %v (%+v)", err, he)
+	}
+	if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "accessKey") {
+		t.Fatalf("resume 429 leaked signed URL: %v", err)
+	}
+
+	// 3) DownloadToMemory max-size & truncated body errors also redact URL to host only.
+	if _, err := dl.DownloadToMemory(t.Context(), srv.URL+"/oversize?accessKey="+secret, 1024, nil); err == nil || strings.Contains(err.Error(), secret) {
+		t.Fatalf("oversize error leaked or nil: %v", err)
+	}
+	if _, err := dl.DownloadToMemory(t.Context(), srv.URL+"/truncated?accessKey="+secret, int64(len(payload)), nil); err == nil || strings.Contains(err.Error(), secret) {
+		t.Fatalf("truncated error leaked or nil: %v", err)
+	}
 }
