@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 )
 
@@ -805,11 +804,11 @@ func ApplyALACExactPatches(
 			var tt TrackTags
 			var twOpts TagWriteOptions
 			if wantClear {
-				twOpts.ReplaceCustomKeys = append(twOpts.ReplaceCustomKeys, "AlacBroken")
+				twOpts.ReplaceCustomKeys = append(twOpts.ReplaceCustomKeys, ALACBrokenTagKey)
 			}
 			if wantMark {
-				twOpts.ReplaceCustomKeys = append(twOpts.ReplaceCustomKeys, "AlacRepaired")
-				tt.Custom = map[string]string{"AlacRepaired": strings.TrimSpace(opts.SetAlacRepairedTag)}
+				twOpts.ReplaceCustomKeys = append(twOpts.ReplaceCustomKeys, ALACRepairedTagKey)
+				tt.Custom = map[string]string{ALACRepairedTagKey: strings.TrimSpace(opts.SetAlacRepairedTag)}
 			}
 			newMoov, err := ReplaceMoovMeta(oldMoov, tt, twOpts)
 			if err != nil {
@@ -984,11 +983,11 @@ func ApplyALACExactPatchesFile(
 		var tt TrackTags
 		var twOpts TagWriteOptions
 		if wantClear {
-			twOpts.ReplaceCustomKeys = append(twOpts.ReplaceCustomKeys, "AlacBroken")
+			twOpts.ReplaceCustomKeys = append(twOpts.ReplaceCustomKeys, ALACBrokenTagKey)
 		}
 		if wantMark {
-			twOpts.ReplaceCustomKeys = append(twOpts.ReplaceCustomKeys, "AlacRepaired")
-			tt.Custom = map[string]string{"AlacRepaired": strings.TrimSpace(opts.SetAlacRepairedTag)}
+			twOpts.ReplaceCustomKeys = append(twOpts.ReplaceCustomKeys, ALACRepairedTagKey)
+			tt.Custom = map[string]string{ALACRepairedTagKey: strings.TrimSpace(opts.SetAlacRepairedTag)}
 		}
 		if err := WriteTags(ctx, tmpPath, tt, twOpts); err != nil {
 			return ALACExactRepairResult{}, fmt.Errorf("mp4: update repair tags: %w", err)
@@ -1361,12 +1360,12 @@ func findPacketForSample(starts []int64, durations []uint32, sample int64) int {
 
 func findAlacBrokenCustomTag(tags TrackTags) string {
 	for k, v := range tags.Custom {
-		if strings.EqualFold(k, "AlacBroken") && strings.TrimSpace(v) != "" {
+		if strings.EqualFold(k, ALACBrokenTagKey) && strings.TrimSpace(v) != "" {
 			return v
 		}
 	}
 	for k, vals := range tags.MultiCustom {
-		if strings.EqualFold(k, "AlacBroken") {
+		if strings.EqualFold(k, ALACBrokenTagKey) {
 			for _, v := range vals {
 				if strings.TrimSpace(v) != "" {
 					return v
@@ -1379,47 +1378,13 @@ func findAlacBrokenCustomTag(tags TrackTags) string {
 
 // parseAlacBrokenTag extracts 0-based damaged packet indices (from bad=#996@...),
 // truncation flag (when bad= ends with an ellipsis token like "…" or "..."),
-// and concealed status from an am-hook/AMDL AlacBroken tag value.
+// and concealed status from an am-hook/Hiro/AMDL AlacBroken tag value.
 func parseAlacBrokenTag(raw string) (pkt0s []int, truncated bool, concealed bool) {
-	if strings.TrimSpace(raw) == "" {
+	parsed, ok := ParseALACBrokenTag(raw)
+	if !ok {
 		return nil, false, false
 	}
-	for _, part := range strings.Split(raw, ";") {
-		kv := strings.TrimSpace(part)
-		k, v, ok := strings.Cut(kv, "=")
-		if !ok {
-			continue
-		}
-		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
-		switch k {
-		case "concealed":
-			concealed = v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "on")
-		case "endTagRepair":
-			if strings.EqualFold(v, "conceal") {
-				concealed = true
-			}
-		case "bad":
-			for _, tok := range strings.Split(v, ",") {
-				tok = strings.TrimSpace(tok)
-				if tok == "…" || tok == "..." || strings.HasSuffix(tok, "…") || strings.HasSuffix(tok, "...") {
-					truncated = true
-					continue
-				}
-				if !strings.HasPrefix(tok, "#") {
-					continue
-				}
-				numPart := tok[1:]
-				if at := strings.IndexAny(numPart, "@:"); at >= 0 {
-					numPart = numPart[:at]
-				}
-				if idx, err := strconv.Atoi(numPart); err == nil && idx >= 0 {
-					pkt0s = append(pkt0s, idx)
-				}
-			}
-		}
-	}
-	return pkt0s, truncated, concealed
+	return parsed.BadPkt0s, parsed.Truncated, parsed.Concealed
 }
 
 func readALACBits(buf []byte, bitPos, n int) uint32 {

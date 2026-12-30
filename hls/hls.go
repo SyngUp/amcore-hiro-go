@@ -1,9 +1,3 @@
-// Package hls parses Apple Music audio and animated-cover video HLS playlists.
-//
-// It unifies master and media playlist parsing across native FairPlay HLS
-// (ALAC, AAC stereo/mono, HE-AAC stereo/mono, AAC/HE binaural & downmix,
-// Dolby Atmos E-AC-3, AC-3, xHE-AAC, live radio CMAF) and unencrypted
-// animated-cover video streams.
 package hls
 
 import (

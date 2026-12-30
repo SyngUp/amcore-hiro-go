@@ -49,6 +49,9 @@ func (r *request) matches(id, language string) bool {
 // notify wakes the host to read Current; it may run on a worker. Speculative
 // completions never notify. Cancel ctx and call Wait before releasing lookup.
 func NewQueue(ctx context.Context, lookup Lookup, notify func()) *Queue {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return &Queue{ctx: ctx, lookup: lookup, notify: notify}
 }
 
@@ -120,6 +123,9 @@ func (q *Queue) Current() (string, []ResolvedLine, error) {
 func (q *Queue) Wait() { q.workers.Wait() }
 
 func (q *Queue) start(id, language string, ahead bool) *request {
+	if q.lookup == nil {
+		return nil
+	}
 	ctx, cancel := context.WithCancel(q.ctx)
 	r := &request{id: id, language: language, cancel: cancel}
 	work := ctx

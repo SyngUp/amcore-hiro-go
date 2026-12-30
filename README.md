@@ -4,14 +4,14 @@ An Apple Music SDK for Go. Search the catalog, work with a listener’s library,
 
 Use **[`amsdk`](amsdk)** for data, accounts and downloads. Add **[`player`](player)** only if you need decoding and audio output. Both work with `amsdk.Song`, so a search result can go straight into a queue or a download.
 
-[Quickstart](#quickstart) · [Installation](#installation) · [Playback](#play-a-queue) · [Downloads](#save-a-song) · [Integration guide](docs/sdk.md) · [Migrating](docs/migration.md)
+[Quickstart](#quickstart) · [Installation](#installation) · [Packages](#package--client-map) · [Playback](#play-a-queue) · [Downloads](#save-a-song) · [Integration guide](docs/sdk.md) · [Migrating](docs/migration.md)
 
 ## Quickstart
 
 With Go 1.27.5 or later, try a catalog search without cloning the repository or signing in:
 
 ```sh
-go run github.com/SyngUp/amcore-hiro-go/cmd/amcore@v1.4.0 search 'MyGO!!!!!' --storefront jp
+go run github.com/SyngUp/amcore-hiro-go/cmd/amcore@latest search 'MyGO!!!!!' --storefront jp
 ```
 
 The command prints JSON. In Go, the same search returns song references with titles, artists and catalog IDs:
@@ -48,12 +48,20 @@ func main() {
 
 ## Installation
 
-In your application's Go module, install `amsdk` for the quickstart. Add the separately versioned `player` module only if you need audio playback:
+In your application's Go module, install the root module (current release line: `v1.43.0`) for data, accounts and downloads. Add the separately versioned `player` module (current release line: `player/v1.17.1`) only if you need audio playback:
 
 ```sh
-go get github.com/SyngUp/amcore-hiro-go/amsdk@v1.4.0
-go get github.com/SyngUp/amcore-hiro-go/player@v1.3.0  # optional
+go get github.com/SyngUp/amcore-hiro-go@latest
+go get github.com/SyngUp/amcore-hiro-go/player@latest  # optional
 ```
+
+To install the standalone CLI directly:
+
+```sh
+go install github.com/SyngUp/amcore-hiro-go/cmd/amcore@latest
+```
+
+> **Using `player` with HE-AAC?** Go does not inherit `replace` directives from dependencies. Add the `github.com/egoist/mygo` replacement from [`docs/migration.md`](docs/migration.md#in-process-and-browser-output) to your application's `go.mod` so native and browser HE-AAC decoding work.
 
 Save the quickstart as `main.go` and run `go run .` in your module.
 
@@ -66,6 +74,20 @@ bash "$SDK/scripts/with-local-sdk.sh" . go run .
 For a fresh module that imports the player too, use `bash "$SDK/scripts/with-local-sdk.sh" --player . go run .`. The helper detects an existing player requirement automatically.
 
 The root module depends on `mp4ff` and `x/time`. A catalog client or download service does not need the player's audio backend or WebAssembly decoder.
+
+## Package & Client Map
+
+Start with `amsdk` for most applications; reach for lower-level packages only when your host owns account pools, custom transports, or media pipelines.
+
+| Layer / Package | Key types | When to use |
+| --- | --- | --- |
+| **[`amsdk`](amsdk)** *(recommended)* | `amsdk.Client`, `amsdk.Session`, `amsdk.Data` | High-level facade for most apps: account-scoped sessions, search, library, playlists, lyrics, stream resolution and downloads (`NewData` works without an account manager). |
+| **[`amcore`](.)** *(root module)* | `amcore.Manager`, `amcore.PlaybackAccount`, `amcore.Client` | Direct multi-account / native Store & FairPlay engine: login, 2FA, device provisioning, key acquisition, playlist dispatch and account-pinned playback. |
+| **[`ampapi`](ampapi)** (+ [`browse`](ampapi/browse), [`library`](ampapi/library)) | `ampapi.Client`, `browse.Client`, `library.Client` | Direct AMP catalog API, search, charts, Listen Now, personal library sync, playlists, Replay, iCloud upload metadata and rate-limit gating. |
+| **[`playback`](playback)** & **[`download`](download)** | `playback.Resolver`, `playback.Stream`, `download.Stream`, `download.Native`, `download.NativeMusicVideo`, `download.ProgressiveM4A` | Quality policy & variant resolution, safe error diagnostics (`playback.Diagnose`), and atomic audio/music-video saving or progressive M4A output. |
+| **[`cdnhttp`](cdnhttp)**, **[`hls`](hls)**, **[`mp4`](mp4)**, **[`lyrics`](lyrics)** | `cdnhttp.EdgeTransport`, `hls.MasterPlaylist`, `mp4.FairPlayDecrypter`, `lyrics.Document`, `lyrics.Queue` | Media-pipeline building blocks: resilient CDN/cover HTTP, audio & multi-DRM music-video HLS parsing, ISO BMFF/fMP4 decryption & ALAC repair, and TTML/LRC/ELRC lyrics. |
+| **[`videoloop`](videoloop)** | `videoloop.ServeHLS`, `videoloop.ServeClassic`, `videoloop.HLSOptions`, `videoloop.ClassicOptions` | Ephemeral `127.0.0.1` loopback HTTP server for native system video players: on-demand decrypted HLS fMP4 VOD and Classic MP4 Range streams with CEA-608 CC1 extraction (`errors.ErrUnsupported` on `js`). |
+| **[`player`](player)** *(nested module)* | `player.Player`, `player.Engine`, `player/spatial`, `player/audio` | Optional decoding, gapless/crossfade queue playback, disk caching, desktop & `js/wasm` audio output, and Dolby Atmos JOC spatial rendering. |
 
 ## Open a signed-in session
 

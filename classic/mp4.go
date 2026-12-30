@@ -25,6 +25,36 @@ const (
 	streamCopyBufferBytes       = 32 << 10
 )
 
+// ErrDecrypt reports a Classic FairPlay container parsing or decryption failure
+// (invalid MP4 structure, missing/mismatched sample tables or keys, overlapping
+// or out-of-bounds samples, or container size limits). Output writer I/O errors
+// and context cancellation never wrap ErrDecrypt.
+var ErrDecrypt = errors.New("classic: decrypt failed")
+
+type decryptError struct {
+	err error
+}
+
+func (e decryptError) Error() string { return e.err.Error() }
+func (e decryptError) Unwrap() error { return e.err }
+func (e decryptError) Is(target error) bool {
+	return target == ErrDecrypt
+}
+
+func wrapDecryptErr(err error) error {
+	if err == nil || errors.Is(err, ErrDecrypt) {
+		return err
+	}
+	return decryptError{err: err}
+}
+
+func wrapInputTruncErr(err error) error {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return wrapDecryptErr(err)
+	}
+	return err
+}
+
 // TrackHandlers maps canonical Classic track names to their 4CC MP4 hdlr types.
 var trackHandlers = map[string]string{
 	"audio":    "soun",
@@ -660,7 +690,7 @@ func DecryptMP4(data []byte, keysByTrack map[string]TrackKey, patchBoxes bool) (
 func decryptMP4InPlace(buf []byte, keysByTrack map[string]TrackKey, patchBoxes bool) ([]byte, *DecryptStats, error) {
 	tracks, err := listClassicTracks(buf)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, wrapDecryptErr(err)
 	}
 	headFaststart := false
 	if moov, okM := findRawBox(buf, 0, len(buf), "moov"); okM {
@@ -679,7 +709,7 @@ func decryptMP4InPlace(buf []byte, keysByTrack map[string]TrackKey, patchBoxes b
 			}
 			encTrack, perr := classifyClassicTrackProtection(buf, tr)
 			if perr != nil {
-				return nil, nil, perr
+				return nil, nil, wrapDecryptErr(perr)
 			}
 			if encTrack {
 				matching = append(matching, tr)
@@ -700,7 +730,7 @@ func decryptMP4InPlace(buf []byte, keysByTrack map[string]TrackKey, patchBoxes b
 		for _, tr := range matching {
 			samples, err := extractTrackSamples(buf, tr.stbl)
 			if err != nil {
-				return nil, nil, fmt.Errorf("classic: %s track samples: %w", trackName, err)
+				return nil, nil, wrapDecryptErr(fmt.Errorf("classic: %s track samples: %w", trackName, err))
 			}
 			works = append(works, trackWork{track: tr, samples: samples})
 		}
@@ -713,7 +743,7 @@ func decryptMP4InPlace(buf []byte, keysByTrack map[string]TrackKey, patchBoxes b
 				n, err = decryptAudioSamples(buf, w.samples, tk.Key, tk.IV)
 			}
 			if err != nil {
-				return nil, nil, fmt.Errorf("classic: decrypt %s track: %w", trackName, err)
+				return nil, nil, wrapDecryptErr(fmt.Errorf("classic: decrypt %s track: %w", trackName, err))
 			}
 			total += n
 			decryptedTrackStarts[w.track.trakStart] = true
@@ -721,7 +751,7 @@ func decryptMP4InPlace(buf []byte, keysByTrack map[string]TrackKey, patchBoxes b
 		tracksDecrypted[trackName] = total
 	}
 	if len(tracksDecrypted) == 0 {
-		return nil, nil, errors.New("classic: no matching encrypted tracks decrypted in classic container")
+		return nil, nil, wrapDecryptErr(errors.New("classic: no matching encrypted tracks decrypted in classic container"))
 	}
 	patched := map[string]int{"mp4a": 0, "avc1": 0, "free": 0}
 	if patchBoxes {
@@ -801,7 +831,7 @@ func buildStreamDecryptionPlan(moovBuf []byte, keysByTrack map[string]TrackKey, 
 ) {
 	tracks, err := listClassicTracks(moovBuf)
 	if err != nil {
-		return nil, nil, false, nil, err
+		return nil, nil, false, nil, wrapDecryptErr(err)
 	}
 	decryptedTrackStarts = make(map[int]bool)
 	for _, trackName := range []string{"audio", "video", "subtitle"} {
@@ -813,7 +843,7 @@ func buildStreamDecryptionPlan(moovBuf []byte, keysByTrack map[string]TrackKey, 
 			}
 			encTrack, perr := classifyClassicTrackProtection(moovBuf, tr)
 			if perr != nil {
-				return nil, nil, false, nil, perr
+				return nil, nil, false, nil, wrapDecryptErr(perr)
 			}
 			if encTrack {
 				matching = append(matching, tr)
@@ -828,10 +858,10 @@ func buildStreamDecryptionPlan(moovBuf []byte, keysByTrack map[string]TrackKey, 
 		}
 		blk, err := aes.NewCipher(tk.Key)
 		if err != nil {
-			return nil, nil, false, nil, fmt.Errorf("classic: %s key: %w", trackName, err)
+			return nil, nil, false, nil, wrapDecryptErr(fmt.Errorf("classic: %s key: %w", trackName, err))
 		}
 		if len(tk.IV) != aes.BlockSize {
-			return nil, nil, false, nil, fmt.Errorf("classic: %s IV must be 16 bytes, got %d", trackName, len(tk.IV))
+			return nil, nil, false, nil, wrapDecryptErr(fmt.Errorf("classic: %s IV must be 16 bytes, got %d", trackName, len(tk.IV)))
 		}
 		sc := &streamSampleCipher{
 			name:    trackName,
@@ -842,11 +872,11 @@ func buildStreamDecryptionPlan(moovBuf []byte, keysByTrack map[string]TrackKey, 
 		for _, tr := range matching {
 			spans, err := extractTrackSamplesBounded(moovBuf, tr.stbl, containerSize)
 			if err != nil {
-				return nil, nil, false, nil, fmt.Errorf("classic: %s track samples: %w", trackName, err)
+				return nil, nil, false, nil, wrapDecryptErr(fmt.Errorf("classic: %s track samples: %w", trackName, err))
 			}
 			for _, sp := range spans {
 				if sp.Size > maxStreamSampleBytes {
-					return nil, nil, false, nil, fmt.Errorf("classic: %s sample size %d exceeds stream limit %d", trackName, sp.Size, maxStreamSampleBytes)
+					return nil, nil, false, nil, wrapDecryptErr(fmt.Errorf("classic: %s sample size %d exceeds stream limit %d", trackName, sp.Size, maxStreamSampleBytes))
 				}
 				samples = append(samples, streamSample{offset: sp.Offset, size: sp.Size, cipher: sc})
 			}
@@ -858,7 +888,7 @@ func buildStreamDecryptionPlan(moovBuf []byte, keysByTrack map[string]TrackKey, 
 		}
 	}
 	if len(expectedTrackNames) == 0 {
-		return nil, nil, false, nil, errors.New("classic: no matching encrypted tracks decrypted in classic container")
+		return nil, nil, false, nil, wrapDecryptErr(errors.New("classic: no matching encrypted tracks decrypted in classic container"))
 	}
 	sort.SliceStable(samples, func(i, j int) bool {
 		if samples[i].offset != samples[j].offset {
@@ -869,7 +899,7 @@ func buildStreamDecryptionPlan(moovBuf []byte, keysByTrack map[string]TrackKey, 
 	for i := 1; i < len(samples); i++ {
 		prev := samples[i-1]
 		if prev.offset+prev.size > samples[i].offset {
-			return nil, nil, false, nil, fmt.Errorf("classic: overlapping encrypted samples at offset %d and %d", prev.offset, samples[i].offset)
+			return nil, nil, false, nil, wrapDecryptErr(fmt.Errorf("classic: overlapping encrypted samples at offset %d and %d", prev.offset, samples[i].offset))
 		}
 	}
 	return samples, decryptedTrackStarts, hasAudio, expectedTrackNames, nil
@@ -878,6 +908,9 @@ func buildStreamDecryptionPlan(moovBuf []byte, keysByTrack map[string]TrackKey, 
 func readTopBoxHeader(r io.Reader) (hdrBytes []byte, boxType string, boxSize uint64, err error) {
 	var h8 [8]byte
 	if _, err := io.ReadFull(r, h8[:]); err != nil {
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, "", 0, wrapDecryptErr(err)
+		}
 		return nil, "", 0, err
 	}
 	sz := uint64(binary.BigEndian.Uint32(h8[0:4]))
@@ -886,16 +919,19 @@ func readTopBoxHeader(r io.Reader) (hdrBytes []byte, boxType string, boxSize uin
 		var h16 [16]byte
 		copy(h16[0:8], h8[:])
 		if _, err := io.ReadFull(r, h16[8:16]); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return nil, "", 0, wrapDecryptErr(io.ErrUnexpectedEOF)
+			}
 			return nil, "", 0, err
 		}
 		sz = binary.BigEndian.Uint64(h16[8:16])
 		if sz < 16 {
-			return nil, "", 0, fmt.Errorf("classic: invalid 64-bit box size %d for %q", sz, typ)
+			return nil, "", 0, wrapDecryptErr(fmt.Errorf("classic: invalid 64-bit box size %d for %q", sz, typ))
 		}
 		return h16[:], typ, sz, nil
 	}
 	if sz != 0 && sz < 8 {
-		return nil, "", 0, fmt.Errorf("classic: invalid box size %d for %q", sz, typ)
+		return nil, "", 0, wrapDecryptErr(fmt.Errorf("classic: invalid box size %d for %q", sz, typ))
 	}
 	return h8[:], typ, sz, nil
 }
@@ -927,7 +963,7 @@ func copyExactCtx(ctx context.Context, w io.Writer, r io.Reader, n int64, buf []
 				return nil
 			}
 			if errors.Is(err, io.EOF) {
-				return io.ErrUnexpectedEOF
+				return wrapDecryptErr(io.ErrUnexpectedEOF)
 			}
 			return err
 		}
@@ -987,7 +1023,7 @@ func DecryptMP4Stream(ctx context.Context, r io.Reader, w io.Writer, keysByTrack
 				return nil, rerr
 			}
 			if int64(prefix.Len())+int64(len(hdr))+int64(len(rest)) > maxMoov {
-				return nil, fmt.Errorf("classic: pre-mdat box %q exceeds %d-byte limit", typ, maxMoov)
+				return nil, wrapDecryptErr(fmt.Errorf("classic: pre-mdat box %q exceeds %d-byte limit", typ, maxMoov))
 			}
 			prefix.Write(hdr)
 			prefix.Write(rest)
@@ -997,12 +1033,12 @@ func DecryptMP4Stream(ctx context.Context, r io.Reader, w io.Writer, keysByTrack
 			break
 		}
 		if int64(prefix.Len())+int64(sz) > maxMoov {
-			return nil, fmt.Errorf("classic: pre-mdat box %q (%d bytes) exceeds %d-byte limit", typ, sz, maxMoov)
+			return nil, wrapDecryptErr(fmt.Errorf("classic: pre-mdat box %q (%d bytes) exceeds %d-byte limit", typ, sz, maxMoov))
 		}
 		prefix.Write(hdr)
 		payloadLen := int64(sz) - int64(len(hdr))
 		if _, err := io.CopyN(&prefix, br, payloadLen); err != nil {
-			return nil, err
+			return nil, wrapInputTruncErr(err)
 		}
 		if typ == "moov" {
 			sawMoov = true
@@ -1011,7 +1047,7 @@ func DecryptMP4Stream(ctx context.Context, r io.Reader, w io.Writer, keysByTrack
 	}
 
 	if !sawMoov || sawMdat {
-		return nil, errors.New("classic: no moov box in classic media container")
+		return nil, wrapDecryptErr(errors.New("classic: no moov box in classic media container"))
 	}
 
 	prefixBytes := prefix.Bytes()
@@ -1022,7 +1058,7 @@ func DecryptMP4Stream(ctx context.Context, r io.Reader, w io.Writer, keysByTrack
 	}
 	for _, s := range samples {
 		if s.offset < moovEnd {
-			return nil, fmt.Errorf("classic: encrypted sample at offset %d precedes moov end %d", s.offset, moovEnd)
+			return nil, wrapDecryptErr(fmt.Errorf("classic: encrypted sample at offset %d precedes moov end %d", s.offset, moovEnd))
 		}
 	}
 
@@ -1076,7 +1112,7 @@ func DecryptMP4Stream(ctx context.Context, r io.Reader, w io.Writer, keysByTrack
 			sampleBuf = sampleBuf[:s.size]
 		}
 		if _, err := io.ReadFull(br, sampleBuf); err != nil {
-			return nil, err
+			return nil, wrapInputTruncErr(err)
 		}
 		if s.cipher.isVideo {
 			if decryptOneVideoSample(sampleBuf, s.cipher.blk, s.cipher.iv, &ctBuf) {
@@ -1139,14 +1175,14 @@ func decryptTailMoovBuffered(ctx context.Context, br *bufio.Reader, prefix, mdat
 	all.Write(mdatHdr)
 	rem := maxTail - int64(all.Len())
 	if rem < 0 {
-		return nil, fmt.Errorf("classic: tail-moov container exceeds %d-byte limit", maxTail)
+		return nil, wrapDecryptErr(fmt.Errorf("classic: tail-moov container exceeds %d-byte limit", maxTail))
 	}
 	n, err := io.Copy(&all, io.LimitReader(br, rem+1))
 	if err != nil {
 		return nil, err
 	}
 	if n > rem {
-		return nil, fmt.Errorf("classic: tail-moov container exceeds %d-byte limit", maxTail)
+		return nil, wrapDecryptErr(fmt.Errorf("classic: tail-moov container exceeds %d-byte limit", maxTail))
 	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -1202,7 +1238,7 @@ func decryptTailMoovSeekable(ctx context.Context, rs io.ReadSeeker, w io.Writer,
 			sz = uint64(fileSize - off)
 		}
 		if sz < uint64(len(hdr)) || sz > uint64(fileSize-off) {
-			return nil, fmt.Errorf("classic: invalid box %q size %d at offset %d", typ, sz, off)
+			return nil, wrapDecryptErr(fmt.Errorf("classic: invalid box %q size %d at offset %d", typ, sz, off))
 		}
 		end := off + int64(sz)
 		switch typ {
@@ -1218,18 +1254,18 @@ func decryptTailMoovSeekable(ctx context.Context, rs io.ReadSeeker, w io.Writer,
 		off = end
 	}
 	if moovStart < 0 {
-		return nil, errors.New("classic: no moov box in classic media container")
+		return nil, wrapDecryptErr(errors.New("classic: no moov box in classic media container"))
 	}
 	moovSize := moovEnd - moovStart
 	if moovSize > maxMoov {
-		return nil, fmt.Errorf("classic: moov box (%d bytes) exceeds %d-byte limit", moovSize, maxMoov)
+		return nil, wrapDecryptErr(fmt.Errorf("classic: moov box (%d bytes) exceeds %d-byte limit", moovSize, maxMoov))
 	}
 	moovBuf := make([]byte, moovSize)
 	if _, err := rs.Seek(moovStart, io.SeekStart); err != nil {
 		return nil, err
 	}
 	if _, err := io.ReadFull(rs, moovBuf); err != nil {
-		return nil, err
+		return nil, wrapInputTruncErr(err)
 	}
 
 	samples, decryptedTrackStarts, hasAudio, expectedTrackNames, err := buildStreamDecryptionPlan(moovBuf, keysByTrack, uint64(fileSize))
@@ -1238,13 +1274,13 @@ func decryptTailMoovSeekable(ctx context.Context, rs io.ReadSeeker, w io.Writer,
 	}
 	for _, s := range samples {
 		if s.offset+s.size > fileSize {
-			return nil, fmt.Errorf("classic: sample offset out of container bounds (offset=%d size=%d)", s.offset, s.size)
+			return nil, wrapDecryptErr(fmt.Errorf("classic: sample offset out of container bounds (offset=%d size=%d)", s.offset, s.size))
 		}
 		if s.offset < moovEnd && s.offset+s.size > moovStart {
-			return nil, fmt.Errorf("classic: encrypted sample at offset %d overlaps moov", s.offset)
+			return nil, wrapDecryptErr(fmt.Errorf("classic: encrypted sample at offset %d overlaps moov", s.offset))
 		}
 		if ftypStart >= 0 && s.offset < ftypEnd && s.offset+s.size > ftypStart {
-			return nil, fmt.Errorf("classic: encrypted sample at offset %d overlaps ftyp", s.offset)
+			return nil, wrapDecryptErr(fmt.Errorf("classic: encrypted sample at offset %d overlaps ftyp", s.offset))
 		}
 	}
 
@@ -1255,7 +1291,7 @@ func decryptTailMoovSeekable(ctx context.Context, rs io.ReadSeeker, w io.Writer,
 			return nil, err
 		}
 		if _, err := io.ReadFull(rs, ftypBuf); err != nil {
-			return nil, err
+			return nil, wrapInputTruncErr(err)
 		}
 	}
 
@@ -1315,7 +1351,7 @@ func decryptTailMoovSeekable(ctx context.Context, rs io.ReadSeeker, w io.Writer,
 		size := reg.end - reg.start
 		if reg.data != nil {
 			if _, err := io.CopyN(io.Discard, br, size); err != nil {
-				return nil, err
+				return nil, wrapInputTruncErr(err)
 			}
 			if _, err := w.Write(reg.data); err != nil {
 				return nil, err
@@ -1327,7 +1363,7 @@ func decryptTailMoovSeekable(ctx context.Context, rs io.ReadSeeker, w io.Writer,
 				sampleBuf = sampleBuf[:size]
 			}
 			if _, err := io.ReadFull(br, sampleBuf); err != nil {
-				return nil, err
+				return nil, wrapInputTruncErr(err)
 			}
 			s := reg.sample
 			if s.cipher.isVideo {

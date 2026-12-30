@@ -6,6 +6,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/binary"
+	"errors"
 	"io"
 	"testing"
 )
@@ -722,5 +723,80 @@ func TestDecryptClassicMP4Stz2FieldSizesAndErrors(t *testing.T) {
 	binary.BigEndian.PutUint32(zeroMapped[twoIdx+4+8:twoIdx+4+12], 0)
 	if _, _, err := DecryptMP4(zeroMapped, keys, true); err == nil {
 		t.Fatal("expected error when stz2.sample_count=0 while stsc maps 2 samples")
+	}
+}
+
+type failingWriter struct {
+	err error
+}
+
+func (w failingWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+func TestDecryptMP4ErrDecryptSentinelAndWriterErrors(t *testing.T) {
+	t.Parallel()
+
+	ka := bytes.Repeat([]byte{0x11}, 16)
+	iva := bytes.Repeat([]byte{0x22}, 16)
+	kv := bytes.Repeat([]byte{0x33}, 16)
+	ivv := bytes.Repeat([]byte{0x44}, 16)
+	aud := bytes.Repeat([]byte{0xAB}, 48)
+	vid := bytes.Repeat([]byte{0x77}, 1200)
+
+	headMP4 := buildHeadMoovClassicAudioMP4(t, "M4P ", []byte("frmamp4a"), [][]byte{aud}, ka, iva)
+	tailMP4 := buildClassicMP4Test(t, [][]byte{vid}, kv, ivv, [][]byte{aud}, ka, iva, nil, nil, nil, false, "", nil)
+	audioKeys := map[string]TrackKey{"audio": {Key: ka, IV: iva}}
+	bothKeys := map[string]TrackKey{"video": {Key: kv, IV: ivv}, "audio": {Key: ka, IV: iva}}
+
+	// 1) Container/key/truncation errors wrap ErrDecrypt in both DecryptMP4 and DecryptMP4Stream.
+	if _, _, err := DecryptMP4([]byte("not an mp4"), audioKeys, true); !errors.Is(err, ErrDecrypt) {
+		t.Fatalf("DecryptMP4 corrupt err = %v, want ErrDecrypt", err)
+	}
+	if _, _, err := DecryptMP4(headMP4, map[string]TrackKey{"audio": {Key: []byte("short"), IV: iva}}, true); !errors.Is(err, ErrDecrypt) {
+		t.Fatalf("DecryptMP4 bad key err = %v, want ErrDecrypt", err)
+	}
+	if _, err := DecryptMP4Stream(t.Context(), bytes.NewReader([]byte("not an mp4")), io.Discard, audioKeys, DecryptStreamOptions{}); !errors.Is(err, ErrDecrypt) {
+		t.Fatalf("DecryptMP4Stream corrupt err = %v, want ErrDecrypt", err)
+	}
+	// Truncated head-moov stream (missing sample bytes) wraps both ErrDecrypt and io.ErrUnexpectedEOF.
+	if _, err := DecryptMP4Stream(t.Context(), struct{ io.Reader }{bytes.NewReader(headMP4[:len(headMP4)-10])}, io.Discard, audioKeys, DecryptStreamOptions{}); !errors.Is(err, ErrDecrypt) {
+		t.Fatalf("DecryptMP4Stream truncated head-moov err = %v, want ErrDecrypt", err)
+	}
+	// Tail-moov container missing moov wraps ErrDecrypt on both seekable and buffered paths.
+	ftypOnly := makeTestBox("ftyp", []byte("M4V \x00\x00\x00\x00M4V "))
+	mdatOnly := append(ftypOnly, makeTestBox("mdat", bytes.Repeat([]byte{1}, 64))...)
+	if _, err := DecryptMP4Stream(t.Context(), bytes.NewReader(mdatOnly), io.Discard, bothKeys, DecryptStreamOptions{}); !errors.Is(err, ErrDecrypt) {
+		t.Fatalf("DecryptMP4Stream seekable no-moov err = %v, want ErrDecrypt", err)
+	}
+	if _, err := DecryptMP4Stream(t.Context(), struct{ io.Reader }{bytes.NewReader(mdatOnly)}, io.Discard, bothKeys, DecryptStreamOptions{}); !errors.Is(err, ErrDecrypt) {
+		t.Fatalf("DecryptMP4Stream buffered no-moov err = %v, want ErrDecrypt", err)
+	}
+
+	// 2) Output io.Writer failures MUST NEVER wrap ErrDecrypt (even if the error text mentions "classic:").
+	errDiskFull := errors.New("write /mnt/classic:/track.m4a: no space left on device")
+	for _, tc := range []struct {
+		name string
+		r    io.Reader
+		keys map[string]TrackKey
+	}{
+		{"head-moov", struct{ io.Reader }{bytes.NewReader(headMP4)}, audioKeys},
+		{"tail-seekable", bytes.NewReader(tailMP4), bothKeys},
+		{"tail-buffered", struct{ io.Reader }{bytes.NewReader(tailMP4)}, bothKeys},
+	} {
+		_, err := DecryptMP4Stream(t.Context(), tc.r, failingWriter{err: errDiskFull}, tc.keys, DecryptStreamOptions{})
+		if !errors.Is(err, errDiskFull) {
+			t.Fatalf("%s writer error = %v, want errDiskFull", tc.name, err)
+		}
+		if errors.Is(err, ErrDecrypt) {
+			t.Fatalf("%s output write error MUST NOT wrap ErrDecrypt: %v", tc.name, err)
+		}
+	}
+
+	// 3) Context cancellation MUST NOT wrap ErrDecrypt.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := DecryptMP4Stream(canceledCtx, bytes.NewReader(headMP4), io.Discard, audioKeys, DecryptStreamOptions{}); !errors.Is(err, context.Canceled) || errors.Is(err, ErrDecrypt) {
+		t.Fatalf("canceled err = %v, want context.Canceled without ErrDecrypt", err)
 	}
 }

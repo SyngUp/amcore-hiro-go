@@ -148,7 +148,9 @@ func New(s Session, opts ...Option) (*Player, error) {
 	}
 	p := &Player{session: s, changes: make(chan struct{}, 1), queue: songQueue{pos: -1}}
 	for _, opt := range opts {
-		opt(&p.opts)
+		if opt != nil {
+			opt(&p.opts)
+		}
 	}
 	if p.opts.overlap < 0 {
 		return nil, errors.New("player: negative crossfade")
@@ -640,6 +642,13 @@ func (p *Player) SetRepeat(mode RepeatMode) error {
 		q.repeat = mode
 		return nil
 	})
+}
+
+// RefreshPrefetch freezes and drops any stale speculative ahead slot and
+// re-evaluates prefetch for the current track without mutating the queue or
+// repeat mode.
+func (p *Player) RefreshPrefetch() error {
+	return p.edit(func(*songQueue) error { return nil })
 }
 
 func (p *Player) edit(change func(*songQueue) error) error {

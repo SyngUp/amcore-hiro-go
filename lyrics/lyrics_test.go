@@ -402,3 +402,60 @@ func TestTimingHelpers(t *testing.T) {
 		}
 	}
 }
+
+func TestSelectLocalizedTrackBCP47ScriptPriority(t *testing.T) {
+	t.Parallel()
+
+	ttml := `<tt xmlns="http://www.w3.org/ns/ttml" itunes:timing="Line"><head><metadata><iTunesMetadata><translations>` +
+		`<translation type="subtitle" xml:lang="zh-Hant"><text for="L1">繁體中文</text></translation>` +
+		`<translation type="subtitle" xml:lang="zh-Hans"><text for="L1">简体中文</text></translation>` +
+		`<translation type="subtitle" xml:lang="en-US"><text for="L1">English US</text></translation>` +
+		`</translations></iTunesMetadata></metadata></head><body><div><p begin="1.0" end="2.0" itunes:key="L1">Original</p></div></body></tt>`
+
+	doc, err := ParseTTML(ttml)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, lang := range []string{"zh-Hans-CN", "zh-Hans_CN", "zh_Hans_CN", "zh-hans-sg", "zh_hans"} {
+		lines := ResolveLines(doc, lang)
+		if len(lines) != 1 || lines[0].Translation != "简体中文" {
+			t.Errorf("ResolveLines(%q).Translation = %q, want 简体中文", lang, lines[0].Translation)
+		}
+		lrc, err := FormatLRC(doc, LRCOptions{Translation: true, Language: lang})
+		if err != nil || !strings.Contains(lrc, "简体中文") || strings.Contains(lrc, "繁體中文") {
+			t.Errorf("FormatLRC(%q) = %q (err=%v), want 简体中文", lang, lrc, err)
+		}
+	}
+
+	for _, lang := range []string{"zh-Hant-TW", "zh-Hant_HK", "zh_Hant_MO"} {
+		lines := ResolveLines(doc, lang)
+		if len(lines) != 1 || lines[0].Translation != "繁體中文" {
+			t.Errorf("ResolveLines(%q).Translation = %q, want 繁體中文", lang, lines[0].Translation)
+		}
+	}
+
+	// Tier-3 base language fallback and underscore normalization.
+	if lines := ResolveLines(doc, "en_GB"); lines[0].Translation != "English US" {
+		t.Errorf("ResolveLines(en_GB).Translation = %q, want English US", lines[0].Translation)
+	}
+
+	// Tier-1 full match beats tier-2 script match, and underscore track tags normalize cleanly.
+	tracks := []LocalizedTrack{
+		{Lang: "zh_Hant", Lines: map[string]LocalizedLine{"L1": {Text: "hant"}}},
+		{Lang: "zh_Hans", Lines: map[string]LocalizedLine{"L1": {Text: "hans"}}},
+		{Lang: "zh-Hans-CN", Lines: map[string]LocalizedLine{"L1": {Text: "hans-cn"}}},
+	}
+	if got := selectLocalizedTrack(tracks, "zh_Hans_CN"); got == nil || got.Lines["L1"].Text != "hans-cn" {
+		t.Fatalf("tier-1 exact match = %+v, want hans-cn", got)
+	}
+	if got := selectLocalizedTrack(tracks[:2], "zh-Hans_SG"); got == nil || got.Lines["L1"].Text != "hans" {
+		t.Fatalf("tier-2 script match with underscore track = %+v, want hans", got)
+	}
+	if got := selectLocalizedTrack([]LocalizedTrack{{Lang: "zh-Hant"}, {Lang: "zh-Hans-SG"}}, "zh-Hans-CN"); got == nil || got.Lang != "zh-Hans-SG" {
+		t.Fatalf("tier-2 script prefix match = %+v, want zh-Hans-SG", got)
+	}
+	if got := selectLocalizedTrack([]LocalizedTrack{{Lang: "zh-Hant"}}, "zh-Hans-CN"); got == nil || got.Lang != "zh-Hant" {
+		t.Fatalf("tier-3 primary language fallback = %+v, want zh-Hant", got)
+	}
+}

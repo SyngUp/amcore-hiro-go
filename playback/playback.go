@@ -362,8 +362,11 @@ func (r *Resolver) PreparedOrPreparing(req Request) bool {
 }
 
 func (req Request) context(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if req.Ahead {
-		return schedule.WithMaxRetries(ctx, 0)
+		return schedule.WithPrefetch(ctx)
 	}
 	return ctx
 }

@@ -285,3 +285,41 @@ func TestManagerImportWrapperDirWithCodecAndSIDS(t *testing.T) {
 		t.Fatalf("ImportWrapperDir over locked account err = %v, want ErrCredentialLocked", err)
 	}
 }
+
+func TestManagerImportWrapperDirAutoDescendsSubdirs(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		relSubdir string
+	}{
+		{name: "root", relSubdir: ""},
+		{name: "data", relSubdir: "data"},
+		{name: "rootfs_data", relSubdir: filepath.Join("rootfs", "data")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			base := t.TempDir()
+			parent := filepath.Join(base, "wrapper")
+			target := parent
+			if tc.relSubdir != "" {
+				target = filepath.Join(parent, tc.relSubdir)
+			}
+			makeValidWrapperSourceForManager(t, target, "123456789", 4102444800)
+
+			mgr, err := Open(filepath.Join(base, "state"), ManagerOptions{DisableDiskKeyCache: true})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer mgr.Close()
+
+			res, err := mgr.ImportWrapperDir(t.Context(), parent, false)
+			if err != nil {
+				t.Fatalf("ImportWrapperDir(%s): %v", tc.name, err)
+			}
+			if res.Account.DSID != "123456789" || res.Account.Region != "jp" || !res.Account.Ready {
+				t.Fatalf("unexpected AccountInfo: %+v", res.Account)
+			}
+		})
+	}
+}

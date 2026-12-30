@@ -12,8 +12,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	mp4ff "github.com/Eyevinn/mp4ff/mp4"
 	amcore "github.com/SyngUp/amcore-hiro-go"
@@ -605,5 +608,184 @@ video.m3u8
 	}
 	if res.Selection.ActualQuality != "enhanced-hls" || res.Selection.Codec != "hevc" || res.Title != "MV Title" || classicFetched != 0 {
 		t.Fatalf("res=%+v classicFetched=%d", res, classicFetched)
+	}
+}
+
+func TestNativeMusicVideoHLSBodyClearsClientTimeoutAndClassicErrDecrypt(t *testing.T) {
+	t.Parallel()
+
+	videoKey := bytes.Repeat([]byte{0x11}, 16)
+	videoIV := bytes.Repeat([]byte{0x22}, 16)
+	audioKey := bytes.Repeat([]byte{0x33}, 16)
+	audioIV := bytes.Repeat([]byte{0x44}, 16)
+	video := makeEncryptedSyntheticTrack(t, true, videoKey, videoIV, bytes.Repeat([]byte{0xee}, 16))
+	audio := makeEncryptedSyntheticTrack(t, false, audioKey, audioIV, bytes.Repeat([]byte{0xee}, 16))
+
+	const (
+		videoKeyURI = "skd://itunes.apple.com/P7/c1"
+		audioKeyURI = "skd://itunes.apple.com/P7/a1"
+	)
+
+	var slowPlaylist atomic.Bool
+	var segDelayMS atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/master.m3u8":
+			if slowPlaylist.Load() {
+				select {
+				case <-time.After(300 * time.Millisecond):
+				case <-r.Context().Done():
+					return
+				}
+			}
+			fmt.Fprintf(w, `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-256",NAME="Stereo",DEFAULT=YES,URI="audio.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="hvc1.2.20000000.L123.B0,mp4a.40.2",HDCP-LEVEL=TYPE-0,ALLOWED-CPC="%s:Baseline/AppleBaseline",AUDIO="audio-stereo-256"
+video.m3u8
+`, hls.FairPlayKeyFormat)
+		case "/video.m3u8":
+			fmt.Fprintf(w, "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"%s\",KEYFORMAT=\"%s\"\n#EXT-X-MAP:URI=\"v_init.mp4\"\n#EXTINF:0.5,\nv_seg.m4s\n#EXT-X-ENDLIST\n", videoKeyURI, hls.FairPlayKeyFormat)
+		case "/audio.m3u8":
+			fmt.Fprintf(w, "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"%s\",KEYFORMAT=\"%s\"\n#EXT-X-MAP:URI=\"a_init.mp4\"\n#EXTINF:0.5,\na_seg.m4s\n#EXT-X-ENDLIST\n", audioKeyURI, hls.FairPlayKeyFormat)
+		case "/v_init.mp4":
+			_, _ = w.Write(video.init)
+		case "/v_seg.m4s":
+			w.WriteHeader(http.StatusOK)
+			half := len(video.media) / 2
+			_, _ = w.Write(video.media[:half])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			if d := time.Duration(segDelayMS.Load()) * time.Millisecond; d > 0 {
+				select {
+				case <-time.After(d):
+				case <-r.Context().Done():
+					return
+				}
+			}
+			_, _ = w.Write(video.media[half:])
+		case "/a_init.mp4":
+			_, _ = w.Write(audio.init)
+		case "/a_seg.m4s":
+			_, _ = w.Write(audio.media)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	hc := srv.Client()
+	hc.Timeout = 80 * time.Millisecond
+
+	cl := &fakeMusicVideoClient{
+		hc:       hc,
+		manifest: ampapi.WebPlaybackVideo{HLSPlaylistURL: srv.URL + "/master.m3u8"},
+		keys: map[string]musicVideoKeyMaterial{
+			videoKeyURI: {key: videoKey, iv: videoIV},
+			audioKeyURI: {key: audioKey, iv: audioIV},
+		},
+	}
+
+	// 1) Slow MV segment body (160ms > Client.Timeout 80ms) must SUCCEED.
+	segDelayMS.Store(160)
+	dst := File{Path: filepath.Join(t.TempDir(), "mv-slow.mp4"), Overwrite: true}
+	if res, err := NativeMusicVideo(t.Context(), cl, "123", MusicVideoOptions{DisableClassicFallback: true}, dst); err != nil || res.Bytes == 0 {
+		t.Fatalf("slow MV body failed despite Timeout=0: res=%+v err=%v", res, err)
+	}
+
+	// 2) Caller ctx deadline (50ms) still aborts slow MV body cleanly.
+	segDelayMS.Store(400)
+	ctxShort, cancelShort := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancelShort()
+	if _, err := NativeMusicVideo(ctxShort, cl, "123", MusicVideoOptions{DisableClassicFallback: true}, File{Path: filepath.Join(t.TempDir(), "mv-ctx.mp4"), Overwrite: true}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("MV caller ctx deadline err = %v, want context.DeadlineExceeded", err)
+	}
+
+	// 3) Playlist fetch keeps bounded Client.Timeout (80ms).
+	slowPlaylist.Store(true)
+	segDelayMS.Store(0)
+	if _, err := NativeMusicVideo(t.Context(), cl, "123", MusicVideoOptions{DisableClassicFallback: true}, File{Path: filepath.Join(t.TempDir(), "mv-pl.mp4"), Overwrite: true}); err == nil {
+		t.Fatal("expected slow MV playlist fetch to hit Client.Timeout")
+	}
+
+	// 4) Classic fallback retries next flavor on classic.ErrDecrypt,
+	//    and aborts immediately on non-decrypt file I/O error even when path contains "classic:".
+	classicPlain := append(bytes.Repeat([]byte("H"), 16), bytes.Repeat([]byte("V"), 64)...)
+	validMP4 := makeEncryptedClassicMP4(t, videoKey, videoIV, classicPlain)
+	corruptMP4 := []byte("corrupt-classic-payload")
+
+	var hits1080, hits720 atomic.Int32
+	classicSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/bad-1080.m4v":
+			hits1080.Add(1)
+			_, _ = w.Write(corruptMP4)
+		case "/good-720.m4v":
+			hits720.Add(1)
+			_, _ = w.Write(validMP4)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer classicSrv.Close()
+
+	disp := amcore.NewClassicDispatch(amcore.ClassicDispatchConfig{
+		Title: "ErrDecrypt MV",
+		Assets: []classic.ClassicAsset{
+			{Flavor: "1080p", URL: classicSrv.URL + "/bad-1080.m4v", FileSize: int64(len(corruptMP4)), Sinfs: []classic.SinfEntry{{ID: 1, Sinf2: []byte{1}}}},
+			{Flavor: "720p", URL: classicSrv.URL + "/good-720.m4v", FileSize: int64(len(validMP4)), Sinfs: []classic.SinfEntry{{ID: 2, Sinf2: []byte{2}}}},
+		},
+		DeriveKeys: func(classic.ClassicAsset, bool) (map[string]classic.TrackKey, error) {
+			return map[string]classic.TrackKey{"video": {Key: videoKey, IV: videoIV}}, nil
+		},
+	})
+	clFallback := &fakeMusicVideoClient{
+		hc:          classicSrv.Client(),
+		manifestErr: errors.New("no hls"),
+		classicDisp: disp,
+	}
+
+	// 1080p fails with classic.ErrDecrypt -> falls through to 720p and succeeds.
+	fbPath := filepath.Join(t.TempDir(), "fb-decrypt.m4v")
+	res, err := NativeMusicVideo(t.Context(), clFallback, "999", MusicVideoOptions{}, File{Path: fbPath})
+	if err != nil || !res.Fallback || hits1080.Load() != 1 || hits720.Load() != 1 {
+		t.Fatalf("ErrDecrypt fallback: res=%+v err=%v hits=(%d,%d)", res, err, hits1080.Load(), hits720.Load())
+	}
+
+	// File already exists at a path whose directory name contains "classic:" -> must NOT fall back to 720p!
+	hits1080.Store(0)
+	hits720.Store(0)
+	dispTwoValid := amcore.NewClassicDispatch(amcore.ClassicDispatchConfig{
+		Title: "Exist MV",
+		Assets: []classic.ClassicAsset{
+			{Flavor: "1080p", URL: classicSrv.URL + "/good-720.m4v", FileSize: int64(len(validMP4)), Sinfs: []classic.SinfEntry{{ID: 1, Sinf2: []byte{1}}}},
+			{Flavor: "720p", URL: classicSrv.URL + "/bad-1080.m4v", FileSize: int64(len(corruptMP4)), Sinfs: []classic.SinfEntry{{ID: 2, Sinf2: []byte{2}}}},
+		},
+		DeriveKeys: func(classic.ClassicAsset, bool) (map[string]classic.TrackKey, error) {
+			return map[string]classic.TrackKey{"video": {Key: videoKey, IV: videoIV}}, nil
+		},
+	})
+	clExist := &fakeMusicVideoClient{
+		hc:          classicSrv.Client(),
+		manifestErr: errors.New("no hls"),
+		classicDisp: dispTwoValid,
+	}
+	subDir := "classic:"
+	if runtime.GOOS == "windows" {
+		subDir = "classic-dir"
+	}
+	classicDir := filepath.Join(t.TempDir(), subDir)
+	if err := os.MkdirAll(classicDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	existingFile := filepath.Join(classicDir, "out.m4v")
+	if err := os.WriteFile(existingFile, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NativeMusicVideo(t.Context(), clExist, "999", MusicVideoOptions{}, File{Path: existingFile}); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("existing file err = %v, want os.ErrExist", err)
+	}
+	if hits720.Load() != 1 || hits1080.Load() != 0 {
+		t.Fatalf("file error must abort without trying fallback flavor: hits720=%d hits1080=%d", hits720.Load(), hits1080.Load())
 	}
 }

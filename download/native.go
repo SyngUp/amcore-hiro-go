@@ -61,9 +61,13 @@ func native(ctx context.Context, c nativeClient, adamID, quality string, dst Fil
 	wantClassic := isClassicQuality(quality)
 	codec, limits := resolveQuality(quality)
 	hc := c.HTTPClient()
+	if hc == nil {
+		hc = http.DefaultClient
+	}
 	// A playlist can switch origins at every level. Preserve the host's
-	// transport and timeouts but never reuse its Store jar or credentials.
-	if hc != nil && hc.Jar != nil {
+	// transport and timeouts for playlist fetches, but never reuse its Store
+	// jar or credentials.
+	if hc.Jar != nil {
 		mediaClient := *hc
 		mediaClient.Jar = nil
 		hc = &mediaClient
@@ -186,10 +190,12 @@ func native(ctx context.Context, c nativeClient, adamID, quality string, dst Fil
 		}
 		return nil, err
 	}
+	mediaHC, closeMediaHC := classicHTTPClient(hc)
+	defer closeMediaHC()
 	n, err := dst.save(ctx, func(out *os.File) error {
 		transfer, cancel := context.WithCancel(ctx)
 		defer cancel()
-		r := openHLSByteStream(transfer, hc, sel.Media, headers)
+		r := openHLSByteStream(transfer, mediaHC, sel.Media, headers)
 		defer r.Close()
 		w := &progressWriter{w: out, progress: dst.Progress}
 		return mp4.DecryptStream(transfer, r, w, keySource, mp4.StreamOptions{
@@ -389,20 +395,30 @@ func nativeClassic(ctx context.Context, c nativeClient, cc classicTrackClient, a
 	if err != nil {
 		return nil, disp, false, err
 	}
-	assetHC := classicHTTPClient(hc)
+	assetHC, closeAssetHC := classicHTTPClient(hc)
+	defer closeAssetHC()
 	var lastErr error
 	for _, asset := range ordered {
 		if err := ctx.Err(); err != nil {
 			return nil, disp, true, err
 		}
-		keys, err := classic.DeriveAssetKeysWithContext(asset.Sinfs, asset.IsVideo(), true, seedCtx)
-		if err != nil {
-			if bootstrapErr != nil {
-				lastErr = fmt.Errorf("download: classic seed bootstrap (%w): %w", bootstrapErr, err)
-			} else {
-				lastErr = err
+		var trackKeys map[string]classic.TrackKey
+		if len(asset.TrackKeys) > 0 {
+			trackKeys = asset.TrackKeys
+		} else {
+			keys, err := classic.DeriveAssetKeysWithContext(asset.Sinfs, asset.IsVideo(), true, seedCtx)
+			if err != nil {
+				if bootstrapErr != nil {
+					lastErr = fmt.Errorf("download: classic seed bootstrap (%w): %w", bootstrapErr, err)
+				} else {
+					lastErr = err
+				}
+				continue
 			}
-			continue
+			trackKeys = make(map[string]classic.TrackKey, len(keys))
+			for name, km := range keys {
+				trackKeys[name] = classic.TrackKey{Key: km.Key, IV: km.IV}
+			}
 		}
 		data, err := fetchClassicAsset(ctx, assetHC, asset.URL, headers, asset.FileSize, dst.Progress)
 		if err != nil {
@@ -420,10 +436,6 @@ func nativeClassic(ctx context.Context, c nativeClient, cc classicTrackClient, a
 			lastErr = fmt.Errorf("download: classic asset verification failed: %s", strings.Join(verify.Errors, "; "))
 			continue
 		}
-		trackKeys := make(map[string]classic.TrackKey, len(keys))
-		for name, km := range keys {
-			trackKeys[name] = classic.TrackKey{Key: km.Key, IV: km.IV}
-		}
 		var detectedCodec string
 		n, err := dst.save(ctx, func(out *os.File) error {
 			stats, err := classic.DecryptMP4Stream(ctx, bytes.NewReader(data), out, trackKeys, classic.DecryptStreamOptions{})
@@ -438,7 +450,7 @@ func nativeClassic(ctx context.Context, c nativeClient, cc classicTrackClient, a
 		})
 		if err != nil {
 			// If decryption failed, try the next fallback flavor; file I/O errors abort.
-			if strings.Contains(err.Error(), "classic:") {
+			if errors.Is(err, classic.ErrDecrypt) {
 				lastErr = err
 				continue
 			}
@@ -506,22 +518,46 @@ const (
 	classicDownloadTrials       = 3
 )
 
-func classicHTTPClient(hc *http.Client) *http.Client {
+func classicHTTPClient(hc *http.Client) (*http.Client, func()) {
+	noop := func() {}
 	if hc == nil {
-		return &http.Client{
-			Transport: &http.Transport{ResponseHeaderTimeout: 30 * time.Second},
+		var tr *http.Transport
+		if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+			tr = base.Clone()
+			if tr.ResponseHeaderTimeout == 0 {
+				tr.ResponseHeaderTimeout = 30 * time.Second
+			}
+		} else {
+			tr = &http.Transport{ResponseHeaderTimeout: 30 * time.Second}
 		}
+		cl := &http.Client{Transport: tr}
+		return cl, cl.CloseIdleConnections
 	}
 	clone := *hc
-	// Clear the whole-request API timeout so large Classic MV bodies are not
+	clone.Jar = nil
+	// Clear the whole-request API timeout so large media bodies are not
 	// cut off mid-transfer, while preserving header timeout on cloned transports.
 	clone.Timeout = 0
-	if tr, ok := hc.Transport.(*http.Transport); ok && tr != nil && tr.ResponseHeaderTimeout == 0 {
-		trClone := tr.Clone()
-		trClone.ResponseHeaderTimeout = 30 * time.Second
-		clone.Transport = trClone
+	clonedTransport := false
+	if tr, ok := hc.Transport.(*http.Transport); ok && tr != nil {
+		if tr.ResponseHeaderTimeout == 0 {
+			trClone := tr.Clone()
+			trClone.ResponseHeaderTimeout = 30 * time.Second
+			clone.Transport = trClone
+			clonedTransport = true
+		}
+	} else if hc.Transport == nil {
+		if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil && base.ResponseHeaderTimeout == 0 {
+			trClone := base.Clone()
+			trClone.ResponseHeaderTimeout = 30 * time.Second
+			clone.Transport = trClone
+			clonedTransport = true
+		}
 	}
-	return &clone
+	if clonedTransport {
+		return &clone, clone.CloseIdleConnections
+	}
+	return &clone, noop
 }
 
 func fetchClassicAsset(ctx context.Context, hc *http.Client, rawURL string, headers map[string]string, expectedSize int64, progress func(written, total int64)) ([]byte, error) {

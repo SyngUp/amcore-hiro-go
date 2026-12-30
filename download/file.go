@@ -1,5 +1,3 @@
-// Package download saves a single authorized audio stream. Applications
-// choose the destination, scheduling, tags and any post-processing.
 package download
 
 import (
@@ -111,24 +109,40 @@ func (p *progressWriter) Write(b []byte) (int, error) {
 	return n, err
 }
 
-// Stream copies a finite resolved song or upload. The supplied client must
-// route the session's in-process URLs. A truncated body is never committed.
+// Stream copies a finite resolved song or upload. When st.Open is set, it takes
+// precedence over st.URL; otherwise the supplied client must route the
+// session's in-process URLs. A truncated body is never committed.
 func Stream(ctx context.Context, hc *http.Client, st *playback.Stream, dst File) (Result, error) {
-	if st == nil || st.URL == "" || st.Quality == "live" {
+	if st == nil || (st.Open == nil && st.URL == "") || st.Quality == "live" {
 		return Result{}, errors.New("download: finite audio stream required")
 	}
-	if hc == nil {
+	if st.Open == nil && hc == nil {
 		return Result{}, errors.New("download: HTTP client required")
 	}
 	n, err := dst.save(ctx, func(out *os.File) error {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, st.URL, nil)
+		var (
+			res *http.Response
+			err error
+		)
+		if st.Open != nil {
+			hdr := st.Headers.Clone()
+			if hdr == nil {
+				hdr = make(http.Header)
+			}
+			res, err = st.Open(ctx, hdr)
+		} else {
+			req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, st.URL, nil)
+			if reqErr != nil {
+				return reqErr
+			}
+			req.Header = st.Headers.Clone()
+			res, err = hc.Do(req)
+		}
 		if err != nil {
 			return err
 		}
-		req.Header = st.Headers.Clone()
-		res, err := hc.Do(req)
-		if err != nil {
-			return err
+		if res == nil || res.Body == nil {
+			return io.ErrUnexpectedEOF
 		}
 		defer res.Body.Close()
 		if res.StatusCode != http.StatusOK {

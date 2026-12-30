@@ -63,6 +63,7 @@ const (
 	defaultUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
 	defaultBuild     = "2644.9.0-external"
 	durationsMost    = 3000
+	outboxMost       = 256
 )
 
 // Container is where a song plays from, in the exact identifiers MusicKit
@@ -216,6 +217,9 @@ func New(cfg Config) *Reporter {
 // NewWithContext binds reporting, including queued and in-flight posts, to
 // one consent lifetime. On opt-out cancel ctx, even if playback continues.
 func NewWithContext(ctx context.Context, cfg Config) *Reporter {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	client := cfg.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
@@ -327,6 +331,12 @@ func (r *Reporter) durationLocked(id string, d time.Duration) int64 {
 func (r *Reporter) enqueueLocked(e playEvent) {
 	if e.typ == EventEnd && e.duration > 0 {
 		e.end = min(e.end, e.duration)
+	}
+	for len(r.outbox) >= outboxMost {
+		r.outbox[0] = playEvent{}
+		copy(r.outbox, r.outbox[1:])
+		r.outbox[len(r.outbox)-1] = playEvent{}
+		r.outbox = r.outbox[:len(r.outbox)-1]
 	}
 	r.outbox = append(r.outbox, e)
 	r.hasLast, r.last = true, e.container
@@ -461,6 +471,7 @@ func (r *Reporter) drain() {
 	for {
 		r.mu.Lock()
 		if len(r.outbox) == 0 {
+			r.outbox = nil
 			r.sending = false
 			for _, c := range r.flushed {
 				close(c)
@@ -470,7 +481,11 @@ func (r *Reporter) drain() {
 			return
 		}
 		e := r.outbox[0]
+		r.outbox[0] = playEvent{}
 		r.outbox = r.outbox[1:]
+		if len(r.outbox) == 0 {
+			r.outbox = nil
+		}
 		r.mu.Unlock()
 		if err := r.send(e); err != nil {
 			r.fail(err)

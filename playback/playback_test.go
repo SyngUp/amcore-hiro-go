@@ -3,6 +3,7 @@ package playback
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
 
 type captured struct {
@@ -233,4 +235,202 @@ func TestQualityCandidates(t *testing.T) {
 	if len(cs) != 3 || cs[0].quality != "atmos-downmix" || cs[1].hlsKind != "aac" || cs[2].hlsKind != "he" {
 		t.Fatalf("atmos candidates %+v", cs)
 	}
+}
+
+func TestResolverCloseCancelsInFlightPrepare(t *testing.T) {
+	t.Parallel()
+	started := make(chan struct{})
+	reqCanceled := make(chan struct{})
+	var startOnce sync.Once
+	r, ts := testResolver(t, func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/s/prepare/100" {
+			startOnce.Do(func() { close(started) })
+			<-req.Context().Done()
+			close(reqCanceled)
+			return
+		}
+		http.NotFound(w, req)
+	}, nil)
+	defer ts.Close()
+
+	req := Request{ID: "100", Kind: KindCatalog, Quality: "high"}
+	errCh := make(chan error, 2)
+	go func() {
+		_, err := r.Resolve(context.Background(), req)
+		errCh <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight prepare did not start")
+	}
+
+	// Second waiter joins the same in-flight prepare call.
+	go func() {
+		_, err := r.Resolve(context.Background(), req)
+		errCh <- err
+	}()
+
+	r.Close()
+
+	select {
+	case <-reqCanceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Resolver.Close() did not cancel in-flight prepare request context")
+	}
+	for range 2 {
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Resolve after Close err = %v, want context.Canceled", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Resolve did not unwind after Resolver.Close()")
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return fn(r)
+}
+
+func TestRequestAheadPropagatesPrefetchContext(t *testing.T) {
+	t.Parallel()
+
+	// nil parent context with Ahead=true must still carry full prefetch tags.
+	nilCtx := (Request{Ahead: true}).context(nil)
+	if p, ok := schedule.PriorityFromContext(nilCtx); !ok || p != schedule.BackgroundPriority {
+		t.Fatalf("nil Ahead priority = (%d, %t), want (%d, true)", p, ok, schedule.BackgroundPriority)
+	}
+	if lim, ok := schedule.MaxRetriesFromContext(nilCtx); !ok || lim != 0 {
+		t.Fatalf("nil Ahead maxRetries = (%d, %t), want (0, true)", lim, ok)
+	}
+
+	type ctxObservation struct {
+		priority      int64
+		hasPriority   bool
+		maxRetries    int
+		hasMaxRetries bool
+	}
+	observe := func(ctx context.Context) ctxObservation {
+		p, hasP := schedule.PriorityFromContext(ctx)
+		lim, hasLim := schedule.MaxRetriesFromContext(ctx)
+		return ctxObservation{
+			priority:      p,
+			hasPriority:   hasP,
+			maxRetries:    lim,
+			hasMaxRetries: hasLim,
+		}
+	}
+
+	var (
+		mu        sync.Mutex
+		helperObs []ctxObservation
+		httpObs   []ctxObservation
+	)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch req.URL.Path {
+		case "/s/prepare/100", "/s/prepare/101", "/s/prepare/102":
+			_ = json.NewEncoder(w).Encode(map[string]any{"sampleRate": 48000, "bitDepth": 24, "bandwidth": 1200000, "seconds": 180})
+		default:
+			http.NotFound(w, req)
+		}
+	}))
+	defer ts.Close()
+
+	baseRT := ts.Client().Transport
+	if baseRT == nil {
+		baseRT = http.DefaultTransport
+	}
+	wrappedClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			mu.Lock()
+			httpObs = append(httpObs, observe(req.Context()))
+			mu.Unlock()
+			return baseRT.RoundTrip(req)
+		}),
+	}
+
+	r, err := New(Config{
+		HTTPClient: wrappedClient,
+		API: ampapi.NewClient(ampapi.Config{
+			HTTPClient:        wrappedClient,
+			APIBase:           ts.URL,
+			WebPlaybackURL:    ts.URL + "/webPlayback",
+			WebPlayerBase:     ts.URL,
+			AllowInsecureHTTP: true,
+			DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) {
+				return "dev", time.Now().Add(time.Hour), nil
+			},
+		}),
+		MediaUserToken: func(context.Context, bool) (string, error) { return "user", nil },
+		Storefront:     func(context.Context) (string, error) { return "us", nil },
+		HelperBase: func(ctx context.Context) (string, error) {
+			mu.Lock()
+			helperObs = append(helperObs, observe(ctx))
+			mu.Unlock()
+			return ts.URL + "/s", nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	assertObs := func(label string, wantPrefetch bool) {
+		t.Helper()
+		mu.Lock()
+		helpers := append([]ctxObservation(nil), helperObs...)
+		https := append([]ctxObservation(nil), httpObs...)
+		helperObs = nil
+		httpObs = nil
+		mu.Unlock()
+
+		if len(helpers) == 0 || len(https) == 0 {
+			t.Fatalf("%s: missing observations: helper=%d http=%d", label, len(helpers), len(https))
+		}
+		for name, list := range map[string][]ctxObservation{
+			"helper": helpers,
+			"http":   https,
+		} {
+			for i, obs := range list {
+				if wantPrefetch {
+					if !obs.hasPriority || obs.priority != schedule.BackgroundPriority {
+						t.Errorf("%s %s[%d]: priority=(%d, %t), want (%d, true)", label, name, i, obs.priority, obs.hasPriority, schedule.BackgroundPriority)
+					}
+					if !obs.hasMaxRetries || obs.maxRetries != 0 {
+						t.Errorf("%s %s[%d]: maxRetries=(%d, %t), want (0, true)", label, name, i, obs.maxRetries, obs.hasMaxRetries)
+					}
+				} else {
+					if obs.hasPriority {
+						t.Errorf("%s %s[%d]: priority=(%d, true), want interactive (untagged)", label, name, i, obs.priority)
+					}
+					if obs.hasMaxRetries {
+						t.Errorf("%s %s[%d]: maxRetries=(%d, true), want unset", label, name, i, obs.maxRetries)
+					}
+				}
+			}
+		}
+	}
+
+	// Ahead=true via Resolve and Warm must propagate BOTH BackgroundPriority AND MaxRetries==0.
+	if _, err := r.Resolve(t.Context(), Request{ID: "100", Kind: KindCatalog, Quality: "lossless", Ahead: true}); err != nil {
+		t.Fatalf("Resolve(Ahead=true): %v", err)
+	}
+	assertObs("Resolve(Ahead=true)", true)
+
+	if err := r.Warm(t.Context(), Request{ID: "102", Kind: KindCatalog, Quality: "lossless", Ahead: true}); err != nil {
+		t.Fatalf("Warm(Ahead=true): %v", err)
+	}
+	assertObs("Warm(Ahead=true)", true)
+
+	// Ahead=false must remain interactive (untagged priority) with no zero-retry cap.
+	if _, err := r.Resolve(t.Context(), Request{ID: "101", Kind: KindCatalog, Quality: "lossless", Ahead: false}); err != nil {
+		t.Fatalf("Resolve(Ahead=false): %v", err)
+	}
+	assertObs("Resolve(Ahead=false)", false)
 }

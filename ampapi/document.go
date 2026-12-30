@@ -524,9 +524,10 @@ func (d *Document) Total() int {
 	return d.Meta.Total
 }
 
-// ResolveSongID returns the playable catalog song ID of res when available
-// (from playParams.catalogId or numeric playParams.reportingId), falling back
-// to res.ID (e.g. for uploaded library songs).
+// ResolveSongID returns the playable catalog song or music video ID of res when
+// available (from playParams.catalogId, library playParams.globalId, numeric
+// playParams.reportingId, or relationships.catalog), falling back to res.ID
+// (e.g. for uploaded library songs).
 func ResolveSongID(res *Resource) string {
 	if res == nil {
 		return ""
@@ -535,16 +536,23 @@ func ResolveSongID(res *Resource) string {
 		if play.CatalogID != "" {
 			return string(play.CatalogID)
 		}
-		if res.Type == "library-songs" && IsCatalogID(string(play.GlobalID)) {
+		if (res.Type == "library-songs" || res.Type == "library-music-videos") && IsCatalogID(string(play.GlobalID)) {
 			return string(play.GlobalID)
 		}
 		if play.ReportingID != "" && IsCatalogID(play.ReportingID) {
 			return play.ReportingID
 		}
 	}
-	if res.Type == "library-songs" {
+	switch res.Type {
+	case "library-songs":
 		for _, ref := range res.Related("catalog").Data {
 			if ref != nil && ref.Type == "songs" && IsCatalogID(ref.ID) {
+				return ref.ID
+			}
+		}
+	case "library-music-videos":
+		for _, ref := range res.Related("catalog").Data {
+			if ref != nil && ref.Type == "music-videos" && IsCatalogID(ref.ID) {
 				return ref.ID
 			}
 		}

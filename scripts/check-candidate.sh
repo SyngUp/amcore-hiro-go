@@ -115,7 +115,14 @@ check_consumer() {
     case "$mod_name" in
       ringo)
         echo "Testing $mod_name offline contract suite..."
-        go -C "$dir" test -count=1 -mod=readonly ./internal/applemusic -run 'Test(E2ERingo|Playback|Source|Reset)'
+        env \
+          -u LIVE -u LIVE_BENCH \
+          -u APPLE_MUSIC_TOKEN_FILE -u APPLE_MUSIC_WRITE_TOKEN_FILE \
+          -u APPLE_MUSIC_NATIVE_DIR -u APPLE_MUSIC_WRAPPER \
+          -u APPLE_MUSIC_SONG -u APPLE_MUSIC_HIRES_SONG \
+          -u APPLE_MUSIC_48K_SONG -u APPLE_MUSIC_ATMOS_SONG \
+          go -C "$dir" test -count=1 -mod=readonly \
+          ./internal/applemusic ./internal/credstore ./internal/lyrics ./internal/music ./internal/video
         ;;
       *mygo-music-apple-music*)
         echo "Testing $mod_name offline contract suite..."

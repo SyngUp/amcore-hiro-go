@@ -51,6 +51,45 @@ func (v VideoVariant) IsAVC() bool {
 	return strings.Contains(low, "avc1") || strings.Contains(low, "avc3")
 }
 
+// VideoCodec returns the first trimmed video codec token in v.Codecs matching
+// an Apple Music video codec family (avc1, avc3, hvc1, hev1, dvh1, or dvhe),
+// or "" when none is present.
+func (v VideoVariant) VideoCodec() string {
+	for raw := range strings.SplitSeq(v.Codecs, ",") {
+		tok := strings.TrimSpace(raw)
+		if tok != "" && isVideoCodecToken(tok) {
+			return tok
+		}
+	}
+	return ""
+}
+
+func isVideoCodecToken(tok string) bool {
+	family, _, _ := strings.Cut(strings.ToLower(tok), ".")
+	switch family {
+	case "avc1", "avc3", "hvc1", "hev1", "dvh1", "dvhe":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAudioCodecToken(tok string) bool {
+	low := strings.ToLower(tok)
+	switch {
+	case low == "ec-3" || strings.HasPrefix(low, "ec-3.") || low == "ec+3" || strings.HasPrefix(low, "ec+3."):
+		return true
+	case low == "ac-3" || strings.HasPrefix(low, "ac-3."):
+		return true
+	case strings.HasPrefix(low, "mp4a"):
+		return true
+	case low == "alac" || low == "flac":
+		return true
+	default:
+		return false
+	}
+}
+
 // MediaRendition is an independent rendition entry parsed from an #EXT-X-MEDIA tag.
 type MediaRendition struct {
 	Type            string
@@ -234,6 +273,27 @@ func (m *MasterPlaylist) AudioRenditions(groupID string) []MediaRendition {
 		out = append(out, r)
 	}
 	return out
+}
+
+// AudioCodecForGroup returns the first trimmed audio codec token declared by a
+// variant whose AUDIO attribute matches groupID, or "" when no matching variant
+// declares a recognized Apple Music audio codec.
+func (m *MasterPlaylist) AudioCodecForGroup(groupID string) string {
+	if m == nil || groupID == "" {
+		return ""
+	}
+	for _, v := range m.Variants {
+		if v.Audio != groupID || v.Codecs == "" {
+			continue
+		}
+		for raw := range strings.SplitSeq(v.Codecs, ",") {
+			tok := strings.TrimSpace(raw)
+			if tok != "" && isAudioCodecToken(tok) {
+				return tok
+			}
+		}
+	}
+	return ""
 }
 
 // SubtitleRenditions returns independent #EXT-X-MEDIA subtitle renditions with a URI.

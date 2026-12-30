@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/Eyevinn/mp4ff/avc"
 	mp4ff "github.com/Eyevinn/mp4ff/mp4"
@@ -392,4 +394,454 @@ func TestWebVTTTimestampMapAndAppleBlankLine(t *testing.T) {
 		wrapped[0].Start != 3000*time.Millisecond || wrapped[0].End != 5000*time.Millisecond {
 		t.Fatalf("wrapped = %+v, want 3s..5s Wrapped", wrapped)
 	}
+}
+
+type sparseSpan struct {
+	start int64
+	data  []byte
+}
+
+// trackingSparseReader serves a large synthetic MP4 without holding megabytes
+// of dummy video payload in memory, while recording read buffer sizes, total
+// bytes read, and buffer backing addresses for sample reads.
+type trackingSparseReader struct {
+	size        int64
+	pos         int64
+	spans       []sparseSpan
+	fillerFrame []byte
+	fillerStart int64
+	fillerEnd   int64
+	frameSize   int64
+
+	maxReadLen     int
+	totalBytesRead int64
+	sampleBufPtrs  map[uintptr]struct{}
+	sampleReads    int
+}
+
+func (r *trackingSparseReader) Seek(offset int64, whence int) (int64, error) {
+	var next int64
+	switch whence {
+	case 0:
+		next = offset
+	case 1:
+		next = r.pos + offset
+	case 2:
+		next = r.size + offset
+	default:
+		return 0, os.ErrInvalid
+	}
+	if next < 0 {
+		return 0, os.ErrInvalid
+	}
+	r.pos = next
+	return r.pos, nil
+}
+
+func (r *trackingSparseReader) Read(p []byte) (int, error) {
+	if len(p) > r.maxReadLen {
+		r.maxReadLen = len(p)
+	}
+	if r.pos >= r.size {
+		return 0, io.EOF
+	}
+	avail := r.size - r.pos
+	n := len(p)
+	if int64(n) > avail {
+		n = int(avail)
+	}
+	if r.frameSize > 0 && int64(n) == r.frameSize && r.pos >= r.fillerStart && r.pos < r.fillerEnd {
+		if r.sampleBufPtrs == nil {
+			r.sampleBufPtrs = make(map[uintptr]struct{})
+		}
+		r.sampleBufPtrs[uintptr(unsafe.Pointer(&p[0]))] = struct{}{}
+		r.sampleReads++
+	}
+	out := p[:n]
+	clear(out)
+	if len(r.fillerFrame) > 0 && r.pos < r.fillerEnd && r.pos+int64(n) > r.fillerStart {
+		lo := max(r.pos, r.fillerStart)
+		hi := min(r.pos+int64(n), r.fillerEnd)
+		for cur := lo; cur < hi; {
+			rel := (cur - r.fillerStart) % int64(len(r.fillerFrame))
+			chunk := min(hi-cur, int64(len(r.fillerFrame))-rel)
+			copy(out[cur-r.pos:cur-r.pos+chunk], r.fillerFrame[rel:rel+chunk])
+			cur += chunk
+		}
+	}
+	for _, sp := range r.spans {
+		spEnd := sp.start + int64(len(sp.data))
+		if r.pos >= spEnd || r.pos+int64(n) <= sp.start {
+			continue
+		}
+		lo := max(r.pos, sp.start)
+		hi := min(r.pos+int64(n), spEnd)
+		copy(out[lo-r.pos:hi-r.pos], sp.data[lo-sp.start:hi-sp.start])
+	}
+	r.pos += int64(n)
+	r.totalBytesRead += int64(n)
+	return n, nil
+}
+
+func makeAVCSEISample(padTo int, pairs ...[2]byte) []byte {
+	var sample []byte
+	if len(pairs) > 0 {
+		t35 := []byte{
+			0xB5, 0x00, 0x31, 'G', 'A', '9', '4', 0x03,
+			byte(0x40 | len(pairs)), // process_cc_data=1, cc_count=len(pairs)
+			0xFF,
+		}
+		for _, p := range pairs {
+			t35 = append(t35, 0xFC, p[0], p[1])
+		}
+		var sei []byte
+		sei = append(sei, 0x06) // H.264 SEI NAL
+		sei = append(sei, 0x04) // user_data_registered_itu_t_t35
+		sei = append(sei, byte(len(t35)))
+		sei = append(sei, t35...)
+		sei = append(sei, 0x80)
+		sample = binary.BigEndian.AppendUint32(sample, uint32(len(sei)))
+		sample = append(sample, sei...)
+	}
+	if len(sample)+5 <= padTo {
+		rem := padTo - len(sample) - 4
+		sample = binary.BigEndian.AppendUint32(sample, uint32(rem))
+		sample = append(sample, 0x65) // non-SEI IDR slice NAL
+		sample = append(sample, make([]byte, rem-1)...)
+	}
+	return sample
+}
+
+func makeTx3gSample(text string) []byte {
+	out := make([]byte, 2+len(text))
+	binary.BigEndian.PutUint16(out[0:2], uint16(len(text)))
+	copy(out[2:], text)
+	return out
+}
+
+func TestExtractFromMP4LazyMdatAndStreamingVideoSEI(t *testing.T) {
+	t.Parallel()
+
+	const (
+		frameSize = 64 << 10 // 64 KiB per video frame
+		ts        = uint32(1000)
+		frameDur  = uint32(100) // 100 ms per frame
+	)
+	filler := makeAVCSEISample(frameSize)
+	seiShow := makeAVCSEISample(frameSize,
+		[2]byte{0x14, 0x20}, // RCL
+		[2]byte{0x14, 0x2E}, // ENM
+		[2]byte{0x14, 0x70}, // PAC row 15
+		[2]byte{'H', 'i'},
+		[2]byte{0x14, 0x2F}, // EOC
+	)
+	seiClear := makeAVCSEISample(frameSize, [2]byte{0x14, 0x2C}) // EDM
+
+	t.Run("progressive_video_sei_streams_without_allocating_mdat", func(t *testing.T) {
+		t.Parallel()
+		const numFrames = 192 // 192 * 64 KiB = 12 MiB mdat
+		mdatPayloadSize := uint64(numFrames) * frameSize
+
+		ftyp := mp4ff.NewFtyp("mp42", 0, []string{"mp42", "isom"})
+		var ftypBuf bytes.Buffer
+		if err := ftyp.Encode(&ftypBuf); err != nil {
+			t.Fatal(err)
+		}
+
+		buildMoov := func(chunkOff uint32) []byte {
+			init := mp4ff.CreateEmptyInit()
+			init.AddEmptyTrack(ts, "vide", "eng")
+			trak := init.Moov.Traks[0]
+			avcC := &mp4ff.AvcCBox{DecConfRec: avc.DecConfRec{AVCProfileIndication: 100, AVCLevelIndication: 40}}
+			vse := mp4ff.CreateVisualSampleEntryBox("avc1", 1920, 1080, avcC)
+			stbl := trak.Mdia.Minf.Stbl
+			stbl.Stsd.AddChild(vse)
+			stbl.Stts.SampleCount = []uint32{numFrames}
+			stbl.Stts.SampleTimeDelta = []uint32{frameDur}
+			_ = stbl.Stsc.AddEntry(1, numFrames, 1)
+			stbl.Stsz.SampleNumber = numFrames
+			stbl.Stsz.SampleUniformSize = frameSize
+			stbl.Stco.ChunkOffset = []uint32{chunkOff}
+			var buf bytes.Buffer
+			if err := init.Moov.Encode(&buf); err != nil {
+				t.Fatal(err)
+			}
+			return buf.Bytes()
+		}
+
+		probeMoov := buildMoov(0)
+		mdatHeader := make([]byte, 8)
+		binary.BigEndian.PutUint32(mdatHeader[0:4], uint32(8+mdatPayloadSize))
+		copy(mdatHeader[4:8], "mdat")
+		mdatPayloadStart := int64(ftypBuf.Len() + len(probeMoov) + len(mdatHeader))
+		moovBytes := buildMoov(uint32(mdatPayloadStart))
+
+		prefix := bytes.Join([][]byte{ftypBuf.Bytes(), moovBytes, mdatHeader}, nil)
+		sr := &trackingSparseReader{
+			size:        mdatPayloadStart + int64(mdatPayloadSize),
+			fillerFrame: filler,
+			fillerStart: mdatPayloadStart,
+			fillerEnd:   mdatPayloadStart + int64(mdatPayloadSize),
+			frameSize:   frameSize,
+			spans: []sparseSpan{
+				{start: 0, data: prefix},
+				{start: mdatPayloadStart + 10*frameSize, data: seiShow},  // 1.0s
+				{start: mdatPayloadStart + 30*frameSize, data: seiClear}, // 3.0s
+			},
+		}
+
+		tracks, err := subtitles.ExtractFromMP4(sr)
+		if err != nil {
+			t.Fatalf("ExtractFromMP4: %v", err)
+		}
+		if len(tracks) != 1 || tracks[0].Kind != subtitles.KindCC || len(tracks[0].Cues) != 1 {
+			t.Fatalf("tracks = %+v, want 1 KindCC track with 1 cue", tracks)
+		}
+		cue := tracks[0].Cues[0]
+		if cue.Text != "Hi" || cue.Start != time.Second || cue.End != 3*time.Second {
+			t.Fatalf("got cue = %+v, want 1s..3s Hi", cue)
+		}
+		if sr.maxReadLen > frameSize {
+			t.Fatalf("max Read buffer = %d bytes, want <= %d (mdat was loaded eagerly)", sr.maxReadLen, frameSize)
+		}
+		if sr.sampleReads != numFrames {
+			t.Fatalf("sampleReads = %d, want %d", sr.sampleReads, numFrames)
+		}
+		if len(sr.sampleBufPtrs) != 1 {
+			t.Fatalf("allocated %d distinct sample buffers across %d frames, want 1 reusable scratch buffer", len(sr.sampleBufPtrs), numFrames)
+		}
+	})
+
+	t.Run("fragmented_video_sei_streams_and_rebases_tfdt", func(t *testing.T) {
+		t.Parallel()
+		const (
+			numFrags       = 4
+			framesPerFrag  = 32 // 4 * 32 * 64 KiB = 8 MiB across 4 moof+mdat fragments
+			originTicks    = uint64(10000)
+			fragPayloadLen = framesPerFrag * frameSize
+		)
+		init := mp4ff.CreateEmptyInit()
+		init.AddEmptyTrack(ts, "vide", "eng")
+		avcC := &mp4ff.AvcCBox{DecConfRec: avc.DecConfRec{AVCProfileIndication: 100, AVCLevelIndication: 40}}
+		vse := mp4ff.CreateVisualSampleEntryBox("avc1", 1920, 1080, avcC)
+		init.Moov.Traks[0].Mdia.Minf.Stbl.Stsd.AddChild(vse)
+		var initBuf bytes.Buffer
+		if err := init.Encode(&initBuf); err != nil {
+			t.Fatal(err)
+		}
+
+		var spans []sparseSpan
+		spans = append(spans, sparseSpan{start: 0, data: initBuf.Bytes()})
+		pos := int64(initBuf.Len())
+		firstMdatStart := int64(-1)
+		for fi := range numFrags {
+			moof := &mp4ff.MoofBox{}
+			moof.AddChild(&mp4ff.MfhdBox{SequenceNumber: uint32(fi + 1)})
+			traf := &mp4ff.TrafBox{}
+			traf.AddChild(&mp4ff.TfhdBox{TrackID: 1, Flags: mp4ff.TfhdDefaultBaseIsMoofFlag})
+			traf.AddChild(mp4ff.CreateTfdt(originTicks + uint64(fi*framesPerFrag)*uint64(frameDur)))
+			trun := mp4ff.CreateTrun(1)
+			trun.Flags = mp4ff.TrunDataOffsetPresentFlag | mp4ff.TrunSampleDurationPresentFlag | mp4ff.TrunSampleSizePresentFlag
+			for range framesPerFrag {
+				trun.Samples = append(trun.Samples, mp4ff.Sample{Dur: frameDur, Size: frameSize})
+			}
+			traf.AddChild(trun)
+			moof.AddChild(traf)
+			trun.DataOffset = int32(moof.Size() + 8)
+
+			var moofBuf bytes.Buffer
+			if err := moof.Encode(&moofBuf); err != nil {
+				t.Fatal(err)
+			}
+			mdatHdr := make([]byte, 8)
+			binary.BigEndian.PutUint32(mdatHdr[0:4], uint32(8+fragPayloadLen))
+			copy(mdatHdr[4:8], "mdat")
+			hdr := append(moofBuf.Bytes(), mdatHdr...)
+			spans = append(spans, sparseSpan{start: pos, data: hdr})
+			payloadStart := pos + int64(len(hdr))
+			if firstMdatStart < 0 {
+				firstMdatStart = payloadStart
+			}
+			// Fragment 0 frame 10 -> 11.0s (rebased 1.0s): show "Hi".
+			if fi == 0 {
+				spans = append(spans, sparseSpan{start: payloadStart + 10*frameSize, data: seiShow})
+			}
+			// Fragment 2 frame 1 -> 16.5s (rebased 6.5s): clear.
+			if fi == 2 {
+				spans = append(spans, sparseSpan{start: payloadStart + frameSize, data: seiClear})
+			}
+			pos = payloadStart + fragPayloadLen
+		}
+
+		sr := &trackingSparseReader{
+			size:        pos,
+			fillerFrame: filler,
+			fillerStart: firstMdatStart,
+			fillerEnd:   pos,
+			frameSize:   frameSize,
+			spans:       spans,
+		}
+		tracks, err := subtitles.ExtractFromMP4(sr)
+		if err != nil {
+			t.Fatalf("ExtractFromMP4(fragmented): %v", err)
+		}
+		if len(tracks) != 1 || tracks[0].Kind != subtitles.KindCC || len(tracks[0].Cues) != 1 {
+			t.Fatalf("tracks = %+v, want 1 KindCC track with 1 cue", tracks)
+		}
+		cue := tracks[0].Cues[0]
+		if cue.Text != "Hi" || cue.Start != time.Second || cue.End != 6500*time.Millisecond {
+			t.Fatalf("got cue = %+v, want 1s..6.5s Hi", cue)
+		}
+		if sr.maxReadLen > frameSize {
+			t.Fatalf("max Read buffer = %d bytes, want <= %d (fragment mdat loaded eagerly)", sr.maxReadLen, frameSize)
+		}
+		if sr.sampleReads != numFrags*framesPerFrag {
+			t.Fatalf("sampleReads = %d, want %d", sr.sampleReads, numFrags*framesPerFrag)
+		}
+		if len(sr.sampleBufPtrs) != 1 {
+			t.Fatalf("allocated %d distinct sample buffers across fragmented video, want 1 reusable scratch buffer", len(sr.sampleBufPtrs))
+		}
+	})
+
+	t.Run("tx3g_and_clcp_priority_skip_large_video_mdat", func(t *testing.T) {
+		t.Parallel()
+		const videoBytes = 12 << 20 // 12 MiB video payload inside mdat
+
+		tx3gSample := makeTx3gSample("Timed text wins")
+		clcpShow := makeCdatSample(
+			[2]byte{0x14, 0x20},
+			[2]byte{0x14, 0x2E},
+			[2]byte{0x14, 0x70},
+			[2]byte{'C', 'C'},
+			[2]byte{0x14, 0x2F},
+		)
+		clcpClear := makeCdatSample([2]byte{0x14, 0x2C})
+
+		for _, includeTx3g := range []bool{true, false} {
+			name := "clcp_over_vide"
+			if includeTx3g {
+				name = "tx3g_over_clcp_and_vide"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				init := mp4ff.CreateEmptyInit()
+				init.AddEmptyTrack(ts, "vide", "eng")
+				avcC := &mp4ff.AvcCBox{DecConfRec: avc.DecConfRec{AVCProfileIndication: 100, AVCLevelIndication: 40}}
+				init.Moov.Traks[0].Mdia.Minf.Stbl.Stsd.AddChild(mp4ff.CreateVisualSampleEntryBox("avc1", 1920, 1080, avcC))
+
+				init.AddEmptyTrack(ts, "subt", "eng")
+				init.Moov.Traks[1].Mdia.Hdlr.HandlerType = "clcp"
+				c608, err := mp4ff.DecodeBox(0, bytes.NewReader([]byte{0, 0, 0, 16, 'c', '6', '0', '8', 0, 0, 0, 0, 0, 0, 0, 1}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				init.Moov.Traks[1].Mdia.Minf.Stbl.Stsd.AddChild(c608)
+
+				if includeTx3g {
+					init.AddEmptyTrack(ts, "sbtl", "eng")
+					tx3gRaw := make([]byte, 46)
+					binary.BigEndian.PutUint32(tx3gRaw[0:4], uint32(len(tx3gRaw)))
+					copy(tx3gRaw[4:8], "tx3g")
+					binary.BigEndian.PutUint16(tx3gRaw[14:16], 1)
+					tx3gBox, err := mp4ff.DecodeBox(0, bytes.NewReader(tx3gRaw))
+					if err != nil {
+						t.Fatal(err)
+					}
+					init.Moov.Traks[2].Mdia.Minf.Stbl.Stsd.AddChild(tx3gBox)
+				}
+
+				var initBuf bytes.Buffer
+				if err := init.Encode(&initBuf); err != nil {
+					t.Fatal(err)
+				}
+
+				// Build a single fragmented moof+mdat with 12 MiB dummy video + small clcp (+ optional tx3g).
+				moof := &mp4ff.MoofBox{}
+				moof.AddChild(&mp4ff.MfhdBox{SequenceNumber: 1})
+
+				vTraf := &mp4ff.TrafBox{}
+				vTraf.AddChild(&mp4ff.TfhdBox{TrackID: 1, Flags: mp4ff.TfhdDefaultBaseIsMoofFlag})
+				vTraf.AddChild(mp4ff.CreateTfdt(0))
+				vTrun := mp4ff.CreateTrun(1)
+				vTrun.Flags = mp4ff.TrunDataOffsetPresentFlag | mp4ff.TrunSampleDurationPresentFlag | mp4ff.TrunSampleSizePresentFlag
+				vTrun.Samples = []mp4ff.Sample{{Dur: 3000, Size: videoBytes}}
+				vTraf.AddChild(vTrun)
+				moof.AddChild(vTraf)
+
+				cTraf := &mp4ff.TrafBox{}
+				cTraf.AddChild(&mp4ff.TfhdBox{TrackID: 2, Flags: mp4ff.TfhdDefaultBaseIsMoofFlag})
+				cTraf.AddChild(mp4ff.CreateTfdt(1000))
+				cTrun := mp4ff.CreateTrun(1)
+				cTrun.Flags = mp4ff.TrunDataOffsetPresentFlag | mp4ff.TrunSampleDurationPresentFlag | mp4ff.TrunSampleSizePresentFlag
+				cTrun.Samples = []mp4ff.Sample{
+					{Dur: 2000, Size: uint32(len(clcpShow))},
+					{Dur: 1000, Size: uint32(len(clcpClear))},
+				}
+				cTraf.AddChild(cTrun)
+				moof.AddChild(cTraf)
+
+				var tTrun *mp4ff.TrunBox
+				if includeTx3g {
+					tTraf := &mp4ff.TrafBox{}
+					tTraf.AddChild(&mp4ff.TfhdBox{TrackID: 3, Flags: mp4ff.TfhdDefaultBaseIsMoofFlag})
+					tTraf.AddChild(mp4ff.CreateTfdt(500))
+					tTrun = mp4ff.CreateTrun(1)
+					tTrun.Flags = mp4ff.TrunDataOffsetPresentFlag | mp4ff.TrunSampleDurationPresentFlag | mp4ff.TrunSampleSizePresentFlag
+					tTrun.Samples = []mp4ff.Sample{{Dur: 2000, Size: uint32(len(tx3gSample))}}
+					tTraf.AddChild(tTrun)
+					moof.AddChild(tTraf)
+				}
+
+				basePayloadOff := int32(moof.Size() + 8)
+				vTrun.DataOffset = basePayloadOff
+				cTrun.DataOffset = basePayloadOff + videoBytes
+				extraBytes := len(clcpShow) + len(clcpClear)
+				if includeTx3g {
+					tTrun.DataOffset = basePayloadOff + videoBytes + int32(extraBytes)
+					extraBytes += len(tx3gSample)
+				}
+
+				var moofBuf bytes.Buffer
+				if err := moof.Encode(&moofBuf); err != nil {
+					t.Fatal(err)
+				}
+				mdatPayloadLen := int64(videoBytes + extraBytes)
+				mdatHdr := make([]byte, 8)
+				binary.BigEndian.PutUint32(mdatHdr[0:4], uint32(8+mdatPayloadLen))
+				copy(mdatHdr[4:8], "mdat")
+
+				prefix := bytes.Join([][]byte{initBuf.Bytes(), moofBuf.Bytes(), mdatHdr}, nil)
+				payloadStart := int64(len(prefix))
+				tail := append(append([]byte(nil), clcpShow...), clcpClear...)
+				if includeTx3g {
+					tail = append(tail, tx3gSample...)
+				}
+
+				sr := &trackingSparseReader{
+					size: payloadStart + mdatPayloadLen,
+					spans: []sparseSpan{
+						{start: 0, data: prefix},
+						{start: payloadStart + videoBytes, data: tail},
+					},
+				}
+
+				tracks, err := subtitles.ExtractFromMP4(sr)
+				if err != nil {
+					t.Fatalf("ExtractFromMP4: %v", err)
+				}
+				if includeTx3g {
+					if len(tracks) != 1 || tracks[0].Kind != subtitles.KindTx3g || len(tracks[0].Cues) != 1 || tracks[0].Cues[0].Text != "Timed text wins" {
+						t.Fatalf("tracks = %+v, want tx3g cue", tracks)
+					}
+				} else {
+					if len(tracks) != 1 || tracks[0].Kind != subtitles.KindCLCP || len(tracks[0].Cues) != 1 || tracks[0].Cues[0].Text != "CC" {
+						t.Fatalf("tracks = %+v, want clcp cue", tracks)
+					}
+				}
+				if sr.totalBytesRead >= 64<<10 {
+					t.Fatalf("totalBytesRead = %d, want < 64 KiB (12 MiB video mdat should be skipped lazily)", sr.totalBytesRead)
+				}
+			})
+		}
+	})
 }

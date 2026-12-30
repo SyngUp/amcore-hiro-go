@@ -1130,3 +1130,89 @@ func TestMigrateWrapperWithStorageCodecAndLockedProtection(t *testing.T) {
 		t.Fatalf("nil codec overwrite over encrypted dir err = %v, want ErrCredentialLocked", err)
 	}
 }
+
+func TestReadWrapperDirAutoDescendsDataAndRootfsData(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		relSubdir string
+	}{
+		{name: "root_dir", relSubdir: ""},
+		{name: "data_subdir", relSubdir: "data"},
+		{name: "rootfs_data_subdir", relSubdir: filepath.Join("rootfs", "data")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			parent := t.TempDir()
+			dataDir := parent
+			if tc.relSubdir != "" {
+				dataDir = filepath.Join(parent, tc.relSubdir)
+			}
+			makeWrapperFixtureDir(t, dataDir, false)
+
+			got, err := ReadWrapperDir(parent)
+			if err != nil {
+				t.Fatalf("ReadWrapperDir(%q): %v", parent, err)
+			}
+			if got.DSID != "12345" || got.AndroidID != "0123456789abcdef" || got.Storefront != "143462" {
+				t.Fatalf("unexpected wrapper data: %+v", got)
+			}
+		})
+	}
+
+	t.Run("prefers_complete_rootfs_data_over_empty_data_dir", func(t *testing.T) {
+		t.Parallel()
+		parent := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(parent, "data"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		makeWrapperFixtureDir(t, filepath.Join(parent, "rootfs", "data"), false)
+
+		got, err := ReadWrapperDir(parent)
+		if err != nil {
+			t.Fatalf("ReadWrapperDir with empty data/ + complete rootfs/data/: %v", err)
+		}
+		if got.DSID != "12345" {
+			t.Fatalf("DSID = %q, want 12345", got.DSID)
+		}
+	})
+
+	t.Run("reports_missing_file_inside_partial_data_subdir", func(t *testing.T) {
+		t.Parallel()
+		parent := t.TempDir()
+		dataDir := filepath.Join(parent, "data")
+		makeWrapperFixtureDir(t, dataDir, false)
+		if err := os.Remove(filepath.Join(dataDir, "DEV_TOKEN")); err != nil {
+			t.Fatal(err)
+		}
+		_, err := ReadWrapperDir(parent)
+		if err == nil || !strings.Contains(err.Error(), "missing: DEV_TOKEN") {
+			t.Fatalf("err = %v, want missing: DEV_TOKEN", err)
+		}
+	})
+
+	t.Run("rejects_symlinked_data_subdir_overlapping_target", func(t *testing.T) {
+		t.Parallel()
+		dst := t.TempDir()
+		nestedData := filepath.Join(dst, "real-data")
+		makeWrapperFixtureDir(t, nestedData, false)
+		sentinel := filepath.Join(nestedData, "keep.txt")
+		if err := os.WriteFile(sentinel, []byte("preserve"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		srcParent := t.TempDir()
+		if err := os.Symlink(nestedData, filepath.Join(srcParent, "data")); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+
+		_, err := MigrateWrapper(srcParent, dst, WrapperMigrateOptions{Overwrite: true})
+		if err == nil || !strings.Contains(err.Error(), "must not overlap") {
+			t.Fatalf("MigrateWrapperDir err = %v, want overlap rejection", err)
+		}
+		if got, rerr := os.ReadFile(sentinel); rerr != nil || string(got) != "preserve" {
+			t.Fatalf("source file inside target was damaged: got=%q err=%v", got, rerr)
+		}
+	})
+}

@@ -8,12 +8,18 @@ func (r *Resolver) CacheEntries() int {
 	return len(r.plans) + len(r.state.Audio) + len(r.state.NoAudio)
 }
 
-// Close stops the resolver from publishing late disk writes. It is safe to
-// close while canceled HTTP requests are unwinding.
+// Close stops the resolver from publishing late disk writes and cancels any
+// in-flight preparations. It is safe to close while canceled HTTP requests are
+// unwinding.
 func (r *Resolver) Close() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.closed = true
+	for _, call := range r.calls {
+		if call != nil && call.cancel != nil {
+			call.cancel()
+		}
+	}
 	clear(r.calls)
 	clear(r.plans)
 	r.planOrder.Init()

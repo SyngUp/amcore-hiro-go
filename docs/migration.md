@@ -1,6 +1,6 @@
 # Moving to the layered SDK
 
-The root and player are independently versioned Go modules. Applications using only catalog data, library sync or downloads do not need the player. This guide covers [root `v1.4.0` and player `v1.3.0`](../README.md#installation).
+The root and player are independently versioned Go modules. Applications using only catalog data, library sync or downloads do not need the player. This guide covers the current layered SDK release line (root `v1.43.0` and player `player/v1.17.1`; see [Installation](../README.md#installation)).
 
 ## Adopt one layer at a time
 
@@ -70,8 +70,8 @@ After committing each checkout and warming the Go download cache, run the follow
 
 ```sh
 go mod download "$(go -C player list -m -f '{{.Path}}@{{.Version}}' github.com/egoist/mygo)"
-COMPAT_PLAYERS="v1.2.0 v1.3.0-rc.3" \
-  bash scripts/check-candidate.sh v1.4.0 v1.3.0 \
+COMPAT_PLAYERS="v1.17.0" \
+  bash scripts/check-candidate.sh v1.43.0 v1.17.1 \
     "$RINGO" "$MYGO/helper" "$AMDL"
 ```
 
@@ -86,4 +86,4 @@ The script uses an isolated local file proxy and module cache, pins temporary co
 1. Publish the root version first. Verify that Go can fetch the tag with `GOWORK=off go mod download github.com/SyngUp/amcore-hiro-go@"$ROOT_VERSION"`.
 2. Run `GOWORK=off bash scripts/bump-submodules.sh "$ROOT_VERSION"` and review the player module's actual dependency and checksums. Test and commit before publishing the separate `player/` tag.
 3. Update each downstream to the published root and, only where needed, player versions. Run `GOWORK=off go build -mod=readonly ./...` and the application's tests. Never copy rehearsal checksums into a consumer.
-4. Verify old supported players against the new root as well. The older player RCs still need the compatibility packages under `internal/`. New players must import only the public SDK contracts.
+4. Verify supported player versions against the new root as well (`COMPAT_PLAYERS`). The `player` module must import only public SDK contracts (never `internal/` packages).

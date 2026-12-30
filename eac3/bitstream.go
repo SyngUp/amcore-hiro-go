@@ -1,13 +1,14 @@
-// Package bitstream provides an MSB-first bit reader over a byte slice.
+// MSB-first bit reader over a byte slice, adapted from gravity-zero/ac3go's
+// bitstream package.
 //
-// It is the low-level layer shared by the bitstream parsers of this module:
 // AC-3 packs its fields as a big-endian bit string with no byte alignment, so
-// every parser needs the same primitive.
+// every parser in this package shares the same primitive.
 //
 // The reader never allocates and never panics. A read that runs past the end
 // of the buffer latches a sticky error: that read and every read after it
 // return zero, and Err reports the failure. Parsers can therefore read a long
 // run of fields and check Err once at the end instead of after every field.
+
 package eac3
 
 import "errors"

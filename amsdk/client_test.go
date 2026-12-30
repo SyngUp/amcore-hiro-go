@@ -8,11 +8,14 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	amcore "github.com/SyngUp/amcore-hiro-go"
+	"github.com/SyngUp/amcore-hiro-go/account"
 	"github.com/SyngUp/amcore-hiro-go/amhelper"
+	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/cdnhttp/stream"
 	"github.com/SyngUp/amcore-hiro-go/download"
 	"github.com/SyngUp/amcore-hiro-go/internal/teststate"
@@ -300,5 +303,263 @@ func TestSessionTransportPreservesPlaybackIndex(t *testing.T) {
 	defer plain.Body.Close()
 	if p, ok := plain.Body.(interface{ PlaybackIndex() *stream.Index }); ok && p.PlaybackIndex() != nil {
 		t.Fatalf("plain response unexpectedly exposed PlaybackIndex %p", p.PlaybackIndex())
+	}
+}
+
+type blockingHost struct {
+	base    string
+	rt      http.RoundTripper
+	onClose func() error
+}
+
+func (h *blockingHost) Base() string                                      { return h.base }
+func (h *blockingHost) WrapTransport(http.RoundTripper) http.RoundTripper { return h.rt }
+func (h *blockingHost) Close() error {
+	if h.onClose != nil {
+		return h.onClose()
+	}
+	return nil
+}
+
+func TestSessionCleansUpOrphanedSessionAfterStorefrontDiscovery(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	// Unknown storefront ID so Manager starts with Region=="" and runs async storefront discovery.
+	teststate.Seed(t, dir, "one", "a@example.com", "999999", "1")
+	sessPath := filepath.Join(dir, "accounts", "one", "session.json")
+	sess, err := account.LoadStoreSession(sessPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.MediaUserToken = "tok-storefront-discovery"
+	sess.MediaUserTokenAcquiredAt = float64(time.Now().Unix())
+	if err := account.SaveRunSession(sessPath, sess); err != nil {
+		t.Fatal(err)
+	}
+
+	releaseDiscovery := make(chan struct{})
+	var closeOnce sync.Once
+	unlockDiscovery := func() { closeOnce.Do(func() { close(releaseDiscovery) }) }
+	t.Cleanup(unlockDiscovery)
+
+	discoveryStarted := make(chan struct{})
+	var startedOnce sync.Once
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/v1/me/storefront" {
+			startedOnce.Do(func() { close(discoveryStarted) })
+			select {
+			case <-releaseDiscovery:
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"data":[{"id":"jp"}]}`)),
+				Request:    r,
+			}, nil
+		}
+		return &http.Response{
+			StatusCode: http.StatusNotFound,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("")),
+			Request:    r,
+		}, nil
+	})
+
+	hc := &http.Client{Transport: rt}
+	api := ampapi.NewClient(ampapi.Config{
+		HTTPClient: hc,
+		DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) {
+			return "dev", time.Now().Add(time.Hour), nil
+		},
+	})
+	c, err := Open(Config{
+		StateDir: dir,
+		CacheDir: t.TempDir(),
+		ManagerOptions: amcore.ManagerOptions{
+			DisableDiskKeyCache: true,
+			HTTPClient:          hc,
+			AMPClient:           api,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		unlockDiscovery()
+		if err := c.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	// Before discovery finishes, opening a session creates one with Storefront=="".
+	ctx := amcore.WithAccount(t.Context(), "one")
+	s1, err := c.Session(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s1.Scope().AccountID != "one" || s1.Scope().Storefront != "" {
+		t.Fatalf("initial scope = %+v, want AccountID=one Storefront=''", s1.Scope())
+	}
+
+	// Verify also that closing an orphaned session happens outside c.mu by
+	// inserting an additional stale session for account "one" whose host.Close
+	// acquires c.mu.
+	var closedOutsideLock atomic.Bool
+	probeScope := playback.Scope{AccountID: "one", Storefront: "us"}
+	probeSession, err := NewSession(SessionConfig{
+		Playback: playback.Config{
+			Scope:          probeScope,
+			MediaUserToken: FixedToken("tok"),
+		},
+		Start: func(amhelper.Config) (Host, error) {
+			return &blockingHost{
+				base: "http://" + amhelper.InProcessHost + "/probe-old",
+				rt:   amhelper.NewInProcessRoundTripper(http.NotFoundHandler()),
+				onClose: func() error {
+					c.mu.Lock()
+					c.mu.Unlock()
+					closedOutsideLock.Store(true)
+					return nil
+				},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	c.sessions[probeScope.Key()] = probeSession
+	c.mu.Unlock()
+
+	select {
+	case <-discoveryStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("async storefront discovery did not start")
+	}
+	unlockDiscovery()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		accts := c.Manager().Accounts()
+		if len(accts) == 1 && accts[0].Region == "jp" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("storefront discovery did not publish jp: %+v", accts)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	s2, err := c.Session(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s2.Scope().AccountID != "one" || s2.Scope().Storefront != "jp" {
+		t.Fatalf("discovered scope = %+v, want AccountID=one Storefront=jp", s2.Scope())
+	}
+	if s1.Ready() || probeSession.Ready() {
+		t.Fatalf("orphaned sessions were not closed: s1.Ready=%v probe.Ready=%v", s1.Ready(), probeSession.Ready())
+	}
+	if !closedOutsideLock.Load() {
+		t.Fatal("stale session was not closed outside Client.mu")
+	}
+	c.mu.Lock()
+	sessionCount := len(c.sessions)
+	c.mu.Unlock()
+	if sessionCount != 1 {
+		t.Fatalf("len(c.sessions) = %d, want 1", sessionCount)
+	}
+	if _, err := c.HTTPClient().Get(s1.BaseURL() + "/health"); !errors.Is(err, ErrStaleAccount) {
+		t.Fatalf("orphaned session URL err = %v, want ErrStaleAccount", err)
+	}
+	resp, err := c.HTTPClient().Get(s2.BaseURL() + "/health")
+	if err != nil {
+		t.Fatalf("new session health: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("new session status = %d, want 200", resp.StatusCode)
+	}
+}
+
+func TestClientCloseUnlocksDuringIOAndCoalescesConcurrentClosers(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	teststate.Seed(t, dir, "one", "a@example.com", "143462-1,31", "1")
+	c, err := Open(Config{StateDir: dir, CacheDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	enteredClose := make(chan struct{})
+	releaseClose := make(chan struct{})
+	sentinel := errors.New("host close failed")
+	scope := playback.Scope{AccountID: "one", Storefront: "jp"}
+	blockingSession, err := NewSession(SessionConfig{
+		Playback: playback.Config{
+			Scope:          scope,
+			MediaUserToken: FixedToken("tok"),
+		},
+		Start: func(amhelper.Config) (Host, error) {
+			return &blockingHost{
+				base: "http://" + amhelper.InProcessHost + "/blocking",
+				rt:   amhelper.NewInProcessRoundTripper(http.NotFoundHandler()),
+				onClose: func() error {
+					close(enteredClose)
+					<-releaseClose
+					return sentinel
+				},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	c.sessions[scope.Key()] = blockingSession
+	c.mu.Unlock()
+
+	errCh1 := make(chan error, 1)
+	go func() { errCh1 <- c.Close() }()
+
+	select {
+	case <-enteredClose:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Client.Close did not enter session host Close")
+	}
+
+	// While Close is blocked on host I/O, c.mu must NOT be held: Session and route
+	// must fail immediately with ErrClosed without blocking.
+	if _, err := c.Session(t.Context()); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Session during Close err = %v, want ErrClosed", err)
+	}
+	if _, err := c.HTTPClient().Get(blockingSession.BaseURL() + "/health"); !errors.Is(err, ErrClosed) {
+		t.Fatalf("HTTPClient.Get during Close err = %v, want ErrClosed", err)
+	}
+
+	// Second concurrent Close must wait for the first to finish and get the same error.
+	errCh2 := make(chan error, 1)
+	go func() { errCh2 <- c.Close() }()
+	select {
+	case err := <-errCh2:
+		t.Fatalf("second Close returned early with %v before first finished", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(releaseClose)
+
+	err1 := <-errCh1
+	err2 := <-errCh2
+	if !errors.Is(err1, sentinel) || !errors.Is(err2, sentinel) {
+		t.Fatalf("concurrent Close errors = (%v, %v), want sentinel %v", err1, err2, sentinel)
+	}
+	if err1.Error() != err2.Error() {
+		t.Fatalf("concurrent Close errors differ: %q vs %q", err1.Error(), err2.Error())
+	}
+	// Subsequent Close returns the same error without blocking.
+	if err3 := c.Close(); !errors.Is(err3, sentinel) {
+		t.Fatalf("subsequent Close err = %v, want sentinel", err3)
 	}
 }

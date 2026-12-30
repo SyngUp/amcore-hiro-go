@@ -1021,7 +1021,10 @@ func (c *Client) SongLyrics(ctx context.Context, adamID string, opts LyricsOptio
 	out, err := c.amp.SongLyrics(ctx, mut, region, adamID, ampOpts)
 	if err != nil && ampapi.IsUserTokenRejected(err) {
 		mut2, _, _, rerr := c.mediaUserToken(ctx, false, mut)
-		if rerr == nil && mut2 != "" && mut2 != mut {
+		if rerr != nil {
+			return "", fmt.Errorf("%w: %w", rerr, err)
+		}
+		if mut2 != "" && mut2 != mut {
 			out, err = c.amp.SongLyrics(ctx, mut2, region, adamID, ampOpts)
 			if ampapi.IsUserTokenRejected(err) {
 				c.rejectMediaToken(mut2)

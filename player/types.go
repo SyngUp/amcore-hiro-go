@@ -39,6 +39,7 @@ type Format struct {
 	Codec       string         `json:"codec"`
 	SampleRate  int            `json:"sampleRate"`
 	BitDepth    int            `json:"bitDepth"`
+	BitRate     int            `json:"bitRate,omitempty"`
 }
 
 // Qualities are Apple Music's audio levels, worst first.
@@ -120,6 +121,7 @@ func TrackRequestFromStream(key, trackID string, st *playback.Stream) TrackReque
 			Codec:      st.Codec,
 			SampleRate: st.SampleRate,
 			BitDepth:   st.BitDepth,
+			BitRate:    st.BitRate,
 		},
 	}
 	if st.Quality == "live" {
@@ -134,11 +136,12 @@ func LoudnessInfo(l *ammp4.Loudness) *StreamInfo {
 	if l == nil {
 		return nil
 	}
-	st := &StreamInfo{
-		Gain: l.SoundCheckGain(),
-		Peak: l.Peak,
+	st := &StreamInfo{}
+	if l.LKFS != 0 {
+		st.Gain = l.SoundCheckGain()
+		st.Peak = l.Peak
 	}
-	if l.Album != nil {
+	if l.Album != nil && l.Album.LKFS != 0 {
 		st.AlbumGain = l.Album.SoundCheckGain()
 		st.AlbumPeak = l.Album.Peak
 	}

@@ -27,6 +27,18 @@ func (c *Client) CacheStats(ctx context.Context) (cache.Report, error) {
 	return s.CacheStats(ctx)
 }
 
+func isAudioOnlyKinds(kinds []cache.Kind) bool {
+	if len(kinds) == 0 {
+		return false
+	}
+	for _, k := range kinds {
+		if k != cache.Audio {
+			return false
+		}
+	}
+	return true
+}
+
 // ClearCache invalidates the affected session and its URLs. Obtain a new
 // session (or just call Resolve) before using this account again.
 func (c *Client) ClearCache(ctx context.Context, kinds ...cache.Kind) error {
@@ -37,14 +49,22 @@ func (c *Client) ClearCache(ctx context.Context, kinds ...cache.Kind) error {
 	if err != nil {
 		return err
 	}
+	key := s.scope.Key()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return ErrClosed
 	}
-	if c.sessions[s.scope.Key()] != s {
+	if c.sessions[key] != s {
 		return ErrStaleAccount
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if isAudioOnlyKinds(kinds) {
+		return nil
+	}
+	delete(c.sessions, key)
 	return s.ClearCache(ctx, kinds...)
 }
 

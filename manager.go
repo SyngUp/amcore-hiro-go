@@ -2009,7 +2009,7 @@ func (m *Manager) StartLogin(ctx context.Context, username, password string) (Lo
 	}
 	devID, idErr := resolveLoginIdentity(acctDir, user, profile)
 	if idErr != nil {
-		return LoginResult{}, fmt.Errorf("%w: %v", ErrAuthenticationFailed, idErr)
+		return LoginResult{}, fmt.Errorf("%w: %w", ErrAuthenticationFailed, idErr)
 	}
 
 	var (
@@ -2069,7 +2069,7 @@ func (m *Manager) StartLogin(ctx context.Context, username, password string) (Lo
 			(strings.Contains(err.Error(), "AMD-Action::SM") || strings.Contains(err.Error(), "AMD-Action::RP")) {
 			_ = os.Remove(filepath.Join(acctDir, "device.json"))
 		}
-		return LoginResult{}, fmt.Errorf("%w: %v", ErrAuthenticationFailed, err)
+		return LoginResult{}, fmt.Errorf("%w: %w", ErrAuthenticationFailed, err)
 	}
 	if profile == nil {
 		// Fallback to explicit GSA/GSD provisioning only if login succeeded
@@ -2217,7 +2217,7 @@ func (m *Manager) SubmitTwoFactor(ctx context.Context, loginID, code string) (Lo
 		if ctx.Err() != nil {
 			return LoginResult{}, ctx.Err()
 		}
-		return LoginResult{}, fmt.Errorf("%w: %v", ErrAuthenticationFailed, err)
+		return LoginResult{}, fmt.Errorf("%w: %w", ErrAuthenticationFailed, err)
 	}
 	// Wipe the plaintext password immediately, but keep pending registered
 	// (busy=true) until finalizeAccountChecked commits under m.mu so any
@@ -2918,9 +2918,10 @@ func (m *Manager) PrepareKeys(ctx context.Context, selector string, adamID strin
 	return out, nil
 }
 
-// PrefetchKeys asynchronously pre-warms keyURIs for adamID at
-// [ampapi.BackgroundPriority] so speculative warming never preempts foreground
-// decrypt key requests. Already-cached keys are skipped without spawning work.
+// PrefetchKeys asynchronously pre-warms keyURIs for adamID with
+// [schedule.WithPrefetch] ([schedule.BackgroundPriority] and zero extra
+// retries) so speculative warming never preempts foreground decrypt key
+// requests. Already-cached keys are skipped without spawning work.
 func (m *Manager) PrefetchKeys(ctx context.Context, selector string, adamID string, keyURIs []string) {
 	if m == nil {
 		return
@@ -2942,7 +2943,7 @@ func (m *Manager) PrefetchKeys(ctx context.Context, selector string, adamID stri
 			if _, tier, ok := m.keys.getWithTier(uri); ok {
 				if m.onPlaybackCacheHit != nil {
 					if hitCtx == nil {
-						hitCtx = ampapi.WithPriority(ctx, ampapi.BackgroundPriority)
+						hitCtx = schedule.WithPrefetch(ctx)
 						if sel := strings.TrimSpace(selector); sel != "" {
 							hitCtx = WithAccount(hitCtx, sel)
 						}
@@ -2963,7 +2964,7 @@ func (m *Manager) PrefetchKeys(ctx context.Context, selector string, adamID stri
 	}
 	bgCtx := hitCtx
 	if bgCtx == nil {
-		bgCtx = ampapi.WithPriority(ctx, ampapi.BackgroundPriority)
+		bgCtx = schedule.WithPrefetch(ctx)
 		if sel := strings.TrimSpace(selector); sel != "" {
 			bgCtx = WithAccount(bgCtx, sel)
 		}

@@ -265,6 +265,8 @@ func nativeMusicVideoHLS(ctx context.Context, c MusicVideoClient, adamID string,
 
 	audioCache := make(map[string]cachedAudioPlaylist)
 	materials := make(map[string]musicVideoKeyMaterial)
+	mediaHC, closeMediaHC := classicHTTPClient(hc)
+	defer closeMediaHC()
 	var lastErr error
 
 	for _, pair := range pairs {
@@ -272,7 +274,7 @@ func nativeMusicVideoHLS(ctx context.Context, c MusicVideoClient, adamID string,
 			return nil, true, err
 		}
 		res, fatal, attemptErr := downloadMusicVideoHLSVariant(
-			ctx, c, hc, adamID, keyServerURL, certDER, headers,
+			ctx, c, hc, mediaHC, adamID, keyServerURL, certDER, headers,
 			pair.video, pair.audio, audioCache, materials, dst,
 		)
 		if attemptErr == nil {
@@ -339,7 +341,8 @@ func orderFairPlayMusicVideoVariants(variants []hls.VideoVariant, videoQuality s
 func downloadMusicVideoHLSVariant(
 	ctx context.Context,
 	c MusicVideoClient,
-	hc *http.Client,
+	playlistHC *http.Client,
+	mediaHC *http.Client,
 	adamID string,
 	keyServerURL string,
 	certDER []byte,
@@ -350,7 +353,7 @@ func downloadMusicVideoHLSVariant(
 	materials map[string]musicVideoKeyMaterial,
 	dst File,
 ) (*MusicVideoResult, bool, error) {
-	videoText, videoBase, err := fetchMusicVideoPlaylist(ctx, hc, variant.URI, headers)
+	videoText, videoBase, err := fetchMusicVideoPlaylist(ctx, playlistHC, variant.URI, headers)
 	if err != nil {
 		err = fmt.Errorf("download: fetch video media playlist: %w", err)
 		return nil, isMusicVideoFatalError(ctx, err), err
@@ -362,7 +365,7 @@ func downloadMusicVideoHLSVariant(
 
 	audioEntry, cached := audioCache[rendition.URI]
 	if !cached {
-		audioText, audioBase, err := fetchMusicVideoPlaylist(ctx, hc, rendition.URI, headers)
+		audioText, audioBase, err := fetchMusicVideoPlaylist(ctx, playlistHC, rendition.URI, headers)
 		if err != nil {
 			err = fmt.Errorf("download: fetch audio media playlist: %w", err)
 			return nil, isMusicVideoFatalError(ctx, err), err
@@ -433,11 +436,11 @@ func downloadMusicVideoHLSVariant(
 		_ = os.Remove(audioTmpPath)
 	}()
 
-	if err := decryptMusicVideoTrack(ctx, hc, videoMedia, videoBase, headers, materials, videoKeys[0], videoTmp); err != nil {
+	if err := decryptMusicVideoTrack(ctx, mediaHC, videoMedia, videoBase, headers, materials, videoKeys[0], videoTmp); err != nil {
 		err = fmt.Errorf("download: video track: %w", err)
 		return nil, isMusicVideoFatalError(ctx, err), err
 	}
-	if err := decryptMusicVideoTrack(ctx, hc, audioMedia, audioBase, headers, materials, audioKeys[0], audioTmp); err != nil {
+	if err := decryptMusicVideoTrack(ctx, mediaHC, audioMedia, audioBase, headers, materials, audioKeys[0], audioTmp); err != nil {
 		err = fmt.Errorf("download: audio track: %w", err)
 		return nil, isMusicVideoFatalError(ctx, err), err
 	}
@@ -585,7 +588,8 @@ func nativeMusicVideoClassicFallback(
 		clone.Jar = nil
 		hc = &clone
 	}
-	assetHC := classicHTTPClient(hc)
+	assetHC, closeAssetHC := classicHTTPClient(hc)
+	defer closeAssetHC()
 	headers := map[string]string{"User-Agent": c.CDNHeaders()["User-Agent"]}
 	for k, v := range opts.Headers {
 		headers[k] = v
@@ -628,7 +632,7 @@ func nativeMusicVideoClassicFallback(
 			return nil
 		})
 		if err != nil {
-			if strings.Contains(err.Error(), "classic:") {
+			if errors.Is(err, classic.ErrDecrypt) {
 				lastErr = err
 				continue
 			}
