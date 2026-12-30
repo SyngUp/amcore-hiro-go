@@ -17,9 +17,29 @@ import (
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/cdnhttp"
+	"github.com/SyngUp/amcore-hiro-go/internal/bufferpool"
 	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
 	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 )
+
+const pooledChunkSize = 1 << 20
+
+var chunkPool = bufferpool.New[[]byte](16 << 20)
+
+func acquireChunk(want int) []byte {
+	if want == pooledChunkSize {
+		if b := chunkPool.Get(want); b != nil {
+			return b
+		}
+	}
+	return make([]byte, want)
+}
+
+func releaseChunk(b []byte) {
+	if cap(b) == pooledChunkSize {
+		chunkPool.Put(cap(b), b[:cap(b)])
+	}
+}
 
 // Parallel HTTP Range prefetch settings for Apple CDN media files.
 // Apple's CDN (aod.itunes.apple.com) can throttle or experience single-flow
@@ -27,9 +47,9 @@ import (
 // chunks concurrently over separate HTTP/1.1 connections keeps throughput well
 // above real-time while bounding per-stream RAM to prefetchWindow * chunkSize.
 var (
-	prefetchChunkSize        int64 = 1 << 20 // 1 MiB per Range chunk
-	prefetchWorkers                = 4       // concurrent chunk fetchers
-	prefetchWindow                 = 6       // max in-flight + buffered chunks ahead of Read
+	prefetchChunkSize        int64 = pooledChunkSize // 1 MiB per Range chunk
+	prefetchWorkers                = 4               // concurrent chunk fetchers
+	prefetchWindow                 = 6               // max in-flight + buffered chunks ahead of Read
 	prefetchReadStallTimeout       = 15 * time.Second
 )
 
@@ -52,7 +72,7 @@ func Open(ctx context.Context, client *http.Client, mediaURL, id string, prefix 
 	}
 	chunkSize := prefetchChunkSize
 	if chunkSize <= 0 {
-		chunkSize = 1 << 20
+		chunkSize = pooledChunkSize
 	}
 	p := newParallelRangeBodyWithFirst(
 		ctx, client, mediaURL, id, prefix.ETag,
@@ -70,7 +90,7 @@ func Open(ctx context.Context, client *http.Client, mediaURL, id string, prefix 
 func openSongMedia(ctx context.Context, client *http.Client, mediaURL, id string) (io.ReadCloser, int, error) {
 	chunkSize := prefetchChunkSize
 	if chunkSize <= 0 {
-		chunkSize = 1 << 20
+		chunkSize = pooledChunkSize
 	}
 
 	reqCtx, cancelReq := context.WithCancelCause(ctx)
@@ -180,8 +200,10 @@ type parallelRangeBody struct {
 	first     io.ReadCloser
 	firstDone bool
 
-	// Active chunk slice being drained by Read (for chunks >= 1).
-	cur []byte
+	// Keep the original slice until fully consumed. mu protects both
+	// copying and recycling against a concurrent Close.
+	cur    []byte
+	curOff int
 
 	mu           sync.Mutex
 	ahead        context.Context
@@ -333,17 +355,27 @@ func (p *parallelRangeBody) worker() {
 			p.mu.Unlock()
 			return
 		}
-		if !p.closed {
-			p.done[idx] = data
-			p.cond.Broadcast()
+		// Close or a failed Read may already have discarded the done map.
+		// Recycle late arrivals instead of publishing them.
+		if p.closed || p.err != nil || p.ctx.Err() != nil {
+			p.mu.Unlock()
+			releaseChunk(data)
+			return
 		}
+		p.done[idx] = data
+		p.cond.Broadcast()
 		p.mu.Unlock()
 	}
 }
 
-func (p *parallelRangeBody) fetchChunk(start, end int64) ([]byte, error) {
+func (p *parallelRangeBody) fetchChunk(start, end int64) (data []byte, err error) {
 	want := int(end - start + 1)
-	buf := make([]byte, want)
+	buf := acquireChunk(want)
+	defer func() {
+		if err != nil {
+			releaseChunk(buf)
+		}
+	}()
 	got := 0
 	failed := 0
 
@@ -463,45 +495,60 @@ func (p *parallelRangeBody) Read(dst []byte) (int, error) {
 				return n, nil
 			}
 		} else {
+			if err != nil {
+				p.cancel()
+				p.mu.Lock()
+				p.discardLocked()
+				p.mu.Unlock()
+			}
 			return n, err
 		}
 	}
 
-	for len(p.cur) == 0 {
-		p.mu.Lock()
-		for {
-			if p.closed {
-				p.mu.Unlock()
-				return 0, io.ErrClosedPipe
-			}
-			if data, ok := p.done[p.consumeChunk]; ok {
-				delete(p.done, p.consumeChunk)
-				p.consumeChunk++
-				p.cond.Broadcast()
-				p.mu.Unlock()
-				p.cur = data
-				break
-			}
-			if p.consumeChunk >= p.totalChunks {
-				p.mu.Unlock()
-				return 0, io.EOF
-			}
-			if p.err != nil {
-				err := p.err
-				p.mu.Unlock()
-				return 0, err
-			}
-			if err := p.ctx.Err(); err != nil {
-				p.mu.Unlock()
-				return 0, err
-			}
-			p.cond.Wait()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for p.cur == nil {
+		if p.closed {
+			return 0, io.ErrClosedPipe
 		}
+		if data, ok := p.done[p.consumeChunk]; ok {
+			delete(p.done, p.consumeChunk)
+			p.consumeChunk++
+			p.cond.Broadcast()
+			p.cur = data
+			break
+		}
+		if p.consumeChunk >= p.totalChunks {
+			return 0, io.EOF
+		}
+		if p.err != nil {
+			p.discardLocked()
+			return 0, p.err
+		}
+		if err := p.ctx.Err(); err != nil {
+			p.discardLocked()
+			return 0, err
+		}
+		p.cond.Wait()
 	}
 
-	n := copy(dst, p.cur)
-	p.cur = p.cur[n:]
+	n := copy(dst, p.cur[p.curOff:])
+	p.curOff += n
+	if p.curOff == len(p.cur) {
+		releaseChunk(p.cur)
+		p.cur, p.curOff = nil, 0
+	}
 	return n, nil
+}
+
+// Buffered contiguous bytes remain readable until the first missing chunk.
+func (p *parallelRangeBody) discardLocked() {
+	releaseChunk(p.cur)
+	p.cur, p.curOff = nil, 0
+	for _, data := range p.done {
+		releaseChunk(data)
+	}
+	p.done = nil
 }
 
 func (p *parallelRangeBody) Close() error {
@@ -511,7 +558,7 @@ func (p *parallelRangeBody) Close() error {
 		return nil
 	}
 	p.closed = true
-	p.done = nil
+	p.discardLocked()
 	p.cond.Broadcast()
 	p.mu.Unlock()
 

@@ -12,8 +12,6 @@ import (
 type availableAudio struct{ d *Download }
 
 func (a availableAudio) ReadAt(p []byte, offset int64) (int, error) {
-	a.d.mu.Lock()
-	defer a.d.mu.Unlock()
 	n, err := a.d.readAt(p, offset)
 	if n < len(p) && err == nil {
 		err = io.ErrUnexpectedEOF
@@ -22,9 +20,7 @@ func (a availableAudio) ReadAt(p []byte, offset int64) (int, error) {
 }
 
 func (s *DecodedStream) readPlaybackHeader() error {
-	s.dl.mu.Lock()
-	available := s.dl.n
-	s.dl.mu.Unlock()
+	available := s.dl.n.Load()
 	hdr, err := coremp4.ProbePlaybackHeader(availableAudio{s.dl}, available)
 	if err != nil {
 		// Optional metadata cannot make otherwise decodable music unplayable.

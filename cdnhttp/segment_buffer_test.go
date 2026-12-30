@@ -1,0 +1,110 @@
+package cdnhttp
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"testing"
+	"testing/synctest"
+)
+
+func BenchmarkFetchSegment(b *testing.B) {
+	for _, size := range []int64{SmallSegmentChunkBytes, DefaultSegmentChunkBytes} {
+		b.Run(fmt.Sprintf("%dMiB", size>>20), func(b *testing.B) {
+			payload := make([]byte, size)
+			header := http.Header{"Content-Range": {fmt.Sprintf("bytes 0-%d/%d", size-1, size)}}
+			tr := rangeTransfer{uri: "https://example.test/audio", client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 206, Header: header, ContentLength: size, Body: io.NopCloser(bytes.NewReader(payload))}, nil
+			})}}
+			b.ReportAllocs()
+			b.SetBytes(size)
+			for b.Loop() {
+				data, _, _, _, err := tr.fetchSegmentOnce(b.Context(), 0, 0, size-1, size, nil, nil)
+				if err != nil || int64(len(data.data)) != size {
+					b.Fatal(err)
+				}
+				data.release(nil)
+			}
+		})
+	}
+}
+
+type heldSegmentSink struct {
+	memorySink
+	writing chan []byte
+	resume  chan struct{}
+}
+
+func (s *heldSegmentSink) Write(p []byte) (int, error) {
+	if s.Len() == 0 {
+		return s.memorySink.Write(p)
+	}
+	s.writing <- p
+	<-s.resume
+	return 0, io.ErrShortWrite
+}
+
+func TestSegmentBufferLifetime(t *testing.T) {
+	const size = 64 << 10
+	for _, n := range []int64{0, size - 1, size + 1, DefaultSegmentChunkBytes * 2} {
+		if poolableSegment(n) {
+			t.Fatalf("unexpected pool for %d", n)
+		}
+	}
+	for _, cancelEarly := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			primaryCtx, stop := context.WithCancelCause(ctx)
+			defer stop(nil)
+			body, writer := io.Pipe()
+			defer writer.Close()
+			defer body.Close()
+			budget := NewByteBudget(2 * size)
+			sink := &heldSegmentSink{writing: make(chan []byte), resume: make(chan struct{})}
+			tr := rangeTransfer{dl: NewSegmentedDownloader(SegmentedOptions{PerTrack: 3, ChunkBytes: size, ByteBudget: budget, Hedge: HedgePolicy{Disabled: true}}), uri: "https://example.test/audio", sink: sink,
+				client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					var start, end int
+					if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err != nil {
+						return nil, err
+					}
+					data := bytes.Repeat([]byte{byte(start / size)}, size)
+					return &http.Response{StatusCode: 206, Header: http.Header{"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", start, end, 3*size)}}, ContentLength: size, Body: io.NopCloser(bytes.NewReader(data))}, nil
+				})}}
+			done := make(chan error, 1)
+			go func() { _, err := tr.readSegmented(ctx, primaryCtx, stop, body, 0, 3*size, ""); done <- err }()
+			synctest.Wait() // Both out-of-order segments must stay reserved behind chunk 0.
+			if got := budget.Available(); got != 0 {
+				t.Fatalf("unreserved bytes = %d", got)
+			}
+			wantErr := error(io.ErrShortWrite)
+			if cancelEarly {
+				cancel()
+				synctest.Wait()
+				writer.CloseWithError(context.Canceled)
+				wantErr = context.Canceled
+			} else {
+				if _, err := writer.Write(make([]byte, size)); err != nil {
+					t.Fatal(err)
+				}
+				inWrite := <-sink.writing
+				other := acquireSegment(size)
+				clear(other.data)
+				if budget.Available() != 0 || !bytes.Equal(inWrite, bytes.Repeat([]byte{1}, size)) {
+					t.Fatal("recycled a segment before Write returned")
+				}
+				other.release(nil)
+				close(sink.resume)
+			}
+			if err := <-done; !errors.Is(err, wantErr) {
+				t.Fatalf("got %v, want %v", err, wantErr)
+			}
+			if got := budget.Available(); got != budget.Capacity() {
+				t.Fatalf("leaked budget, available %d", got)
+			}
+		})
+	}
+}

@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/png"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -428,5 +430,57 @@ func TestThirdPartyFFmpegRoundtrip(t *testing.T) {
 	}
 	if !strings.Contains(string(probeOut2), "from-ffmpeg") || !strings.Contains(string(probeOut2), "Updated lyrics") {
 		t.Fatalf("roundtrip lost third-party tag or updated lyrics: %s", probeOut2)
+	}
+}
+
+func TestThirdPartyCoverRoundtrip(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	path := filepath.Join(t.TempDir(), "cover.m4a")
+	if out, err := exec.Command(ffmpeg, "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=44100", "-t", "0.1", "-c:a", "alac", "-metadata", "comment=from-ffmpeg", path).CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg: %v %s", err, out)
+	}
+	var pic bytes.Buffer
+	if err := png.Encode(&pic, image.NewRGBA(image.Rect(0, 0, 32, 32))); err != nil {
+		t.Fatal(err)
+	}
+	tags := TrackTags{Pictures: []TrackPicture{{Data: pic.Bytes()}}}
+	if mode, err := writeTagsWithMode(t.Context(), path, tags, TagWriteOptions{}); err != nil || mode != tagWriteModeStreamFaststart {
+		t.Fatalf("remux: %v, %v", mode, err)
+	}
+	read := func() ([]byte, int64) {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		boxes, err := readTopLevelMP4Boxes(bytes.NewReader(raw), int64(len(raw)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, box := range boxes {
+			if box.typ == "mdat" {
+				return raw, box.start
+			}
+		}
+		t.Fatal("missing mdat")
+		return nil, 0
+	}
+	before, offset := read()
+	tags.Title = "Edited"
+	if mode, err := writeTagsWithMode(t.Context(), path, tags, TagWriteOptions{}); err != nil || mode != tagWriteModeInPlaceHead {
+		t.Fatalf("in-place edit: %v, %v", mode, err)
+	}
+	after, newOffset := read()
+	if offset != newOffset || !bytes.Equal(before[offset:], after[newOffset:]) || !bytes.Contains(after, []byte("from-ffmpeg")) {
+		t.Fatal("moved mdat, changed media or lost FFmpeg comment")
+	}
+	got, err := exec.Command(ffmpeg, "-v", "error", "-i", path, "-map", "0:v:0", "-c", "copy", "-f", "image2pipe", "-").Output()
+	if err != nil || !bytes.Equal(got, pic.Bytes()) {
+		t.Fatalf("ffmpeg cover: %v, %d bytes", err, len(got))
+	}
+	if out, err := exec.Command(ffmpeg, "-v", "error", "-i", path, "-map", "0", "-f", "null", "-").CombinedOutput(); err != nil || len(out) > 0 {
+		t.Fatalf("ffmpeg decode: %v %s", err, out)
 	}
 }

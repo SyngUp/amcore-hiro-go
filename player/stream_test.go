@@ -152,9 +152,9 @@ func TestStreamSizeIsNotTrusted(t *testing.T) {
 	defer srv.Close()
 	dl := StartDownload(context.Background(), srv.URL, 1<<40, nil, nil, DownloadOptions{})
 	defer dl.Close()
-	dl.mu.Lock()
+	dl.storage.RLock()
 	n := len(dl.data) * memoryPage
-	dl.mu.Unlock()
+	dl.storage.RUnlock()
 	if n > memoryPage {
 		t.Errorf("set aside %d bytes", n)
 	}

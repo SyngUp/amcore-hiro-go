@@ -16,6 +16,8 @@ import (
 	"time"
 
 	mp4ff "github.com/Eyevinn/mp4ff/mp4"
+
+	"github.com/SyngUp/amcore-hiro-go/internal/bufferpool"
 )
 
 // ErrPlausibilityFailed is returned by [DecryptStream] when decrypted samples
@@ -25,7 +27,7 @@ var ErrPlausibilityFailed = errors.New("mp4: decrypted samples failed plausibili
 // Pooled bufio readers/writers and payload buffers avoid per-stream heap churn.
 const (
 	streamBufSize               = 256 << 10
-	maxPooledSlabBytes          = 4 << 20
+	maxPooledSlabBytes          = 16 << 20
 	maxPooledBackupSlabBytes    = 256 << 10
 	maxMetaBoxBytes             = 16 << 20
 	defaultMaxFragmentMdatBytes = 512 << 20
@@ -41,39 +43,39 @@ var (
 	bufioWriterPool = sync.Pool{
 		New: func() any { return bufio.NewWriterSize(nil, streamBufSize) },
 	}
-	payloadSlabPool = sync.Pool{}
-	backupSlabPool  = sync.Pool{}
+	backupSlabPool = sync.Pool{}
+	payloadSlabs   = bufferpool.New[[]byte](24 << 20)
+	payloadSizes   = [...]int{
+		128 << 10, streamBufSize, 512 << 10, 1 << 20, 2 << 20, 4 << 20,
+		6 << 20, 8 << 20, 12 << 20, maxPooledSlabBytes,
+	}
 )
 
-func acquirePayloadSlab() []byte {
-	if p, ok := payloadSlabPool.Get().(*[]byte); ok {
-		return (*p)[:0]
+// The caller validates size against limit. A custom batch limit may fall
+// between buckets, in which case allocate exactly what was requested.
+func acquirePayloadSlab(size, limit int) []byte {
+	for _, capacity := range payloadSizes {
+		if capacity < size {
+			continue
+		}
+		if capacity > limit {
+			break
+		}
+		if b := payloadSlabs.Get(capacity); b != nil {
+			return b[:size]
+		}
+		return make([]byte, size, capacity)
 	}
-	return nil
+	return make([]byte, size)
 }
 
 func releasePayloadSlab(b []byte) {
-	if cap(b) > 0 && cap(b) <= maxPooledSlabBytes {
-		b = b[:0]
-		payloadSlabPool.Put(&b)
+	for _, capacity := range payloadSizes {
+		if cap(b) == capacity {
+			payloadSlabs.Put(capacity, b[:0])
+			return
+		}
 	}
-}
-
-func growPayloadSlab(buf []byte, payload uint64) []byte {
-	need := int(payload)
-	if cap(buf) >= need {
-		return buf[:need]
-	}
-	// Allocate with 25% headroom so VBR ALAC fragments that fluctuate slightly
-	// in byte size reuse the same backing array for the entire track.
-	newCap := need + need/4
-	if newCap < streamBufSize {
-		newCap = streamBufSize
-	}
-	if need <= maxPooledSlabBytes && newCap > maxPooledSlabBytes {
-		newCap = maxPooledSlabBytes
-	}
-	return make([]byte, need, newCap)
 }
 
 // readPayloadSlab reads exactly payload bytes from r into a reusable slab,
@@ -84,53 +86,58 @@ func readPayloadSlab(r io.Reader, buf []byte, payload, maxBytes uint64) ([]byte,
 		return buf[:0], fmt.Errorf("mp4: fragment mdat size %d exceeds limit %d", payload, maxBytes)
 	}
 	need := int(payload)
-	if cap(buf) >= need {
-		buf = buf[:need]
-		if _, err := io.ReadFull(r, buf); err != nil {
-			return buf[:0], err
+	// Reuse an existing slab directly. Before growing to a multi-megabyte
+	// size, require a full streamBufSize of real input.
+	first := need
+	if cap(buf) < need {
+		first = min(need, streamBufSize)
+		if cap(buf) < first {
+			releasePayloadSlab(buf)
+			buf = acquirePayloadSlab(first, int(min(maxBytes, streamBufSize)))
 		}
-		return buf, nil
 	}
-	if need <= streamBufSize {
-		buf = growPayloadSlab(buf, payload)
-		if _, err := io.ReadFull(r, buf); err != nil {
-			return buf[:0], err
-		}
-		return buf, nil
-	}
-	// Read the first streamBufSize bytes before committing to a larger buffer so
-	// truncated inputs claiming a multi-megabyte mdat fail without OOM.
-	buf = growPayloadSlab(buf, streamBufSize)
+	buf = buf[:first]
 	if _, err := io.ReadFull(r, buf); err != nil {
 		return buf[:0], err
 	}
+	if first == need {
+		return buf, nil
+	}
 	if need <= maxPooledSlabBytes {
-		grown := growPayloadSlab(nil, payload)
+		grown := acquirePayloadSlab(need, int(min(maxBytes, maxPooledSlabBytes)))
 		copy(grown, buf)
-		if _, err := io.ReadFull(r, grown[streamBufSize:need]); err != nil {
+		releasePayloadSlab(buf)
+		if _, err := io.ReadFull(r, grown[streamBufSize:]); err != nil {
 			return grown[:0], err
 		}
 		return grown, nil
 	}
-	// Above the pooled slab cap, grow geometrically as bytes actually arrive.
-	out := make([]byte, streamBufSize, min(need, streamBufSize*2))
-	copy(out, buf)
-	for len(out) < need {
-		rem := need - len(out)
-		step := min(rem, max(len(out), streamBufSize))
-		if cap(out) < len(out)+step {
-			newCap := min(need, max(cap(out)*2, len(out)+step))
-			grown := make([]byte, len(out), newCap)
-			copy(grown, out)
-			out = grown
+	// Keep 25% headroom for rising VBR fragments. Compute the ceiling in
+	// uint64 (payload <= MaxInt), then clamp before converting back to int.
+	targetCap := int(min(payload+payload/4, maxBytes, uint64(math.MaxInt)))
+	var probe [1]byte
+	for len(buf) < need {
+		if len(buf) == cap(buf) {
+			// ReadFull can succeed at the exact end of a truncated stream.
+			// Require another real byte before doubling the allocation.
+			if _, err := io.ReadFull(r, probe[:]); err != nil {
+				return buf[:0], err
+			}
+			// Equivalent to min(2*cap(buf), targetCap) without int overflow.
+			next := cap(buf) + min(cap(buf), targetCap-cap(buf))
+			grown := acquirePayloadSlab(next, next)
+			n := copy(grown, buf)
+			releasePayloadSlab(buf)
+			grown[n] = probe[0]
+			buf = grown[:n+1]
 		}
-		start := len(out)
-		out = out[:start+step]
-		if _, err := io.ReadFull(r, out[start:]); err != nil {
+		start := len(buf)
+		buf = buf[:min(need, cap(buf))]
+		if _, err := io.ReadFull(r, buf[start:]); err != nil {
 			return buf[:0], err
 		}
 	}
-	return out, nil
+	return buf, nil
 }
 
 func acquireBackupSlab(size int) []byte {
@@ -609,7 +616,7 @@ func decryptStreamPassthrough(
 		moofSize   uint64
 		extraBoxes []mp4ff.Box
 		boxScratch []byte
-		mdatBuf    = acquirePayloadSlab()
+		mdatBuf    []byte
 		sampleData [][]byte
 		encsBuf    []SampleEncryption
 		hdrBuf     [16]byte
@@ -898,7 +905,6 @@ func decryptStreamRefragment(
 		state:      state,
 		encInfo:    encInfo,
 		alacRepair: repairer,
-		slab:       acquirePayloadSlab(),
 	}
 	defer func() { releasePayloadSlab(out.slab) }()
 
@@ -1037,8 +1043,9 @@ func growRefragmentSlab(slab []byte, add, maxBytes int) ([]byte, error) {
 	if newCap > maxBytes {
 		newCap = maxBytes
 	}
-	grown := make([]byte, need, newCap)
+	grown := acquirePayloadSlab(newCap, maxBytes)[:need]
 	copy(grown, slab)
+	releasePayloadSlab(slab)
 	return grown, nil
 }
 

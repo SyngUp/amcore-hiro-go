@@ -16,9 +16,10 @@ import (
 
 // downloaded returns a download that has all of b in already.
 func downloaded(b []byte) *Download {
-	d := &Download{size: int64(len(b)), done: true, cancel: func() {}, users: 1}
+	d := &Download{size: int64(len(b)), cancel: func() {}, users: 1}
 	d.cond.L = &d.mu
 	d.write(b)
+	d.done.Store(true)
 	return d
 }
 
@@ -202,7 +203,8 @@ func TestFragmentedComingIn(t *testing.T) {
 	b := readFixture(t, "seek-aac-frag.m4a")
 	got := decodeAll(t, b)
 	dl := downloaded(b)
-	dl.n, dl.done = 10<<10, false
+	dl.n.Store(10 << 10)
+	dl.done.Store(false)
 	s, err := OpenMP4Stream(dl)
 	if err != nil {
 		t.Fatal(err)

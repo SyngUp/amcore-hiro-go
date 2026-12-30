@@ -148,29 +148,45 @@ const (
 	itunesFreeformMean             = "com.apple.iTunes"
 )
 
+// tagParts borrows unchanged boxes and artwork until the final encode. Small
+// headers and scalars can be prepared without materializing their parents.
+type tagParts [][]byte
+
+func (parts tagParts) size() int64 {
+	var n int64
+	for _, b := range parts {
+		n += int64(len(b))
+	}
+	return n
+}
+
+func (parts tagParts) appendTo(dst []byte) []byte {
+	for _, b := range parts {
+		dst = append(dst, b...)
+	}
+	return dst
+}
+
+func appendTagHeader(dst []byte, name string, size int64) []byte {
+	dst = binary.BigEndian.AppendUint32(dst, uint32(size))
+	return append(dst, name...)
+}
+
 // BuildIlstBox encodes tags into a complete iTunes ilst box (including its
 // 8-byte box header).
 func BuildIlstBox(tags TrackTags) []byte {
 	atoms := encodeTrackTagAtoms(tags)
-	total := 8
-	for _, a := range atoms {
-		total += len(a)
-	}
-	out := make([]byte, 8, total)
-	binary.BigEndian.PutUint32(out[0:4], uint32(total))
-	copy(out[4:8], "ilst")
-	for _, a := range atoms {
-		out = append(out, a...)
-	}
-	return out
+	size := 8 + atoms.size()
+	return atoms.appendTo(appendTagHeader(make([]byte, 0, size), "ilst", size))
 }
 
 // BuildUdtaMetaBox encodes a complete udta box containing a canonical iTunes
 // meta box (version/flags=0, mdir/appl hdlr, and ilst) for tags.
 func BuildUdtaMetaBox(tags TrackTags) []byte {
-	ilst := BuildIlstBox(tags)
-	meta := buildMetaBox(buildItunesHdlrBox(), ilst)
-	return makeRawMP4Box("udta", meta)
+	p := tagPlan{atoms: encodeTrackTagAtoms(tags), beforeIlst: tagParts{make([]byte, 4), buildItunesHdlrBox()}}
+	p.measure()
+	out, _ := p.appendUdta(make([]byte, 0, p.udtaSize), 0, false)
+	return out
 }
 
 // ReplaceMoovMeta rewrites the iTunes metadata (udta.meta.ilst) inside a raw
@@ -179,114 +195,137 @@ func BuildUdtaMetaBox(tags TrackTags) []byte {
 // of meta (such as hdlr) are preserved. Existing metadata padding is resized
 // to keep moov the same size when possible. This does not remap chunk offsets.
 func ReplaceMoovMeta(moovRaw []byte, tags TrackTags, opts TagWriteOptions) ([]byte, error) {
-	moov, err := replaceMoovMetaCompact(moovRaw, tags, opts)
-	if err != nil || len(moovRaw)-len(moov) < minMP4FreeBoxBytes {
-		return moov, err
+	p, err := planMoovTags(moovRaw, tags, opts)
+	if err != nil {
+		return nil, err
 	}
-	return paddedMoov(moov, len(moovRaw)-len(moov))
+	padding := int64(len(moovRaw)) - p.size()
+	if padding < minMP4FreeBoxBytes {
+		padding = 0
+	}
+	out, _, err := p.encode(padding, false)
+	return out, err
 }
 
-// File writers need the compact size before deciding between slot reuse and remux.
-func replaceMoovMetaCompact(moovRaw []byte, tags TrackTags, opts TagWriteOptions) ([]byte, error) {
-	if len(moovRaw) < 8 || string(moovRaw[4:8]) != "moov" {
-		return nil, errInvalidTopLevelMP4
-	}
-	_, moovEnd, moovHdr, err := nextMP4Box(moovRaw, 0, len(moovRaw))
-	if err != nil || moovHdr != 8 || moovEnd != len(moovRaw) {
-		return nil, errInvalidTopLevelMP4
-	}
+// Each pair brackets the child being replaced. Keeping the outer movie
+// separate also lets faststart remap tracks without moving artwork.
+type tagPlan struct {
+	beforeUdta, afterUdta        []byte
+	beforeMeta, afterMeta        []byte
+	beforeIlst, afterIlst        tagParts
+	atoms                        tagParts
+	ilstSize, metaSize, udtaSize int64
+}
 
-	slot, err := findMetadataSlot(moovRaw)
+func (p *tagPlan) measure() {
+	p.ilstSize = 8 + p.atoms.size()
+	p.metaSize = 8 + p.beforeIlst.size() + p.ilstSize + p.afterIlst.size()
+	p.udtaSize = 8 + int64(len(p.beforeMeta)) + p.metaSize + int64(len(p.afterMeta))
+}
+
+func (p *tagPlan) size() int64 {
+	return int64(len(p.beforeUdta)) + p.udtaSize + int64(len(p.afterUdta))
+}
+
+func planMoovTags(moov []byte, tags TrackTags, opts TagWriteOptions) (*tagPlan, error) {
+	typ, end, hdr, err := nextMP4Box(moov, 0, len(moov))
+	if err != nil || typ != "moov" || hdr != 8 || end != len(moov) {
+		return nil, errInvalidTopLevelMP4
+	}
+	s, err := findMetadataSlot(moov)
 	if err != nil {
 		return nil, err
 	}
-	newIlst, err := mergeIlstBox(moovRaw, slot, tags, opts)
+	atoms, err := mergeIlstAtoms(moov, s, tags, opts)
 	if err != nil {
 		return nil, err
 	}
+	p := &tagPlan{beforeUdta: moov, atoms: atoms}
+	if s.udta != 0 {
+		p.beforeUdta, p.afterUdta = moov[:s.udta], moov[s.udtaEnd:]
+		start, end := s.meta, s.metaEnd
+		if start == 0 {
+			// Insert before QuickTime's optional 4-byte udta terminator.
+			start = s.udtaEnd
+			if s.udtaTrailingNull {
+				start -= 4
+			}
+			end = start
+		}
+		p.beforeMeta, p.afterMeta = moov[s.udta+8:start], moov[end:s.udtaEnd]
+	}
 
-	// Splice the updated subtree directly into moov, without copying artwork
-	// through a separate udta payload and box.
-	start, end := slot.meta, slot.metaEnd
-	var replacement []byte
-	if slot.meta != 0 {
-		replacement, err = replaceMetaIlst(moovRaw[start:end], slot.children-start, newIlst)
+	// Preserve flags (absent in QuickTime meta), handler and sibling order.
+	// Reclaim free/skip and collapse duplicate ilst boxes at the first ilst.
+	flags := []byte{0, 0, 0, 0}
+	if s.children != 0 {
+		flags = moov[s.meta+8 : s.children]
+	}
+	p.beforeIlst = tagParts{flags, nil} // reserve space for a missing handler
+	hasHandler := false
+	for off := s.children; off < s.metaEnd; {
+		typ, next, _, err := nextMP4Box(moov, off, s.metaEnd)
 		if err != nil {
 			return nil, err
 		}
-	} else {
-		start, end = slot.udtaEnd, slot.udtaEnd
-		if slot.udta != 0 && slot.udtaTrailingNull && slot.udtaEnd-slot.udta >= 12 {
-			// Insert meta before QuickTime's 4-byte null udta terminator.
-			start, end = slot.udtaEnd-4, slot.udtaEnd-4
+		if typ == "hdlr" {
+			hasHandler = true
 		}
-		replacement = buildMetaBox(buildItunesHdlrBox(), newIlst)
-		if slot.udta == 0 {
-			start, end = len(moovRaw), len(moovRaw)
-			replacement = makeRawMP4Box("udta", replacement)
+		if typ != "ilst" && typ != "free" && typ != "skip" {
+			if s.ilst == 0 || off < s.ilst {
+				p.beforeIlst = append(p.beforeIlst, moov[off:next])
+			} else {
+				p.afterIlst = append(p.afterIlst, moov[off:next])
+			}
 		}
+		off = next
 	}
-	delta := len(replacement) - (end - start)
-	if int64(len(moovRaw))+int64(delta) > min(int64(math.MaxUint32), int64(math.MaxInt)) {
+	if !hasHandler {
+		p.beforeIlst[1] = buildItunesHdlrBox()
+	}
+	p.measure()
+	if p.size() > min(int64(math.MaxUint32), int64(math.MaxInt)) {
 		return nil, errors.New("mp4: moov box exceeds 4 GiB after metadata rewrite")
 	}
-	out := make([]byte, 0, len(moovRaw)+delta)
-	out = append(out, moovRaw[:start]...)
-	out = append(out, replacement...)
-	out = append(out, moovRaw[end:]...)
-	if slot.udta != 0 {
-		binary.BigEndian.PutUint32(out[slot.udta:], uint32(slot.udtaEnd-slot.udta+delta))
-	}
-	binary.BigEndian.PutUint32(out[0:4], uint32(len(out)))
-	return out, nil
+	return p, nil
 }
 
-func replaceMetaIlst(origMeta []byte, children int, newIlst []byte) ([]byte, error) {
-	// The old meta may be mostly padding. Don't allocate that space again
-	// while computing the compact size for the new slot.
-	out := make([]byte, children, children+33+len(newIlst))
-	copy(out, origMeta[:children]) // preserve version/flags, if present
+// For large head slots, omit the zero run and return its insertion point
+// immediately after the free header. All sizes include the full padding.
+func (p *tagPlan) appendUdta(out []byte, padding int64, streamZeros bool) ([]byte, int) {
+	out = appendTagHeader(out, "udta", p.udtaSize+padding)
+	out = append(out, p.beforeMeta...)
+	out = appendTagHeader(out, "meta", p.metaSize+padding)
+	out = p.beforeIlst.appendTo(out)
+	out = appendTagHeader(out, "ilst", p.ilstSize)
+	out = p.atoms.appendTo(out)
+	zeroAt := 0
+	if padding > 0 {
+		out = appendTagHeader(out, "free", padding)
+		if streamZeros {
+			zeroAt = len(out)
+		} else {
+			// The destination is a fresh, exactly sized zeroed allocation.
+			out = out[:len(out)+int(padding)-minMP4FreeBoxBytes]
+		}
+	}
+	out = p.afterIlst.appendTo(out)
+	return append(out, p.afterMeta...), zeroAt
+}
 
-	hasHdlr := false
-	replacedIlst := false
-	for off := children; off < len(origMeta); {
-		typ, childEnd, _, err := nextMP4Box(origMeta, off, len(origMeta))
-		if err != nil {
-			return nil, err
-		}
-		switch typ {
-		case "hdlr":
-			hasHdlr = true
-			out = append(out, origMeta[off:childEnd]...)
-		case "ilst":
-			if !replacedIlst {
-				out = append(out, newIlst...)
-				replacedIlst = true
-			}
-		case "free", "skip":
-			// Reclaim the entire slot; the writer puts the remainder after ilst.
-		default:
-			out = append(out, origMeta[off:childEnd]...)
-		}
-		off = childEnd
+func (p *tagPlan) encode(padding int64, streamZeros bool) ([]byte, int, error) {
+	size := p.size() + padding
+	if (padding != 0 && padding < minMP4FreeBoxBytes) || size > min(int64(math.MaxUint32), int64(math.MaxInt)) {
+		return nil, 0, fmt.Errorf("%w: invalid moov padding %d", errUnsupportedMP4TagLayout, padding)
 	}
-	if !hasHdlr {
-		// Insert canonical mdir/appl hdlr right after the meta header.
-		hdlr := buildItunesHdlrBox()
-		withHdlr := make([]byte, 0, len(out)+len(hdlr))
-		withHdlr = append(withHdlr, out[:children]...)
-		withHdlr = append(withHdlr, hdlr...)
-		withHdlr = append(withHdlr, out[children:]...)
-		out = withHdlr
+	alloc := size
+	if streamZeros && padding > 0 {
+		alloc -= padding - minMP4FreeBoxBytes
 	}
-	if !replacedIlst {
-		out = append(out, newIlst...)
-	}
-	if int64(len(out)) > math.MaxUint32 {
-		return nil, errors.New("mp4: meta box exceeds 4 GiB")
-	}
-	binary.BigEndian.PutUint32(out[0:4], uint32(len(out)))
-	return out, nil
+	out := appendTagHeader(make([]byte, 0, alloc), "moov", size)
+	out = append(out, p.beforeUdta[8:]...)
+	out, at := p.appendUdta(out, padding, streamZeros)
+	return append(out, p.afterUdta...), at, nil
 }
 
 // FFmpeg's use_metadata_tags stores ilst items by 1-based index in keys.
@@ -331,24 +370,11 @@ func markReplacedMDTA(moov []byte, slot metadataSlot, replaced map[string]bool) 
 	return nil
 }
 
-func mergeIlstBox(moov []byte, slot metadataSlot, tags TrackTags, opts TagWriteOptions) ([]byte, error) {
+func mergeIlstAtoms(moov []byte, slot metadataSlot, tags TrackTags, opts TagWriteOptions) (tagParts, error) {
 	existingIlst := moov[slot.ilst:slot.ilstEnd]
 	newAtoms := encodeTrackTagAtoms(tags)
 	if opts.ReplaceAll || len(existingIlst) == 0 {
-		total := int64(8)
-		for _, a := range newAtoms {
-			total += int64(len(a))
-		}
-		if total > math.MaxUint32 {
-			return nil, errors.New("mp4: ilst box exceeds 4 GiB")
-		}
-		out := make([]byte, 8, int(total))
-		binary.BigEndian.PutUint32(out[0:4], uint32(total))
-		copy(out[4:8], "ilst")
-		for _, a := range newAtoms {
-			out = append(out, a...)
-		}
-		return out, nil
+		return newAtoms, nil
 	}
 
 	replacedTypes := make(map[string]bool, len(opts.DeleteAtoms)+24)
@@ -402,26 +428,7 @@ func mergeIlstBox(moov []byte, slot metadataSlot, tags TrackTags, opts TagWriteO
 		kept = append(kept, atom)
 	}
 
-	total := int64(8)
-	for _, a := range kept {
-		total += int64(len(a))
-	}
-	for _, a := range newAtoms {
-		total += int64(len(a))
-	}
-	if total > math.MaxUint32 {
-		return nil, errors.New("mp4: ilst box exceeds 4 GiB")
-	}
-	out := make([]byte, 8, int(total))
-	binary.BigEndian.PutUint32(out[0:4], uint32(total))
-	copy(out[4:8], "ilst")
-	for _, a := range kept {
-		out = append(out, a...)
-	}
-	for _, a := range newAtoms {
-		out = append(out, a...)
-	}
-	return out, nil
+	return append(kept, newAtoms...), nil
 }
 
 func populatedStandardAtomTypes(tags TrackTags) []string {
@@ -510,8 +517,8 @@ func populatedStandardAtomTypes(tags TrackTags) []string {
 	return out
 }
 
-func encodeTrackTagAtoms(tags TrackTags) [][]byte {
-	var atoms [][]byte
+func encodeTrackTagAtoms(tags TrackTags) tagParts {
+	var atoms tagParts
 	addText := func(typ, val string) {
 		if val == "" {
 			return
@@ -570,9 +577,7 @@ func encodeTrackTagAtoms(tags TrackTags) [][]byte {
 	if tags.StorefrontID > 0 {
 		atoms = append(atoms, encodeItunesIntIDAtom("sfID", tags.StorefrontID))
 	}
-	if covr := encodeCovrAtom(tags.Pictures); len(covr) > 0 {
-		atoms = append(atoms, covr)
-	}
+	atoms = appendCoverParts(atoms, tags.Pictures)
 
 	// Merge Custom and MultiCustom deterministically and case-insensitively.
 	// MultiCustom takes precedence over Custom even when key casing differs.
@@ -698,36 +703,30 @@ func detectImageFormat(format ImageFormat, data []byte) (uint32, bool) {
 	return 0, false
 }
 
-func encodeCovrAtom(pics []TrackPicture) []byte {
-	type validPic struct {
-		dt   uint32
-		data []byte
-	}
-	valid := make([]validPic, 0, len(pics))
-	total := 8
+// Keep each image as a borrowed part between data headers. FFmpeg and
+// Mutagen both write one data child per image, with a zero locale.
+func appendCoverParts(atoms tagParts, pics []TrackPicture) tagParts {
+	start := len(atoms)
+	size := int64(8)
 	for _, p := range pics {
 		dt, ok := detectImageFormat(p.Format, p.Data)
 		if !ok {
 			continue
 		}
-		valid = append(valid, validPic{dt: dt, data: p.Data})
-		total += 16 + len(p.Data)
+		if len(atoms) == start {
+			atoms = append(atoms, nil) // covr header
+		}
+		dataSize := 16 + int64(len(p.Data))
+		header := appendTagHeader(make([]byte, 0, 16), "data", dataSize)
+		header = binary.BigEndian.AppendUint32(header, dt)
+		header = binary.BigEndian.AppendUint32(header, 0)
+		atoms = append(atoms, header, p.Data)
+		size += dataSize
 	}
-	if len(valid) == 0 {
-		return nil
+	if len(atoms) != start {
+		atoms[start] = appendTagHeader(make([]byte, 0, 8), "covr", size)
 	}
-	out := make([]byte, 8, total)
-	binary.BigEndian.PutUint32(out[0:4], uint32(total))
-	copy(out[4:8], "covr")
-	for _, p := range valid {
-		var hdr [16]byte
-		binary.BigEndian.PutUint32(hdr[0:4], uint32(16+len(p.data)))
-		copy(hdr[4:8], "data")
-		binary.BigEndian.PutUint32(hdr[8:12], p.dt)
-		out = append(out, hdr[:]...)
-		out = append(out, p.data...)
-	}
-	return out
+	return atoms
 }
 
 func encodeFreeformAtom(mean, name string, values []string) []byte {

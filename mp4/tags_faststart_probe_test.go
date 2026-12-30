@@ -524,14 +524,14 @@ func TestWriteHeadSlotInPlaceRollback(t *testing.T) {
 		t.Fatalf("layout = (%+v, %v), want head slot", layout, err)
 	}
 	origMoov := orig[layout.moov.start : layout.moov.start+layout.moov.size]
-	newMoov, err := ReplaceMoovMeta(origMoov, TrackTags{Title: "Will Fail"}, TagWriteOptions{})
+	plan, err := planMoovTags(origMoov, TrackTags{Title: "Will Fail"}, TagWriteOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	rem := (layout.headSlotEnd - layout.moov.start) - int64(len(newMoov))
+	rem := (layout.headSlotEnd - layout.moov.start) - plan.size()
 	dst := &failingWriteAtBuffer{buf: append([]byte(nil), orig...), failNext: true}
 
-	if err := writeHeadSlotInPlace(dst, layout, boxes, origMoov, newMoov, rem); err == nil {
+	if err := writeHeadSlotInPlace(dst, layout, boxes, origMoov, plan, rem); err == nil {
 		t.Fatal("expected injected error")
 	}
 	// Rollback must have restored origMoov and adjacent free box header cleanly.
