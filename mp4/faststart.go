@@ -257,7 +257,7 @@ func writeTagsWithMode(ctx context.Context, path string, tags TrackTags, opts Ta
 		return tagWriteModeUnsupported, err
 	}
 
-	newMoovBytes, err := replaceMoovMetaCompact(origMoovBytes, tags, opts)
+	plan, err := planMoovTags(origMoovBytes, tags, opts)
 	if err != nil {
 		return tagWriteModeUnsupported, err
 	}
@@ -269,7 +269,7 @@ func writeTagsWithMode(ctx context.Context, path string, tags TrackTags, opts Ta
 	// 0 or >= 8 bytes left (and target is not a symlink).
 	if !isSymlink && layout.isHeadSlot {
 		slotSize := layout.headSlotEnd - layout.moov.start
-		rem := slotSize - int64(len(newMoovBytes))
+		rem := slotSize - plan.size()
 		// Don't turn an arbitrarily large legacy free box into a moov that
 		// subsequent editors would have to load entirely into memory.
 		maxPad := int64(maxHeadReserveBytes)
@@ -277,7 +277,7 @@ func writeTagsWithMode(ctx context.Context, path string, tags TrackTags, opts Ta
 			maxPad = int64(opts.MaxFreePaddingBytes)
 		}
 		if rem == 0 || (rem >= minMP4FreeBoxBytes && rem <= maxPad && slotSize <= math.MaxUint32) {
-			if err = writeHeadSlotInPlace(source, layout, boxes, origMoovBytes, newMoovBytes, rem); err != nil {
+			if err = writeHeadSlotInPlace(source, layout, boxes, origMoovBytes, plan, rem); err != nil {
 				return tagWriteModeInPlaceHead, err
 			}
 			sourceClosed = true
@@ -303,7 +303,7 @@ func writeTagsWithMode(ctx context.Context, path string, tags TrackTags, opts Ta
 		return tagWriteModeUnsupported, fmt.Errorf("%w: top-level meta/iloc box uses absolute file offsets", errUnsupportedMP4TagLayout)
 	}
 	keptBoxes := keptBoxesForFaststart(boxes)
-	patchedMoov, err := faststartHead(newMoovBytes, layout.ftyp.size, keptBoxes)
+	patchedMoov, err := plan.faststartHead(layout.ftyp.size, keptBoxes)
 	if err != nil {
 		return tagWriteModeUnsupported, err
 	}
@@ -854,7 +854,7 @@ type writeAtSeeker interface {
 // writeHeadSlotInPlace overwrites the slot with one WriteAt for ordinary heads.
 // Large heads stream the padding and any suffix separately. On failure restore
 // the original moov and adjacent free box headers as a best effort.
-func writeHeadSlotInPlace(dst writeAtSeeker, layout progressiveMP4Layout, boxes []topLevelMP4Box, origMoovBytes, newMoovBytes []byte, rem int64) error {
+func writeHeadSlotInPlace(dst writeAtSeeker, layout progressiveMP4Layout, boxes []topLevelMP4Box, origMoovBytes []byte, plan *tagPlan, rem int64) error {
 	slotSize := layout.headSlotEnd - layout.moov.start
 	rollback := func() {
 		_, _ = dst.WriteAt(origMoovBytes, layout.moov.start)
@@ -867,46 +867,35 @@ func writeHeadSlotInPlace(dst writeAtSeeker, layout progressiveMP4Layout, boxes 
 		}
 	}
 
-	if rem == 0 || slotSize <= maxSingleWriteHeadSlotBytes {
-		slotBuf := newMoovBytes
-		if rem > 0 {
-			var err error
-			slotBuf, err = paddedMoov(newMoovBytes, int(rem))
-			if err != nil {
-				return err
-			}
-		}
-		if err := writeAtOrSeek(dst, slotBuf, layout.moov.start); err != nil {
+	buf, at, err := plan.encode(rem, slotSize > maxSingleWriteHeadSlotBytes)
+	if err != nil {
+		return err
+	}
+	if at == 0 {
+		if err := writeAtOrSeek(dst, buf, layout.moov.start); err != nil {
 			rollback()
 			return err
 		}
 		return nil
 	}
 
-	// Stream large gaps without allocating a slot-sized zero buffer. Siblings
-	// after ilst (including boxes outside meta) belong after the padding.
-	at, err := openPadding(newMoovBytes, int(rem))
-	if err != nil {
-		return err
-	}
-	headBuf := make([]byte, at+minMP4FreeBoxBytes)
-	copy(headBuf, newMoovBytes[:at])
-	putFreeHeader(headBuf[at:], int(rem))
-	if err := writeAtOrSeek(dst, headBuf, layout.moov.start); err != nil {
+	// Only the zero run was omitted. Siblings after ilst belong after it.
+	if err := writeAtOrSeek(dst, buf[:at], layout.moov.start); err != nil {
 		rollback()
 		return err
 	}
-	zeroOff := layout.moov.start + int64(len(headBuf))
+	zeroOff := layout.moov.start + int64(at)
 	if _, err := dst.Seek(zeroOff, io.SeekStart); err != nil {
 		rollback()
 		return err
 	}
-	if err := writeZeroBytes(dst, rem-minMP4FreeBoxBytes); err != nil {
+	zeros := rem - minMP4FreeBoxBytes
+	if err := writeZeroBytes(dst, zeros); err != nil {
 		rollback()
 		return err
 	}
-	if at < len(newMoovBytes) {
-		if err := writeAtOrSeek(dst, newMoovBytes[at:], layout.moov.start+int64(at)+rem); err != nil {
+	if at < len(buf) {
+		if err := writeAtOrSeek(dst, buf[at:], zeroOff+zeros); err != nil {
 			rollback()
 			return err
 		}
@@ -1035,6 +1024,28 @@ type boxOffsetSpan struct {
 	oldStart int64
 	oldEnd   int64
 	newStart int64
+}
+
+// Remap just the tracks and opaque movie siblings. An empty udta marks
+// the insertion point even when a preceding stco changes width. Count the
+// omitted body and cushion in each iteration, then encode the artwork once.
+func (p tagPlan) faststartHead(ftypSize int64, kept []topLevelMP4Box) ([]byte, error) {
+	size := len(p.beforeUdta) + 8 + len(p.afterUdta)
+	movie := appendTagHeader(make([]byte, 0, size), "moov", int64(size))
+	movie = append(movie, p.beforeUdta[8:]...)
+	movie = appendTagHeader(movie, "udta", 8)
+	movie = append(movie, p.afterUdta...)
+	patched, err := remapMoovChunkOffsetsForFaststart(movie, ftypSize, p.udtaSize-8+faststartFreePaddingBytes, kept)
+	if err != nil {
+		return nil, err
+	}
+	start, end, _, ok, err := findMP4ChildBox(patched, 8, len(patched), "udta")
+	if err != nil || !ok || end-start != 8 {
+		return nil, errInvalidTopLevelMP4
+	}
+	p.beforeUdta, p.afterUdta = patched[:start], patched[end:]
+	out, _, err := p.encode(faststartFreePaddingBytes, false)
+	return out, err
 }
 
 // Account for the cushion exactly once, then insert it only after stco/co64
