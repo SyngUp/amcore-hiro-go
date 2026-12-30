@@ -64,10 +64,7 @@ func (f *downloadFile) rebufferAhead(readOff int64) int64 {
 }
 
 func (f *downloadFile) waitNeed(need int64) error {
-	f.dl.mu.Lock()
-	ready := f.dl.n >= need || f.dl.done
-	f.dl.mu.Unlock()
-	if ready {
+	if f.dl.n.Load() >= need || f.dl.done.Load() {
 		return nil
 	}
 	if f.tryCached {
@@ -101,11 +98,9 @@ func (f *downloadFile) ReadAt(b []byte, off int64) (int, error) {
 	if err := f.waitNeed(off + int64(len(b))); err != nil {
 		return 0, err
 	}
-	f.dl.mu.Lock()
-	defer f.dl.mu.Unlock()
 	n, err := f.dl.readAt(b, off)
 	if n < len(b) && err == nil {
-		err = f.dl.err
+		err = f.dl.Err()
 		if err == nil {
 			err = io.ErrUnexpectedEOF // cut short
 		}
@@ -132,8 +127,8 @@ func (f *downloadFile) Seek(off int64, whence int) (int64, error) {
 	case io.SeekEnd:
 		f.dl.mu.Lock()
 		size := f.dl.size
-		if f.dl.done {
-			size = f.dl.n
+		if f.dl.done.Load() {
+			size = f.dl.n.Load()
 		}
 		f.dl.mu.Unlock()
 		if size <= 0 {

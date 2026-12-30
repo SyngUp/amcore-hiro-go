@@ -43,8 +43,8 @@ func NewCache(dir string, limit int64) *Cache {
 func (c *Cache) SetLimit(limit int64) {
 	c.mu.Lock()
 	c.limit = limit
+	c.pruneLocked("")
 	c.mu.Unlock()
-	c.prune("")
 }
 
 // cacheKey names a song's files, whatever the source's IDs look like: they
@@ -183,8 +183,8 @@ func (c *Cache) Download(ctx context.Context, id, ask string, st *StreamInfo, op
 	if part == nil {
 		return StartDownload(ctx, st.URL, st.Size, nil, nil, opts)
 	}
-	return StartDownload(ctx, st.URL, st.Size, part, func(path string, n int64) (string, bool) {
-		return c.keep(id, ask, st, path, n)
+	return startDownload(ctx, st.URL, st.Size, part, func(d *Download) {
+		c.keep(id, ask, st, d)
 	}, opts)
 }
 
@@ -212,16 +212,14 @@ func (c *Cache) part(st *StreamInfo) *os.File {
 	return f
 }
 
-// keep keeps the song of the stream st, n bytes, from the file part, which is
-// closed, and drops what is over the limit then. It's kept under the quality
-// the source says it is, or else the level asked for. It returns where the
-// song is: kept, or still at part.
-func (c *Cache) keep(id, ask string, st *StreamInfo, part string, n int64) (string, bool) {
+// Acquire cache locks before excluding readers. Neither waiting for another
+// prune nor writing metadata and scanning the directory needs a closed file.
+func (c *Cache) keep(id, ask string, st *StreamInfo, d *Download) {
 	c.mu.Lock()
-	limit := c.limit
-	c.mu.Unlock()
-	if n > limit/4 {
-		return part, false
+	defer c.mu.Unlock()
+	n := d.n.Load()
+	if n > c.limit/4 {
+		return
 	}
 	kept := *st
 	kept.Type = normalizeStreamType(kept.Type)
@@ -234,7 +232,7 @@ func (c *Cache) keep(id, ask string, st *StreamInfo, part string, n int64) (stri
 		quality = kept.Quality
 	}
 	if !keepable(quality, kept.Type) {
-		return part, false
+		return
 	}
 	if askLevel == "hires" && quality == "lossless" && st.FallbackReason == playback.FallbackUnavailable {
 		kept.NoHiRes = true
@@ -243,14 +241,19 @@ func (c *Cache) keep(id, ask string, st *StreamInfo, part string, n int64) (stri
 	key := cacheKey(id, quality)
 	path := filepath.Join(c.dir, key+"."+kept.Type)
 	c.metaMu.Lock()
-	if os.Rename(part, path) != nil {
-		c.metaMu.Unlock()
-		return part, false
+	committed := d.hand(func(part string, _ int64) (string, bool) {
+		if os.Rename(part, path) != nil {
+			return part, false
+		}
+		return path, true
+	})
+	if committed != "" {
+		c.writeMeta(key, kept)
 	}
-	c.writeMeta(key, kept)
 	c.metaMu.Unlock()
-	c.prune(path)
-	return path, true
+	if committed != "" {
+		c.pruneLocked(committed)
+	}
 }
 
 func (c *Cache) writeMeta(key string, st StreamInfo) {
@@ -365,11 +368,9 @@ func (c *Cache) remove(path string) {
 	c.metaMu.Unlock()
 }
 
-// prune drops the songs played longest ago until the rest fit the limit, but
+// pruneLocked drops the songs played longest ago until the rest fit the limit, but
 // keep, the song just kept.
-func (c *Cache) prune(keep string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (c *Cache) pruneLocked(keep string) {
 	c.dropParts()
 	songs := c.songs()
 	slices.SortFunc(songs, func(a, b cachedSong) int { return a.used.Compare(b.used) })

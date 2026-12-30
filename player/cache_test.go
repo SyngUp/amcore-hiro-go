@@ -13,6 +13,23 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/playback"
 )
 
+// Exercise the same close/rename/reopen path as a completed download.
+func keepTestFile(t *testing.T, c *Cache, id, ask string, st *StreamInfo, part *os.File) {
+	t.Helper()
+	d := newTestDownload()
+	d.file, d.part = part, part.Name()
+	defer d.Close()
+	info, err := part.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.n.Store(info.Size())
+	c.keep(id, ask, st, d)
+	if err := d.Err(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // The cache gives back what it kept, at the quality asked for or a better
 // one, and drops what was played longest ago once over its limit.
 func TestCache(t *testing.T) {
@@ -21,8 +38,7 @@ func TestCache(t *testing.T) {
 	store := func(id string, st *StreamInfo, n int) {
 		f := c.part(st)
 		f.Write(make([]byte, n))
-		f.Close()
-		c.keep(id, st.Quality, st, f.Name(), int64(n))
+		keepTestFile(t, c, id, st.Quality, st, f)
 	}
 	store("1", &StreamInfo{Quality: "lossless", Type: "m4a", Gain: -3}, 100)
 	dl, st, ok := c.Lookup("1", "high")
@@ -65,8 +81,7 @@ func TestCacheServesTheLevelsBelow(t *testing.T) {
 		st := &StreamInfo{Quality: quality, Type: "m4a"}
 		f := c.part(st)
 		f.Write(make([]byte, 100))
-		f.Close()
-		c.keep(id, quality, st, f.Name(), 100)
+		keepTestFile(t, c, id, quality, st, f)
 	}
 	keep("hi", "hires")
 	keep("lo", "lossless")
@@ -94,8 +109,7 @@ func TestCacheKeepsDolbyAtmosApart(t *testing.T) {
 		st.Type = "m4a"
 		f := c.part(&st)
 		f.Write(make([]byte, 100))
-		f.Close()
-		c.keep(id, ask, &st, f.Name(), 100)
+		keepTestFile(t, c, id, ask, &st, f)
 	}
 	headphones, speakers := Ask("hires", AtmosHeadphones), Ask("hires", AtmosSpeakers)
 	keep("atmos", headphones, StreamInfo{Quality: "atmos-binaural"})
@@ -227,8 +241,7 @@ func TestCacheNoHiResServesHiResAndBackfillsLegacyEntry(t *testing.T) {
 		st.Type = "m4a"
 		f := c.part(&st)
 		_, _ = f.Write(make([]byte, 128))
-		_ = f.Close()
-		c.keep(id, ask, &st, f.Name(), 128)
+		keepTestFile(t, c, id, ask, &st, f)
 	}
 
 	// Song kept from a Hi-Res ask with FallbackUnavailable sets NoHiRes and hits future Hi-Res lookups.
@@ -266,8 +279,7 @@ func TestCacheNoHiResServesHiResAndBackfillsLegacyEntry(t *testing.T) {
 	legacyInfo := &StreamInfo{Quality: "lossless", Type: "m4a", Size: int64(len(legacyBytes))}
 	part := c.part(legacyInfo)
 	_, _ = part.Write(legacyBytes)
-	_ = part.Close()
-	c.keep("legacy", "lossless", legacyInfo, part.Name(), int64(len(legacyBytes)))
+	keepTestFile(t, c, "legacy", "lossless", legacyInfo, part)
 
 	// Call 1: cache-only probe misses because legacy JSON lacks NoHiRes.
 	if _, err := eng.OpenTrack(context.Background(), TrackRequest{Key: "k1", TrackID: "legacy", Quality: "hires"}); err != ErrCacheMiss {
@@ -360,8 +372,7 @@ func TestCacheNoHiResServesHiResAndBackfillsLegacyEntry(t *testing.T) {
 	// Replace audio with different size; stale snap1 must not clobber the new Size.
 	newPart := c.part(&StreamInfo{Quality: "lossless", Type: "m4a"})
 	_, _ = newPart.Write(make([]byte, 256))
-	_ = newPart.Close()
-	c.keep("merge", "lossless", &StreamInfo{Quality: "lossless", Type: "m4a"}, newPart.Name(), 256)
+	keepTestFile(t, c, "merge", "lossless", &StreamInfo{Quality: "lossless", Type: "m4a"}, newPart)
 	snap1.NoHiRes = false
 	c.noteResolved("merge", "hires", snap1, &StreamInfo{Quality: "lossless", FallbackReason: playback.FallbackUnavailable})
 	dlNew, stNew, okNew := c.Lookup("merge", "hires")

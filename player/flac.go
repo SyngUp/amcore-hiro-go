@@ -242,7 +242,7 @@ type flacSeekReader struct {
 
 func (r flacSeekReader) knownSize() bool {
 	r.dl.mu.Lock()
-	known := r.dl.done || r.dl.size > 0
+	known := r.dl.done.Load() || r.dl.size > 0
 	r.dl.mu.Unlock()
 	return known
 }

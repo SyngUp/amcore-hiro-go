@@ -100,7 +100,7 @@ func (d *Download) fetch(ctx context.Context, url string, opts DownloadOptions) 
 			return err
 		}
 		if fn := opts.Recovery.OnRetry; fn != nil {
-			fn(RetryEvent{Attempt: attempt + 1, Offset: d.n, Cause: cause, Refresh: refresh, Delay: delay})
+			fn(RetryEvent{Attempt: attempt + 1, Offset: d.n.Load(), Cause: cause, Refresh: refresh, Delay: delay})
 		}
 		select {
 		case <-ctx.Done():
@@ -136,7 +136,7 @@ func (d *Download) transfer(ctx context.Context, url string, opts DownloadOption
 	header.Set("Accept-Encoding", "identity")
 	header.Del("Range")
 	header.Del("If-Range")
-	offset := d.n
+	offset := d.n.Load()
 	partial := offset > 0 && *etag != ""
 	if partial {
 		header.Set("Range", "bytes="+strconv.FormatInt(offset, 10)+"-")
@@ -220,13 +220,13 @@ func (d *Download) transfer(ctx context.Context, url string, opts DownloadOption
 			return ctx.Err()
 		}
 		if n > 0 {
-			if d.size > 0 && int64(n) > d.size-d.n {
+			if d.size > 0 && int64(n) > d.size-d.n.Load() {
 				return ErrStreamChanged
 			}
 			d.write(buf[:n])
 		}
 		if err == io.EOF {
-			if d.n == 0 || d.size > 0 && d.n != d.size {
+			if got := d.n.Load(); got == 0 || d.size > 0 && got != d.size {
 				return io.ErrUnexpectedEOF
 			}
 			return nil
@@ -257,9 +257,7 @@ func (d *Download) verifyPrefix(body io.Reader, size int64, buf []byte) error {
 		if _, err := io.ReadFull(body, buf[:n]); err != nil {
 			return err
 		}
-		d.mu.Lock()
 		got, err := d.readAt(buf[half:half+n], off)
-		d.mu.Unlock()
 		if err != nil {
 			return err
 		}

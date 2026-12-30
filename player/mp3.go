@@ -109,16 +109,13 @@ type mp3SeekReader struct {
 
 func (r *mp3SeekReader) knownSize() bool {
 	r.dl.mu.Lock()
-	known := r.dl.done || r.dl.size > 0
+	known := r.dl.done.Load() || r.dl.size > 0
 	r.dl.mu.Unlock()
 	return known
 }
 
 func (r *mp3SeekReader) downloadedDone() bool {
-	r.dl.mu.Lock()
-	done := r.dl.done
-	r.dl.mu.Unlock()
-	return done
+	return r.dl.Done()
 }
 
 func (r *mp3SeekReader) Seek(off int64, whence int) (int64, error) {

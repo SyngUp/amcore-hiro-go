@@ -15,7 +15,7 @@ func newTestDownload() *Download {
 
 func finishTestDownload(d *Download) {
 	d.mu.Lock()
-	d.done = true
+	d.done.Store(true)
 	d.cond.Broadcast()
 	d.mu.Unlock()
 }
