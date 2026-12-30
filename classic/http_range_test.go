@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -62,10 +63,18 @@ func TestHTTPRangeSourceValidAndValidation(t *testing.T) {
 	}
 
 	// Nil ctx defaults to context.Background(), and nil Client defaults to http.DefaultClient.
-	defaultSrc := HTTPRangeSource{URL: srv.URL + "/track.m4p"}
-	got, err = defaultSrc.ReadRange(nil, 0, 4) //nolint:staticcheck // explicitly testing nil context handling
-	if err != nil || string(got) != "0123" {
-		t.Fatalf("ReadRange(nil ctx, nil Client) = (%q, %v), want (%q, nil)", got, err, "0123")
+	// On js/wasm, http.DefaultClient uses browser/Node Fetch rather than Go's fake net listener.
+	if runtime.GOOS != "js" {
+		defaultSrc := HTTPRangeSource{URL: srv.URL + "/track.m4p"}
+		got, err = defaultSrc.ReadRange(nil, 0, 4) //nolint:staticcheck // explicitly testing nil context handling
+		if err != nil || string(got) != "0123" {
+			t.Fatalf("ReadRange(nil ctx, nil Client) = (%q, %v), want (%q, nil)", got, err, "0123")
+		}
+	} else {
+		got, err = src.ReadRange(nil, 0, 4) //nolint:staticcheck // explicitly testing nil context handling
+		if err != nil || string(got) != "0123" {
+			t.Fatalf("ReadRange(nil ctx) = (%q, %v), want (%q, nil)", got, err, "0123")
+		}
 	}
 
 	// Length 0 returns nil, nil without error.
