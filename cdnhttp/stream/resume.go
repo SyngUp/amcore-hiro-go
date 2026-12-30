@@ -7,7 +7,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,10 +29,11 @@ type resumingBody struct {
 	url       string
 	id        string
 	etag      string
-	size      int64 // expected exclusive end offset, or -1 when unknown
-	total     int64 // whole representation, even when size bounds one chunk
-	end       int64 // inclusive Range end when bounded, or -1 for open-ended
-	body      io.ReadCloser
+	size      int64         // expected exclusive end offset, or -1 when unknown
+	total     int64         // whole representation, even when size bounds one chunk
+	end       int64         // inclusive Range end when bounded, or -1 for open-ended
+	mu        sync.Mutex    // Close can interrupt the first range during a read or resume
+	body      io.ReadCloser // nil after Close
 	cancelReq context.CancelCauseFunc
 	offset    int64
 	failed    int
@@ -144,12 +144,16 @@ func (b *resumingBody) Read(p []byte) (int, error) {
 }
 
 func (b *resumingBody) readOnce(p []byte) (int, error) {
+	b.mu.Lock()
+	body, cancelReq := b.body, b.cancelReq
+	b.mu.Unlock()
+	if body == nil {
+		return 0, io.ErrClosedPipe
+	}
 	timeout := prefetchReadStallTimeout
 	if timeout <= 0 {
-		return b.body.Read(p)
+		return body.Read(p)
 	}
-	body := b.body
-	cancelReq := b.cancelReq
 	var stalled atomic.Bool
 	timer := time.AfterFunc(timeout, func() {
 		stalled.Store(true)
@@ -167,12 +171,18 @@ func (b *resumingBody) readOnce(p []byte) (int, error) {
 }
 
 func (b *resumingBody) resume(cause error) error {
-	_ = b.body.Close()
-	if b.cancelReq != nil {
-		b.cancelReq(nil)
-		b.cancelReq = nil
+	b.mu.Lock()
+	body, cancel := b.body, b.cancelReq
+	if body == nil {
+		b.mu.Unlock()
+		return io.ErrClosedPipe
 	}
-	b.body = io.NopCloser(strings.NewReader(""))
+	b.body, b.cancelReq = http.NoBody, nil
+	b.mu.Unlock()
+	_ = body.Close()
+	if cancel != nil {
+		cancel(nil)
+	}
 	for b.failed < len(resumeWaits) {
 		wait := resumeWaits[b.failed]
 		b.failed++
@@ -184,8 +194,15 @@ func (b *resumingBody) resume(cause error) error {
 		}
 		body, cancelReq, err := b.rest()
 		if err == nil {
-			b.body = body
-			b.cancelReq = cancelReq
+			b.mu.Lock()
+			if b.body == nil {
+				b.mu.Unlock()
+				cancelReq(nil)
+				_ = body.Close()
+				return io.ErrClosedPipe
+			}
+			b.body, b.cancelReq = body, cancelReq
+			b.mu.Unlock()
 			return nil
 		}
 		if b.ctx.Err() != nil {
@@ -219,10 +236,15 @@ func (b *resumingBody) rest() (io.ReadCloser, context.CancelCauseFunc, error) {
 }
 
 func (b *resumingBody) Close() error {
-	err := b.body.Close()
-	if b.cancelReq != nil {
-		b.cancelReq(nil)
-		b.cancelReq = nil
+	b.mu.Lock()
+	body, cancel := b.body, b.cancelReq
+	b.body, b.cancelReq = nil, nil
+	b.mu.Unlock()
+	if body == nil {
+		return nil
 	}
-	return err
+	if cancel != nil {
+		cancel(nil)
+	}
+	return body.Close()
 }
