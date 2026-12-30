@@ -862,12 +862,12 @@ func (t *rangeTransfer) readBody(reqCtx context.Context, cancel context.CancelCa
 }
 
 type segmentProgressTracker struct {
-	mu       sync.Mutex
-	reportMu sync.Mutex
-	done     int64
-	total    int64
-	perChunk []int64
-	report   ProgressFunc
+	mu        sync.Mutex
+	reporting bool
+	done      int64
+	total     int64
+	perChunk  []int64
+	report    ProgressFunc
 }
 
 func newSegmentProgressTracker(offset, total int64, numChunks int, report ProgressFunc) *segmentProgressTracker {
@@ -884,21 +884,32 @@ func (p *segmentProgressTracker) advance(idx int, chunkBytes int64) {
 		return
 	}
 	p.mu.Lock()
-	if chunkBytes <= p.perChunk[idx] {
+	if chunkBytes <= p.perChunk[idx] || p.done == p.total {
 		p.mu.Unlock()
 		return
 	}
 	delta := chunkBytes - p.perChunk[idx]
 	p.perChunk[idx] = chunkBytes
-	p.done = min(p.done+delta, p.total)
-	p.mu.Unlock()
+	p.done += min(delta, p.total-p.done)
+	if p.reporting {
+		p.mu.Unlock()
+		return
+	}
 
-	p.reportMu.Lock()
-	p.mu.Lock()
-	done := p.done
-	p.mu.Unlock()
-	p.report(done, p.total)
-	p.reportMu.Unlock()
+	// One caller drains the latest watermark. Check for a pending update
+	// and relinquish dispatch under the same lock so none can be stranded.
+	p.reporting = true
+	for {
+		done := p.done
+		p.mu.Unlock()
+		p.report(done, p.total)
+		p.mu.Lock()
+		if done == p.done {
+			p.reporting = false
+			p.mu.Unlock()
+			return
+		}
+	}
 }
 
 type segmentTransferStats struct {
