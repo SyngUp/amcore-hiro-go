@@ -17,18 +17,19 @@ import (
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/cdnhttp"
+	"github.com/SyngUp/amcore-hiro-go/internal/bufferpool"
 	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
 	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
 )
 
 const pooledChunkSize = 1 << 20
 
-var chunkPool sync.Pool
+var chunkPool = bufferpool.New[[]byte](16 << 20)
 
 func acquireChunk(want int) []byte {
 	if want == pooledChunkSize {
-		if b, ok := chunkPool.Get().(*[pooledChunkSize]byte); ok {
-			return b[:]
+		if b := chunkPool.Get(want); b != nil {
+			return b
 		}
 	}
 	return make([]byte, want)
@@ -36,7 +37,7 @@ func acquireChunk(want int) []byte {
 
 func releaseChunk(b []byte) {
 	if cap(b) == pooledChunkSize {
-		chunkPool.Put((*[pooledChunkSize]byte)(b[:cap(b)]))
+		chunkPool.Put(cap(b), b[:cap(b)])
 	}
 }
 

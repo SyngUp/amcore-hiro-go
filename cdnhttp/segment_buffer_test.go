@@ -50,7 +50,7 @@ func (s *heldSegmentSink) Write(p []byte) (int, error) {
 func TestSegmentBufferLifetime(t *testing.T) {
 	const size = 64 << 10
 	for _, n := range []int64{0, size - 1, size + 1, DefaultSegmentChunkBytes * 2} {
-		if segmentPool(n) != nil {
+		if poolableSegment(n) {
 			t.Fatalf("unexpected pool for %d", n)
 		}
 	}

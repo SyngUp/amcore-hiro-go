@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math/bits"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptrace"
@@ -21,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/SyngUp/amcore-hiro-go/internal/bufferpool"
 	"github.com/SyngUp/amcore-hiro-go/internal/errtext"
 	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
@@ -1104,13 +1104,10 @@ type hedgeFetchResult struct {
 
 // Pool only exact power-of-two segments (64 KiB through the 8 MiB default).
 // Rounding up arbitrary tails would reserve fewer budget bytes than we hold.
-var segmentPools [8]sync.Pool
+var segmentBuffers = bufferpool.New[*segmentBuffer](32 << 20)
 
-func segmentPool(size int64) *sync.Pool {
-	if size < 64<<10 || size > DefaultSegmentChunkBytes || size&(size-1) != 0 {
-		return nil
-	}
-	return &segmentPools[bits.TrailingZeros64(uint64(size))-16]
+func poolableSegment(size int64) bool {
+	return size >= 64<<10 && size <= DefaultSegmentChunkBytes && size&(size-1) == 0
 }
 
 // The worker transfers both the buffer and its reservation to the ordered
@@ -1121,8 +1118,8 @@ type segmentBuffer struct {
 }
 
 func acquireSegment(size int64) *segmentBuffer {
-	if pool := segmentPool(size); pool != nil {
-		if b, ok := pool.Get().(*segmentBuffer); ok {
+	if poolableSegment(size) {
+		if b := segmentBuffers.Get(int(size)); b != nil {
 			return b
 		}
 	}
@@ -1134,8 +1131,8 @@ func (b *segmentBuffer) release(budget *ByteBudget) {
 		budget.Release(b.held)
 		b.held = 0
 	}
-	if pool := segmentPool(int64(cap(b.data))); pool != nil {
-		pool.Put(b)
+	if poolableSegment(int64(cap(b.data))) {
+		segmentBuffers.Put(cap(b.data), b)
 	}
 }
 

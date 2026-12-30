@@ -16,6 +16,8 @@ import (
 	"time"
 
 	mp4ff "github.com/Eyevinn/mp4ff/mp4"
+
+	"github.com/SyngUp/amcore-hiro-go/internal/bufferpool"
 )
 
 // ErrPlausibilityFailed is returned by [DecryptStream] when decrypted samples
@@ -42,41 +44,35 @@ var (
 		New: func() any { return bufio.NewWriterSize(nil, streamBufSize) },
 	}
 	backupSlabPool = sync.Pool{}
-	// Keep the small first read independent of the Hi-Res working set.
-	payloadSlabs = [...]struct {
-		size int
-		pool sync.Pool
-	}{
-		{size: 128 << 10}, {size: streamBufSize}, {size: 512 << 10},
-		{size: 1 << 20}, {size: 2 << 20}, {size: 4 << 20},
-		{size: 6 << 20}, {size: 8 << 20}, {size: 12 << 20}, {size: maxPooledSlabBytes},
+	payloadSlabs   = bufferpool.New[[]byte](24 << 20)
+	payloadSizes   = [...]int{
+		128 << 10, streamBufSize, 512 << 10, 1 << 20, 2 << 20, 4 << 20,
+		6 << 20, 8 << 20, 12 << 20, maxPooledSlabBytes,
 	}
 )
 
 // The caller validates size against limit. A custom batch limit may fall
 // between buckets, in which case allocate exactly what was requested.
 func acquirePayloadSlab(size, limit int) []byte {
-	for i := range payloadSlabs {
-		bucket := &payloadSlabs[i]
-		if bucket.size < size {
+	for _, capacity := range payloadSizes {
+		if capacity < size {
 			continue
 		}
-		if bucket.size > limit {
+		if capacity > limit {
 			break
 		}
-		if p, ok := bucket.pool.Get().(*[]byte); ok {
-			return (*p)[:size]
+		if b := payloadSlabs.Get(capacity); b != nil {
+			return b[:size]
 		}
-		return make([]byte, size, bucket.size)
+		return make([]byte, size, capacity)
 	}
 	return make([]byte, size)
 }
 
 func releasePayloadSlab(b []byte) {
-	for i := range payloadSlabs {
-		if cap(b) == payloadSlabs[i].size {
-			b = b[:0]
-			payloadSlabs[i].pool.Put(&b)
+	for _, capacity := range payloadSizes {
+		if cap(b) == capacity {
+			payloadSlabs.Put(capacity, b[:0])
 			return
 		}
 	}
