@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/bits"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptrace"
@@ -1101,6 +1102,43 @@ type hedgeFetchResult struct {
 	res   rangeFetchResult
 }
 
+// Pool only exact power-of-two segments (64 KiB through the 8 MiB default).
+// Rounding up arbitrary tails would reserve fewer budget bytes than we hold.
+var segmentPools [8]sync.Pool
+
+func segmentPool(size int64) *sync.Pool {
+	if size < 64<<10 || size > DefaultSegmentChunkBytes || size&(size-1) != 0 {
+		return nil
+	}
+	return &segmentPools[bits.TrailingZeros64(uint64(size))-16]
+}
+
+// The worker transfers both the buffer and its reservation to the ordered
+// writer. Until then a failed attempt owns only the buffer, not the budget.
+type segmentBuffer struct {
+	data []byte
+	held int64
+}
+
+func acquireSegment(size int64) *segmentBuffer {
+	if pool := segmentPool(size); pool != nil {
+		if b, ok := pool.Get().(*segmentBuffer); ok {
+			return b
+		}
+	}
+	return &segmentBuffer{data: make([]byte, size)}
+}
+
+func (b *segmentBuffer) release(budget *ByteBudget) {
+	if b.held > 0 {
+		budget.Release(b.held)
+		b.held = 0
+	}
+	if pool := segmentPool(int64(cap(b.data))); pool != nil {
+		pool.Put(b)
+	}
+}
+
 func (t *rangeTransfer) readSegmented(
 	parentCtx context.Context,
 	primaryCtx context.Context,
@@ -1172,8 +1210,7 @@ func (t *rangeTransfer) readSegmented(
 		claimed        = make([]bool, numChunks)
 		nextClaim      = 1
 		primaryDone    = false
-		ready          = make(map[int][]byte)
-		readyBudget    = make(map[int]int64)
+		ready          = make(map[int]*segmentBuffer)
 		budgetCancels  = make(map[int]context.CancelFunc)
 		fatalErr       error
 		fatalResumable = true
@@ -1243,13 +1280,8 @@ func (t *rangeTransfer) readSegmented(
 		mu.Unlock()
 		wg.Wait()
 		mu.Lock()
-		if memBudget != nil {
-			for idx, held := range readyBudget {
-				if held > 0 {
-					memBudget.Release(held)
-				}
-				delete(readyBudget, idx)
-			}
+		for _, chunk := range ready {
+			chunk.release(memBudget)
 		}
 		clear(ready)
 		mu.Unlock()
@@ -1446,18 +1478,14 @@ func (t *rangeTransfer) readSegmented(
 			}
 			stats.recordChunkDone(idx, expectedLen, time.Since(chunkStart), hedgedWin)
 
+			data.held = budgetHeld
 			mu.Lock()
 			if fatalErr != nil {
 				mu.Unlock()
-				if budgetHeld > 0 && memBudget != nil {
-					memBudget.Release(budgetHeld)
-				}
+				data.release(memBudget)
 				return
 			}
 			ready[idx] = data
-			if budgetHeld > 0 {
-				readyBudget[idx] = budgetHeld
-			}
 			cond.Broadcast()
 			mu.Unlock()
 		}
@@ -1694,21 +1722,15 @@ func (t *rangeTransfer) readSegmented(
 			return true, nil
 		}
 		idx := nextWrite
-		data := ready[idx]
-		held := readyBudget[idx]
+		chunk := ready[idx]
 		delete(ready, idx)
-		delete(readyBudget, idx)
 		mu.Unlock()
 
-		if _, wErr := t.sink.Write(data); wErr != nil {
-			if held > 0 && memBudget != nil {
-				memBudget.Release(held)
-			}
+		_, wErr := t.sink.Write(chunk.data)
+		chunk.release(memBudget)
+		if wErr != nil {
 			fail(wErr, false)
 			return false, wErr
-		}
-		if held > 0 && memBudget != nil {
-			memBudget.Release(held)
 		}
 
 		mu.Lock()
@@ -1908,7 +1930,7 @@ func (t *rangeTransfer) fetchSegmentWithRetry(
 	start, end, total int64,
 	env *segmentHedgeEnv,
 	onChunkProgress func(int64),
-) ([]byte, bool, error) {
+) (*segmentBuffer, bool, error) {
 	var lastErr error
 	maxRetries := schedule.EffectiveMaxRetries(ctx, segmentMaxRetries)
 	for attempt := 0; attempt <= maxRetries; attempt++ {
@@ -1963,9 +1985,17 @@ func (t *rangeTransfer) fetchSegmentOnce(
 	start, end, total int64,
 	env *segmentHedgeEnv,
 	onChunkProgress func(int64),
-) (data []byte, hedgedWin bool, retryable bool, retryAfter time.Duration, err error) {
+) (data *segmentBuffer, hedgedWin bool, retryable bool, retryAfter time.Duration, err error) {
 	expectedLen := end - start + 1
-	buf := make([]byte, expectedLen)
+	chunk := acquireSegment(expectedLen)
+	buf := chunk.data
+	// All exits below join any original reader before transferring ownership
+	// or recycling the buffer. A hedge writes only to its private tail.
+	defer func() {
+		if err != nil {
+			chunk.release(nil)
+		}
+	}()
 
 	var stats *segmentTransferStats
 	var suppress *atomic.Bool
@@ -1984,7 +2014,7 @@ func (t *rangeTransfer) fetchSegmentOnce(
 		if res.err != nil {
 			return nil, false, res.retryable, res.retryAfter, res.err
 		}
-		return buf, false, false, 0, nil
+		return chunk, false, false, 0, nil
 	}
 
 	origCtx, cancelOrig := context.WithCancelCause(ctx)
@@ -2035,7 +2065,7 @@ func (t *rangeTransfer) fetchSegmentOnce(
 			if origRes.err == nil {
 				hedge.stopAndCancel(errHedgeCanceled)
 				hedge.wait()
-				return buf, false, false, 0, nil
+				return chunk, false, false, 0, nil
 			}
 			if ctx.Err() == nil && !errors.As(origRes.err, new(*segmentRejectedError)) && hedgeCh != nil && hedge.stopNoCancel() {
 				hr, ok := <-hedgeCh
@@ -2046,7 +2076,7 @@ func (t *rangeTransfer) fetchSegmentOnce(
 					if onChunkProgress != nil {
 						onChunkProgress(expectedLen)
 					}
-					return buf, true, false, 0, nil
+					return chunk, true, false, 0, nil
 				}
 				if ok && errors.As(hr.res.err, new(*segmentRejectedError)) {
 					return nil, false, false, 0, hr.res.err
@@ -2071,7 +2101,7 @@ func (t *rangeTransfer) fetchSegmentOnce(
 				if onChunkProgress != nil {
 					onChunkProgress(expectedLen)
 				}
-				return buf, true, false, 0, nil
+				return chunk, true, false, 0, nil
 			}
 			if errors.As(hr.res.err, new(*segmentRejectedError)) {
 				cancelOrig(hr.res.err)
