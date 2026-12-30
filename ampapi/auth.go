@@ -290,6 +290,17 @@ func (c *Client) fetchWebToken(ctx context.Context, forceRefresh bool) (webToken
 	return c.scrapeWebToken(ctx)
 }
 
+// The cached fields outlive the multi-megabyte script they came from.
+func webPlayerFields(script string) (token, build string) {
+	token = strings.Clone(extractWebPlayerJWT(script))
+	if token != "" {
+		if m := webBuildRe.FindStringSubmatch(script); len(m) == 2 {
+			build = strings.Clone(m[1])
+		}
+	}
+	return token, build
+}
+
 func (c *Client) scrapeWebToken(ctx context.Context) (webToken, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.webPlayerBase, nil)
 	if err != nil {
@@ -341,11 +352,10 @@ func (c *Client) scrapeWebToken(ctx context.Context) (webToken, error) {
 		if readErr != nil {
 			return webToken{}, readErr
 		}
-		jsText := string(jsBody)
-		if token := extractWebPlayerJWT(jsText); token != "" {
-			if m := webBuildRe.FindStringSubmatch(jsText); len(m) == 2 {
+		if token, build := webPlayerFields(string(jsBody)); token != "" {
+			if build != "" {
 				c.buildMu.Lock()
-				c.webBuild = m[1]
+				c.webBuild = build
 				c.buildMu.Unlock()
 			}
 			if cached, err := newWebToken(time.Now(), token, time.Time{}, c.tokenTTL); err == nil {
