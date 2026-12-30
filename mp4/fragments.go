@@ -187,7 +187,7 @@ func DecryptFragments(ctx context.Context, r io.Reader, keyOf KeySource, opts Fr
 		moof        *mp4ff.MoofBox
 		moofOffset  uint64
 		boxScratch  []byte
-		mdatBuf     = acquirePayloadSlab()
+		mdatBuf     []byte
 		sampleData  [][]byte
 		sampleMetas []SampleMeta
 		encsBuf     []SampleEncryption
