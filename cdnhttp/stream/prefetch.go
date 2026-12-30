@@ -354,6 +354,8 @@ func (p *parallelRangeBody) worker() {
 			p.mu.Unlock()
 			return
 		}
+		// Close or a failed Read may already have discarded the done map.
+		// Recycle late arrivals instead of publishing them.
 		if p.closed || p.err != nil || p.ctx.Err() != nil {
 			p.mu.Unlock()
 			releaseChunk(data)

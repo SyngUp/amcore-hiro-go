@@ -48,6 +48,21 @@ func makeDeterministicPayload(n int) []byte {
 	return out
 }
 
+func TestResumeCloseDuringFailedRange(t *testing.T) {
+	b := &resumingBody{ctx: t.Context(), body: http.NoBody, end: -1, size: 1}
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_ = b.Close() // The caller's context remains live.
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	b.url, b.client = srv.URL, srv.Client()
+	if _, err := b.Read(make([]byte, 1)); !errors.Is(err, io.ErrClosedPipe) || calls.Load() != 1 {
+		t.Fatalf("Read after Close: err=%v requests=%d", err, calls.Load())
+	}
+}
+
 func TestParallelRangeBodyOutOfOrderAndConcurrency(t *testing.T) {
 	origChunk := prefetchChunkSize
 	origWorkers := prefetchWorkers

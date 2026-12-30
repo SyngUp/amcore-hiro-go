@@ -208,6 +208,12 @@ func (b *resumingBody) resume(cause error) error {
 		if b.ctx.Err() != nil {
 			return b.ctx.Err()
 		}
+		b.mu.Lock()
+		closed := b.body == nil
+		b.mu.Unlock()
+		if closed {
+			return io.ErrClosedPipe
+		}
 		var changed errFileChanged
 		if _, blocked := mediahttp.Cooldown(err); blocked || errors.As(err, &changed) || errors.Is(err, errRangeUnavailable) {
 			return err

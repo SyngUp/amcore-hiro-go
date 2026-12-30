@@ -48,6 +48,17 @@ func TestPayloadSlabBucketsAndTruncation(t *testing.T) {
 	}
 }
 
+func TestPayloadSlabCustomLimit(t *testing.T) {
+	for _, limit := range []int{192 << 10, 5 << 20} {
+		src := bytes.NewReader(make([]byte, limit))
+		buf, err := readPayloadSlab(src, nil, uint64(limit), uint64(limit))
+		if err != nil || len(buf) != limit || cap(buf) != limit {
+			t.Errorf("limit=%d len=%d cap=%d err=%v", limit, len(buf), cap(buf), err)
+		}
+		releasePayloadSlab(buf)
+	}
+}
+
 func TestPayloadSlabConcurrentGrowth(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range 4 {

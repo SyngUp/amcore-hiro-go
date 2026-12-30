@@ -97,7 +97,7 @@ func readPayloadSlab(r io.Reader, buf []byte, payload, maxBytes uint64) ([]byte,
 		first = min(need, streamBufSize)
 		if cap(buf) < first {
 			releasePayloadSlab(buf)
-			buf = acquirePayloadSlab(first, streamBufSize)
+			buf = acquirePayloadSlab(first, int(min(maxBytes, streamBufSize)))
 		}
 	}
 	buf = buf[:first]
@@ -108,7 +108,7 @@ func readPayloadSlab(r io.Reader, buf []byte, payload, maxBytes uint64) ([]byte,
 		return buf, nil
 	}
 	if need <= maxPooledSlabBytes {
-		grown := acquirePayloadSlab(need, maxPooledSlabBytes)
+		grown := acquirePayloadSlab(need, int(min(maxBytes, maxPooledSlabBytes)))
 		copy(grown, buf)
 		releasePayloadSlab(buf)
 		if _, err := io.ReadFull(r, grown[streamBufSize:]); err != nil {
