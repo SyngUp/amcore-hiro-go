@@ -263,6 +263,15 @@ func (r *TrackReader) SegmentStart(i int) time.Duration {
 	return time.Duration(sec * float64(time.Second))
 }
 
+// SegmentDuration returns the nominal HLS playlist duration of segment i, or 0
+// when r is nil or i is out of range.
+func (r *TrackReader) SegmentDuration(i int) time.Duration {
+	if r == nil || i < 0 || i >= len(r.track.Segments) {
+		return 0
+	}
+	return time.Duration(r.track.Segments[i].Duration * float64(time.Second))
+}
+
 // SegmentOrigin returns the earliest media-track tfdt presentation origin
 // recorded in decryptedSeg.
 func (r *TrackReader) SegmentOrigin(decryptedSeg []byte) (time.Duration, bool) {

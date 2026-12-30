@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/SyngUp/amcore-hiro-go/account"
@@ -17,6 +18,75 @@ const (
 	maxAccountBundleFileBytes = 1 << 20
 	maxAccountBundleEntries   = 16
 )
+
+type accountBundleBuilder struct {
+	out          AccountFiles
+	seenDevice   bool
+	seenSession  bool
+	seenStore    bool
+	seenIdentity bool
+	seenSIDS     bool
+}
+
+func isAccountBundleFileName(base string) bool {
+	switch base {
+	case "device.json", "session.json", "store.json", "identity.json", "IC-Info.sids":
+		return true
+	default:
+		return false
+	}
+}
+
+func (b *accountBundleBuilder) assign(base, displayName string, data []byte) error {
+	switch base {
+	case "device.json":
+		if b.seenDevice {
+			return errors.New("amcore: duplicate device.json in account bundle")
+		}
+		b.seenDevice = true
+		b.out.DeviceJSON = data
+	case "session.json":
+		if b.seenSession {
+			return errors.New("amcore: duplicate session.json in account bundle")
+		}
+		if b.seenStore {
+			return errors.New("amcore: ambiguous account bundle contains both session.json and store.json")
+		}
+		b.seenSession = true
+		b.out.SessionJSON = data
+	case "store.json":
+		if b.seenStore {
+			return errors.New("amcore: duplicate store.json in account bundle")
+		}
+		if b.seenSession {
+			return errors.New("amcore: ambiguous account bundle contains both session.json and store.json")
+		}
+		b.seenStore = true
+		b.out.SessionJSON = data
+	case "identity.json":
+		if b.seenIdentity {
+			return errors.New("amcore: duplicate identity.json in account bundle")
+		}
+		b.seenIdentity = true
+		b.out.IdentityJSON = data
+	case "IC-Info.sids":
+		if b.seenSIDS {
+			return errors.New("amcore: duplicate IC-Info.sids in account bundle")
+		}
+		b.seenSIDS = true
+		b.out.SIDS = data
+	default:
+		return fmt.Errorf("amcore: unexpected file %q in account bundle", displayName)
+	}
+	return nil
+}
+
+func (b *accountBundleBuilder) finish() (AccountFiles, error) {
+	if err := validatePlaintextAccountBundleFiles(b.out); err != nil {
+		return AccountFiles{}, err
+	}
+	return b.out, nil
+}
 
 // MarshalAccountBundle encodes validated plaintext device.json, session.json,
 // optional identity.json, and optional IC-Info.sids payloads into a
@@ -92,12 +162,7 @@ func UnmarshalAccountBundle(raw []byte) (AccountFiles, error) {
 	}
 
 	var (
-		out             AccountFiles
-		seenDevice      bool
-		seenSession     bool
-		seenStore       bool
-		seenIdentity    bool
-		seenSIDS        bool
+		builder         accountBundleBuilder
 		havePrefix      bool
 		commonPrefix    string
 		totalDecompSize int64
@@ -133,58 +198,93 @@ func UnmarshalAccountBundle(raw []byte) (AccountFiles, error) {
 		} else if prefix != commonPrefix {
 			return AccountFiles{}, fmt.Errorf("amcore: inconsistent directory layout in account bundle (%q)", f.Name)
 		}
+		if !isAccountBundleFileName(base) {
+			return AccountFiles{}, fmt.Errorf("amcore: unexpected file %q in account bundle", f.Name)
+		}
 
 		data, err := readAccountBundleEntryBounded(f, &totalDecompSize)
 		if err != nil {
 			return AccountFiles{}, err
 		}
-
-		switch base {
-		case "device.json":
-			if seenDevice {
-				return AccountFiles{}, errors.New("amcore: duplicate device.json in account bundle")
-			}
-			seenDevice = true
-			out.DeviceJSON = data
-		case "session.json":
-			if seenSession {
-				return AccountFiles{}, errors.New("amcore: duplicate session.json in account bundle")
-			}
-			if seenStore {
-				return AccountFiles{}, errors.New("amcore: ambiguous account bundle contains both session.json and store.json")
-			}
-			seenSession = true
-			out.SessionJSON = data
-		case "store.json":
-			if seenStore {
-				return AccountFiles{}, errors.New("amcore: duplicate store.json in account bundle")
-			}
-			if seenSession {
-				return AccountFiles{}, errors.New("amcore: ambiguous account bundle contains both session.json and store.json")
-			}
-			seenStore = true
-			out.SessionJSON = data
-		case "identity.json":
-			if seenIdentity {
-				return AccountFiles{}, errors.New("amcore: duplicate identity.json in account bundle")
-			}
-			seenIdentity = true
-			out.IdentityJSON = data
-		case "IC-Info.sids":
-			if seenSIDS {
-				return AccountFiles{}, errors.New("amcore: duplicate IC-Info.sids in account bundle")
-			}
-			seenSIDS = true
-			out.SIDS = data
-		default:
-			return AccountFiles{}, fmt.Errorf("amcore: unexpected file %q in account bundle", f.Name)
+		if err := builder.assign(base, f.Name, data); err != nil {
+			return AccountFiles{}, err
 		}
 	}
 
-	if err := validatePlaintextAccountBundleFiles(out); err != nil {
-		return AccountFiles{}, err
+	return builder.finish()
+}
+
+// ReadAccountBundleFiles reads either a single .zip archive (case-insensitive
+// extension) or 2-4 loose plaintext credential files (device.json,
+// session.json or store.json, optional identity.json, optional IC-Info.sids)
+// with strict regular-file and bounded-size checks.
+func ReadAccountBundleFiles(paths []string) (AccountFiles, error) {
+	if len(paths) == 0 {
+		return AccountFiles{}, errors.New("amcore: no account bundle files selected")
 	}
-	return out, nil
+	if len(paths) == 1 {
+		p := paths[0]
+		if !strings.EqualFold(filepath.Ext(p), ".zip") {
+			return AccountFiles{}, errors.New("amcore: select a .zip account bundle or both device.json and session.json")
+		}
+		raw, err := readAccountBundleFileBounded(p, maxAccountBundleZipBytes)
+		if err != nil {
+			return AccountFiles{}, err
+		}
+		return UnmarshalAccountBundle(raw)
+	}
+	if len(paths) > 4 {
+		return AccountFiles{}, fmt.Errorf("amcore: select 1 .zip bundle or 2-4 account files (got %d)", len(paths))
+	}
+
+	var builder accountBundleBuilder
+	for _, p := range paths {
+		base := filepath.Base(p)
+		if !isAccountBundleFileName(base) {
+			return AccountFiles{}, fmt.Errorf("amcore: unexpected file %q in account bundle", base)
+		}
+		data, err := readAccountBundleFileBounded(p, maxAccountBundleFileBytes)
+		if err != nil {
+			return AccountFiles{}, err
+		}
+		if err := builder.assign(base, base, data); err != nil {
+			return AccountFiles{}, err
+		}
+	}
+	return builder.finish()
+}
+
+func readAccountBundleFileBounded(path string, maxBytes int64) ([]byte, error) {
+	// Stat before Open so special files such as FIFOs are rejected without blocking.
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("amcore: stat %s: %w", filepath.Base(path), err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("amcore: non-regular file %q is not allowed in account bundle", filepath.Base(path))
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("amcore: open %s: %w", filepath.Base(path), err)
+	}
+	defer f.Close()
+
+	finfo, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("amcore: stat %s: %w", filepath.Base(path), err)
+	}
+	if !finfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("amcore: non-regular file %q is not allowed in account bundle", filepath.Base(path))
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("amcore: read %s: %w", filepath.Base(path), err)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("amcore: %s exceeds %d byte limit", filepath.Base(path), maxBytes)
+	}
+	return data, nil
 }
 
 func parseAccountBundleEntryPath(name string, infoIsDir bool) (prefix, base string, isDir bool, err error) {

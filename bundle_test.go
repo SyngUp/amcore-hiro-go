@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -308,5 +309,190 @@ func TestAccountBundleSecurityRejections(t *testing.T) {
 	}
 	if _, err := UnmarshalAccountBundle(makeTestAccountBundleZip(t, many)); err == nil {
 		t.Error("UnmarshalAccountBundle accepted > maxAccountBundleEntries")
+	}
+}
+
+func TestReadAccountBundleFiles(t *testing.T) {
+	t.Parallel()
+
+	dev := []byte(`{"guid":"AABBCCDDEEFF","state":{"profile":1}}`)
+	sess := []byte(`{"dsid":"1001","passwordToken":"PT_FILES"}`)
+	ident := []byte(`{"username":"alice@example.com"}`)
+	sids := []byte{0x00, 0x0a, 0x00, 0x02, 0x01, 0xde, 0xad, 0xbe, 0xef}
+	enc := []byte(`{"$amdl_enc":1,"alg":"aes-256-gcm","kid":"abc","nonce":"AAAAAAAAAAAAAAAA","ct":"AAAAAAAAAAAAAAAAAAAAAA=="}`)
+
+	dir := t.TempDir()
+	write := func(name string, body []byte) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	devP := write("device.json", dev)
+	sessP := write("session.json", sess)
+	storeP := write("store.json", sess)
+	identP := write("identity.json", ident)
+	sidsP := write("IC-Info.sids", sids)
+	extraP := write("extra.txt", []byte("nope"))
+
+	// Empty paths rejected.
+	if _, err := ReadAccountBundleFiles(nil); err == nil {
+		t.Error("ReadAccountBundleFiles(nil) accepted empty paths")
+	}
+	if _, err := ReadAccountBundleFiles([]string{}); err == nil {
+		t.Error("ReadAccountBundleFiles([]) accepted empty paths")
+	}
+
+	// Single .zip (and uppercase .ZIP) succeeds.
+	zipRaw, err := MarshalAccountBundle(AccountFiles{
+		DeviceJSON:   dev,
+		SessionJSON:  sess,
+		IdentityJSON: ident,
+		SIDS:         sids,
+	})
+	if err != nil {
+		t.Fatalf("MarshalAccountBundle: %v", err)
+	}
+	for _, zipName := range []string{"bundle.zip", "BUNDLE.ZIP"} {
+		zp := write(zipName, zipRaw)
+		got, err := ReadAccountBundleFiles([]string{zp})
+		if err != nil {
+			t.Fatalf("ReadAccountBundleFiles(%s): %v", zipName, err)
+		}
+		if !bytes.Equal(got.DeviceJSON, dev) ||
+			!bytes.Equal(got.SessionJSON, sess) ||
+			!bytes.Equal(got.IdentityJSON, ident) ||
+			!bytes.Equal(got.SIDS, sids) {
+			t.Fatalf("ReadAccountBundleFiles(%s) mismatch: %+v", zipName, got)
+		}
+	}
+
+	// Single non-zip rejected.
+	if _, err := ReadAccountBundleFiles([]string{devP}); err == nil {
+		t.Error("ReadAccountBundleFiles accepted single non-zip file")
+	}
+
+	// >4 paths rejected.
+	if _, err := ReadAccountBundleFiles([]string{devP, sessP, identP, sidsP, extraP}); err == nil {
+		t.Error("ReadAccountBundleFiles accepted >4 paths")
+	}
+
+	// Loose 2 files (device.json + session.json).
+	got2, err := ReadAccountBundleFiles([]string{devP, sessP})
+	if err != nil {
+		t.Fatalf("ReadAccountBundleFiles(2 files): %v", err)
+	}
+	if !bytes.Equal(got2.DeviceJSON, dev) || !bytes.Equal(got2.SessionJSON, sess) || len(got2.IdentityJSON) != 0 || len(got2.SIDS) != 0 {
+		t.Fatalf("2-file mismatch: %+v", got2)
+	}
+
+	// Loose 3 files with legacy store.json alias + IC-Info.sids.
+	got3, err := ReadAccountBundleFiles([]string{devP, storeP, sidsP})
+	if err != nil {
+		t.Fatalf("ReadAccountBundleFiles(3 files with store.json): %v", err)
+	}
+	if !bytes.Equal(got3.DeviceJSON, dev) || !bytes.Equal(got3.SessionJSON, sess) || !bytes.Equal(got3.SIDS, sids) {
+		t.Fatalf("3-file store.json mismatch: %+v", got3)
+	}
+
+	// Loose 4 files (device.json, session.json, identity.json, IC-Info.sids).
+	got4, err := ReadAccountBundleFiles([]string{devP, sessP, identP, sidsP})
+	if err != nil {
+		t.Fatalf("ReadAccountBundleFiles(4 files): %v", err)
+	}
+	if !bytes.Equal(got4.DeviceJSON, dev) ||
+		!bytes.Equal(got4.SessionJSON, sess) ||
+		!bytes.Equal(got4.IdentityJSON, ident) ||
+		!bytes.Equal(got4.SIDS, sids) {
+		t.Fatalf("4-file mismatch: %+v", got4)
+	}
+
+	// Duplicate loose files rejected.
+	for name, paths := range map[string][]string{
+		"dup_device":   {devP, devP, sessP},
+		"dup_session":  {devP, sessP, sessP},
+		"dup_store":    {devP, storeP, storeP},
+		"dup_identity": {devP, sessP, identP, identP},
+		"dup_sids":     {devP, sessP, sidsP, sidsP},
+	} {
+		if _, err := ReadAccountBundleFiles(paths); err == nil {
+			t.Errorf("ReadAccountBundleFiles accepted %s", name)
+		}
+	}
+
+	// Conflict: both session.json and store.json rejected.
+	if _, err := ReadAccountBundleFiles([]string{devP, sessP, storeP}); err == nil {
+		t.Error("ReadAccountBundleFiles accepted both session.json and store.json")
+	}
+
+	// Unexpected filename rejected.
+	if _, err := ReadAccountBundleFiles([]string{devP, sessP, extraP}); err == nil {
+		t.Error("ReadAccountBundleFiles accepted unexpected filename")
+	}
+
+	// Missing required file (e.g. device.json + identity.json without session.json).
+	if _, err := ReadAccountBundleFiles([]string{devP, identP}); err == nil {
+		t.Error("ReadAccountBundleFiles accepted missing session.json")
+	}
+
+	// Oversized loose file (>1 MiB) rejected.
+	bigDir := t.TempDir()
+	bigDevP := filepath.Join(bigDir, "device.json")
+	if err := os.WriteFile(bigDevP, bytes.Repeat([]byte("a"), maxAccountBundleFileBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadAccountBundleFiles([]string{bigDevP, sessP}); err == nil {
+		t.Error("ReadAccountBundleFiles accepted oversized loose file")
+	}
+
+	// Combined loose files exceeding 2 MiB total uncompressed limit rejected.
+	totDir := t.TempDir()
+	chunk800K := bytes.Repeat([]byte("a"), 800<<10)
+	totDev := filepath.Join(totDir, "device.json")
+	totSess := filepath.Join(totDir, "session.json")
+	totIdent := filepath.Join(totDir, "identity.json")
+	for p, b := range map[string][]byte{totDev: chunk800K, totSess: chunk800K, totIdent: chunk800K} {
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := ReadAccountBundleFiles([]string{totDev, totSess, totIdent}); err == nil {
+		t.Error("ReadAccountBundleFiles accepted combined loose files exceeding total limit")
+	}
+
+	// Oversized zip (>2 MiB) rejected.
+	bigZipP := write("oversized.zip", make([]byte, maxAccountBundleZipBytes+1))
+	if _, err := ReadAccountBundleFiles([]string{bigZipP}); err == nil {
+		t.Error("ReadAccountBundleFiles accepted oversized zip file")
+	}
+
+	// Directory paths rejected (both loose directory named device.json and .zip directory).
+	dirSub := t.TempDir()
+	dirAsDev := filepath.Join(dirSub, "device.json")
+	if err := os.Mkdir(dirAsDev, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadAccountBundleFiles([]string{dirAsDev, sessP}); err == nil {
+		t.Error("ReadAccountBundleFiles accepted directory named device.json")
+	}
+	dirAsZip := filepath.Join(dirSub, "bundle.zip")
+	if err := os.Mkdir(dirAsZip, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadAccountBundleFiles([]string{dirAsZip}); err == nil {
+		t.Error("ReadAccountBundleFiles accepted directory named bundle.zip")
+	}
+
+	// Encrypted envelope in loose file rejected.
+	encDir := t.TempDir()
+	encSessP := filepath.Join(encDir, "session.json")
+	if err := os.WriteFile(encSessP, enc, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadAccountBundleFiles([]string{devP, encSessP}); err == nil {
+		t.Error("ReadAccountBundleFiles accepted encrypted session.json")
 	}
 }

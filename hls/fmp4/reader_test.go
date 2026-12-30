@@ -411,3 +411,47 @@ func TestReaderConcurrentReadSegmentPairPreservesPrimedAudio(t *testing.T) {
 		t.Fatalf("primed audio 0 was discarded and re-fetched: fetches=%d, want 1", a0Fetches.Load())
 	}
 }
+
+func TestTrackReaderSegmentDuration(t *testing.T) {
+	t.Parallel()
+
+	var nilReader *TrackReader
+	if got := nilReader.SegmentDuration(0); got != 0 {
+		t.Fatalf("nil.SegmentDuration(0) = %v, want 0", got)
+	}
+	if got := nilReader.SegmentDuration(-1); got != 0 {
+		t.Fatalf("nil.SegmentDuration(-1) = %v, want 0", got)
+	}
+
+	empty := &TrackReader{}
+	if got := empty.SegmentDuration(0); got != 0 {
+		t.Fatalf("empty.SegmentDuration(0) = %v, want 0", got)
+	}
+
+	r := &TrackReader{
+		track: Track{
+			Segments: []Piece{
+				{Duration: 3.0},
+				{Duration: 4.5},
+				{Duration: 6.006},
+			},
+		},
+	}
+
+	cases := []struct {
+		index int
+		want  time.Duration
+	}{
+		{index: -1, want: 0},
+		{index: 0, want: 3 * time.Second},
+		{index: 1, want: 4500 * time.Millisecond},
+		{index: 2, want: time.Duration(6.006 * float64(time.Second))},
+		{index: 3, want: 0},
+		{index: 99, want: 0},
+	}
+	for _, tc := range cases {
+		if got := r.SegmentDuration(tc.index); got != tc.want {
+			t.Fatalf("SegmentDuration(%d) = %v, want %v", tc.index, got, tc.want)
+		}
+	}
+}
