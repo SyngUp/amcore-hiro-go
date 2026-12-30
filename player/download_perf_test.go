@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -133,6 +134,63 @@ func TestDownloadConcurrentHandoffAndFallback(t *testing.T) {
 		if n, err := d.readAt(make([]byte, 8), 0); err != nil || n != 0 {
 			t.Fatal("read from released backing store")
 		}
+	}
+}
+
+func TestDownloadHandReopenFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		file, err := os.CreateTemp(dir, "*.part")
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := newTestDownload()
+		defer d.Close()
+		d.file, d.part = file, file.Name()
+		d.write([]byte("x"))
+
+		// One reader is waiting for the next byte before the handoff.
+		var waiting, buffered error
+		go func() {
+			_, waiting = (&downloadReader{d: d, pos: 1}).Read(make([]byte, 1))
+		}()
+		synctest.Wait()
+
+		path := filepath.Join(dir, "kept.m4a")
+		got := d.hand(func(part string, _ int64) (string, bool) {
+			// A second reader sees the published byte while hand owns storage.
+			started := make(chan struct{})
+			go func() {
+				close(started)
+				_, buffered = (&downloadReader{d: d}).Read(make([]byte, 1))
+			}()
+			<-started
+			if err := os.Rename(part, path); err != nil {
+				t.Fatal(err)
+			}
+			// Make reopen fail even when running as root.
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			return path, true
+		})
+		synctest.Wait()
+		if got != path || d.part != "" || d.file != nil || !d.Done() || d.n.Load() != 0 {
+			t.Errorf("committed=%q part=%q file=%v done=%v size=%d", got, d.part, d.file, d.Done(), d.n.Load())
+		}
+		if !errors.Is(d.Err(), os.ErrNotExist) || waiting != d.Err() || buffered != d.Err() {
+			t.Errorf("reopen=%v waiting=%v buffered=%v", d.Err(), waiting, buffered)
+		}
+	})
+}
+
+func TestDownloadReaderEmptyRead(t *testing.T) {
+	d := newTestDownload()
+	defer d.Close()
+	d.write([]byte("x"))
+	r := downloadReader{d: d}
+	if n, err := r.Read(nil); n != 0 || err != nil || r.pos != 0 {
+		t.Fatalf("empty read returned %d, %v at %d", n, err, r.pos)
 	}
 }
 

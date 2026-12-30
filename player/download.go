@@ -214,9 +214,11 @@ func (d *Download) hand(keep func(string, int64) (string, bool)) string {
 		d.file, d.err = nil, err
 		d.n.Store(0)
 		d.done.Store(true)
-		return ""
+		d.cond.Broadcast()
+	} else {
+		d.file = f
 	}
-	d.file = f
+	// A successful rename commits the cache entry even if reopen failed.
 	if ok {
 		d.part = ""
 		return path
@@ -402,6 +404,9 @@ type downloadReader struct {
 }
 
 func (r *downloadReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	d := r.d
 	if d.n.Load() <= r.pos && !d.done.Load() {
 		d.waitFor(r.pos + 1)
@@ -411,7 +416,7 @@ func (r *downloadReader) Read(p []byte) (int, error) {
 	}
 	n, err := d.readAt(p, r.pos)
 	if n == 0 {
-		return 0, cmp.Or(err, io.ErrUnexpectedEOF)
+		return 0, cmp.Or(err, d.Err(), io.ErrUnexpectedEOF)
 	}
 	r.pos += int64(n)
 	return n, nil
