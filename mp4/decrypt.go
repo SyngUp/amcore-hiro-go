@@ -116,26 +116,32 @@ func readPayloadSlab(r io.Reader, buf []byte, payload, maxBytes uint64) ([]byte,
 		}
 		return grown, nil
 	}
-	// Above the pooled slab cap, grow geometrically as bytes actually arrive.
-	out := make([]byte, streamBufSize, min(need, streamBufSize*2))
-	copy(out, buf)
-	for len(out) < need {
-		rem := need - len(out)
-		step := min(rem, max(len(out), streamBufSize))
-		if cap(out) < len(out)+step {
-			newCap := min(need, max(cap(out)*2, len(out)+step))
-			grown := make([]byte, len(out), newCap)
-			copy(grown, out)
-			out = grown
+	// Keep 25% headroom for rising VBR fragments. Compute the ceiling in
+	// uint64 (payload <= MaxInt), then clamp before converting back to int.
+	targetCap := int(min(payload+payload/4, maxBytes, uint64(math.MaxInt)))
+	var probe [1]byte
+	for len(buf) < need {
+		if len(buf) == cap(buf) {
+			// ReadFull can succeed at the exact end of a truncated stream.
+			// Require another real byte before doubling the allocation.
+			if _, err := io.ReadFull(r, probe[:]); err != nil {
+				return buf[:0], err
+			}
+			// Equivalent to min(2*cap(buf), targetCap) without int overflow.
+			next := cap(buf) + min(cap(buf), targetCap-cap(buf))
+			grown := acquirePayloadSlab(next, next)
+			n := copy(grown, buf)
+			releasePayloadSlab(buf)
+			grown[n] = probe[0]
+			buf = grown[:n+1]
 		}
-		start := len(out)
-		out = out[:start+step]
-		if _, err := io.ReadFull(r, out[start:]); err != nil {
+		start := len(buf)
+		buf = buf[:min(need, cap(buf))]
+		if _, err := io.ReadFull(r, buf[start:]); err != nil {
 			return buf[:0], err
 		}
 	}
-	releasePayloadSlab(buf)
-	return out, nil
+	return buf, nil
 }
 
 func acquireBackupSlab(size int) []byte {
