@@ -17,6 +17,7 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/account"
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
+	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
 
 func TestManagerSetAccountOrderPriorityAndDefaultPreserved(t *testing.T) {
@@ -287,6 +288,145 @@ func testManagerPrefetchKeysBackgroundPriorityDoesNotPreempt(t *testing.T) {
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 	mgr.PrefetchKeys(canceledCtx, "jp1@example.com", "100", []string{"skd://itunes.apple.com/PNEW/s1/e1"})
+}
+
+func TestManagerPrefetchKeysPropagatesPrefetchContext(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	seedTestAccount(t, dir, "jp1@example.com", "143462-1,31", "20001")
+	certDER := generateTestSelfSignedCert(t)
+
+	type ctxSnap struct {
+		priority      int64
+		hasPriority   bool
+		maxRetries    int
+		hasMaxRetries bool
+	}
+	snap := func(ctx context.Context) ctxSnap {
+		p, hasP := schedule.PriorityFromContext(ctx)
+		lim, hasLim := schedule.MaxRetriesFromContext(ctx)
+		return ctxSnap{
+			priority:      p,
+			hasPriority:   hasP,
+			maxRetries:    lim,
+			hasMaxRetries: hasLim,
+		}
+	}
+
+	var (
+		hitMu  sync.Mutex
+		hitCtx []ctxSnap
+
+		missMu    sync.Mutex
+		missCtx   []ctxSnap
+		missCalls atomic.Int32
+		missDone  = make(chan struct{}, 4)
+	)
+
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.Contains(r.URL.Path, "certbundle") {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{},
+				Body:       io.NopCloser(strings.NewReader(string(certDER))),
+			}, nil
+		}
+		missMu.Lock()
+		missCtx = append(missCtx, snap(r.Context()))
+		missMu.Unlock()
+		missCalls.Add(1)
+		missDone <- struct{}{}
+		// Return a retryable 503 to verify MaxRetries==0 prevents retries.
+		return &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader("unavailable")),
+		}, nil
+	})
+
+	mgr, err := Open(dir, ManagerOptions{
+		HTTPClient:          &http.Client{Transport: rt},
+		DisableStoreGate:    true,
+		DisableDiskKeyCache: true,
+		OnPlaybackCacheHit: func(ctx context.Context, ev PlaybackCacheEvent) {
+			if ev.Op == "key" {
+				hitMu.Lock()
+				hitCtx = append(hitCtx, snap(ctx))
+				hitMu.Unlock()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cl, _, err := mgr.Account("jp1@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl.certMu.Lock()
+	cl.certDER = certDER
+	cl.certMu.Unlock()
+	cl.retryBackoff = func(int) time.Duration { return 0 }
+
+	// Cache-hit path: hitCtx must carry BackgroundPriority and MaxRetries==0.
+	kCached, err := fairplay.NewKey(make([]byte, 16), make([]byte, 16))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cachedURI := "skd://itunes.apple.com/PCACHED/s1/e1"
+	mgr.KeyStore().Put(cachedURI, kCached)
+	mgr.PrefetchKeys(t.Context(), "jp1@example.com", "100", []string{cachedURI})
+
+	hitMu.Lock()
+	if len(hitCtx) != 1 {
+		hitMu.Unlock()
+		t.Fatalf("cache-hit callback count = %d, want 1", len(hitCtx))
+	}
+	gotHit := hitCtx[0]
+	hitMu.Unlock()
+	if !gotHit.hasPriority || gotHit.priority != schedule.BackgroundPriority {
+		t.Errorf("cache-hit priority = (%d, %t), want (%d, true)", gotHit.priority, gotHit.hasPriority, schedule.BackgroundPriority)
+	}
+	if !gotHit.hasMaxRetries || gotHit.maxRetries != 0 {
+		t.Errorf("cache-hit maxRetries = (%d, %t), want (0, true)", gotHit.maxRetries, gotHit.hasMaxRetries)
+	}
+
+	// Cache-miss-only path (exercises bgCtx initialization separately from hitCtx):
+	// must carry BackgroundPriority, MaxRetries==0, and issue only 1 attempt on 503.
+	mgr.PrefetchKeys(t.Context(), "jp1@example.com", "100", []string{"skd://itunes.apple.com/PMISS/s1/e1"})
+	select {
+	case <-missDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for PrefetchKeys cache-miss FPS request")
+	}
+
+	// Allow any accidental retry (which has 0 backoff) to show up if MaxRetries were unset.
+	deadline := time.Now().Add(50 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if missCalls.Load() > 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if got := missCalls.Load(); got != 1 {
+		t.Errorf("cache-miss HTTP attempts on 503 = %d, want 1 (zero retries)", got)
+	}
+	missMu.Lock()
+	defer missMu.Unlock()
+	if len(missCtx) == 0 {
+		t.Fatal("no cache-miss request context recorded")
+	}
+	for i, gotMiss := range missCtx {
+		if !gotMiss.hasPriority || gotMiss.priority != schedule.BackgroundPriority {
+			t.Errorf("cache-miss[%d] priority = (%d, %t), want (%d, true)", i, gotMiss.priority, gotMiss.hasPriority, schedule.BackgroundPriority)
+		}
+		if !gotMiss.hasMaxRetries || gotMiss.maxRetries != 0 {
+			t.Errorf("cache-miss[%d] maxRetries = (%d, %t), want (0, true)", i, gotMiss.maxRetries, gotMiss.hasMaxRetries)
+		}
+	}
 }
 
 func TestErrorCategory(t *testing.T) {
