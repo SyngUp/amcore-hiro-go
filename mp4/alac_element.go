@@ -178,10 +178,14 @@ func (br *fastALACBitReader) readElement(params *ALACParams, coefs *[2][32]int16
 
 // readPacket consumes exactly the configured channels and all complete
 // auxiliary elements. With no decoder it only advances over the audio.
-func (br *fastALACBitReader) readPacket(params *ALACParams, d *ALACDecoder, slow bool) (samples int, escape bool, err error) {
+// When d is non-nil and dst is nil, decoded PCM is written into d.out.
+func (br *fastALACBitReader) readPacket(params *ALACParams, d *ALACDecoder, dst [][]int32, slow bool) (samples int, escape bool, err error) {
 	var coefs *[2][32]int16
 	if d != nil {
 		coefs = &d.coefs
+		if dst == nil {
+			dst = d.out
+		}
 	}
 	for ch := 0; ch < int(params.Channels); {
 		h, err := br.readElement(params, coefs)
@@ -197,7 +201,7 @@ func (br *fastALACBitReader) readPacket(params *ALACParams, d *ALACDecoder, slow
 		samples = h.samples
 		escape = escape || h.escape
 		if d != nil {
-			err = d.decodeElement(br, &h, d.out[ch:ch+h.channels])
+			err = d.decodeElement(br, &h, dst[ch:ch+h.channels])
 		} else {
 			err = br.skipAudio(&h, params, slow)
 		}

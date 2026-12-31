@@ -342,6 +342,14 @@ type ProgressiveMuxer struct {
 	packetErr              error
 	verifyResults          []fragmentVerifyResult
 
+	// Optional fused single-pass ALAC decode+verify state (allocated lazily
+	// only when a handler or SampleObserver implements DecodedALACSampleHandler).
+	decodedALACHandler DecodedALACSampleHandler
+	alacDecoders       []*ALACDecoder
+	alacSlab           []int32
+	alacDecodedCounts  []int
+	alacBatchViews     [][]int32
+
 	started bool
 	closed  bool
 }
@@ -366,6 +374,7 @@ func (m *ProgressiveMuxer) Close() error {
 		releaseMuxBufWriter(m.outBuf)
 		m.outBuf = nil
 	}
+	m.releaseALACResources()
 	m.closed = true
 	return nil
 }
@@ -772,6 +781,11 @@ func (m *ProgressiveMuxer) Init(initSeg *mp4ff.InitSegment) error {
 	}
 	m.packageInfo = extractPackageInfoFromMoov(m.initMoov)
 	if m.sampleHandler != nil {
+		if m.codec == "alac" {
+			if dh, ok := m.sampleHandler.(DecodedALACSampleHandler); ok {
+				m.decodedALACHandler = dh
+			}
+		}
 		if err := m.sampleHandler.OnInit(m.buildSampleStreamInfo(info)); err != nil {
 			return err
 		}
@@ -779,6 +793,11 @@ func (m *ProgressiveMuxer) Init(initSeg *mp4ff.InitSegment) error {
 		return nil
 	}
 	if m.opts.SampleObserver != nil {
+		if m.codec == "alac" {
+			if dh, ok := m.opts.SampleObserver.(DecodedALACSampleHandler); ok {
+				m.decodedALACHandler = dh
+			}
+		}
 		if err := m.opts.SampleObserver.OnInit(m.buildSampleStreamInfo(info)); err != nil {
 			return err
 		}
@@ -1041,6 +1060,7 @@ func (m *ProgressiveMuxer) finalizeWithContext(ctx context.Context) (*Progressiv
 		if m.sampleCount == 0 {
 			return nil, errors.New("progressive mux: no samples written")
 		}
+		m.releaseALACResources()
 		m.closed = true
 		return &ProgressiveMuxResult{
 			Codec:        m.codec,
@@ -1192,6 +1212,7 @@ func (m *ProgressiveMuxer) finalizeWithContext(ctx context.Context) (*Progressiv
 
 	releaseMuxBufWriter(m.outBuf)
 	m.outBuf = nil
+	m.releaseALACResources()
 	m.closed = true
 
 	return &ProgressiveMuxResult{

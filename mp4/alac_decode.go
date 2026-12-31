@@ -102,17 +102,18 @@ func (d *ALACDecoder) Params() ALACParams {
 // PCM channel slices (one slice per channel, each of length sampleCount).
 //
 // Once all audio is complete, playback tolerates a missing or overwritten
-// END slot. Use [InspectALACPacket] to check the terminator separately.
+// END slot. Use [ALACDecoder.DecodeAndInspectPacket] or [InspectALACPacket]
+// to check the terminator as well.
 //
 // The returned channel slices alias internal decoder buffers and are
-// overwritten on the next call to DecodePacket.
+// overwritten on the next decode call.
 func (d *ALACDecoder) DecodePacket(packet []byte) (channels [][]int32, sampleCount int, err error) {
 	if len(packet) == 0 {
 		return nil, 0, errors.New("mp4: empty ALAC packet")
 	}
 
 	br := fastALACBitReader{buf: packet, totalBits: len(packet) * 8}
-	n, _, err := br.readPacket(&d.params, d, false)
+	n, _, err := br.readPacket(&d.params, d, d.out, false)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -120,6 +121,39 @@ func (d *ALACDecoder) DecodePacket(packet []byte) (channels [][]int32, sampleCou
 		d.views[ch] = d.out[ch][:n]
 	}
 	return d.views, n, nil
+}
+
+// DecodeAndInspectPacket decodes one complete ALAC access unit into
+// sign-extended int32 PCM channel slices while simultaneously classifying its
+// bitstream terminator and escape-frame tail health in a single pass with zero
+// allocations.
+//
+// The returned [ALACPacketInspection] matches [InspectALACPacket](packet, d.Params())
+// bit-for-bit. When decoding fails, err is non-nil and inspection.Valid() is
+// false. The returned channel slices alias internal decoder buffers and are
+// overwritten on the next decode call.
+func (d *ALACDecoder) DecodeAndInspectPacket(packet []byte) (channels [][]int32, sampleCount int, inspection ALACPacketInspection, err error) {
+	n, st, err := d.decodeAndInspectInto(packet, d.out)
+	if err != nil {
+		return nil, 0, st, err
+	}
+	for ch := range d.views {
+		d.views[ch] = d.out[ch][:n]
+	}
+	return d.views, n, st, nil
+}
+
+func (d *ALACDecoder) decodeAndInspectInto(packet []byte, dst [][]int32) (int, ALACPacketInspection, error) {
+	if len(packet) == 0 {
+		return 0, ALACPacketInspection{BodyEndBit: -1, TrailingPadBits: -1}, errors.New("mp4: empty ALAC packet")
+	}
+
+	br := fastALACBitReader{buf: packet, totalBits: len(packet) * 8}
+	n, isEscape, err := br.readPacket(&d.params, d, dst, false)
+	if err != nil {
+		return 0, ALACPacketInspection{BodyEndBit: -1, TrailingPadBits: -1}, err
+	}
+	return n, inspectALACTail(packet, br.pos, isEscape), nil
 }
 
 // DecodeALACPacket decodes a single ALAC packet into freshly allocated

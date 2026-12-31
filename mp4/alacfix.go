@@ -645,6 +645,10 @@ func scanALACPacketsWindow(ctx context.Context, window *sampleWindow, params *AL
 
 func inspectALACPacket(packet []byte, params *ALACParams) ALACPacketInspection {
 	bodyEnd, isEscape := findALACBodyEnd(packet, params)
+	return inspectALACTail(packet, bodyEnd, isEscape)
+}
+
+func inspectALACTail(packet []byte, bodyEnd int, isEscape bool) ALACPacketInspection {
 	if bodyEnd < 0 {
 		return ALACPacketInspection{BodyEndBit: -1, TrailingPadBits: -1}
 	}
@@ -716,7 +720,7 @@ func scanALACPacket(packet []byte, params *ALACParams, mode alacRiceMode, slow b
 		return -1, false
 	}
 	br := fastALACBitReader{buf: packet, totalBits: len(packet) * 8, rice: mode}
-	_, escape, err := br.readPacket(params, nil, slow)
+	_, escape, err := br.readPacket(params, nil, nil, slow)
 	if err != nil {
 		return -1, false
 	}
