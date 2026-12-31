@@ -8,11 +8,9 @@
 //     history, riceMult uint32,
 // ) (outPos, outRem int, outHistory uint32, zeroRun bool)
 //
-// 2x-unrolled ARMv8.0-A scalar kernel using REV, CLZ, MADDW/MSUBW, LSL/LSR.
-// When limit <= 14 && bps <= 25 (100% of standard 16-bit and 24-bit ALAC),
-// a single 64-bit load (>= 57 valid bits) is mathematically guaranteed to hold
-// two consecutive samples (normal sample 1 <= 23 bits leaves >= 34 bits >=
-// 9+bps), halving memory loads with zero refill branch mispredictions.
+// Rolling 64-bit window. Each iteration reads at the current byte for
+// use by the following sample, overlapping load latency with parsing.
+// The scalar loop below handles wider formats.
 //
 // Never clobbers R18 (platform), R28 (g), R29 (FP), or R30 (LR).
 //
@@ -30,7 +28,7 @@
 //   R10 = escInc     (9 + bps)
 //   R11 = 0xffff
 //   R12 = 54
-//   R13 = w2         (in-register window handoff from sample 1 to sample 2)
+//   R13 = w2         (in-register current left-aligned bit window)
 //   Scratch: R14..R17, R19..R27
 TEXT ·skipALACRiceHotAsm(SB), NOSPLIT, $0-77
 	MOVD  basePtr+0(FP), R0
@@ -54,215 +52,133 @@ TEXT ·skipALACRiceHotAsm(SB), NOSPLIT, $0-77
 	ADD  $9, R4, R10              // R10 = escInc = 9 + bps
 	MOVD $0xffff, R11
 
-	// Use 2x-unrolled loop2 when limit <= 14 && bps <= 25 && rem >= 2.
+	// After a normal code the same 64-bit word covers the next code,
+	// including an escape: 7 unaligned bits + (9+14) + (9+25) = 64.
+	// Wider formats still use a fresh load for every sample.
 	CMP $14, R5
 	BGT loop1
 	CMP $25, R4
 	BGT loop1
-	CMP $2, R3
-	BLT loop1
 
-	PCALIGN $16
-loop2:
-	// ======================== SAMPLE 1 (from memory) ========================
-	ADD  $1536, R6, R14
-	CLZ  R14, R15                 // R15 = lz1 in [31, 53]
-
-	ASR  $3, R1, R14
-	AND  $7, R1, R17              // R17 = bitOff
+reload:
+	LSR  $3, R1, R14
+	AND  $7, R1, R17
 	MOVD (R0)(R14), R16
-	REV  R16, R16                 // R16 = raw big-endian uint64
-	ADD  $1, R17, R20             // R20 = bitOff + 1
-	LSL  R17, R16, R19            // R19 = w = raw << bitOff
-	LSL  R20, R16, R20            // R20 = w1 = raw << (bitOff + 1)
-	MVN  R19, R19
-	CLZ  R19, R21                 // R21 = ones1
+	REV  R16, R16
+	LSL  R17, R16, R13
 
-	CMP $8, R21
-	BGT escape1
-
-	// decay_adj1 = (history - ((history*riceMult)>>9)) - (ones1+1)*riceMult
-	MULW  R7, R6, R24
-	LSRW  $9, R24, R24
-	SUBW  R24, R6, R6             // R6 = decay1
-	ADDW  $1, R21, R25
-	MSUBW R7, R6, R25, R6         // R6 = decay_adj1
-
-	CMPW R8, R15
-	BLT  clamp_k1
-
-after_k1:
-	ADD  $10, R15, R23            // R23 = 64 - k1
-	SUB  R15, R12, R22            // R22 = k1 = 54 - lz1
-
-	// Advance pos1: (pos + 1 + k1) + ones1.
-	ADD  $1, R1, R1
-	ADD  R22, R1, R1
-	ADD  R21, R1, R1
-
-	// Extract suffix1 and shift R13 = w2 = w << (ones1 + 1 + k1).
-	LSL  R21, R20, R20            // R20 = w << (ones1 + 1)
-	LSR  R23, R20, R24            // R24 = suffix1
-	LSL  R22, R20, R13            // R13 = w2 (>= 34 valid bits)
-
-	LSLW R22, R21, R25            // R25 = ones1 << k1
-	ADDW R24, R25, R25            // R25 = x_plus1
-
-	CMPW $1, R24
-	BLS  suffix_small1
-
-	MADDW R7, R6, R25, R6         // R6  = history1
-	SUBW  R21, R25, R26
-	SUBW  $1, R26, R26            // R26 = x1
-	CMPW  R11, R26
-	BHI   sat_hist1
-
-after_hist1:
-	// rem >= 2 here, so history1 < 128 immediately triggers zero-run return.
-	CMPW $128, R6
-	BLO  ret_zero_run
-	SUB  $1, R3, R3
-	CMP  R2, R1
-	BGT  done_normal
-
-	// ======================== SAMPLE 2 (in-register R13) ========================
+	PCALIGN $32
+rolling:
+	// R13 already starts at pos. Load the word for the next iteration
+	// at the current byte (pos <= fastBitLimit), in parallel with CLZ.
+	LSR  $3, R1, R14
+	MOVD (R0)(R14), R16
+	REV  R16, R16
+	AND  $-8, R1, R17              // bit address of the start of R16
 	ADD  $1536, R6, R14
-	CLZ  R14, R15                 // R15 = lz2 in [31, 53]
-
+	CLZ  R14, R15
 	MVN  R13, R19
-	CLZ  R19, R21                 // R21 = ones2
+	CLZ  R19, R21
+	CMP  $8, R21
+	BGT  escape
 
-	CMP $8, R21
-	BGT escape2
-
+	// Pull (ones+1)*riceMult out of the history update. The suffix
+	// and quotient below use the same shift lz = 54 - k.
 	MULW  R7, R6, R24
-	LSRW  $9, R24, R24
-	SUBW  R24, R6, R6             // R6 = decay2
-	ADDW  $1, R21, R25
-	MSUBW R7, R6, R25, R6         // R6 = decay_adj2
+	SUBW  R24>>9, R6, R6
+	ADDW  $1, R21, R26
+	MSUBW R7, R6, R26, R6
+	LSL   R26, R13, R20
+	LSR   $10, R20, R20
+	LSL   $54, R21, R22
+	CMPW  R8, R15
+	BLT   clamp_k
 
-	// Prepare lz2-independent operands (ones2 is ready before lz2).
-	LSL  R25, R13, R20            // R20 = w2 << (ones2 + 1)
-	LSR  $10, R20, R20            // R20 = (w2 << (ones2 + 1)) >> 10
-	LSL  $54, R21, R22            // R22 = ones2 << 54
-
-	CMPW R8, R15
-	BLT  clamp_k2
-
-after_k2:
-	// Advance pos2: pos1 + 55 + ones2 - lz2.
+after_k:
 	ADD  $55, R1, R1
 	ADD  R21, R1, R1
-	SUB  R15, R1, R1
+	SUB  R15, R1, R1               // pos += ones + 1 + k
+	LSR  R15, R20, R24             // suffix
+	LSR  R15, R22, R25
+	ADDW R24, R25, R25             // (ones << k) + suffix
 
-	LSR  R15, R20, R24            // R24 = suffix2
-	LSR  R15, R22, R25            // R25 = ones2 << k2
-	ADDW R24, R25, R25            // R25 = x_plus2
-
+	// Short suffixes are frequent for k <= 5. Avoid branching on the
+	// data there. For larger k the full-length case is predictable.
+	CMPW $49, R15
+	BGE  small_k
 	CMPW $1, R24
-	BLS  suffix_small2
+	BLS  short_suffix
 
-	MADDW R7, R6, R25, R6         // R6  = history2
-	SUBW  R21, R25, R26
-	SUBW  $1, R26, R26            // R26 = x2
-	CMPW  R11, R26
-	BHI   sat_hist2
-
-after_hist2:
+advance:
+	SUB   R17, R1, R19
+	LSL   R19, R16, R13            // retain the unconsumed bits
+	MADDW R7, R6, R25, R6
+	SUBW  R26, R25, R27            // x = R25 - (ones + 1)
+	CMPW  R11, R27
+	BHI   saturate
+after_hist:
 	CMPW $128, R6
-	BLO  check_zero_run2
-
-next_iter2:
+	BLO  check_zero_run
+next:
 	SUBS $1, R3, R3
 	BLE  done_normal
 	CMP  R2, R1
-	BGT  done_normal
-	CMP  $2, R3
-	BGE  loop2
-	B    loop1
+	BLE  rolling
+	B    done_normal
 
-clamp_k1:
-	MOVW R8, R15
-	B    after_k1
+check_zero_run:
+	CMP $1, R3
+	BGT ret_zero_run
+	B   next
 
-clamp_k2:
-	MOVW R8, R15
-	B    after_k2
-
-sat_hist1:
+saturate:
 	MOVW R11, R6
-	B    after_hist1
+	B    after_hist
 
-sat_hist2:
-	MOVW R11, R6
-	B    after_hist2
+clamp_k:
+	MOVW R8, R15
+	B    after_k
 
-suffix_small1:
-	SUB   $1, R1, R1
-	SUBW  R24, R25, R25           // R25 = ones1 << k1
-	SUBW  R21, R25, R25           // R25 = x1
-	ADDW  $1, R21, R26
-	MADDW R7, R6, R26, R6         // R6  = decay1
+small_k:
+	CMPW  $2, R24
+	SBC   ZR, R1, R1               // suffix < 2 consumes one fewer bit
+	CMPW  $1, R24
+	CINCW LO, R25, R25             // use max(1, suffix) for the value
+	B     advance
+
+short_suffix:
+	SUB  $1, R1, R1
+	SUBW R24, R25, R25
+	ADDW $1, R25, R25
+	B    advance
+
+escape:
+	// An escape can consume 34 bits. Start over at its end instead
+	// of assuming that R16 also contains the following code.
+	MULW  R7, R6, R24
+	SUBW  R24>>9, R6, R6
+	LSL   $9, R13, R25
+	LSR   R9, R25, R25
+	ADD   R10, R1, R1
 	CMPW  R11, R25
-	BHI   sat_hist1_reload
+	BHI   escape_sat
 	MADDW R7, R6, R25, R6
+	CMPW  $128, R6
+	BHS   escape_next
+	CMP   $1, R3
+	BGT   ret_zero_run
+	B     escape_next
 
-after_hist1_reload:
-	CMPW $128, R6
-	BLO  ret_zero_run
-	SUB  $1, R3, R3
+escape_sat:
+	MOVW R11, R6
+escape_next:
+	SUBS $1, R3, R3
+	BLE  done_normal
 	CMP  R2, R1
-	BGT  done_normal
-	CMP  $2, R3
-	BGE  loop2
-	B    loop1
+	BLE  reload
+	B    done_normal
 
-sat_hist1_reload:
-	MOVW R11, R6
-	B    after_hist1_reload
-
-escape1:
-	MULW  R7, R6, R24
-	LSRW  $9, R24, R24
-	SUBW  R24, R6, R6             // R6  = decay1
-	ADD   $9, R17, R17
-	LSL   R17, R16, R25           // R25 = w << 9
-	LSR   R9, R25, R25            // R25 = x1
-	ADD   R10, R1, R1             // R1  = pos + 9 + bps
-	CMPW  R11, R25
-	BHI   sat_hist1_reload
-	MADDW R7, R6, R25, R6
-	B     after_hist1_reload
-
-suffix_small2:
-	SUB   $1, R1, R1
-	SUBW  R24, R25, R25           // R25 = ones2 << k2
-	SUBW  R21, R25, R25           // R25 = x2
-	ADDW  $1, R21, R26
-	MADDW R7, R6, R26, R6         // R6  = decay2
-	CMPW  R11, R25
-	BHI   sat_hist2
-	MADDW R7, R6, R25, R6
-	B     after_hist2
-
-escape2:
-	MULW  R7, R6, R24
-	LSRW  $9, R24, R24
-	SUBW  R24, R6, R6             // R6  = decay2
-	LSL   $9, R13, R25            // R25 = w2 << 9
-	LSR   R9, R25, R25            // R25 = x2
-	ADD   R10, R1, R1             // R1  = pos + 9 + bps
-	CMPW  R11, R25
-	BHI   sat_hist2
-	MADDW R7, R6, R25, R6
-	B     after_hist2
-
-check_zero_run2:
-	CMP  $1, R3
-	BLE  next_iter2
-	B    ret_zero_run
-
-	// ======================== 1x SCALAR LOOP (tail / bps>25 / limit>14) ========================
+	// Scalar loop for bps > 25 or limit > 14.
 	PCALIGN $16
 loop1:
 	ADD  $1536, R6, R14
