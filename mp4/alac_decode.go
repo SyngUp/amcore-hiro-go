@@ -215,12 +215,24 @@ func (d *ALACDecoder) decodeElement(br *fastALACBitReader, h *alacElement, dst [
 	}
 	extSampleShift := uint(32 - sampleBits)
 	extraBits, mixBits, mixRes := h.extraBits, h.mixBits, h.mixRes
+	var extraStartBit int
+	var fusedExtra8 bool
 	if extraBits > 0 {
-		if err := readALACExtraBits(br, elemCh, extraBits, totalSamples, d.extra[0][:totalSamples], d.extra[1][:totalSamples]); err != nil {
-			return err
-		}
-		if err := br.skip((h.samples - totalSamples) * elemCh * extraBits); err != nil {
-			return err
+		if extraBits == 8 {
+			needBits := h.samples * elemCh * 8
+			if br.pos+needBits > br.totalBits {
+				return errALACBitEOF
+			}
+			extraStartBit = br.pos
+			br.pos += needBits
+			fusedExtra8 = true
+		} else {
+			if err := readALACExtraBits(br, elemCh, extraBits, totalSamples, d.extra[0][:totalSamples], d.extra[1][:totalSamples]); err != nil {
+				return err
+			}
+			if err := br.skip((h.samples - totalSamples) * elemCh * extraBits); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -246,25 +258,35 @@ func (d *ALACDecoder) decodeElement(br *fastALACBitReader, h *alacElement, dst [
 		if p.delta {
 			alacLPCPredictDelta(resBuf, resBuf, h.bps)
 		}
-		alacLPCPredictInto(d.pred[ch][:totalSamples], resBuf, d.coefs[ch][:p.order], p.quant, h.bps)
+	}
+	if elemCh == 2 {
+		alacLPCPredictStereoInto(
+			d.pred[0][:totalSamples], d.pred[1][:totalSamples],
+			d.res[0][:totalSamples], d.res[1][:totalSamples],
+			d.coefs[0][:h.pred[0].order], d.coefs[1][:h.pred[1].order],
+			h.pred[0].quant, h.pred[1].quant, h.bps,
+		)
+	} else {
+		p := &h.pred[0]
+		alacLPCPredictInto(d.pred[0][:totalSamples], d.res[0][:totalSamples], d.coefs[0][:p.order], p.quant, h.bps)
 	}
 
 	if elemCh == 1 {
 		c0 := d.pred[0][:totalSamples]
 		out0 := dst[0][:totalSamples]
-		_ = out0[totalSamples-1]
-		_ = c0[totalSamples-1]
-		if extraBits > 0 {
+		if fusedExtra8 {
+			alacFinishMonoExtra8(out0, c0, br.buf, extraStartBit, extSampleShift)
+		} else if extraBits > 0 {
 			ex0 := d.extra[0][:totalSamples]
+			_ = out0[totalSamples-1]
+			_ = c0[totalSamples-1]
 			_ = ex0[totalSamples-1]
 			shift := uint(extraBits)
 			for i := 0; i < totalSamples; i++ {
 				out0[i] = (((c0[i] << shift) | int32(ex0[i])) << extSampleShift) >> extSampleShift
 			}
 		} else {
-			for i := 0; i < totalSamples; i++ {
-				out0[i] = (c0[i] << extSampleShift) >> extSampleShift
-			}
+			alacFinishMono0(out0, c0, extSampleShift)
 		}
 		return nil
 	}
@@ -273,13 +295,15 @@ func (d *ALACDecoder) decodeElement(br *fastALACBitReader, h *alacElement, dst [
 	c1 := d.pred[1][:totalSamples]
 	out0 := dst[0][:totalSamples]
 	out1 := dst[1][:totalSamples]
-	_ = c0[totalSamples-1]
-	_ = c1[totalSamples-1]
-	_ = out0[totalSamples-1]
-	_ = out1[totalSamples-1]
-	if extraBits > 0 {
+	if fusedExtra8 {
+		alacFinishStereoExtra8(out0, out1, c0, c1, br.buf, extraStartBit, mixBits, mixRes, extSampleShift)
+	} else if extraBits > 0 {
 		ex0 := d.extra[0][:totalSamples]
 		ex1 := d.extra[1][:totalSamples]
+		_ = c0[totalSamples-1]
+		_ = c1[totalSamples-1]
+		_ = out0[totalSamples-1]
+		_ = out1[totalSamples-1]
 		_ = ex0[totalSamples-1]
 		_ = ex1[totalSamples-1]
 		shift := uint(extraBits)
@@ -296,20 +320,129 @@ func (d *ALACDecoder) decodeElement(br *fastALACBitReader, h *alacElement, dst [
 				out1[i] = (((c1[i] << shift) | int32(ex1[i])) << extSampleShift) >> extSampleShift
 			}
 		}
-	} else if mixRes != 0 {
-		for i := 0; i < totalSamples; i++ {
+	} else {
+		alacFinishStereo0(out0, out1, c0, c1, mixBits, mixRes, extSampleShift)
+	}
+	return nil
+}
+
+func alacFinishMono0PureGo(out0, c0 []int32, extSampleShift uint) {
+	n := len(c0)
+	if n == 0 {
+		return
+	}
+	_ = out0[n-1]
+	_ = c0[n-1]
+	for i := 0; i < n; i++ {
+		out0[i] = (c0[i] << extSampleShift) >> extSampleShift
+	}
+}
+
+func alacFinishMonoExtra8PureGo(out0, c0 []int32, buf []byte, extraStartBit int, extSampleShift uint) {
+	n := len(c0)
+	if n == 0 {
+		return
+	}
+	_ = out0[n-1]
+	_ = c0[n-1]
+	bitOff := uint(extraStartBit & 7)
+	bytePos := extraStartBit >> 3
+	if bitOff == 0 {
+		src := buf[bytePos : bytePos+n]
+		for i := 0; i < n; i++ {
+			out0[i] = (((c0[i] << 8) | int32(src[i])) << extSampleShift) >> extSampleShift
+		}
+		return
+	}
+	src := buf[bytePos : bytePos+n+1]
+	rShift := 8 - bitOff
+	prev := uint32(src[0])
+	for i := 0; i < n; i++ {
+		cur := uint32(src[i+1])
+		ex := ((prev << bitOff) | (cur >> rShift)) & 0xff
+		prev = cur
+		out0[i] = (((c0[i] << 8) | int32(ex)) << extSampleShift) >> extSampleShift
+	}
+}
+
+func alacFinishStereo0PureGo(out0, out1, c0, c1 []int32, mixBits uint, mixRes int32, extSampleShift uint) {
+	n := len(c0)
+	if n == 0 {
+		return
+	}
+	_ = c0[n-1]
+	_ = c1[n-1]
+	_ = out0[n-1]
+	_ = out1[n-1]
+	if mixRes != 0 {
+		for i := 0; i < n; i++ {
 			rv := c0[i] - ((c1[i] * mixRes) >> mixBits)
 			lv := rv + c1[i]
 			out0[i] = (lv << extSampleShift) >> extSampleShift
 			out1[i] = (rv << extSampleShift) >> extSampleShift
 		}
 	} else {
-		for i := 0; i < totalSamples; i++ {
+		for i := 0; i < n; i++ {
 			out0[i] = (c0[i] << extSampleShift) >> extSampleShift
 			out1[i] = (c1[i] << extSampleShift) >> extSampleShift
 		}
 	}
-	return nil
+}
+
+func alacFinishStereoExtra8PureGo(out0, out1, c0, c1 []int32, buf []byte, extraStartBit int, mixBits uint, mixRes int32, extSampleShift uint) {
+	n := len(c0)
+	if n == 0 {
+		return
+	}
+	_ = c0[n-1]
+	_ = c1[n-1]
+	_ = out0[n-1]
+	_ = out1[n-1]
+	bitOff := uint(extraStartBit & 7)
+	bytePos := extraStartBit >> 3
+	if bitOff == 0 {
+		src := buf[bytePos : bytePos+2*n]
+		if mixRes != 0 {
+			for i := 0; i < n; i++ {
+				rv := c0[i] - ((c1[i] * mixRes) >> mixBits)
+				lv := rv + c1[i]
+				out0[i] = (((lv << 8) | int32(src[2*i])) << extSampleShift) >> extSampleShift
+				out1[i] = (((rv << 8) | int32(src[2*i+1])) << extSampleShift) >> extSampleShift
+			}
+		} else {
+			for i := 0; i < n; i++ {
+				out0[i] = (((c0[i] << 8) | int32(src[2*i])) << extSampleShift) >> extSampleShift
+				out1[i] = (((c1[i] << 8) | int32(src[2*i+1])) << extSampleShift) >> extSampleShift
+			}
+		}
+		return
+	}
+	src := buf[bytePos : bytePos+2*n+1]
+	rShift := 8 - bitOff
+	prev := uint32(src[0])
+	if mixRes != 0 {
+		for i := 0; i < n; i++ {
+			b1 := uint32(src[2*i+1])
+			b2 := uint32(src[2*i+2])
+			ex0 := ((prev << bitOff) | (b1 >> rShift)) & 0xff
+			ex1 := ((b1 << bitOff) | (b2 >> rShift)) & 0xff
+			prev = b2
+			rv := c0[i] - ((c1[i] * mixRes) >> mixBits)
+			lv := rv + c1[i]
+			out0[i] = (((lv << 8) | int32(ex0)) << extSampleShift) >> extSampleShift
+			out1[i] = (((rv << 8) | int32(ex1)) << extSampleShift) >> extSampleShift
+		}
+	} else {
+		for i := 0; i < n; i++ {
+			b1 := uint32(src[2*i+1])
+			b2 := uint32(src[2*i+2])
+			ex0 := ((prev << bitOff) | (b1 >> rShift)) & 0xff
+			ex1 := ((b1 << bitOff) | (b2 >> rShift)) & 0xff
+			prev = b2
+			out0[i] = (((c0[i] << 8) | int32(ex0)) << extSampleShift) >> extSampleShift
+			out1[i] = (((c1[i] << 8) | int32(ex1)) << extSampleShift) >> extSampleShift
+		}
+	}
 }
 
 // readALACExtraBits reads the unencoded low-order bits (8 or 16 bits/sample)
@@ -408,7 +541,7 @@ func decodeALACRiceHotPureGo(
 	pos, fastBitLimit, rem, bps, limit int,
 	history, riceMult uint32,
 ) (outPos, outRem int, outHistory uint32, zeroRun bool) {
-	sh64Bps := uint(64 - bps) & 63
+	sh64Bps := uint(64-bps) & 63
 	for rem > 0 && pos <= fastBitLimit {
 		w := binary.BigEndian.Uint64((*(*[8]byte)(unsafe.Add(basePtr, uintptr(pos>>3))))[:]) << (uint(pos) & 7)
 
@@ -628,16 +761,55 @@ func alacLPCPredictInto(out, errBuf []int32, coefs []int16, lpcQuant, bps int) {
 	}
 
 	// SIMD fast path for Apple Music / FFmpeg orders 4, 6, 8, 10, 12.
-	// Guarded by bps <= 31 (no -2^31 difference) and bps - lpcQuant <= 24
-	// (total adaptation step sum <= 78 * 2^24 < 2^31, ensuring exact
-	// monotonic exclusive-prefix-sum early-stop equivalence).
-	if bps >= 1 && bps <= 31 && lpcQuant >= 1 && lpcQuant <= 15 && bps-lpcQuant <= 24 {
+	// Guarded by bps <= 31 (no -2^31 difference), bps - lpcQuant <= 24
+	// (monotonic exclusive-prefix-sum early-stop equivalence), and
+	// bps + lpcQuant <= 32 (exact pre-shift folding of (d+e)<<qShift before
+	// quantize + sign-extend, always satisfied for 16-bit & 24-bit ALAC with
+	// bps <= 17 and lpcQuant <= 15).
+	if bps >= 1 && bps <= 31 && lpcQuant >= 1 && lpcQuant <= 15 && bps-lpcQuant <= 24 && bps+lpcQuant <= 32 {
 		if alacLPCPredictSIMD(out, errBuf, coefs, uint32(lpcQuant), uint32(extShift)) {
 			return
 		}
 	}
 
 	alacLPCPredictBodyPureGo(out, errBuf, coefs, lpcQuant, extShift)
+}
+
+func alacLPCPredictStereoInto(
+	out0, out1, err0, err1 []int32,
+	coef0, coef1 []int16,
+	q0, q1, bps int,
+) {
+	n := len(err0)
+	order := len(coef0)
+	if n > order+1 && order == len(coef1) && order == 6 &&
+		bps >= 1 && bps <= 31 &&
+		q0 >= 1 && q0 <= 15 && bps-q0 <= 24 && bps+q0 <= 32 &&
+		q1 >= 1 && q1 <= 15 && bps-q1 <= 24 && bps+q1 <= 32 {
+		extShift := uint(32 - bps)
+		_ = out0[n-1]
+		_ = out1[n-1]
+		_ = err0[n-1]
+		_ = err1[n-1]
+		out0[0] = (err0[0] << extShift) >> extShift
+		out1[0] = (err1[0] << extShift) >> extShift
+		for i := 1; i <= order; i++ {
+			out0[i] = ((out0[i-1] + err0[i]) << extShift) >> extShift
+			out1[i] = ((out1[i-1] + err1[i]) << extShift) >> extShift
+		}
+		if alacLPCPredictStereoSIMD(out0, out1, err0, err1, coef0, coef1, uint32(q0), uint32(q1), uint32(extShift)) {
+			return
+		}
+		if !alacLPCPredictSIMD(out0, err0, coef0, uint32(q0), uint32(extShift)) {
+			alacLPCPredictBodyPureGo(out0, err0, coef0, q0, extShift)
+		}
+		if !alacLPCPredictSIMD(out1, err1, coef1, uint32(q1), uint32(extShift)) {
+			alacLPCPredictBodyPureGo(out1, err1, coef1, q1, extShift)
+		}
+		return
+	}
+	alacLPCPredictInto(out0, err0, coef0, q0, bps)
+	alacLPCPredictInto(out1, err1, coef1, q1, bps)
 }
 
 // alacLPCPredictPureGo is the full pure-Go reference implementation of

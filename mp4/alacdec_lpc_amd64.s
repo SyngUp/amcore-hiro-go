@@ -56,6 +56,36 @@ DATA alacLPCBit3<>+8(SB)/4, $0
 DATA alacLPCBit3<>+12(SB)/4, $0xffffffff
 GLOBL alacLPCBit3<>(SB), RODATA|NOPTR, $16
 
+DATA alacLPCStereoOnes<>+0(SB)/4, $1
+DATA alacLPCStereoOnes<>+4(SB)/4, $1
+DATA alacLPCStereoOnes<>+8(SB)/4, $1
+DATA alacLPCStereoOnes<>+12(SB)/4, $1
+DATA alacLPCStereoOnes<>+16(SB)/4, $1
+DATA alacLPCStereoOnes<>+20(SB)/4, $1
+DATA alacLPCStereoOnes<>+24(SB)/4, $1
+DATA alacLPCStereoOnes<>+28(SB)/4, $1
+GLOBL alacLPCStereoOnes<>(SB), RODATA|NOPTR, $32
+
+DATA alacLPCStereoWeights0<>+0(SB)/4, $1
+DATA alacLPCStereoWeights0<>+4(SB)/4, $2
+DATA alacLPCStereoWeights0<>+8(SB)/4, $3
+DATA alacLPCStereoWeights0<>+12(SB)/4, $4
+DATA alacLPCStereoWeights0<>+16(SB)/4, $1
+DATA alacLPCStereoWeights0<>+20(SB)/4, $2
+DATA alacLPCStereoWeights0<>+24(SB)/4, $3
+DATA alacLPCStereoWeights0<>+28(SB)/4, $4
+GLOBL alacLPCStereoWeights0<>(SB), RODATA|NOPTR, $32
+
+DATA alacLPCStereoBit3<>+0(SB)/4, $0
+DATA alacLPCStereoBit3<>+4(SB)/4, $0
+DATA alacLPCStereoBit3<>+8(SB)/4, $0
+DATA alacLPCStereoBit3<>+12(SB)/4, $0xffffffff
+DATA alacLPCStereoBit3<>+16(SB)/4, $0
+DATA alacLPCStereoBit3<>+20(SB)/4, $0
+DATA alacLPCStereoBit3<>+24(SB)/4, $0
+DATA alacLPCStereoBit3<>+28(SB)/4, $0xffffffff
+GLOBL alacLPCStereoBit3<>(SB), RODATA|NOPTR, $32
+
 // Two-stage branchless-hot / exact-cold adaptive LPC SIMD kernels (AVX1 + BMI2).
 //
 // Core algorithmic insight (verified on real 16-bit & 24-bit ALAC streams):
@@ -139,32 +169,38 @@ loop4:
 	VPADDD  X9, X8, X8              // lane 0 = p0 + p1 + qRound
 	VMOVD   X8, BX
 
-	// 2. Fast GPR prediction for s2 (R10) + s3 (R9) -> val_i (AX).
-	MOVL  (SI), R12                 // e
-	MOVL  R10, AX
-	SUBL  R8, AX                    // s2 - d
-	IMULL R11, AX
-	ADDL  AX, BX                    // p0..2 + qRound
-	MOVL  R9, AX
-	SUBL  R8, AX                    // s3 - d
-	IMULL DX, AX
-	ADDL  BX, AX                    // total sum
-	LEAL  (R8)(R12*1), BX           // d + e (parallel with SARXL!)
-	SARXL R13, AX, AX
-	ADDL  BX, AX
-	SHLXL R15, AX, AX
-	SARXL R15, AX, AX               // AX = val_i
-	MOVL  AX, (DI)
+	// 2. Fast 5-cycle GPR prediction for s2 (R10) + s3 (R9) -> val_i (AX).
+	//    Exact pre-shift folding + modular distribution (bps + qShift <= 32):
+	//    val = ((P << preShift) + s3 * (c0 << preShift)) >>_a extShift,
+	//    where P = p0..1 + qRound + (s2 - d)*c1 + ((d + e) << qShift) - d*c0.
+	MOVL         R10, AX
+	SUBL         R8, AX                    // s2 - d
+	IMULL        R11, AX                   // (s2 - d) * c1
+	MOVL         (SI), R12                 // e
+	VPBROADCASTD (SI), X8                  // broadcast e for SIMD adaptation (zero GPR->FP / shuf!)
+	ADDL         R8, R12                   // d + e
+	SHLXL        R13, R12, R12             // (d + e) << qShift
+	ADDL         AX, R12                   // (s2 - d)*c1 + ((d + e) << qShift)
+	MOVL         R8, AX
+	IMULL        DX, AX                    // d * c0 (off critical path)
+	SUBL         AX, R12
+	ADDL         R12, BX                   // P
+	MOVL         R15, R12
+	SUBL         R13, R12                  // preShift = extShift - qShift
+	SHLXL        R12, BX, BX               // P << preShift
+	SHLXL        R12, DX, R12              // c0 << preShift
+	MOVL         R9, AX
+	IMULL        R12, AX                   // s3 * (c0 << preShift) (3 cyc)
+	ADDL         BX, AX                    // (4 cyc)
+	SARXL        R15, AX, AX               // AX = val_i (5-cycle critical path!)
+	MOVL         AX, (DI)
 
 	// 3. Branchless 2-lane adaptation for rc0, rc1.
-	VMOVD    R12, X8
-	VPSHUFD  $0x00, X8, X8
 	VPSRAD   $31, X8, X9            // negMask
 	VPAND    X4, X9, X10            // bias
 	VPSIGND  X8, X5, X11            // sgnE
-	VPADDD   X5, X9, X12
-	VPSUBD   X12, X8, X12
-	VPXORD   X9, X12, X12           // limitE
+	VPABSD   X8, X12
+	VPSUBD   X5, X12, X12           // limitE = |e| - 1 (exact for all int32 incl. 0 & MinInt32)
 	VPABSD   X7, X13
 	VPADDD   X10, X13, X13
 	VPSRLD   X3, X13, X13
@@ -198,6 +234,7 @@ after_adapt4:
 
 cold_tail4:
 	VMOVD AX, X15                   // save val_i
+	MOVL  (SI), R12
 	SARL  $31, R12                  // R12 = negMask (0 or -1; e != 0 guaranteed)
 	// Update c1 (R11) for s2 (R10):
 	MOVL  R10, AX
@@ -300,32 +337,35 @@ loop5:
 	VPADDD  X9, X8, X8
 	VMOVD   X8, BX
 
-	// 2. Fast GPR prediction for s3 (R10) + s4 (R9) -> val_i (AX).
-	MOVL  (SI), R12
-	MOVL  R10, AX
-	SUBL  R8, AX
-	IMULL R11, AX
-	ADDL  AX, BX
-	MOVL  R9, AX
-	SUBL  R8, AX
-	IMULL DX, AX
-	ADDL  BX, AX
-	LEAL  (R8)(R12*1), BX
-	SARXL R13, AX, AX
-	ADDL  BX, AX
-	SHLXL R15, AX, AX
-	SARXL R15, AX, AX
-	MOVL  AX, (DI)
+	// 2. Fast 5-cycle GPR prediction for s3 (R10) + s4 (R9) -> val_i (AX).
+	MOVL         R10, AX
+	SUBL         R8, AX
+	IMULL        R11, AX
+	MOVL         (SI), R12
+	VPBROADCASTD (SI), X8
+	ADDL         R8, R12
+	SHLXL        R13, R12, R12
+	ADDL         AX, R12
+	MOVL         R8, AX
+	IMULL        DX, AX
+	SUBL         AX, R12
+	ADDL         R12, BX
+	MOVL         R15, R12
+	SUBL         R13, R12
+	SHLXL        R12, BX, BX
+	SHLXL        R12, DX, R12
+	MOVL         R9, AX
+	IMULL        R12, AX
+	ADDL         BX, AX
+	SARXL        R15, AX, AX
+	MOVL         AX, (DI)
 
 	// 3. Branchless 3-lane adaptation for rc0, rc1, rc2.
-	VMOVD    R12, X8
-	VPSHUFD  $0x00, X8, X8
 	VPSRAD   $31, X8, X9
 	VPAND    X4, X9, X10
 	VPSIGND  X8, X5, X11
-	VPADDD   X5, X9, X12
-	VPSUBD   X12, X8, X12
-	VPXORD   X9, X12, X12           // limitE
+	VPABSD   X8, X12
+	VPSUBD   X5, X12, X12           // limitE
 	VPABSD   X7, X13
 	VPADDD   X10, X13, X13
 	VPSRLD   X3, X13, X13
@@ -361,6 +401,7 @@ after_adapt5:
 
 cold_tail5:
 	VMOVD   AX, X15
+	MOVL    (SI), R12
 	SARL    $31, R12
 	MOVL    R10, AX
 	SUBL    R8, AX                  // diff3 = s3 - d
@@ -458,47 +499,50 @@ loop6:
 	VPADDD  X9, X8, X8
 	VMOVD   X8, BX
 
-	// 2. Fast GPR prediction for s4 (R10) + s5 (R9) -> val_i (AX).
-	MOVL  (SI), R12                 // e
-	MOVL  R10, AX
-	SUBL  R8, AX                    // s4 - d
-	IMULL R11, AX
-	ADDL  AX, BX                    // p0..4 + qRound
-	MOVL  R9, AX
-	SUBL  R8, AX                    // s5 - d
-	IMULL DX, AX
-	ADDL  BX, AX                    // total sum
-	LEAL  (R8)(R12*1), BX           // d + e (parallel with SARXL!)
-	SARXL R13, AX, AX
-	ADDL  BX, AX
-	SHLXL R15, AX, AX
-	SARXL R15, AX, AX               // AX = val_i
-	MOVL  AX, (DI)
+	// 2. Fast 5-cycle GPR prediction for s4 (R10) + s5 (R9) -> val_i (AX).
+	MOVL         R10, AX
+	SUBL         R8, AX                    // s4 - d
+	IMULL        R11, AX                   // (s4 - d) * c1
+	MOVL         (SI), R12                 // e
+	VPBROADCASTD (SI), X8
+	ADDL         R8, R12                   // d + e
+	SHLXL        R13, R12, R12             // (d + e) << qShift
+	ADDL         AX, R12                   // (s4 - d)*c1 + ((d + e) << qShift)
+	MOVL         R8, AX
+	IMULL        DX, AX                    // d * c0 (off critical path)
+	SUBL         AX, R12
+	ADDL         R12, BX                   // P
+	MOVL         R15, R12
+	SUBL         R13, R12                  // preShift = extShift - qShift
+	SHLXL        R12, BX, BX               // P << preShift
+	SHLXL        R12, DX, R12              // c0 << preShift
+	MOVL         R9, AX
+	IMULL        R12, AX                   // s5 * (c0 << preShift) (3 cyc)
+	ADDL         BX, AX                    // (4 cyc)
+	SARXL        R15, AX, AX               // AX = val_i (5-cycle critical path!)
+	MOVL         AX, (DI)
 
-	// 3. Branchless 4-lane adaptation for rc0..rc3 ONLY (>99.5% of samples stop here!).
-	VMOVD    R12, X8
-	VPSHUFD  $0x00, X8, X8
+	// 3. Branchless 4-lane adaptation for rc0..rc3 (exact 1 XMM, zero masks!).
 	VPSRAD   $31, X8, X9            // negMask
 	VPAND    X4, X9, X10            // bias
 	VPSIGND  X8, X5, X11            // sgnE
-	VPADDD   X5, X9, X12
-	VPSUBD   X12, X8, X12
-	VPXORD   X9, X12, X12           // limitE
+	VPABSD   X8, X12
+	VPSUBD   X5, X12, X12           // limitE = |e| - 1
 	VPABSD   X7, X13
 	VPADDD   X10, X13, X13
 	VPSRLD   X3, X13, X13
-	VPMULLD  alacLPCWeights0<>(SB), X13, X13 // u0..u3
+	VPMULLD  alacLPCWeights0<>(SB), X13, X13 // [u0, u1, u2, u3]
 	VPSLLDQ  $4, X13, X14
 	VPADDD   X14, X13, X13
 	VPSLLDQ  $8, X13, X14
 	VPADDD   X14, X13, X13          // I0 = [u0, u0+u1, u0+u1+u2, S0]
 	VPSLLDQ  $4, X13, X14           // P0 = [0, u0, u0+u1, u0+u1+u2]
-	VPCMPGTD X12, X14, X14
-	VPSIGND  X7, X11, X15
+	VPCMPGTD X12, X14, X14          // inactive[0..3]
+	VPSIGND  X7, X11, X15           // delta[0..3]
 	VPANDN   X15, X14, X15
 	VPADDD   X15, X1, X1            // rc0..3 updated!
 
-	// Guard: if S0 <= limitE (~0.5% of samples), update c1 & c0 in cold_tail6.
+	// Guard: if S0 (I0[3]) <= limitE (~0.25%..1% of samples), update c1 & c0 in cold_tail6.
 	VPCMPGTD X12, X13, X14
 	VPTEST   alacLPCBit3<>(SB), X14
 	JZ       cold_tail6
@@ -518,6 +562,7 @@ after_adapt6:
 
 cold_tail6:
 	VMOVD   AX, X15
+	MOVL    (SI), R12
 	SARL    $31, R12
 	MOVL    R10, AX
 	SUBL    R8, AX                  // diff4 = s4 - d
@@ -623,33 +668,36 @@ loop8:
 	VPADDD  X11, X9, X9
 	VMOVD   X9, BX
 
-	// 2. Fast GPR prediction for s6 (R10) + s7 (R9) -> val_i (AX).
-	MOVL  (SI), R12
-	MOVL  R10, AX
-	SUBL  R8, AX
-	IMULL R11, AX
-	ADDL  AX, BX
-	MOVL  R9, AX
-	SUBL  R8, AX
-	IMULL DX, AX
-	ADDL  BX, AX
-	LEAL  (R8)(R12*1), BX
-	SARXL R13, AX, AX
-	ADDL  BX, AX
-	SHLXL R15, AX, AX
-	SARXL R15, AX, AX
-	MOVL  AX, (DI)
+	// 2. Fast 5-cycle GPR prediction for s6 (R10) + s7 (R9) -> val_i (AX).
+	MOVL         R10, AX
+	SUBL         R8, AX
+	IMULL        R11, AX
+	MOVL         (SI), R12
+	VPBROADCASTD (SI), X9
+	ADDL         R8, R12
+	SHLXL        R13, R12, R12
+	ADDL         AX, R12
+	MOVL         R8, AX
+	IMULL        DX, AX
+	SUBL         AX, R12
+	ADDL         R12, BX
+	MOVL         R15, R12
+	SUBL         R13, R12
+	SHLXL        R12, BX, BX
+	SHLXL        R12, DX, R12
+	MOVL         R9, AX
+	IMULL        R12, AX
+	ADDL         BX, AX
+	SARXL        R15, AX, AX
+	MOVL         AX, (DI)
 
 	// 3. Hot-path adaptation for rc0..rc3 ONLY.
-	VMOVD    R12, X9
-	VPSHUFD  $0x00, X9, X9
 	VPSRAD   $31, X9, X11           // negMask
 	VPAND    X6, X11, X12           // bias
 	VMOVDQU  alacLPCOnes<>(SB), X14
 	VPSIGND  X9, X14, X13           // sgnE
-	VPADDD   X14, X11, X14
-	VPSUBD   X14, X9, X14
-	VPXORD   X11, X14, X14          // limitE
+	VPABSD   X9, X15
+	VPSUBD   X14, X15, X14          // limitE
 	VPABSD   X8, X15
 	VPADDD   X12, X15, X15
 	VPSRLD   X5, X15, X15
@@ -813,32 +861,36 @@ loop10:
 	VPADDD  X11, X9, X9
 	VMOVD   X9, BX
 
-	MOVL  (SI), R12
-	MOVL  R10, AX
-	SUBL  R8, AX
-	IMULL R11, AX
-	ADDL  AX, BX
-	MOVL  R9, AX
-	SUBL  R8, AX
-	IMULL DX, AX
-	ADDL  BX, AX
-	LEAL  (R8)(R12*1), BX
-	SARXL R13, AX, AX
-	ADDL  BX, AX
-	SHLXL R15, AX, AX
-	SARXL R15, AX, AX
-	MOVL  AX, (DI)
+	// Fast 5-cycle GPR prediction for s8 (R10) + s9 (R9) -> val_i (AX).
+	MOVL         R10, AX
+	SUBL         R8, AX
+	IMULL        R11, AX
+	MOVL         (SI), R12
+	VPBROADCASTD (SI), X9
+	ADDL         R8, R12
+	SHLXL        R13, R12, R12
+	ADDL         AX, R12
+	MOVL         R8, AX
+	IMULL        DX, AX
+	SUBL         AX, R12
+	ADDL         R12, BX
+	MOVL         R15, R12
+	SUBL         R13, R12
+	SHLXL        R12, BX, BX
+	SHLXL        R12, DX, R12
+	MOVL         R9, AX
+	IMULL        R12, AX
+	ADDL         BX, AX
+	SARXL        R15, AX, AX
+	MOVL         AX, (DI)
 
 	// Hot-path adaptation for rc0..rc3 ONLY.
-	VMOVD    R12, X9
-	VPSHUFD  $0x00, X9, X9
 	VPSRAD   $31, X9, X11
 	VPAND    X6, X11, X12
 	VMOVDQU  alacLPCOnes<>(SB), X14
 	VPSIGND  X9, X14, X13
-	VPADDD   X14, X11, X14
-	VPSUBD   X14, X9, X14
-	VPXORD   X11, X14, X14          // limitE
+	VPABSD   X9, X15
+	VPSUBD   X14, X15, X14          // limitE
 	VPABSD   X8, X15
 	VPADDD   X12, X15, X15
 	VPSRLD   X5, X15, X15
@@ -1012,33 +1064,36 @@ loop12:
 	VPADDD  X11, X9, X9
 	VMOVD   X9, BX
 
-	// 2. Fast GPR prediction for s10 (R10) + s11 (R9) -> val_i (AX).
-	MOVL  (SI), R12
-	MOVL  R10, AX
-	SUBL  R8, AX
-	IMULL R11, AX
-	ADDL  AX, BX
-	MOVL  R9, AX
-	SUBL  R8, AX
-	IMULL DX, AX
-	ADDL  BX, AX
-	LEAL  (R8)(R12*1), BX
-	SARXL R13, AX, AX
-	ADDL  BX, AX
-	SHLXL R15, AX, AX
-	SARXL R15, AX, AX
-	MOVL  AX, (DI)
+	// 2. Fast 5-cycle GPR prediction for s10 (R10) + s11 (R9) -> val_i (AX).
+	MOVL         R10, AX
+	SUBL         R8, AX
+	IMULL        R11, AX
+	MOVL         (SI), R12
+	VPBROADCASTD (SI), X9
+	ADDL         R8, R12
+	SHLXL        R13, R12, R12
+	ADDL         AX, R12
+	MOVL         R8, AX
+	IMULL        DX, AX
+	SUBL         AX, R12
+	ADDL         R12, BX
+	MOVL         R15, R12
+	SUBL         R13, R12
+	SHLXL        R12, BX, BX
+	SHLXL        R12, DX, R12
+	MOVL         R9, AX
+	IMULL        R12, AX
+	ADDL         BX, AX
+	SARXL        R15, AX, AX
+	MOVL         AX, (DI)
 
 	// 3. Hot-path adaptation for rc0..rc3 ONLY.
-	VMOVD    R12, X9
-	VPSHUFD  $0x00, X9, X9
 	VPSRAD   $31, X9, X11
 	VPAND    16(SP), X11, X12       // bias
 	VMOVDQU  alacLPCOnes<>(SB), X14
 	VPSIGND  X9, X14, X13           // sgnE
-	VPADDD   X14, X11, X14
-	VPSUBD   X14, X9, X14
-	VPXORD   X11, X14, X14          // limitE
+	VPABSD   X9, X15
+	VPSUBD   X14, X15, X14          // limitE
 	VPABSD   X8, X15
 	VPADDD   X12, X15, X15
 	VPSRLD   0(SP), X15, X15
@@ -1158,4 +1213,345 @@ cold_done12:
 	JMP   after_adapt12
 
 done12:
+	RET
+
+// func alacLPCPredictStereo6AVX2(
+//     out0, out1, err0, err1, coef0, coef1 unsafe.Pointer,
+//     n int,
+//     q0, q1, extShift uint32,
+// )
+//
+// Dual-channel 256-bit AVX2 adaptive order-6 LPC kernel: executes channel 0
+// in the low 128-bit lane and channel 1 in the high 128-bit lane of every YMM
+// register simultaneously (handling independent q0, q1 via VPSRLVD), cutting
+// SIMD uops per sample nearly in half for stereo ALAC streams.
+//
+// Stack layout ($80-68, 16-byte aligned; 0..40 are read-only on hot path):
+//    0(SP) = c0_0,  4(SP) = c1_0
+//    8(SP) = c0_1, 12(SP) = c1_1
+//   16(SP) = q0,   20(SP) = q1
+//   24(SP) = pre0, 28(SP) = pre1
+//   32(SP) = extShift
+//   36(SP) = qMask0, 40(SP) = qMask1
+//   44(SP) = val0_save, 48(SP) = val1_save (cold path only)
+//   56(SP) = rem (int64 loop counter)
+//
+// GPR map:
+//   DI  = &out0[i], SI  = &out1[i]
+//   R8  = &err0[i], R9  = &err1[i]
+//   DX  = s5_0,     R10 = s4_0,    R13 = d0
+//   R11 = s5_1,     R12 = s4_1,    R15 = d1
+//   Scratch: AX, BX, CX
+TEXT ·alacLPCPredictStereo6AVX2(SB), NOSPLIT, $80-68
+	MOVQ n+48(FP), CX
+	SUBQ $7, CX
+	JLE  doneStereo6
+	MOVQ CX, 56(SP)
+
+	MOVQ out0+0(FP), DI
+	MOVQ out1+8(FP), SI
+	MOVQ err0+16(FP), R8
+	MOVQ err1+24(FP), R9
+	MOVQ coef0+32(FP), AX
+	MOVQ coef1+40(FP), BX
+
+	// Load and store scalar coefficients for ch0 and ch1.
+	MOVWLSX 0(AX), CX
+	MOVL    CX, 0(SP)                   // c0_0
+	MOVWLSX 2(AX), CX
+	MOVL    CX, 4(SP)                   // c1_0
+	MOVWLSX 0(BX), CX
+	MOVL    CX, 8(SP)                   // c0_1
+	MOVWLSX 2(BX), CX
+	MOVL    CX, 12(SP)                  // c1_1
+
+	// Build Y1 = [rc0_0..rc3_0 | rc0_1..rc3_1].
+	VMOVQ       4(AX), X1
+	VPSHUFLW    $0x1B, X1, X1
+	VPMOVSXWD   X1, X1
+	VMOVQ       4(BX), X10
+	VPSHUFLW    $0x1B, X10, X10
+	VPMOVSXWD   X10, X10
+	VINSERTI128 $1, X10, Y1, Y1
+
+	// Build q0, q1, pre0, pre1, extShift, Y3 (YqShift), Y4 (YqMask), Y5 (Yones), Y6 (YqRound).
+	MOVL        q0+56(FP), AX
+	MOVL        q1+60(FP), BX
+	MOVL        extShift+64(FP), CX
+	MOVL        AX, 16(SP)
+	MOVL        BX, 20(SP)
+	MOVL        CX, 32(SP)
+	MOVL        CX, DX
+	SUBL        AX, DX
+	MOVL        DX, 24(SP)              // pre0 = extShift - q0
+	SUBL        BX, CX
+	MOVL        CX, 28(SP)              // pre1 = extShift - q1
+
+	VMOVD       AX, X3
+	VPSHUFD     $0x00, X3, X3
+	VMOVD       BX, X10
+	VPSHUFD     $0x00, X10, X10
+	VINSERTI128 $1, X10, Y3, Y3         // Y3 = [q0×4 | q1×4]
+
+	MOVL        $1, CX
+	SHLXL       AX, CX, CX              // 1 << q0
+	LEAL        -1(CX), DX              // qMask0
+	SHRL        $1, CX                  // qRound0
+	MOVL        DX, 36(SP)
+	VMOVD       DX, X4
+	VPSHUFD     $0x00, X4, X4
+	VMOVD       CX, X6
+
+	MOVL        $1, CX
+	SHLXL       BX, CX, CX              // 1 << q1
+	LEAL        -1(CX), DX              // qMask1
+	SHRL        $1, CX                  // qRound1
+	MOVL        DX, 40(SP)
+	VMOVD       DX, X10
+	VPSHUFD     $0x00, X10, X10
+	VINSERTI128 $1, X10, Y4, Y4         // Y4 = [qMask0×4 | qMask1×4]
+	VMOVD       CX, X10
+	VINSERTI128 $1, X10, Y6, Y6         // Y6 = [qRound0,0,0,0 | qRound1,0,0,0]
+
+	VMOVDQU     alacLPCStereoOnes<>(SB), Y5
+
+	// Initialize sample windows Y0, Y2 and tail GPRs for ch0 & ch1.
+	MOVL        0(DI), R13              // d0
+	MOVL        0(SI), R15              // d1
+	VMOVD       R13, X2
+	VPSHUFD     $0x00, X2, X2
+	VMOVD       R15, X10
+	VPSHUFD     $0x00, X10, X10
+	VINSERTI128 $1, X10, Y2, Y2         // Y2 = [d0×4 | d1×4]
+
+	VMOVDQU     4(DI), X0               // out0[1..4]
+	VMOVDQU     4(SI), X10              // out1[1..4]
+	VINSERTI128 $1, X10, Y0, Y0         // Y0 = [s0_0..s3_0 | s0_1..s3_1]
+
+	MOVL        20(DI), R10             // s4_0
+	MOVL        24(DI), DX              // s5_0
+	MOVL        20(SI), R12             // s4_1
+	MOVL        24(SI), R11             // s5_1
+
+	ADDQ        $28, DI
+	ADDQ        $28, SI
+	ADDQ        $28, R8
+	ADDQ        $28, R9
+
+	PCALIGN $16
+loopStereo6:
+	// 1. Dual-channel 4-lane SIMD dot product + qRound.
+	VPSUBD       Y2, Y0, Y7             // [diff0[0..3] | diff1[0..3]]
+	VPMULLD      Y7, Y1, Y8             // [p0[0..3]    | p1[0..3]]
+	VPADDD       Y6, Y8, Y8
+	VPSHUFD      $0x4E, Y8, Y9
+	VPADDD       Y9, Y8, Y8
+	VPSHUFD      $0xB1, Y8, Y9
+	VPADDD       Y9, Y8, Y8             // lane 0 = dot0, lane 4 = dot1
+	VMOVD        X8, BX                 // BX = dot0
+	VEXTRACTI128 $1, Y8, X9             // X9[0] = dot1
+
+	// Broadcast e0, e1 into Y8 = [e0×4 | e1×4].
+	VPBROADCASTD (R8), X10
+	VPBROADCASTD (R9), X11
+	VINSERTI128  $1, X11, Y10, Y8
+
+	// 2a. Fast 7-cycle GPR prediction for ch0 -> AX = val0.
+	MOVL  (R8), AX                      // e0
+	ADDL  R13, AX                       // d0 + e0
+	MOVL  16(SP), CX                    // q0
+	SHLXL CX, AX, AX                    // (d0 + e0) << q0
+	ADDL  AX, BX                        // dot0 + ((d0 + e0) << q0)
+	MOVL  R10, AX
+	SUBL  R13, AX                       // s4_0 - d0
+	IMULL 4(SP), AX                     // (s4_0 - d0) * c1_0
+	ADDL  AX, BX
+	MOVL  DX, AX
+	SUBL  R13, AX                       // s5_0 - d0
+	IMULL 0(SP), AX                     // (s5_0 - d0) * c0_0
+	ADDL  BX, AX                        // sum0 + ((d0 + e0) << q0)
+	MOVL  24(SP), CX                    // pre0
+	SHLXL CX, AX, AX
+	MOVL  32(SP), CX                    // extShift
+	SARXL CX, AX, AX                    // AX = val0
+	MOVL  AX, (DI)
+
+	// 2b. Fast 7-cycle GPR prediction for ch1 -> BX = val1 (AX stays live!).
+	MOVL  (R9), BX                      // e1
+	ADDL  R15, BX                       // d1 + e1
+	MOVL  20(SP), CX                    // q1
+	SHLXL CX, BX, BX                    // (d1 + e1) << q1
+	MOVL  R12, CX
+	SUBL  R15, CX                       // s4_1 - d1
+	IMULL 12(SP), CX                    // (s4_1 - d1) * c1_1
+	ADDL  CX, BX
+	VMOVD X9, CX                        // dot1
+	ADDL  CX, BX
+	MOVL  R11, CX
+	SUBL  R15, CX                       // s5_1 - d1
+	IMULL 8(SP), CX                     // (s5_1 - d1) * c0_1
+	ADDL  CX, BX                        // sum1 + ((d1 + e1) << q1)
+	MOVL  28(SP), CX                    // pre1
+	SHLXL CX, BX, BX
+	MOVL  32(SP), CX                    // extShift
+	SARXL CX, BX, BX                    // BX = val1
+	MOVL  BX, (SI)
+
+	// 3. Dual-channel branchless 4-lane adaptation for rc0..rc3.
+	VPSRAD   $31, Y8, Y9                // negMask
+	VPAND    Y4, Y9, Y10                // bias
+	VPSIGND  Y8, Y5, Y11                // sgnE
+	VPABSD   Y8, Y12
+	VPSUBD   Y5, Y12, Y12               // limitE = |e| - 1
+	VPABSD   Y7, Y13
+	VPADDD   Y10, Y13, Y13
+	VPSRLVD  Y3, Y13, Y13               // step = (|diff| + bias) >> q
+	VPMULLD  alacLPCStereoWeights0<>(SB), Y13, Y13
+	VPSLLDQ  $4, Y13, Y14
+	VPADDD   Y14, Y13, Y13
+	VPSLLDQ  $8, Y13, Y14
+	VPADDD   Y14, Y13, Y13              // I0 = [u0..S0 | u0..S0]
+	VPSLLDQ  $4, Y13, Y14               // P0 = [0,u0.. | 0,u0..]
+	VPCMPGTD Y12, Y14, Y14              // inactive
+	VPSIGND  Y7, Y11, Y15               // delta
+	VPANDN   Y15, Y14, Y15
+	VPADDD   Y15, Y1, Y1                // rc0..3 updated for BOTH channels!
+
+	// Combined guard: jump to cold_tailStereo6 iff ch0 OR ch1 has S0 <= limitE.
+	VPCMPGTD Y12, Y13, Y14
+	VPANDN   alacLPCStereoBit3<>(SB), Y14, Y14
+	VPTEST   Y14, Y14
+	JNZ      cold_tailStereo6
+
+after_adaptStereo6:
+	MOVL        -24(DI), R13            // next d0 = out0[i-6]
+	MOVL        -24(SI), R15            // next d1 = out1[i-6]
+	VPSHUFD     $0x00, Y0, Y2           // next Yd = [s0_0×4 | s0_1×4]
+	VPSRLDQ     $4, Y0, Y0              // [s1_0, s2_0, s3_0, 0 | s1_1, s2_1, s3_1, 0]
+	VMOVD       R10, X10
+	VMOVD       R12, X11
+	VINSERTI128 $1, X11, Y10, Y10
+	VPSLLDQ     $12, Y10, Y10
+	VPOR        Y10, Y0, Y0             // [s1_0..s4_0 | s1_1..s4_1]
+	MOVL        DX, R10                 // next s4_0 = old s5_0
+	MOVL        AX, DX                  // next s5_0 = val0
+	MOVL        R11, R12                // next s4_1 = old s5_1
+	MOVL        BX, R11                 // next s5_1 = val1
+	ADDQ        $4, DI
+	ADDQ        $4, SI
+	ADDQ        $4, R8
+	ADDQ        $4, R9
+	DECQ        56(SP)
+	JNZ         loopStereo6
+	VZEROUPPER
+	RET
+
+cold_tailStereo6:
+	MOVL AX, 44(SP)                     // save val0
+	MOVL BX, 48(SP)                     // save val1
+
+	// --- Channel 0 cold tail ---
+	VPEXTRD $3, X13, AX                 // S0_0
+	VMOVD   X12, BX                     // limitE0
+	CMPL    AX, BX
+	JG      cold_ch1_Stereo6
+
+	MOVL  (R8), CX
+	SARL  $31, CX                       // negMask0
+	MOVL  R10, AX
+	SUBL  R13, AX                       // diff4_0
+	VMOVD AX, X14                       // save diff4_0
+	MOVL  AX, BX
+	NEGL  BX
+	SHRL  $31, BX
+	SHRL  $31, AX
+	SUBL  AX, BX                        // sign32(diff4_0)
+	XORL  CX, BX
+	SUBL  CX, BX                        // sgnE0 * sign32(diff4_0)
+	ADDL  BX, 4(SP)                     // c1_0 updated!
+
+	VMOVD   X14, AX                     // diff4_0
+	MOVL    AX, BX
+	SARL    $31, BX
+	XORL    BX, AX
+	SUBL    BX, AX                      // |diff4_0|
+	MOVL    36(SP), BX                  // qMask0
+	ANDL    CX, BX                      // bias0
+	ADDL    BX, AX
+	MOVL    16(SP), BX                  // q0
+	SHRXL   BX, AX, AX                  // step4_0
+	LEAL    (AX)(AX*4), AX              // * 5
+	VPEXTRD $3, X13, BX                 // S0_0
+	ADDL    BX, AX                      // P[5]_0
+	VMOVD   X12, BX                     // limitE0
+	CMPL    AX, BX
+	JG      cold_ch1_Stereo6
+
+	MOVL DX, AX
+	SUBL R13, AX                        // diff5_0
+	MOVL AX, BX
+	NEGL BX
+	SHRL $31, BX
+	SHRL $31, AX
+	SUBL AX, BX
+	XORL CX, BX
+	SUBL CX, BX
+	ADDL BX, 0(SP)                      // c0_0 updated!
+
+cold_ch1_Stereo6:
+	VEXTRACTI128 $1, Y13, X13           // high lane I0_1 (lane 3 = S0_1)
+	VEXTRACTI128 $1, Y12, X12           // high lane limitE1 (lane 0)
+	VPEXTRD      $3, X13, AX            // S0_1
+	VMOVD        X12, BX                // limitE1
+	CMPL         AX, BX
+	JG           cold_doneStereo6
+
+	MOVL  (R9), CX
+	SARL  $31, CX                       // negMask1
+	MOVL  R12, AX
+	SUBL  R15, AX                       // diff4_1
+	VMOVD AX, X14                       // save diff4_1
+	MOVL  AX, BX
+	NEGL  BX
+	SHRL  $31, BX
+	SHRL  $31, AX
+	SUBL  AX, BX
+	XORL  CX, BX
+	SUBL  CX, BX
+	ADDL  BX, 12(SP)                    // c1_1 updated!
+
+	VMOVD   X14, AX                     // diff4_1
+	MOVL    AX, BX
+	SARL    $31, BX
+	XORL    BX, AX
+	SUBL    BX, AX                      // |diff4_1|
+	MOVL    40(SP), BX                  // qMask1
+	ANDL    CX, BX                      // bias1
+	ADDL    BX, AX
+	MOVL    20(SP), BX                  // q1
+	SHRXL   BX, AX, AX                  // step4_1
+	LEAL    (AX)(AX*4), AX              // * 5
+	VPEXTRD $3, X13, BX                 // S0_1
+	ADDL    BX, AX                      // P[5]_1
+	VMOVD   X12, BX                     // limitE1
+	CMPL    AX, BX
+	JG      cold_doneStereo6
+
+	MOVL R11, AX
+	SUBL R15, AX                        // diff5_1
+	MOVL AX, BX
+	NEGL BX
+	SHRL $31, BX
+	SHRL $31, AX
+	SUBL AX, BX
+	XORL CX, BX
+	SUBL CX, BX
+	ADDL BX, 8(SP)                      // c0_1 updated!
+
+cold_doneStereo6:
+	MOVL 44(SP), AX                     // restore val0
+	MOVL 48(SP), BX                     // restore val1
+	JMP  after_adaptStereo6
+
+doneStereo6:
 	RET

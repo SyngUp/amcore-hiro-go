@@ -135,9 +135,9 @@ loop4:
 	// 3. Prepare scalar negMask (R16), bias (R17), sgnE (R19), limitE (R20).
 	ASRW  $31, R14, R16             // negMask (0 or -1)
 	ANDW  R7, R16, R17              // bias = negMask & qMask
-	NEGW  R14, R19
-	LSRW  $31, R19, R19
-	SUBW  R14>>31, R19, R19         // sgnE (+1, -1, 0)
+	CMPW  $0, R14
+	CSET  GT, R19
+	ADDW  R16, R19, R19             // sgnE (+1, -1, 0; exact for MinInt32)
 	SUBW  $1, R14, R20
 	SUBW  R16, R20, R20
 	EORW  R16, R20, R20             // limitE = (e<0 ? ~e : e-1)
@@ -279,9 +279,9 @@ loop5:
 
 	ASRW  $31, R14, R16
 	ANDW  R7, R16, R17
-	NEGW  R14, R19
-	LSRW  $31, R19, R19
-	SUBW  R14>>31, R19, R19
+	CMPW  $0, R14
+	CSET  GT, R19
+	ADDW  R16, R19, R19
 	SUBW  $1, R14, R20
 	SUBW  R16, R20, R20
 	EORW  R16, R20, R20
@@ -420,9 +420,9 @@ loop6:
 
 	ASRW  $31, R14, R16
 	ANDW  R7, R16, R17
-	NEGW  R14, R19
-	LSRW  $31, R19, R19
-	SUBW  R14>>31, R19, R19
+	CMPW  $0, R14
+	CSET  GT, R19
+	ADDW  R16, R19, R19
 	SUBW  $1, R14, R20
 	SUBW  R16, R20, R20
 	EORW  R16, R20, R20
@@ -576,9 +576,9 @@ loop8:
 
 	ASRW  $31, R14, R16
 	ANDW  R7, R16, R17
-	NEGW  R14, R19
-	LSRW  $31, R19, R19
-	SUBW  R14>>31, R19, R19
+	CMPW  $0, R14
+	CSET  GT, R19
+	ADDW  R16, R19, R19
 	SUBW  $1, R14, R20
 	SUBW  R16, R20, R20
 	EORW  R16, R20, R20
@@ -755,9 +755,9 @@ loop10:
 
 	ASRW  $31, R14, R16
 	ANDW  R7, R16, R17
-	NEGW  R14, R19
-	LSRW  $31, R19, R19
-	SUBW  R14>>31, R19, R19
+	CMPW  $0, R14
+	CSET  GT, R19
+	ADDW  R16, R19, R19
 	SUBW  $1, R14, R20
 	SUBW  R16, R20, R20
 	EORW  R16, R20, R20
@@ -954,9 +954,9 @@ loop12:
 
 	ASRW  $31, R14, R16
 	ANDW  R7, R16, R17
-	NEGW  R14, R19
-	LSRW  $31, R19, R19
-	SUBW  R14>>31, R19, R19
+	CMPW  $0, R14
+	CSET  GT, R19
+	ADDW  R16, R19, R19
 	SUBW  $1, R14, R20
 	SUBW  R16, R20, R20
 	EORW  R16, R20, R20
