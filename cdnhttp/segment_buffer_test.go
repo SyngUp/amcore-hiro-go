@@ -358,3 +358,79 @@ func TestSegmentedEarlyLastHedge(t *testing.T) {
 		})
 	}
 }
+
+// A new chunk must not restart the admission clock. Here the host finishes
+// sampling at 500 ms, before another chunk boundary is due.
+func TestSegmentedProbeSpansFastChunks(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const size = 64 << 10
+		const total = 4 * size
+		data := deterministicPayload(total)
+		body, writer := io.Pipe()
+		defer body.Close()
+		defer writer.Close()
+		started := time.Now()
+		sink := &memorySink{limit: total}
+		requests := make(chan string, 1)
+		tr := rangeTransfer{
+			dl: NewSegmentedDownloader(SegmentedOptions{PerTrack: 2, ChunkBytes: size, MinBytes: size, Hedge: HedgePolicy{Disabled: true}}),
+			client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if header := r.Header.Get("Range"); header != "" {
+					requests <- header
+					return &http.Response{
+						StatusCode:    http.StatusPartialContent,
+						Header:        http.Header{"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", 3*size, total-1, total)}},
+						ContentLength: size,
+						Body:          io.NopCloser(bytes.NewReader(data[3*size:])),
+					}, nil
+				}
+				time.Sleep(100 * time.Millisecond)
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        http.Header{"Accept-Ranges": {"bytes"}, "Etag": {`"fixture"`}, "Content-Length": {fmt.Sprint(total)}},
+					ContentLength: total,
+					Body:          body,
+				}, nil
+			})},
+			uri: "https://example.test/stream", sink: sink, allowSegments: true,
+			tryParallel: func(remaining, chunk int64, workers int) func() {
+				if time.Since(started) < 500*time.Millisecond {
+					return nil
+				}
+				return func() {}
+			},
+		}
+		done := make(chan error, 1)
+		go func() { done <- tr.attempt(t.Context()) }()
+		write := func(part []byte) {
+			t.Helper()
+			if _, err := writer.Write(part); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+		// Include 100 ms for headers, then two 150 ms chunks and
+		// another 100 ms of progress in the third chunk.
+		time.Sleep(250 * time.Millisecond)
+		write(data[:size])
+		time.Sleep(150 * time.Millisecond)
+		write(data[size : 2*size])
+		time.Sleep(100 * time.Millisecond)
+		write(data[2*size : 2*size+size/2])
+		want := fmt.Sprintf("bytes=%d-%d", 3*size, total-1)
+		select {
+		case got := <-requests:
+			if got != want {
+				t.Errorf("Range = %s, want %s", got, want)
+			}
+		default:
+			t.Fatal("missed the mid-chunk split at the first bandwidth sample")
+		}
+		write(data[2*size+size/2 : 3*size])
+		writer.Close()
+		if err := <-done; err != nil || !bytes.Equal(data, sink.buf.Bytes()) {
+			t.Fatalf("incorrect transfer: %v", err)
+		}
+	})
+}

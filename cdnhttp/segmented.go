@@ -654,6 +654,7 @@ type rangeTransfer struct {
 	onProgress      ProgressFunc
 	allowSegments   bool
 	allowEarly      func() bool
+	requestStart    time.Time
 	tryParallel     func(remaining, chunkBytes int64, workers int) func()
 	beforeBody      func(ResumeState) error
 	usedSegments    bool
@@ -755,6 +756,9 @@ func (t *rangeTransfer) attempt(ctx context.Context) error {
 		}
 	}
 
+	if t.tryParallel != nil {
+		t.requestStart = time.Now()
+	}
 	resp, err := t.client.Do(req)
 	if err != nil {
 		return errtext.Media(err)
@@ -1637,13 +1641,20 @@ func (t *rangeTransfer) readSegmented(
 			go runWorker(true)
 		}
 	}
+	// The host samples bandwidth across the entire request. Fast chunks
+	// can each finish inside a single sample window, so boundary probes
+	// must not reset the progress clock. Skip ticks missed during headers.
+	const probeInterval = 500 * time.Millisecond
+	lastProbe := t.requestStart
+	if lastProbe.IsZero() || segStart.Sub(lastProbe) >= probeInterval {
+		lastProbe = segStart
+	}
 	reachedEOF := false
 	for {
 		start, end := chunkBounds(primaryIdx)
 		tryParallel(total - start)
 		want := end - start + 1
 		chunkStart := time.Now()
-		lastProbe := chunkStart
 		var got int64
 		var written atomic.Int64
 		var lastData atomic.Int64
@@ -1693,9 +1704,7 @@ func (t *rangeTransfer) readSegmented(
 				written.Store(got)
 				lastData.Store(now.UnixNano())
 				progress.advance(primaryIdx, got)
-				// A slow first chunk may outlive the other downloads. Recheck
-				// admission on progress without a timer or a blocked waiter.
-				if parallelFrom < 0 && got < want && now.Sub(lastProbe) >= 500*time.Millisecond {
+				if parallelFrom < 0 && got < want && now.Sub(lastProbe) >= probeInterval {
 					lastProbe = now
 					tryParallel(total - start)
 				}
