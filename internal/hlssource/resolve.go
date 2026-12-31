@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/hls"
@@ -39,14 +40,27 @@ type Stream struct {
 	Keys    []string
 }
 
+// Timings accumulates caller wall time across sequential selections.
+type Timings struct {
+	CatalogMaster, DeviceManifest, DeviceMaster, MediaPlaylist time.Duration
+	CatalogHits                                                int
+}
+
+func elapsed(total *time.Duration, start time.Time) {
+	*total += time.Since(start)
+}
+
 type Options struct {
-	Catalog     string
-	Codec       string
-	HiRes       bool
-	Limits      hls.SelectOptions
-	FetchMaster func(context.Context, string) (string, error)
-	Device      func(context.Context) (string, error)
-	Invalidate  func(context.Context)
+	CatalogCache       *CatalogCache
+	Storefront, SongID string
+	Timings            *Timings
+	Catalog            string
+	Codec              string
+	HiRes              bool
+	Limits             hls.SelectOptions
+	FetchMaster        func(context.Context, string) (string, error)
+	Device             func(context.Context) (string, error)
+	Invalidate         func(context.Context)
 	// ConfirmMissing treats an explicit no-HLS dispatch (without prior
 	// fetch errors) as a cacheable codec miss instead of ErrNoManifest.
 	ConfirmMissing bool
@@ -101,6 +115,7 @@ func (o Options) needsDevice(set Set) bool {
 type resolver struct {
 	Options
 	failedMedia map[string]error
+	catalogHit  bool
 }
 
 func (r *resolver) accept(ctx context.Context, set Set) error {
@@ -124,6 +139,9 @@ func (r *resolver) accept(ctx context.Context, set Set) error {
 		return err
 	}
 	if err := r.consume(ctx, set, best); err != nil {
+		if set.MasterURL == strings.TrimSpace(r.Catalog) && ctx.Err() == nil {
+			r.CatalogCache.Forget(r.Storefront, r.SongID, set.MasterURL)
+		}
 		r.failedMedia[best.URI] = err
 		return err
 	}
@@ -131,6 +149,9 @@ func (r *resolver) accept(ctx context.Context, set Set) error {
 }
 
 func (r *resolver) consume(ctx context.Context, set Set, best hls.AudioVariant) error {
+	if r.Timings != nil {
+		defer elapsed(&r.Timings.MediaPlaylist, time.Now())
+	}
 	body, err := r.FetchMedia(ctx, best.URI)
 	if err != nil {
 		return fmt.Errorf("fetch %s %s media playlist: %w", set.Source, r.Codec, err)
@@ -165,7 +186,15 @@ func preferFailure(previous, err error) error {
 }
 
 func (r *resolver) refresh(ctx context.Context, err error) bool {
-	if r.Invalidate == nil || miss(err) || stopped(ctx, err) {
+	if r.Invalidate == nil || !refreshable(ctx, err) {
+		return false
+	}
+	r.Invalidate(ctx)
+	return r.Consume != nil && ctx.Err() == nil && schedule.EffectiveMaxRetries(ctx, 1) > 0
+}
+
+func refreshable(ctx context.Context, err error) bool {
+	if miss(err) || stopped(ctx, err) {
 		return false
 	}
 	// A network outage says nothing about the signed URL. Re-dispatching
@@ -176,8 +205,7 @@ func (r *resolver) refresh(ctx context.Context, err error) bool {
 		status.StatusCode == http.StatusRequestTimeout || status.StatusCode >= 500 {
 		return false
 	}
-	r.Invalidate(ctx)
-	return r.Consume != nil && ctx.Err() == nil && schedule.EffectiveMaxRetries(ctx, 1) > 0
+	return true
 }
 
 func Resolve(ctx context.Context, o Options) (Set, error) {
@@ -202,13 +230,24 @@ func (r *resolver) resolve(ctx context.Context) (Set, error) {
 	var catalogErr error
 	var deferred bool
 	if catalogURL != "" && !LegacyAsset(catalogURL) {
-		catalog, catalogErr = r.master(ctx, "catalog", catalogURL)
-		if catalogErr == nil {
+		for attempt := 0; ; attempt++ {
+			catalog, catalogErr = r.catalogMaster(ctx, catalogURL)
+			if catalogErr != nil {
+				break
+			}
 			deferred = r.needsDevice(catalog)
-			if !deferred {
-				if catalogErr = r.accept(ctx, catalog); catalogErr == nil {
-					return catalog, nil
-				}
+			if deferred {
+				break
+			}
+			if catalogErr = r.accept(ctx, catalog); catalogErr == nil {
+				return catalog, nil
+			}
+			// A cached master can point at a stale media URL. Re-read it
+			// once within the caller's retry cap. failedMedia prevents a
+			// duplicate GET if the refreshed variant URL is unchanged.
+			if attempt != 0 || !r.catalogHit || !refreshable(ctx, catalogErr) ||
+				schedule.EffectiveMaxRetries(ctx, 1) == 0 {
+				break
 			}
 		}
 		if stopped(ctx, catalogErr) {
@@ -223,7 +262,11 @@ func (r *resolver) resolve(ctx context.Context) (Set, error) {
 		if err := ctx.Err(); err != nil {
 			return Set{}, err
 		}
+		start := time.Now()
 		uri, err := r.Device(ctx)
+		if r.Timings != nil {
+			elapsed(&r.Timings.DeviceManifest, start)
+		}
 		noHLS = errors.Is(err, fairplay.ErrNoHLSPlaylist)
 		if err != nil && (!noHLS || stopped(ctx, err)) {
 			return Set{}, fmt.Errorf("request device m3u8: %w", err)
@@ -243,7 +286,11 @@ func (r *resolver) resolve(ctx context.Context) (Set, error) {
 			set, err = catalog, catalogErr
 			set.Source = "device"
 		} else {
+			start = time.Now()
 			set, err = r.master(ctx, "device", uri)
+			if r.Timings != nil {
+				elapsed(&r.Timings.DeviceMaster, start)
+			}
 		}
 		if err == nil {
 			err = r.accept(ctx, set)

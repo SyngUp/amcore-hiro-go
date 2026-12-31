@@ -108,3 +108,81 @@ func TestSegmentBufferLifetime(t *testing.T) {
 		})
 	}
 }
+
+// The primary can keep streaming without Range permits and split later.
+// Exercise a resumed prefix so the policy sees only bytes still outstanding.
+func TestSegmentedLateAdmission(t *testing.T) {
+	t.Parallel()
+	for _, cancelEarly := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			const size = 64 << 10
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			primaryCtx, stop := context.WithCancelCause(ctx)
+			defer stop(nil)
+			body, writer := io.Pipe()
+			defer writer.Close()
+			defer body.Close()
+			budget := NewByteBudget(size)
+			sink := &memorySink{}
+			_, _ = sink.Write(bytes.Repeat([]byte{1}, size))
+			var calls, releases, requests int
+			tr := rangeTransfer{
+				dl:  NewSegmentedDownloader(SegmentedOptions{PerTrack: 3, ChunkBytes: size, ByteBudget: budget, Hedge: HedgePolicy{Disabled: true}}),
+				uri: "https://example.test/stream", sink: sink,
+				tryParallel: func(remaining, chunk int64, workers int) func() {
+					calls++
+					if remaining != int64((4-calls)*size) || chunk != size || workers != 3-calls {
+						t.Errorf("boundary %d remaining=%d chunk=%d workers=%d", calls, remaining, chunk, workers)
+					}
+					if calls == 1 {
+						return nil
+					}
+					return func() {
+						releases++
+						if budget.Available() != size {
+							t.Error("released policy before draining buffered chunks")
+						}
+					}
+				},
+				client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					requests++
+					if got := r.Header.Get("Range"); got != fmt.Sprintf("bytes=%d-%d", 3*size, 4*size-1) {
+						return nil, fmt.Errorf("unexpected Range %s", got)
+					}
+					return &http.Response{StatusCode: 206, Header: http.Header{"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", 3*size, 4*size-1, 4*size)}}, ContentLength: size, Body: io.NopCloser(bytes.NewReader(bytes.Repeat([]byte{4}, size)))}, nil
+				})},
+			}
+			done := make(chan error, 1)
+			go func() { _, err := tr.readSegmented(ctx, primaryCtx, stop, body, size, 4*size, ""); done <- err }()
+			synctest.Wait()
+			if calls != 1 || requests != 0 {
+				t.Fatalf("issued Range before admission: calls=%d requests=%d", calls, requests)
+			}
+			if _, err := writer.Write(bytes.Repeat([]byte{2}, size)); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			if calls != 2 || requests != 1 || releases != 0 || budget.Available() != 0 {
+				t.Fatalf("late admission: calls=%d requests=%d releases=%d budget=%d", calls, requests, releases, budget.Available())
+			}
+			if cancelEarly {
+				cancel()
+				_ = writer.CloseWithError(context.Canceled)
+			} else if _, err := writer.Write(bytes.Repeat([]byte{3}, size)); err != nil {
+				t.Fatal(err)
+			}
+			err := <-done
+			if releases != 1 || (cancelEarly && !errors.Is(err, context.Canceled)) || (!cancelEarly && err != nil) {
+				t.Fatalf("releases=%d err=%v", releases, err)
+			}
+			if !cancelEarly {
+				for i := range 4 {
+					if !bytes.Equal(sink.buf.Bytes()[i*size:(i+1)*size], bytes.Repeat([]byte{byte(i + 1)}, size)) {
+						t.Fatalf("wrong payload in chunk %d", i)
+					}
+				}
+			}
+		})
+	}
+}

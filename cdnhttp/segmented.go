@@ -140,6 +140,17 @@ func (b *ByteBudget) Available() int64 {
 	return avail
 }
 
+// Waiting reports the number of outstanding requests queued for bytes.
+// It is for admission decisions only. Acquire still enforces the budget.
+func (b *ByteBudget) Waiting() int {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.waiters)
+}
+
 // TryAcquire reserves n bytes immediately if capacity is free and no waiter is
 // queued ahead. Oversized requests are clamped to b.Capacity().
 func (b *ByteBudget) TryAcquire(n int64) (int64, bool) {
@@ -335,6 +346,13 @@ type SegmentedOptions struct {
 
 // DownloadOptions configures a single [SegmentedDownloader.DownloadToFile] call.
 type DownloadOptions struct {
+	// TryParallel optionally admits a group of extra Range workers. Called
+	// without locks at chunk boundaries and on slow primary progress.
+	// Return nil without blocking to keep streaming the primary and retry at
+	// a later opportunity. Remaining includes the current chunk. A non-nil
+	// release runs once after workers drain, including on error or
+	// cancellation. Nil policy admits immediately.
+	TryParallel func(remaining, chunkBytes int64, workers int) (release func())
 	// MetaPath overrides the sidecar ResumeState JSON path (defaults to destPath+".json").
 	MetaPath string
 	// OnProgress optionally receives monotonic byte progress updates.
@@ -523,6 +541,7 @@ func (d *SegmentedDownloader) DownloadToFile(ctx context.Context, rawURL, destPa
 		requireComplete: true,
 		onProgress:      opts.OnProgress,
 		allowSegments:   d.perTrack > 1,
+		tryParallel:     opts.TryParallel,
 		beforeBody: func(meta ResumeState) error {
 			if err := sink.open(); err != nil {
 				return err
@@ -628,6 +647,7 @@ type rangeTransfer struct {
 	requireComplete bool
 	onProgress      ProgressFunc
 	allowSegments   bool
+	tryParallel     func(remaining, chunkBytes int64, workers int) func()
 	beforeBody      func(ResumeState) error
 	usedSegments    bool
 	lastStats       *segmentTransferStats
@@ -1162,9 +1182,18 @@ func (t *rangeTransfer) readSegmented(
 	memBudget := t.dl.byteBudget
 	logger := t.dl.logger
 	policy := t.dl.hedge.withDefaults()
+	parallelFrom := -1
+	var releaseParallel func()
+	var connWait, budgetWait atomic.Int64
+	trace := logger != nil && logger.Enabled(parentCtx, slog.LevelDebug)
+	defer func() {
+		if releaseParallel != nil {
+			releaseParallel()
+		}
+	}()
 
 	defer func() {
-		if logger != nil && logger.Enabled(parentCtx, slog.LevelDebug) {
+		if trace {
 			stats.mu.Lock()
 			slowestIdx := stats.slowestChunkIdx
 			slowestMS := stats.slowestChunkDur.Milliseconds()
@@ -1178,6 +1207,9 @@ func (t *rangeTransfer) readSegmented(
 				"bytes", remaining,
 				"chunks", numChunks,
 				"chunk_bytes", chunkSize,
+				"parallel_from_chunk", parallelFrom,
+				"worker_conn_wait_ms", time.Duration(connWait.Load()).Milliseconds(),
+				"worker_budget_wait_ms", time.Duration(budgetWait.Load()).Milliseconds(),
 				"duration_ms", time.Since(segStart).Milliseconds(),
 				"slowest_chunk_idx", slowestIdx,
 				"slowest_chunk_ms", slowestMS,
@@ -1284,6 +1316,17 @@ func (t *rangeTransfer) readSegmented(
 		mu.Unlock()
 	}()
 
+	// These are cumulative worker waits. They can overlap one another and
+	// the primary stream, so keep them separate from transfer wall time.
+	waitBudget := func(n int64) (int64, error) {
+		if !trace {
+			return memBudget.Acquire(segCtx, n)
+		}
+		start := time.Now()
+		held, err := memBudget.Acquire(segCtx, n)
+		budgetWait.Add(int64(time.Since(start)))
+		return held, err
+	}
 	runWorker := func(needsExtraConn bool) {
 		defer wg.Done()
 		var carriedBudget int64
@@ -1335,7 +1378,14 @@ func (t *rangeTransfer) readSegmented(
 			var releaseConn func()
 			if needsExtraConn && extraConns != nil {
 				var acqErr error
+				var start time.Time
+				if trace {
+					start = time.Now()
+				}
 				releaseConn, acqErr = extraConns.Acquire(segCtx)
+				if trace {
+					connWait.Add(int64(time.Since(start)))
+				}
 				if acqErr != nil {
 					releaseCarried()
 					return
@@ -1383,7 +1433,7 @@ func (t *rangeTransfer) readSegmented(
 							if releaseConn != nil {
 								releaseConn()
 							}
-							waitHeld, acqErr := memBudget.Acquire(segCtx, probeLen)
+							waitHeld, acqErr := waitBudget(probeLen)
 							if acqErr != nil {
 								return
 							}
@@ -1404,7 +1454,7 @@ func (t *rangeTransfer) readSegmented(
 								releaseConn()
 							}
 							releaseCarried()
-							waitHeld, acqErr := memBudget.Acquire(segCtx, probeLen)
+							waitHeld, acqErr := waitBudget(probeLen)
 							if acqErr != nil {
 								return
 							}
@@ -1488,11 +1538,6 @@ func (t *rangeTransfer) readSegmented(
 		}
 	}
 
-	extraWorkers := min(t.dl.perTrack-1, numChunks-1)
-	for range extraWorkers {
-		wg.Add(1)
-		go runWorker(true)
-	}
 	wg.Add(1)
 	go runWorker(false)
 
@@ -1518,11 +1563,30 @@ func (t *rangeTransfer) readSegmented(
 
 	buf := make([]byte, transferBufferBytes)
 	primaryIdx := 0
+	tryParallel := func(remaining int64) {
+		if parallelFrom >= 0 || primaryIdx+1 >= numChunks {
+			return
+		}
+		workers := min(t.dl.perTrack-1, numChunks-primaryIdx-1)
+		if t.tryParallel != nil {
+			releaseParallel = t.tryParallel(remaining, chunkSize, workers)
+			if releaseParallel == nil {
+				return
+			}
+		}
+		parallelFrom = primaryIdx
+		for range workers {
+			wg.Add(1)
+			go runWorker(true)
+		}
+	}
 	reachedEOF := false
 	for {
 		start, end := chunkBounds(primaryIdx)
+		tryParallel(total - start)
 		want := end - start + 1
 		chunkStart := time.Now()
+		lastProbe := chunkStart
 		var got int64
 		var written atomic.Int64
 		var lastData atomic.Int64
@@ -1572,6 +1636,12 @@ func (t *rangeTransfer) readSegmented(
 				written.Store(got)
 				lastData.Store(now.UnixNano())
 				progress.advance(primaryIdx, got)
+				// A slow first chunk may outlive the other downloads. Recheck
+				// admission on progress without a timer or a blocked waiter.
+				if parallelFrom < 0 && got < want && now.Sub(lastProbe) >= 500*time.Millisecond {
+					lastProbe = now
+					tryParallel(total - start)
+				}
 			}
 			if readErr == io.EOF {
 				reachedEOF = true
