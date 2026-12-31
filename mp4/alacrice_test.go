@@ -1,11 +1,49 @@
 package mp4
 
 import (
+	"encoding/binary"
 	"math/rand/v2"
 	"os/exec"
 	"testing"
 	"unsafe"
 )
+
+func TestALACRiceRollingWindow(t *testing.T) {
+	// Start at bit 7. An eight-one prefix + stop bit + 14-bit suffix
+	// followed by a 25-bit escape uses the last bit of the first load.
+	var buf [24]byte
+	binary.BigEndian.PutUint64(buf[:], 0xff<<49|2<<34|0x1ff<<25|0x1235)
+	ptr := unsafe.Pointer(&buf[0])
+	pos, rem, hist, zero := skipALACRiceHot(ptr, 7, 32, 3, 25, 14, 1<<23, 40)
+	// The first value saturates the history. The second leaves pos past
+	// fastBitLimit, so the scanner must return without another load.
+	wantHist := alacRiceHistory(0xffff, 0x1235, 40, false)
+	if pos != 64 || rem != 1 || hist != wantHist || zero {
+		t.Fatalf("at window end: pos=%d rem=%d history=%d zero=%t, want 64 1 %d false", pos, rem, hist, zero, wantHist)
+	}
+
+	// At both sides of the short-suffix cutoff, 0 and 1 consume one
+	// fewer bit than 2. The unused bit is the next code's first bit.
+	for _, k := range []int{1, 5, 6, 14} {
+		for _, suffix := range []uint64{0, 1, 2} {
+			if k == 1 && suffix == 2 {
+				continue
+			}
+			binary.BigEndian.PutUint64(buf[8:], suffix<<(63-k)|0x5a5a5a5a)
+			for _, mult := range []uint32{40, 70} {
+				for _, start := range []int{7, 64} {
+					const limit = (len(buf) - 8) * 8
+					p, r, h, z := skipALACRiceHotPureGo(ptr, start, limit, 8, 25, k, 1<<23, mult)
+					gotP, gotR, gotH, gotZ := skipALACRiceHot(ptr, start, limit, 8, 25, k, 1<<23, mult)
+					if gotP != p || gotR != r || gotH != h || gotZ != z {
+						t.Fatalf("start=%d k=%d suffix=%d mult=%d: got %d %d %d %t, want %d %d %d %t",
+							start, k, suffix, mult, gotP, gotR, gotH, gotZ, p, r, h, z)
+					}
+				}
+			}
+		}
+	}
+}
 
 func TestALACRiceHotAsmParityExhaustive(t *testing.T) {
 	rng := rand.New(rand.NewPCG(20261207, 1337))

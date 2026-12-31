@@ -19,12 +19,9 @@ TEXT ·alacCPUID(SB), NOSPLIT, $0-24
 //     history, riceMult uint32,
 // ) (outPos, outRem int, outHistory uint32, zeroRun bool)
 //
-// 2x-unrolled BMI2 + LZCNT + MOVBE scalar kernel.
-// When limit <= 14 && bps <= 25 (100% of standard 16-bit and 24-bit ALAC),
-// a single 64-bit load (>= 57 valid bits) is mathematically guaranteed to hold
-// two consecutive samples (normal sample 1 <= 23 bits leaves >= 34 bits >=
-// 9+bps), halving L1 loads with zero refill branch mispredictions and
-// overlapping sample 3's load with sample 2's multiply.
+// Rolling 64-bit window. Each iteration reads at the current byte for
+// use by the following sample, overlapping load latency with parsing.
+// The scalar loop below handles wider formats.
 //
 // Key algebraic identities (bit-exact for all uint32 history and riceMult):
 //  1. (uint64(history) + 1536) has MSB at msb((history>>9)+3)+9, so
@@ -61,248 +58,161 @@ TEXT ·skipALACRiceHotAsm(SB), NOSPLIT, $0-77
 	MOVL $54, R11
 	SUBL AX, R11
 
-	// Use 2x-unrolled loop2 when limit <= 14 && bps <= 25 && rem >= 2.
+	// After a normal code the same 64-bit word covers the next code,
+	// including an escape: 7 unaligned bits + (9+14) + (9+25) = 64.
+	// Wider formats still use a fresh load for every sample.
 	CMPQ AX, $14
 	JG   loop1
-	MOVQ bps+32(FP), CX
-	CMPQ CX, $25
+	CMPQ bps+32(FP), $25
 	JG   loop1
-	CMPQ DI, $2
-	JL   loop1
 
-	PCALIGN $16
-loop2:
-	// ======================== SAMPLE 1 (from memory) ========================
-	LEAQ   1536(DX), AX
-	LZCNTQ AX, R13                // R13 = lz1 in [31, 53]
-
-	MOVQ   SI, AX
-	SARQ   $3, AX
+reload:
+	MOVQ   SI, CX
+	SHRQ   $3, CX
+	MOVBEQ (R8)(CX*1), R12
 	MOVQ   SI, CX
 	ANDL   $7, CX
-	MOVBEQ (R8)(AX*1), BX         // BX = raw big-endian uint64
-	LEAL   1(CX), R12             // R12 = bitOff + 1
-	SHLXQ  CX, BX, AX             // AX = w = raw << bitOff
-	SHLXQ  R12, BX, R12           // R12 = w1 = raw << (bitOff + 1)
-	NOTQ   AX
-	LZCNTQ AX, R15                // R15 = ones1
+	SHLXQ  CX, R12, R12
 
-	CMPQ R15, $8
-	JG   escape1
-
-	// decay_adj1 = decay - (ones1 + 1) * riceMult
-	MOVL  DX, AX
-	IMULL R10, AX
-	SHRL  $9, AX
-	SUBL  AX, DX
-	LEAL  1(R15), BX
-	IMULL R10, BX
-	SUBL  BX, DX
-
-	CMPL R13, R11
-	JL   clamp_k1
-
-after_k1:
-	LEAL  10(R13), AX             // AX = 64 - k1
-	MOVL  $54, CX
-	SUBL  R13, CX                 // CX = k1
-
-	// Advance pos1: (pos + 1 + k1) + ones1 — only 1 cycle after ones1.
-	LEAQ  1(SI)(CX*1), SI
-	ADDQ  R15, SI
-
-	// Extract suffix1 and shift R12 to w2 = w << (ones1 + 1 + k1).
-	SHLXQ R15, R12, R12           // R12 = w << (ones1 + 1)
-	SHRXQ AX, R12, AX             // AX  = suffix1
-	SHLXQ CX, R12, R12            // R12 = w2 (>= 34 valid bits)
-
-	SHLXL CX, R15, BX             // BX  = ones1 << k1
-	ADDL  AX, BX                  // BX  = x_plus1
-
-	CMPL AX, $1
-	JBE  suffix_small1
-
-	MOVL  BX, CX
-	IMULL R10, BX
-	SUBL  R15, CX
-	DECL  CX                      // CX = x1
-	ADDL  BX, DX                  // DX = history1
-	CMPL  CX, $0xffff
-	JA    sat_hist1
-
-after_hist1:
-	// rem >= 2 here, so history1 < 128 immediately triggers zero-run return.
-	CMPL DX, $128
-	JB   ret_zero_run
-	DECQ DI
-	CMPQ SI, R9
-	JG   done_normal
-
-	// ======================== SAMPLE 2 (in-register R12) ========================
-	// R12 = w2 (>= 34 valid bits), DX = history1, SI = pos1, DI >= 1.
+	PCALIGN $32
+rolling:
+	// R12 already starts at pos. Load the word for the next iteration
+	// at the current byte (pos <= fastBitLimit), in parallel with CLZ.
+	MOVQ   SI, CX
+	SHRQ   $3, CX
+	MOVBEQ (R8)(CX*1), BX
 	LEAQ   1536(DX), AX
-	LZCNTQ AX, R13                // R13 = lz2 in [31, 53]
-
+	LZCNTQ AX, R13
 	MOVQ   R12, AX
 	NOTQ   AX
-	LZCNTQ AX, R15                // R15 = ones2
+	LZCNTQ AX, R15
+	CMPQ   R15, $8
+	JG     escape
 
-	CMPQ R15, $8
-	JG   escape2
-
-	// decay_adj2 = decay - (ones2 + 1) * riceMult
+	// Pull (ones+1)*riceMult out of the history update. The suffix
+	// and quotient below use the same shift lz = 54 - k.
 	MOVL  DX, AX
 	IMULL R10, AX
 	SHRL  $9, AX
 	SUBL  AX, DX
-	LEAL  1(R15), BX
-	IMULL R10, BX
-	SUBL  BX, DX
+	LEAL  1(R15), AX
+	SHLXQ AX, R12, R12
+	SHRQ  $10, R12
+	IMULL R10, AX
+	SUBL  AX, DX
+	CMPL  R13, R11
+	JL    clamp_k
 
-	// Prepare lz2-independent operands (ones2 is ready before lz2):
-	//   AX = (w2 << (ones2 + 1)) >> 10
-	//   CX = uint64(ones2) << 54
-	LEAL  1(R15), BX
-	SHLXQ BX, R12, AX
-	SHRQ  $10, AX
+after_k:
 	MOVQ  R15, CX
 	SHLQ  $54, CX
+	MOVQ  SI, AX
+	ANDQ  $-8, AX                 // bit address of the start of BX
+	LEAQ  55(SI)(R15*1), SI
+	SUBQ  R13, SI                 // pos += ones + 1 + k
+	SHRXQ R13, R12, R12           // suffix
+	SHRXQ R13, CX, CX
+	ADDL  R12, CX                 // (ones << k) + suffix
 
-	CMPL R13, R11
-	JL   clamp_k2
+	// Short suffixes are frequent for k <= 5. Avoid branching on the
+	// data there. For larger k the full-length case is predictable.
+	CMPL R13, $49
+	JGE  small_k
+	CMPL R12, $1
+	JBE  short_suffix
 
-after_k2:
-	// Advance pos2: pos1 + ones2 + 55 - lz2 (only 1 cycle after lz2).
-	LEAQ  55(SI), SI
-	ADDQ  R15, SI
-	SUBQ  R13, SI
+advance:
+	NEGQ  AX
+	ADDQ  SI, AX
+	SHLXQ AX, BX, R12             // retain the unconsumed bits
+	MOVL  CX, AX
+	SUBL  R15, AX
+	DECL  AX                      // x = CX - (ones + 1)
 
-	// Direct SHRXQ by lz2 (no 54-lz2 / 10+lz2 on critical path).
-	SHRXQ R13, AX, AX             // AX = suffix2
-	SHRXQ R13, CX, BX             // BX = ones2 << k2
-	ADDL  AX, BX                  // BX = x_plus2
+	// Shorten the loop-carried history dependency for the common
+	// multiplier 40. Both paths use uint32 arithmetic.
+	CMPL R10, $40
+	JNE  multiply
+	LEAL (CX)(CX*4), BX
+	LEAL (DX)(BX*8), DX
 
-	CMPL AX, $1
-	JBE  suffix_small2
-
-	MOVL  BX, CX
-	IMULL R10, BX
-	SUBL  R15, CX
-	DECL  CX                      // CX = x2
-	ADDL  BX, DX                  // DX = history2
-	CMPL  CX, $0xffff
-	JA    sat_hist2
-
-after_hist2:
+check_sat:
+	CMPL AX, $0xffff
+	JA   saturate
+after_hist:
 	CMPL DX, $128
-	JB   check_zero_run2
-
-next_iter2:
+	JB   check_zero_run
+next:
 	DECQ DI
 	JLE  done_normal
 	CMPQ SI, R9
-	JG   done_normal
-	CMPQ DI, $2
-	JGE  loop2
-	JMP  loop1
+	JLE  rolling
+	JMP  done_normal
 
-clamp_k1:
-	MOVL R11, R13
-	JMP  after_k1
-
-clamp_k2:
-	MOVL R11, R13
-	JMP  after_k2
-
-sat_hist1:
-	MOVL $0xffff, DX
-	JMP  after_hist1
-
-sat_hist2:
-	MOVL $0xffff, DX
-	JMP  after_hist2
-
-suffix_small1:
-	DECQ  SI
-	SUBL  AX, BX                  // BX = ones1 << k1
-	SUBL  R15, BX                 // BX = x1
-	LEAL  1(R15), AX
-	IMULL R10, AX
-	ADDL  AX, DX                  // DX = decay1
-	CMPL  BX, $0xffff
-	JA    sat_hist1_reload
-	IMULL R10, BX
-	ADDL  BX, DX
-
-after_hist1_reload:
-	CMPL DX, $128
-	JB   ret_zero_run
-	DECQ DI
-	CMPQ SI, R9
-	JG   done_normal
-	CMPQ DI, $2
-	JGE  loop2
-	JMP  loop1
-
-sat_hist1_reload:
-	MOVL $0xffff, DX
-	JMP  after_hist1_reload
-
-escape1:
-	MOVL  DX, AX
-	IMULL R10, AX
-	SHRL  $9, AX
-	SUBL  AX, DX
-	ADDL  $9, CX
-	SHLXQ CX, BX, BX
-	MOVQ  bps+32(FP), AX
-	MOVL  $64, CX
-	SUBL  AX, CX
-	SHRXQ CX, BX, BX              // BX = x1
-	LEAQ  9(SI)(AX*1), SI
-	CMPL  BX, $0xffff
-	JA    sat_hist1_reload
-	IMULL R10, BX
-	ADDL  BX, DX
-	JMP   after_hist1_reload
-
-suffix_small2:
-	DECQ  SI
-	SUBL  AX, BX                  // BX = ones2 << k2
-	SUBL  R15, BX                 // BX = x2
-	LEAL  1(R15), AX
-	IMULL R10, AX
-	ADDL  AX, DX                  // DX = decay2
-	CMPL  BX, $0xffff
-	JA    sat_hist2
-	IMULL R10, BX
-	ADDL  BX, DX
-	JMP   after_hist2
-
-escape2:
-	MOVL  DX, AX
-	IMULL R10, AX
-	SHRL  $9, AX
-	SUBL  AX, DX
-	MOVQ  R12, BX
-	SHLQ  $9, BX
-	MOVQ  bps+32(FP), AX
-	MOVL  $64, CX
-	SUBL  AX, CX
-	SHRXQ CX, BX, BX              // BX = x2
-	LEAQ  9(SI)(AX*1), SI
-	CMPL  BX, $0xffff
-	JA    sat_hist2
-	IMULL R10, BX
-	ADDL  BX, DX
-	JMP   after_hist2
-
-check_zero_run2:
+check_zero_run:
 	CMPQ DI, $1
-	JLE  next_iter2
-	JMP  ret_zero_run
+	JG   ret_zero_run
+	JMP  next
 
-	// ======================== 1x SCALAR LOOP (tail / bps>25 / limit>14) ========================
+multiply:
+	IMULL R10, CX
+	ADDL  CX, DX
+	JMP   check_sat
+
+clamp_k:
+	MOVL R11, R13
+	JMP  after_k
+
+saturate:
+	MOVL $0xffff, DX
+	JMP  after_hist
+
+small_k:
+	CMPL R12, $2
+	SBBQ $0, SI                   // suffix < 2 consumes one fewer bit
+	CMPL R12, $1
+	ADCL $0, CX                   // use max(1, suffix) for the value
+	JMP  advance
+
+short_suffix:
+	DECQ SI
+	SUBL R12, CX
+	INCL CX
+	JMP  advance
+
+escape:
+	// An escape can consume 34 bits. Start over at its end instead
+	// of assuming that BX also contains the following code.
+	MOVL  DX, AX
+	IMULL R10, AX
+	SHRL  $9, AX
+	SUBL  AX, DX
+	SHLQ  $9, R12
+	MOVQ  bps+32(FP), AX
+	MOVL  $64, CX
+	SUBL  AX, CX
+	SHRXQ CX, R12, BX
+	LEAQ  9(SI)(AX*1), SI
+	CMPL  BX, $0xffff
+	JA    escape_sat
+	IMULL R10, BX
+	ADDL  BX, DX
+	CMPL  DX, $128
+	JAE   escape_next
+	CMPQ  DI, $1
+	JG    ret_zero_run
+	JMP   escape_next
+
+escape_sat:
+	MOVL $0xffff, DX
+escape_next:
+	DECQ DI
+	JLE  done_normal
+	CMPQ SI, R9
+	JLE  reload
+	JMP  done_normal
+
+	// Scalar loop for bps > 25 or limit > 14.
 	PCALIGN $16
 loop1:
 	LEAQ   1536(DX), AX
