@@ -201,3 +201,160 @@ func TestSegmentedLateAdmission(t *testing.T) {
 		})
 	}
 }
+
+// A primary can keep claiming contiguous chunks while optional workers are
+// queued elsewhere. Their reservations become useless on the last claim,
+// even if the final body read is still blocked.
+func TestSegmentedLastClaimRetiresWaiters(t *testing.T) {
+	t.Parallel()
+	for _, resource := range []string{"memory", "connection"} {
+		t.Run(resource, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				const size = 64 << 10
+				budget := NewByteBudget(size)
+				dl := NewSegmentedDownloader(SegmentedOptions{PerTrack: 3, ChunkBytes: size, ByteBudget: budget, Hedge: HedgePolicy{Disabled: true}})
+				if resource == "memory" {
+					held, _ := budget.TryAcquire(size)
+					defer budget.Release(held)
+				} else {
+					for range dl.extraConns.Limit() {
+						release, _ := dl.extraConns.TryAcquire()
+						defer release()
+					}
+				}
+				ctx, cancel := context.WithCancelCause(t.Context())
+				defer cancel(nil)
+				body, writer := io.Pipe()
+				defer body.Close()
+				defer writer.Close()
+				sink := &memorySink{limit: 3 * size}
+				tr := rangeTransfer{dl: dl, sink: sink}
+				done := make(chan error, 1)
+				go func() { _, err := tr.readSegmented(ctx, ctx, cancel, body, 0, 3*size, ""); done <- err }()
+				queued := func() int {
+					if resource == "memory" {
+						return budget.Waiting()
+					}
+					return dl.extraConns.Load() - dl.extraConns.Limit()
+				}
+				synctest.Wait()
+				if queued() != 2 {
+					t.Fatalf("queued before streaming: %d", queued())
+				}
+				chunk := bytes.Repeat([]byte{3}, size)
+				for i := range 3 {
+					if _, err := writer.Write(chunk); err != nil {
+						t.Fatal(err)
+					}
+					synctest.Wait()
+					if i == 1 && queued() != 0 {
+						t.Errorf("last chunk still has %d idle %s waiters", queued(), resource)
+					}
+				}
+				writer.Close()
+				if err := <-done; err != nil || !bytes.Equal(sink.buf.Bytes(), bytes.Repeat(chunk, 3)) {
+					t.Fatalf("primary failed: %v", err)
+				}
+			})
+		})
+	}
+}
+
+// Chunk 2 stalls after a prefix while chunk 3 is already buffered. A clean
+// batch can hedge the suffix sooner, but the existing permit still gates it.
+func TestSegmentedEarlyLastHedge(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"default", "denied", "early", "busy", "retry", "two outstanding"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				const size, prefix = 512 << 10, 64 << 10
+				payload := deterministicPayload(4 * size)
+				ctx, cancel := context.WithCancelCause(t.Context())
+				defer cancel(nil)
+				body, primary := io.Pipe()
+				defer primary.Close()
+				defer body.Close()
+				stuck, writer := io.Pipe()
+				defer writer.Close()
+				defer stuck.Close()
+				dl := NewSegmentedDownloader(SegmentedOptions{PerTrack: 4, ChunkBytes: size})
+				sink := &memorySink{limit: int64(len(payload))}
+				started := time.Now()
+				hedged := make(chan time.Duration, 4)
+				tr := rangeTransfer{dl: dl, uri: "https://example.test/stream", sink: sink,
+					client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						var start, end int
+						if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err != nil {
+							return nil, err
+						}
+						if start%size != 0 {
+							if start != 2*size+prefix || end != 3*size-1 {
+								return nil, fmt.Errorf("unexpected suffix %d-%d", start, end)
+							}
+							hedged <- time.Since(started)
+						}
+						time.Sleep(250 * time.Millisecond)
+						if mode == "two outstanding" && start == 3*size {
+							time.Sleep(2 * time.Second)
+						}
+						var reader io.Reader = bytes.NewReader(payload[start : end+1])
+						if start == 2*size {
+							reader = io.MultiReader(io.LimitReader(reader, prefix), stuck)
+							context.AfterFunc(r.Context(), func() { writer.CloseWithError(r.Context().Err()) })
+						}
+						return &http.Response{StatusCode: 206, Header: http.Header{"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload))}}, ContentLength: int64(end - start + 1), Body: io.NopCloser(reader)}, nil
+					})}}
+				if mode != "default" {
+					tr.allowEarly = func() bool { return mode != "denied" }
+				}
+				var release []func()
+				if mode == "busy" {
+					for range dl.hedgeConns.Limit() {
+						free, _ := dl.hedgeConns.TryAcquire()
+						release = append(release, free)
+					}
+				}
+				done := make(chan error, 1)
+				go func() { _, err := tr.readSegmented(ctx, ctx, cancel, body, 0, int64(len(payload)), ""); done <- err }()
+				synctest.Wait()
+				if mode == "retry" {
+					tr.lastStats.recordRetry()
+				}
+				time.Sleep(250 * time.Millisecond)
+				if _, err := primary.Write(payload[:size]); err != nil {
+					t.Fatal(err)
+				}
+				want := 4 * time.Second
+				switch mode {
+				case "early":
+					want = 2 * time.Second
+				case "two outstanding":
+					want = 2500 * time.Millisecond
+				case "busy":
+					time.Sleep(2 * time.Second)
+					for _, free := range release {
+						free()
+					}
+					want = 2500 * time.Millisecond
+				}
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				if len(hedged) != 1 {
+					t.Fatalf("suffix requests = %d", len(hedged))
+				}
+				if got := <-hedged; got != want {
+					t.Fatalf("hedged at %v, want %v", got, want)
+				}
+				if !bytes.Equal(payload, sink.buf.Bytes()) {
+					t.Fatal("incorrect ordered payload")
+				}
+				if dl.hedgeConns.Load() != 0 || dl.extraConns.Load() != 0 || dl.byteBudget.Available() != dl.byteBudget.Capacity() {
+					t.Fatal("leaked permits after hedge")
+				}
+			})
+		})
+	}
+}

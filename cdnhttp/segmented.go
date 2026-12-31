@@ -353,6 +353,11 @@ type DownloadOptions struct {
 	// release runs once after workers drain, including on error or
 	// cancellation. Nil policy admits immediately.
 	TryParallel func(remaining, chunkBytes int64, workers int) (release func())
+	// AllowEarlyTailHedge optionally allows an earlier relative-rate check
+	// when one chunk remains after at least three clean sibling transfers.
+	// Called without locks from a watcher. Return promptly. Nil keeps the
+	// normal timings. The shared hedge limit and backpressure still apply.
+	AllowEarlyTailHedge func() bool
 	// MetaPath overrides the sidecar ResumeState JSON path (defaults to destPath+".json").
 	MetaPath string
 	// OnProgress optionally receives monotonic byte progress updates.
@@ -542,6 +547,7 @@ func (d *SegmentedDownloader) DownloadToFile(ctx context.Context, rawURL, destPa
 		onProgress:      opts.OnProgress,
 		allowSegments:   d.perTrack > 1,
 		tryParallel:     opts.TryParallel,
+		allowEarly:      opts.AllowEarlyTailHedge,
 		beforeBody: func(meta ResumeState) error {
 			if err := sink.open(); err != nil {
 				return err
@@ -647,6 +653,7 @@ type rangeTransfer struct {
 	requireComplete bool
 	onProgress      ProgressFunc
 	allowSegments   bool
+	allowEarly      func() bool
 	tryParallel     func(remaining, chunkBytes int64, workers int) func()
 	beforeBody      func(ResumeState) error
 	usedSegments    bool
@@ -941,6 +948,7 @@ type segmentTransferStats struct {
 	slowestChunkDur time.Duration
 	chunkRetries    int
 	hedgesStarted   int
+	earlyHedges     int
 	hedgesWon       int
 	hedgesFailed    int
 	peerIPs         []string
@@ -970,13 +978,15 @@ func (s *segmentTransferStats) recordChunkDone(idx int, size int64, dur time.Dur
 	s.mu.Unlock()
 }
 
-func (s *segmentTransferStats) baseline() (medianRate float64, medianDur time.Duration, ok bool) {
+// For early speculation require three clean samples and exactly one
+// unfinished chunk. The straggler may precede already buffered chunks.
+func (s *segmentTransferStats) baseline(lastOf int) (medianRate float64, medianDur time.Duration, ok bool) {
 	if s == nil {
 		return 0, 0, false
 	}
 	s.mu.Lock()
 	n := len(s.chunkRates)
-	if n == 0 {
+	if n == 0 || (lastOf > 0 && (n < 3 || n != lastOf-1 || s.chunkRetries > 0 || s.hedgesStarted > 0)) {
 		s.mu.Unlock()
 		return 0, 0, false
 	}
@@ -998,12 +1008,15 @@ func (s *segmentTransferStats) recordRetry() {
 	s.mu.Unlock()
 }
 
-func (s *segmentTransferStats) recordHedgeStarted() {
+func (s *segmentTransferStats) recordHedgeStarted(early bool) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	s.hedgesStarted++
+	if early {
+		s.earlyHedges++
+	}
 	s.mu.Unlock()
 }
 
@@ -1060,32 +1073,45 @@ func rateOverWindow(samples []rateSample, now time.Time, window time.Duration, c
 	return 0, false
 }
 
-func shouldTriggerHedge(
-	policy HedgePolicy,
-	stats *segmentTransferStats,
+// At the end of a batch the host may have spare bandwidth. Halve only
+// the observation time, keeping both the rate and ETA tests intact.
+func (env *segmentHedgeEnv) slowRelativeToSiblings(samples []rateSample, now time.Time, age time.Duration, got, rem int64) bool {
+	p := env.policy
+	window := p.RateWindow
+	lastOf := 0
+	if age < p.MinAge {
+		if env.allowEarly == nil || age < p.MinAge/2 || env.numChunks < 4 {
+			return false
+		}
+		lastOf = env.numChunks
+		window /= 2
+	}
+	refRate, refDur, ok := env.stats.baseline(lastOf)
+	if !ok || (lastOf != 0 && age < refDur) {
+		return false
+	}
+	rate, ok := rateOverWindow(samples, now, window, got)
+	if !ok || rate >= refRate*p.SlowRatio {
+		return false
+	}
+	minETA := max(p.MinETA, time.Duration(float64(refDur)*p.ETAMultiplier))
+	return float64(rem) > rate*minETA.Seconds() && (lastOf == 0 || env.allowEarly())
+}
+
+func (env *segmentHedgeEnv) shouldTriggerHedge(
 	samples []rateSample,
 	now, startedAt, lastData time.Time,
 	got, want int64,
 	isTailOrHead func() bool,
 ) bool {
+	policy := env.policy
 	if policy.Disabled || want <= 0 || got >= want {
 		return false
 	}
-	rem := want - got
-	age := now.Sub(startedAt)
 
 	// Channel 1: relative straggler compared to completed sibling chunks.
-	if age >= policy.MinAge && rem >= policy.MinRemaining {
-		if refRate, refDur, ok := stats.baseline(); ok && refRate > 0 {
-			if winRate, haveWin := rateOverWindow(samples, now, policy.RateWindow, got); haveWin {
-				if winRate < refRate*policy.SlowRatio {
-					minETA := max(policy.MinETA, time.Duration(float64(refDur)*policy.ETAMultiplier))
-					if winRate <= 0 || float64(rem) > winRate*minETA.Seconds() {
-						return true
-					}
-				}
-			}
-		}
+	if rem := want - got; rem >= policy.MinRemaining && env.slowRelativeToSiblings(samples, now, now.Sub(startedAt), got, rem) {
+		return true
 	}
 
 	// Channel 2: tail / head-of-line safety net when a chunk has gone silent
@@ -1103,6 +1129,8 @@ func shouldTriggerHedge(
 }
 
 type segmentHedgeEnv struct {
+	numChunks    int
+	allowEarly   func() bool
 	policy       HedgePolicy
 	stats        *segmentTransferStats
 	suppress     *atomic.Bool
@@ -1184,7 +1212,9 @@ func (t *rangeTransfer) readSegmented(
 	policy := t.dl.hedge.withDefaults()
 	parallelFrom := -1
 	var releaseParallel func()
-	var connWait, budgetWait atomic.Int64
+	var connWait, budgetWait, retiredWaiters atomic.Int64
+	var writerWait time.Duration
+	var peakReady int
 	trace := logger != nil && logger.Enabled(parentCtx, slog.LevelDebug)
 	defer func() {
 		if releaseParallel != nil {
@@ -1199,6 +1229,7 @@ func (t *rangeTransfer) readSegmented(
 			slowestMS := stats.slowestChunkDur.Milliseconds()
 			retries := stats.chunkRetries
 			hedgesStarted := stats.hedgesStarted
+			earlyHedges := stats.earlyHedges
 			hedgesWon := stats.hedgesWon
 			hedgesFailed := stats.hedgesFailed
 			ips := append([]string(nil), stats.peerIPs...)
@@ -1210,11 +1241,15 @@ func (t *rangeTransfer) readSegmented(
 				"parallel_from_chunk", parallelFrom,
 				"worker_conn_wait_ms", time.Duration(connWait.Load()).Milliseconds(),
 				"worker_budget_wait_ms", time.Duration(budgetWait.Load()).Milliseconds(),
+				"retired_waiters", retiredWaiters.Load(),
+				"writer_wait_ms", writerWait.Milliseconds(),
+				"peak_ready_chunks", peakReady,
 				"duration_ms", time.Since(segStart).Milliseconds(),
 				"slowest_chunk_idx", slowestIdx,
 				"slowest_chunk_ms", slowestMS,
 				"chunk_retries", retries,
 				"hedges_started", hedgesStarted,
+				"hedges_before_min_age", earlyHedges,
 				"hedges_won", hedgesWon,
 				"hedges_failed", hedgesFailed,
 				"peer_ips", ips,
@@ -1231,6 +1266,16 @@ func (t *rangeTransfer) readSegmented(
 
 	segCtx, segCancel := context.WithCancelCause(parentCtx)
 	defer segCancel(nil)
+
+	// Cancel only optional workers still looking for a chunk. Claimed
+	// requests and the primary keep their original transfer lifetime.
+	claimCtx, stopClaiming := context.WithCancel(segCtx)
+	defer stopClaiming()
+	retired := func() {
+		if trace && segCtx.Err() == nil {
+			retiredWaiters.Add(1)
+		}
+	}
 
 	var (
 		mu             sync.Mutex
@@ -1251,9 +1296,11 @@ func (t *rangeTransfer) readSegmented(
 
 	var suppressHedge atomic.Bool
 	hedgeEnv := &segmentHedgeEnv{
-		policy:   policy,
-		stats:    stats,
-		suppress: &suppressHedge,
+		numChunks:  numChunks,
+		allowEarly: t.allowEarly,
+		policy:     policy,
+		stats:      stats,
+		suppress:   &suppressHedge,
 		acquireHedge: func() (func(), bool) {
 			if hedgeConns != nil {
 				return hedgeConns.TryAcquire()
@@ -1382,11 +1429,12 @@ func (t *rangeTransfer) readSegmented(
 				if trace {
 					start = time.Now()
 				}
-				releaseConn, acqErr = extraConns.Acquire(segCtx)
+				releaseConn, acqErr = extraConns.Acquire(claimCtx)
 				if trace {
 					connWait.Add(int64(time.Since(start)))
 				}
 				if acqErr != nil {
+					retired()
 					releaseCarried()
 					return
 				}
@@ -1433,8 +1481,9 @@ func (t *rangeTransfer) readSegmented(
 							if releaseConn != nil {
 								releaseConn()
 							}
-							waitHeld, acqErr := waitBudget(segCtx, probeLen)
+							waitHeld, acqErr := waitBudget(claimCtx, probeLen)
 							if acqErr != nil {
+								retired()
 								return
 							}
 							carriedBudget = waitHeld
@@ -1454,8 +1503,9 @@ func (t *rangeTransfer) readSegmented(
 								releaseConn()
 							}
 							releaseCarried()
-							waitHeld, acqErr := waitBudget(segCtx, probeLen)
+							waitHeld, acqErr := waitBudget(claimCtx, probeLen)
 							if acqErr != nil {
+								retired()
 								return
 							}
 							carriedBudget = waitHeld
@@ -1469,6 +1519,10 @@ func (t *rangeTransfer) readSegmented(
 			idx := nextClaim
 			claimed[idx] = true
 			nextClaim++
+			if nextClaim == numChunks {
+				stopClaiming()
+				cond.Broadcast()
+			}
 			isHead := idx == nextWrite
 			mu.Unlock()
 			if excessBudget > 0 && memBudget != nil {
@@ -1533,6 +1587,9 @@ func (t *rangeTransfer) readSegmented(
 				return
 			}
 			ready[idx] = data
+			if trace {
+				peakReady = max(peakReady, len(ready))
+			}
 			cond.Broadcast()
 			mu.Unlock()
 		}
@@ -1759,6 +1816,9 @@ func (t *rangeTransfer) readSegmented(
 			claimed[nextWrite] = true
 			if nextClaim <= nextWrite {
 				nextClaim = nextWrite + 1
+				if nextClaim == numChunks {
+					stopClaiming()
+				}
 			}
 			primaryIdx = nextWrite
 			mu.Unlock()
@@ -1775,8 +1835,15 @@ func (t *rangeTransfer) readSegmented(
 	// Phase 2: drain completed trailing chunks into t.sink in strict byte order.
 	for {
 		mu.Lock()
+		var blocked time.Time
 		for fatalErr == nil && nextWrite < numChunks && ready[nextWrite] == nil {
+			if trace && blocked.IsZero() {
+				blocked = time.Now()
+			}
 			cond.Wait()
+		}
+		if !blocked.IsZero() {
+			writerWait += time.Since(blocked)
 		}
 		if fatalErr != nil {
 			err := fatalErr
@@ -1918,7 +1985,7 @@ func (t *rangeTransfer) startChunkHedgeWatcher(
 				isTailOrHead := func() bool {
 					return env.isTailOrHead != nil && env.isTailOrHead(idx)
 				}
-				if !shouldTriggerHedge(policy, env.stats, samples, now, startedAt, lastData, got, want, isTailOrHead) {
+				if !env.shouldTriggerHedge(samples, now, startedAt, lastData, got, want, isTailOrHead) {
 					continue
 				}
 				rel, ok := env.acquireHedge()
@@ -1952,7 +2019,7 @@ func (t *rangeTransfer) startChunkHedgeWatcher(
 		h.cancel = cancelHedge
 		h.mu.Unlock()
 
-		env.stats.recordHedgeStarted()
+		env.stats.recordHedgeStarted(time.Since(startedAt) < policy.MinAge)
 		avoidIP := ""
 		if origPeerIP != nil {
 			avoidIP = origPeerIP()
