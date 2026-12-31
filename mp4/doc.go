@@ -33,7 +33,7 @@
 //     [ALACDecoder.DecodeAndInspectPacket], [DecodedALACSampleHandler],
 //     [InspectALACPacket], [PatchALACPacketTerminator],
 //     [ConcealALACEscapePacket], [ALACRepairMode], [RepairALAC],
-//     [RepairALACWithOptions], [RepairALACTerminators]) plus MP4 box/sample/ALAC
-//     layout verification ([VerifyMP4Layout], [ScanALACPackets]) without external
-//     subprocesses.
+//     [RepairALACWithOptions], [RepairALACFileInPlace],
+//     [RepairALACTerminators]) plus MP4 box/sample/ALAC layout verification
+//     ([VerifyMP4Layout], [ScanALACPackets]) without external subprocesses.
 package mp4
