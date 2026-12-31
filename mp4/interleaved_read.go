@@ -216,31 +216,37 @@ type trackSampleGroups struct {
 }
 
 type parsedTrack struct {
-	HandlerType     string // "vide" or "soun"
-	Codec           string // primary stsd entry fourCC (e.g. "avc1", "hvc1", "dvh1", "mp4a", "ec-3", "alac")
-	StsdEntryCount  uint32 // entry_count declared in stsd
-	MovieTimescale  uint32 // source mvhd timescale (for rescaling elst segment_duration)
-	Tkhd            parsedTkhd
-	Mdhd            parsedMdhd
-	HdlrRaw         []byte // verbatim hdlr box
-	MediaHdrRaw     []byte // verbatim vmhd or smhd box
-	DinfRaw         []byte // verbatim dinf box (optional)
-	StsdRaw         []byte // verbatim stsd box (preserves avcC/hvcC/dvcC/dvvC/colr/pasp/btrt/esds/dec3/dac3/alac)
-	UdtaRaws        [][]byte
-	Elst            []parsedElstEntry
-	HasElst         bool
-	HasCtts         bool
-	AllSync         bool // true when every sample is a sync sample (stss omitted per ISO 14496-12)
-	FirstTFDT       uint64
-	HasTFDT         bool
-	Samples         []mediaSample
-	TotalDuration   uint64 // sum of sample decode durations in mdhd timescale
-	PresentationEnd uint64 // max(dts + cts + dur) in mdhd timescale (>= TotalDuration)
-	MinPTS          int64  // min(dts + cts) in mdhd timescale across all samples
-	TotalBytes      uint64
+	HandlerType       string // "vide" or "soun"
+	Codec             string // primary stsd entry fourCC (e.g. "avc1", "hvc1", "dvh1", "mp4a", "ec-3", "alac")
+	StsdEntryCount    uint32 // entry_count declared in output stsd
+	SrcStsdEntryCount uint32 // entry_count declared in source stsd (pre-dedup)
+	SourceFileSize    int64  // total byte size of source io.ReadSeeker
+	MovieTimescale    uint32 // source mvhd timescale (for rescaling elst segment_duration)
+	Tkhd              parsedTkhd
+	Mdhd              parsedMdhd
+	HdlrRaw           []byte // verbatim hdlr box
+	MediaHdrRaw       []byte // verbatim vmhd or smhd box
+	DinfRaw           []byte // verbatim dinf box (optional)
+	StsdRaw           []byte // verbatim (or decrypted) stsd box (preserves avcC/hvcC/dvcC/dvvC/colr/pasp/btrt/esds/dec3/dac3/alac)
+	UdtaRaws          [][]byte
+	Elst              []parsedElstEntry
+	HasElst           bool
+	HasCtts           bool
+	AllSync           bool // true when every sample is a sync sample (stss omitted per ISO 14496-12)
+	FirstTFDT         uint64
+	HasTFDT           bool
+	Samples           []mediaSample
+	TotalDuration     uint64 // sum of sample decode durations in mdhd timescale
+	PresentationEnd   uint64 // max(dts + cts + dur) in mdhd timescale (>= TotalDuration)
+	MinPTS            int64  // min(dts + cts) in mdhd timescale across all samples
+	TotalBytes        uint64
 
 	// Preserved non-encryption sample groups (sgpd separated from sbgp).
 	SampleGroups trackSampleGroups
+
+	// Optional encryption metadata when decryptCfg was provided and the source
+	// track contained encrypted sample entries (encv/enca/sinf).
+	Enc *trackEncryption
 }
 
 type sourceBoxSpan struct {
@@ -322,6 +328,10 @@ func checkedMulDivCeil(val, num, den uint64) (uint64, error) {
 // matching wantHandler ("vide" or "soun"). Media payload bytes in mdat boxes
 // are skipped via Seek rather than read into memory.
 func readSourceTrack(ctx context.Context, src io.ReadSeeker, wantHandler string) (*parsedTrack, error) {
+	return readSourceTrackWithDecrypt(ctx, src, wantHandler, nil)
+}
+
+func readSourceTrackWithDecrypt(ctx context.Context, src io.ReadSeeker, wantHandler string, decryptCfg *InterleavedTrackDecrypt) (*parsedTrack, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -435,14 +445,16 @@ func readSourceTrack(ctx context.Context, src io.ReadSeeker, wantHandler string)
 		return nil, fmt.Errorf("mp4: read %s moov: %w", wantHandler, err)
 	}
 
-	track, trexsByID, err := parseMoovTrack(moovBytes, wantHandler, fileSize)
+	allowDecrypt := decryptCfg != nil && decryptCfg.KeyOf != nil
+	track, trexsByID, err := parseMoovTrack(moovBytes, wantHandler, fileSize, allowDecrypt)
 	if err != nil {
 		return nil, err
 	}
+	track.SourceFileSize = fileSize
 
 	// If fragmented, index all moof/mdat fragments matching track.Tkhd.TrackID.
 	if len(moofSpans) > 0 {
-		if err := indexFragmentedSamples(ctx, src, allBoxes, mdatRanges, track, trexsByID); err != nil {
+		if err := indexFragmentedSamples(ctx, src, fileSize, allBoxes, mdatRanges, track, trexsByID); err != nil {
 			return nil, err
 		}
 	}
@@ -543,7 +555,7 @@ func readSourceTrack(ctx context.Context, src io.ReadSeeker, wantHandler string)
 	return track, nil
 }
 
-func parseMoovTrack(moov []byte, wantHandler string, fileSize int64) (*parsedTrack, map[uint32]*mp4ff.TrexBox, error) {
+func parseMoovTrack(moov []byte, wantHandler string, fileSize int64, allowDecrypt bool) (*parsedTrack, map[uint32]*mp4ff.TrexBox, error) {
 	if len(moov) < 8 || string(moov[4:8]) != "moov" {
 		return nil, nil, errors.New("mp4: invalid moov box")
 	}
@@ -585,7 +597,7 @@ func parseMoovTrack(moov []byte, wantHandler string, fileSize int64) (*parsedTra
 	}
 
 	for _, trakRaw := range trakSlices {
-		track, matched, err := tryParseTrak(trakRaw, wantHandler, movieTimescale, fileSize)
+		track, matched, err := tryParseTrak(trakRaw, wantHandler, movieTimescale, fileSize, allowDecrypt)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -630,7 +642,7 @@ func parseMvexTrexs(mvexRaw []byte) ([]*mp4ff.TrexBox, error) {
 	return mvex.Trexs, nil
 }
 
-func tryParseTrak(trakRaw []byte, wantHandler string, movieTimescale uint32, fileSize int64) (*parsedTrack, bool, error) {
+func tryParseTrak(trakRaw []byte, wantHandler string, movieTimescale uint32, fileSize int64, allowDecrypt bool) (*parsedTrack, bool, error) {
 	_, trakEnd, trakHdr, err := nextMP4Box(trakRaw, 0, len(trakRaw))
 	if err != nil {
 		return nil, false, err
@@ -755,7 +767,7 @@ func tryParseTrak(trakRaw []byte, wantHandler string, movieTimescale uint32, fil
 		return nil, false, fmt.Errorf("mp4: %s track missing stbl", wantHandler)
 	}
 
-	if err := parseStblBox(stblRaw, track, fileSize); err != nil {
+	if err := parseStblBoxWithDecrypt(stblRaw, track, fileSize, allowDecrypt); err != nil {
 		return nil, false, fmt.Errorf("mp4: parse %s stbl: %w", wantHandler, err)
 	}
 
@@ -902,22 +914,27 @@ func parseEdtsBox(raw []byte) ([]parsedElstEntry, bool, error) {
 }
 
 func parseStblBox(stblRaw []byte, track *parsedTrack, fileSize int64) error {
+	return parseStblBoxWithDecrypt(stblRaw, track, fileSize, false)
+}
+
+func parseStblBoxWithDecrypt(stblRaw []byte, track *parsedTrack, fileSize int64, allowDecrypt bool) error {
 	_, stblEnd, stblHdr, err := nextMP4Box(stblRaw, 0, len(stblRaw))
 	if err != nil {
 		return err
 	}
 
 	var (
-		stsdRaw []byte
-		sttsRaw []byte
-		cttsRaw []byte
-		stssRaw []byte
-		stscRaw []byte
-		stszRaw []byte
-		stcoRaw []byte
-		co64Raw []byte
-		sgpdBox []*mp4ff.SgpdBox
-		sbgpBox []*mp4ff.SbgpBox
+		stsdRaw       []byte
+		sttsRaw       []byte
+		cttsRaw       []byte
+		stssRaw       []byte
+		stscRaw       []byte
+		stszRaw       []byte
+		stcoRaw       []byte
+		co64Raw       []byte
+		sgpdBox       []*mp4ff.SgpdBox
+		sbgpBox       []*mp4ff.SbgpBox
+		hasStblEncAux bool
 	)
 
 	for off := stblHdr; off < stblEnd; {
@@ -943,6 +960,8 @@ func parseStblBox(stblRaw []byte, track *parsedTrack, fileSize int64) error {
 			stcoRaw = child
 		case "co64":
 			co64Raw = child
+		case "senc", "saiz", "saio":
+			hasStblEncAux = true
 		case "sgpd":
 			box, err := mp4ff.DecodeBox(0, bytes.NewReader(child))
 			if err != nil {
@@ -974,23 +993,39 @@ func parseStblBox(stblRaw []byte, track *parsedTrack, fileSize int64) error {
 	if err != nil {
 		return fmt.Errorf("inspect stsd: %w", err)
 	}
+	outStsdHdr := stsdHdr
 	if encrypted {
-		return errors.New("encrypted sample entry (enca/encv/sinf) is not supported; decrypt input first")
+		if !allowDecrypt {
+			return errors.New("encrypted sample entry (enca/encv/sinf) is not supported; decrypt input first")
+		}
+		cleanStsd, codec, outCount, srcCount, enc, err := stripAndParseEncryptedStsd(stsdRaw, stsdHdr, track.HandlerType)
+		if err != nil {
+			return fmt.Errorf("strip encrypted stsd: %w", err)
+		}
+		track.Codec = codec
+		track.StsdEntryCount = outCount
+		track.SrcStsdEntryCount = srcCount
+		track.StsdRaw = cleanStsd
+		track.Enc = enc
+		if enc != nil {
+			outStsdHdr = 8
+		}
+	} else {
+		codec, entryCount, err := inspectStsdHeader(stsdRaw, stsdHdr)
+		if err != nil {
+			return err
+		}
+		track.Codec = codec
+		track.StsdEntryCount = entryCount
+		track.SrcStsdEntryCount = entryCount
+		track.StsdRaw = bytes.Clone(stsdRaw)
 	}
-
-	codec, entryCount, err := inspectStsdHeader(stsdRaw, stsdHdr)
-	if err != nil {
-		return err
-	}
-	track.Codec = codec
-	track.StsdEntryCount = entryCount
-	track.StsdRaw = bytes.Clone(stsdRaw)
 
 	// Normalize ISO v0 ALAC AudioSampleEntry fixed header fields only when
 	// Apple's fMP4 init declared placeholder values (16-bit / 1 Hz for >65535 Hz).
 	// QuickTime SoundDescription v1/v2 entries are preserved verbatim.
 	if track.HandlerType == "soun" {
-		if err := normalizeALACStsdInPlace(track.StsdRaw, stsdHdr); err != nil {
+		if err := normalizeALACStsdInPlace(track.StsdRaw, outStsdHdr); err != nil {
 			return fmt.Errorf("normalize alac stsd: %w", err)
 		}
 	}
@@ -1124,9 +1159,9 @@ func parseStblBox(stblRaw []byte, track *parsedTrack, fileSize int64) error {
 		if entry.samplesPerChunk == 0 {
 			return fmt.Errorf("stsc entry %d has zero samples_per_chunk", i)
 		}
-		if entry.sampleDescIndex < 1 || entry.sampleDescIndex > track.StsdEntryCount {
+		if entry.sampleDescIndex < 1 || entry.sampleDescIndex > track.SrcStsdEntryCount {
 			return fmt.Errorf("stsc entry %d sample_description_index %d out of range [1..%d]",
-				i, entry.sampleDescIndex, track.StsdEntryCount)
+				i, entry.sampleDescIndex, track.SrcStsdEntryCount)
 		}
 		lastChunk := numChunks
 		if i+1 < len(stscEntries) {
@@ -1171,7 +1206,7 @@ func parseStblBox(stblRaw []byte, track *parsedTrack, fileSize int64) error {
 					Size:      sz,
 					Duration:  durations[sampleIdx],
 					CTS:       cts,
-					DescIndex: entry.sampleDescIndex,
+					DescIndex: track.Enc.mapOutDesc(entry.sampleDescIndex),
 					IsSync:    isSync,
 				})
 				if int64(sz) > math.MaxInt64-curOff {
@@ -1184,6 +1219,11 @@ func parseStblBox(stblRaw []byte, track *parsedTrack, fileSize int64) error {
 	}
 
 	track.Samples = samples
+	if track.Enc != nil {
+		if err := indexProgressiveEncryption(track, stscEntries, numChunks, hasStblEncAux); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -1471,6 +1511,7 @@ func parseCo64Box(raw []byte) ([]uint64, error) {
 func indexFragmentedSamples(
 	ctx context.Context,
 	src io.ReadSeeker,
+	fileSize int64,
 	boxes []sourceBoxSpan,
 	allMdatRanges []payloadRange,
 	track *parsedTrack,
@@ -1579,15 +1620,21 @@ func indexFragmentedSamples(
 
 			priorSamples := uint64(len(track.Samples))
 			// Preserve explicit 0 from trex/tfhd so invalid 0 index is caught by
-			// downstream 1..StsdEntryCount validation rather than silently coerced to 1.
-			var descIdx uint32
+			// downstream 1..SrcStsdEntryCount validation rather than silently coerced to 1.
+			var origDescIdx uint32
 			switch {
 			case tfhd.HasSampleDescriptionIndex():
-				descIdx = tfhd.SampleDescriptionIndex
+				origDescIdx = tfhd.SampleDescriptionIndex
 			case trafTrex != nil:
-				descIdx = trafTrex.DefaultSampleDescriptionIndex
+				origDescIdx = trafTrex.DefaultSampleDescriptionIndex
 			default:
-				descIdx = 1
+				origDescIdx = 1
+			}
+			outDescIdx := origDescIdx
+			if isTarget && track.Enc != nil {
+				if origDescIdx >= 1 && origDescIdx <= track.SrcStsdEntryCount {
+					outDescIdx = track.Enc.mapOutDesc(origDescIdx)
+				}
 			}
 
 			for ti, trun := range traf.Truns {
@@ -1668,7 +1715,7 @@ func indexFragmentedSamples(
 						Size:      smp.Size,
 						Duration:  smp.Dur,
 						CTS:       cts,
-						DescIndex: descIdx,
+						DescIndex: outDescIdx,
 						IsSync:    isSync,
 					})
 					if int64(smp.Size) > math.MaxInt64-curAbs {
@@ -1689,6 +1736,15 @@ func indexFragmentedSamples(
 			}
 
 			if isTarget {
+				if fragCount > 0 && (origDescIdx < 1 || origDescIdx > track.SrcStsdEntryCount) {
+					return fmt.Errorf("mp4: %s fragment at %d has out-of-range sample_description_index %d (stsd count %d)",
+						track.HandlerType, moofSpan.start, origDescIdx, track.SrcStsdEntryCount)
+				}
+				if track.Enc != nil && fragCount > 0 {
+					if err := indexFragmentEncryption(src, fileSize, moof, moofSpan.start, traf, track, origDescIdx, priorSamples, fragCount); err != nil {
+						return err
+					}
+				}
 				if err := mergeTrackFragmentSampleGroups(&track.SampleGroups, traf, priorSamples, fragCount); err != nil {
 					return err
 				}

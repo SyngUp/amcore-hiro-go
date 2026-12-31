@@ -40,6 +40,21 @@ func isPrintableFourCC(s string) bool {
 	return true
 }
 
+// InterleavedTrackDecrypt configures inline decryption for one encrypted
+// input track in [MuxInterleavedMP4] and [MuxInterleavedMP4File].
+type InterleavedTrackDecrypt struct {
+	// KeyOf resolves the 1-based stsd [SampleDecrypter] (same contract as
+	// [DecryptStream]). If nil, the source track must be unencrypted.
+	KeyOf KeySource
+
+	// Check optionally validates the first decrypted batch per sample
+	// description index (same contract as [StreamOptions.Check]). If Check
+	// returns false, the ciphertext is restored, KeyOf(descIndex, true) is
+	// called to fetch a fresh key, the batch is re-decrypted, and muxing fails
+	// with [ErrPlausibilityFailed] if Check still returns false.
+	Check func(samples [][]byte) bool
+}
+
 // InterleavedMuxOptions configures [MuxInterleavedMP4] and
 // [MuxInterleavedMP4File].
 type InterleavedMuxOptions struct {
@@ -73,6 +88,25 @@ type InterleavedMuxOptions struct {
 	// Subtitles optionally appends one or more 3GPP/QuickTime soft-subtitle
 	// (sbtl / tx3g) tracks alongside video and audio inside the muxed MP4.
 	Subtitles []SubtitleTrackInput
+
+	// VideoDecrypt optionally enables streaming decryption for an encrypted
+	// video source track (CBCS, CBC1, CBC2, or CENC). When nil (or KeyOf == nil),
+	// encrypted video sources are rejected. When non-nil on an unencrypted video
+	// source, the source passes through via the zero-copy fast path without
+	// invoking KeyOf.
+	VideoDecrypt *InterleavedTrackDecrypt
+
+	// AudioDecrypt optionally enables streaming decryption for an encrypted
+	// audio source track (CBCS, CBC1, CBC2, or CENC). When nil (or KeyOf == nil),
+	// encrypted audio sources are rejected. When non-nil on an unencrypted audio
+	// source, the source passes through via the zero-copy fast path without
+	// invoking KeyOf.
+	AudioDecrypt *InterleavedTrackDecrypt
+
+	// DecryptWorkers bounds parallel sample decryption per chunk when
+	// VideoDecrypt or AudioDecrypt is active. Values <= 0 default to
+	// min(runtime.NumCPU(), 4).
+	DecryptWorkers int
 }
 
 // InterleavedTrackSummary summarizes one muxed track in [InterleavedMuxResult].
@@ -127,16 +161,21 @@ type interleavePlan struct {
 	totalMdatBytes uint64
 }
 
-// MuxInterleavedMP4 muxes separate decrypted video and audio MP4/fMP4 sources
-// into a single progressive faststart MP4 (ftyp -> moov -> [free] -> mdat)
-// written sequentially to dst.
+// MuxInterleavedMP4 muxes separate video and audio MP4/fMP4 sources into a
+// single progressive faststart MP4 (ftyp -> moov -> [free] -> mdat) written
+// sequentially to dst.
 //
 // Both videoSrc and audioSrc may be either standard progressive MP4 or
-// fragmented MP4 (fMP4) streams in any combination. If a source contains
-// multiple tracks, the first track matching "vide" (for videoSrc) or "soun"
-// (for audioSrc) is selected. Track-level udta boxes (such as loudness metadata)
-// are preserved, while source movie-level iTunes metadata is not inherited;
-// callers should write album/track metadata via [WriteTags].
+// fragmented MP4 (fMP4) streams in any combination. When [InterleavedMuxOptions.VideoDecrypt]
+// or [InterleavedMuxOptions.AudioDecrypt] is configured with a non-nil KeyOf,
+// encrypted CBCS/CBC1/CBC2/CENC fragmented MP4 inputs are decrypted inline
+// per interleaved chunk in Pass 2 without writing intermediate plaintext files;
+// unencrypted inputs always stay on the zero-copy Seek+CopyN fast path. If a
+// source contains multiple tracks, the first track matching "vide" (for
+// videoSrc) or "soun" (for audioSrc) is selected. Track-level udta boxes (such
+// as loudness metadata) are preserved, while source movie-level iTunes
+// metadata is not inherited; callers should write album/track metadata via
+// [WriteTags].
 //
 // Pass 1 reads only container headers and sample indexes (skipping mdat
 // payloads via Seek); Pass 2 writes the finalized faststart moov upfront and
@@ -179,14 +218,14 @@ func MuxInterleavedMP4(ctx context.Context, videoSrc, audioSrc io.ReadSeeker, ds
 	}
 
 	// Pass 1: parse headers and index sample offsets without buffering media payloads.
-	videoTrack, err := readSourceTrack(ctx, videoSrc, "vide")
+	videoTrack, err := readSourceTrackWithDecrypt(ctx, videoSrc, "vide", opts.VideoDecrypt)
 	if err != nil {
 		return nil, fmt.Errorf("mp4: read video track: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	audioTrack, err := readSourceTrack(ctx, audioSrc, "soun")
+	audioTrack, err := readSourceTrackWithDecrypt(ctx, audioSrc, "soun", opts.AudioDecrypt)
 	if err != nil {
 		return nil, fmt.Errorf("mp4: read audio track: %w", err)
 	}
@@ -255,26 +294,78 @@ func MuxInterleavedMP4(ctx context.Context, videoSrc, audioSrc io.ReadSeeker, ds
 	}
 
 	// Stream interleaved chunks directly from source files, coalescing adjacent
-	// sample byte ranges into single Seek+CopyN runs.
-	copyBuf := make([]byte, interleavedCopyBufSize)
+	// sample byte ranges into single Seek+CopyN runs (for unencrypted tracks) or
+	// bounded pooled in-place decryption batches (for encrypted tracks).
+	var (
+		copyBuf       []byte
+		decBuf        interleavedDecryptBuf
+		videoDecState *streamDecryptState
+		audioDecState *streamDecryptState
+		videoRunCur   int
+		audioRunCur   int
+	)
+	if videoTrack.Enc == nil || audioTrack.Enc == nil {
+		copyBuf = make([]byte, interleavedCopyBufSize)
+	}
+	if videoTrack.Enc != nil {
+		videoDecState = &streamDecryptState{
+			keyOf:   opts.VideoDecrypt.KeyOf,
+			check:   opts.VideoDecrypt.Check,
+			workers: opts.DecryptWorkers,
+			decs:    make(map[int]SampleDecrypter, 2),
+			checked: make(map[int]bool, 2),
+		}
+	}
+	if audioTrack.Enc != nil {
+		audioDecState = &streamDecryptState{
+			keyOf:   opts.AudioDecrypt.KeyOf,
+			check:   opts.AudioDecrypt.Check,
+			workers: opts.DecryptWorkers,
+			decs:    make(map[int]SampleDecrypter, 2),
+			checked: make(map[int]bool, 2),
+		}
+	}
+	defer decBuf.release()
+
 	var written uint64
 	for _, ch := range plan.chunks {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		var (
-			src     io.ReadSeeker
-			samples []mediaSample
-		)
 		if ch.isVideo {
-			src = videoSrc
-			samples = videoTrack.Samples[ch.startIdx:ch.endIdx]
+			if videoTrack.Enc != nil {
+				n, err := streamDecryptedChunkSamples(
+					ctx, videoSrc, bw, videoTrack, ch.startIdx, ch.endIdx,
+					&videoRunCur, videoDecState, &decBuf, &copyBuf,
+				)
+				if err != nil {
+					return nil, fmt.Errorf("mp4: decrypt video chunk: %w", err)
+				}
+				if n != ch.byteSize {
+					return nil, fmt.Errorf("mp4: video chunk byte count mismatch (%d != %d)", n, ch.byteSize)
+				}
+			} else {
+				if err := streamChunkSamples(ctx, videoSrc, bw, videoTrack.Samples[ch.startIdx:ch.endIdx], copyBuf); err != nil {
+					return nil, fmt.Errorf("mp4: stream chunk payload: %w", err)
+				}
+			}
 		} else {
-			src = audioSrc
-			samples = audioTrack.Samples[ch.startIdx:ch.endIdx]
-		}
-		if err := streamChunkSamples(ctx, src, bw, samples, copyBuf); err != nil {
-			return nil, fmt.Errorf("mp4: stream chunk payload: %w", err)
+			if audioTrack.Enc != nil {
+				n, err := streamDecryptedChunkSamples(
+					ctx, audioSrc, bw, audioTrack, ch.startIdx, ch.endIdx,
+					&audioRunCur, audioDecState, &decBuf, &copyBuf,
+				)
+				if err != nil {
+					return nil, fmt.Errorf("mp4: decrypt audio chunk: %w", err)
+				}
+				if n != ch.byteSize {
+					return nil, fmt.Errorf("mp4: audio chunk byte count mismatch (%d != %d)", n, ch.byteSize)
+				}
+			} else {
+				if err := streamChunkSamples(ctx, audioSrc, bw, audioTrack.Samples[ch.startIdx:ch.endIdx], copyBuf); err != nil {
+					return nil, fmt.Errorf("mp4: stream chunk payload: %w", err)
+				}
+			}
 		}
 		written += ch.byteSize
 		if opts.OnProgress != nil {
@@ -289,6 +380,9 @@ func MuxInterleavedMP4(ctx context.Context, videoSrc, audioSrc io.ReadSeeker, ds
 			return nil, fmt.Errorf("mp4: write subtitle payload: %w", err)
 		}
 		written += uint64(len(sub.payload))
+	}
+	if written != plan.totalMdatBytes {
+		return nil, fmt.Errorf("mp4: mdat payload byte count mismatch (%d != %d)", written, plan.totalMdatBytes)
 	}
 
 	if err := ctx.Err(); err != nil {
