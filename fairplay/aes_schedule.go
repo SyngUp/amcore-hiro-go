@@ -1,16 +1,10 @@
 package fairplay
 
-// Standard AES-128 S-box, inverse S-box, round constants, and Equivalent
-// Inverse Cipher decryption key schedule expansion.
-//
-// The expanded decryption round keys decRK[0..10] are stored in standard
-// 16-byte big-endian block order:
-//
-//	decRK[0]    = K_10
-//	decRK[1..9] = InvMixColumns(K_9 .. K_1)
-//	decRK[10]   = K_0
-//
-// This layout matches both x86 AESDEC/VAESDEC and ARM64 AESD/AESIMC directly.
+import "github.com/SyngUp/amcore-hiro-go/internal/aescbc"
+
+// AES-128 tables and inverse key schedule recovery used by FairPlay whitebox
+// template extraction (template.go). Decryption round-key expansion delegates
+// to internal/aescbc.
 
 var aesSbox = [256]byte{
 	0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
@@ -71,30 +65,6 @@ func gfMul(a, b byte) byte {
 	return r
 }
 
-// invMixColumn applies AES InvMixColumns to a single 4-byte column using
-// branchless xtime chains (avoids bit-by-bit gfMul loops during key setup).
-func invMixColumn(c0, c1, c2, c3 byte) (byte, byte, byte, byte) {
-	// For each byte x: x2=2x, x4=4x, x8=8x in GF(2^8);
-	// 0x09=x8^x, 0x0b=x8^x2^x, 0x0d=x8^x4^x, 0x0e=x8^x4^x2.
-	a2 := gfXtime(c0)
-	a4 := gfXtime(a2)
-	a8 := gfXtime(a4)
-	b2 := gfXtime(c1)
-	b4 := gfXtime(b2)
-	b8 := gfXtime(b4)
-	d2 := gfXtime(c2)
-	d4 := gfXtime(d2)
-	d8 := gfXtime(d4)
-	e2 := gfXtime(c3)
-	e4 := gfXtime(e2)
-	e8 := gfXtime(e4)
-
-	return (a8 ^ a4 ^ a2) ^ (b8 ^ b2 ^ c1) ^ (d8 ^ d4 ^ c2) ^ (e8 ^ c3),
-		(a8 ^ c0) ^ (b8 ^ b4 ^ b2) ^ (d8 ^ d2 ^ c2) ^ (e8 ^ e4 ^ c3),
-		(a8 ^ a4 ^ c0) ^ (b8 ^ c1) ^ (d8 ^ d4 ^ d2) ^ (e8 ^ e2 ^ c3),
-		(a8 ^ a2 ^ c0) ^ (b8 ^ b4 ^ c1) ^ (d8 ^ c2) ^ (e8 ^ e4 ^ e2)
-}
-
 // invertAES128KeySchedule recovers the original AES-128 key K_0 from the final
 // round key K_10.
 func invertAES128KeySchedule(k10 [16]byte) [16]byte {
@@ -115,32 +85,6 @@ func invertAES128KeySchedule(k10 [16]byte) [16]byte {
 	return rk
 }
 
-// expandAES128DecryptKeys computes the 11 Equivalent Inverse Cipher round keys
-// from the 16-byte AES-128 key.
 func expandAES128DecryptKeys(key [16]byte) [11][16]byte {
-	var enc [11][16]byte
-	enc[0] = key
-	for r := 1; r <= 10; r++ {
-		prev := enc[r-1]
-		var cur [16]byte
-		cur[0] = prev[0] ^ aesSbox[prev[13]] ^ aesRcon[r-1]
-		cur[1] = prev[1] ^ aesSbox[prev[14]]
-		cur[2] = prev[2] ^ aesSbox[prev[15]]
-		cur[3] = prev[3] ^ aesSbox[prev[12]]
-		for i := 4; i < 16; i++ {
-			cur[i] = prev[i] ^ cur[i-4]
-		}
-		enc[r] = cur
-	}
-	var dec [11][16]byte
-	dec[0] = enc[10]
-	dec[10] = enc[0]
-	for r := 1; r <= 9; r++ {
-		src := enc[10-r]
-		for col := 0; col < 16; col += 4 {
-			dec[r][col], dec[r][col+1], dec[r][col+2], dec[r][col+3] =
-				invMixColumn(src[col], src[col+1], src[col+2], src[col+3])
-		}
-	}
-	return dec
+	return aescbc.ExpandDecryptKeys(key)
 }

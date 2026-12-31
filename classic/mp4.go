@@ -12,12 +12,16 @@ import (
 	"io"
 	"math"
 	"sort"
+
+	"github.com/SyngUp/amcore-hiro-go/internal/aescbc"
 )
 
 const (
-	classicVideoOffset = 16
-	classicVideoStride = 512
-	classicVideoChunk  = 32
+	classicVideoOffset      = 16
+	classicVideoStride      = 512
+	classicVideoChunk       = 32
+	classicVideoCryptBlocks = classicVideoChunk / aescbc.BlockSize
+	classicVideoSkipBlocks  = (classicVideoStride - classicVideoChunk) / aescbc.BlockSize
 
 	defaultMaxMoovBytes   int64 = 64 << 20
 	defaultMaxTailBytes   int64 = 256 << 20
@@ -422,12 +426,38 @@ func listTrackSamples(data []byte, handler string) ([]sampleSpan, error) {
 
 // DecryptAudioSamples decrypts Classic full-sample AES-128-CBC audio or subtitle samples in place.
 func decryptAudioSamples(buf []byte, samples []sampleSpan, key, iv []byte) (int, error) {
+	if len(iv) != aes.BlockSize {
+		return 0, fmt.Errorf("classic: audio IV must be 16 bytes, got %d", len(iv))
+	}
+	if len(key) != aescbc.KeySize {
+		return decryptAudioSamplesFallback(buf, samples, key, iv)
+	}
+	var sched aescbc.DecryptSchedule
+	if err := sched.Init(key); err != nil {
+		return 0, fmt.Errorf("classic: audio key: %w", err)
+	}
+	var ivArr [aescbc.IVSize]byte
+	copy(ivArr[:], iv)
+	decrypted := 0
+	total := int64(len(buf))
+	for _, s := range samples {
+		if s.Offset < 0 || s.Size < 0 || s.Offset+s.Size > total {
+			return decrypted, fmt.Errorf("classic: sample offset out of container bounds (offset=%d size=%d)", s.Offset, s.Size)
+		}
+		nblk := (s.Size / aes.BlockSize) * aes.BlockSize
+		if nblk <= 0 {
+			continue
+		}
+		sched.DecryptBlocks(buf[s.Offset:s.Offset+nblk], &ivArr)
+		decrypted++
+	}
+	return decrypted, nil
+}
+
+func decryptAudioSamplesFallback(buf []byte, samples []sampleSpan, key, iv []byte) (int, error) {
 	blk, err := aes.NewCipher(key)
 	if err != nil {
 		return 0, fmt.Errorf("classic: audio key: %w", err)
-	}
-	if len(iv) != aes.BlockSize {
-		return 0, fmt.Errorf("classic: audio IV must be 16 bytes, got %d", len(iv))
 	}
 	decrypted := 0
 	total := int64(len(buf))
@@ -449,12 +479,35 @@ func decryptAudioSamples(buf []byte, samples []sampleSpan, key, iv []byte) (int,
 // decryptVideoSamples decrypts Classic video samples in place (offset 16,
 // stride 512, 32-byte continuous AES-128-CBC chunks per sample).
 func decryptVideoSamples(buf []byte, samples []sampleSpan, key, iv []byte) (int, error) {
+	if len(iv) != aes.BlockSize {
+		return 0, fmt.Errorf("classic: video IV must be 16 bytes, got %d", len(iv))
+	}
+	if len(key) != aescbc.KeySize {
+		return decryptVideoSamplesFallback(buf, samples, key, iv)
+	}
+	var sched aescbc.DecryptSchedule
+	if err := sched.Init(key); err != nil {
+		return 0, fmt.Errorf("classic: video key: %w", err)
+	}
+	var ivArr [aescbc.IVSize]byte
+	copy(ivArr[:], iv)
+	decrypted := 0
+	total := int64(len(buf))
+	for _, s := range samples {
+		if s.Offset < 0 || s.Size < 0 || s.Offset+s.Size > total {
+			return decrypted, fmt.Errorf("classic: video sample offset out of container bounds (offset=%d size=%d)", s.Offset, s.Size)
+		}
+		if decryptOneVideoSampleSched(buf[s.Offset:s.Offset+s.Size], &sched, &ivArr) {
+			decrypted++
+		}
+	}
+	return decrypted, nil
+}
+
+func decryptVideoSamplesFallback(buf []byte, samples []sampleSpan, key, iv []byte) (int, error) {
 	blk, err := aes.NewCipher(key)
 	if err != nil {
 		return 0, fmt.Errorf("classic: video key: %w", err)
-	}
-	if len(iv) != aes.BlockSize {
-		return 0, fmt.Errorf("classic: video IV must be 16 bytes, got %d", len(iv))
 	}
 	decrypted := 0
 	total := int64(len(buf))
@@ -463,7 +516,7 @@ func decryptVideoSamples(buf []byte, samples []sampleSpan, key, iv []byte) (int,
 		if s.Offset < 0 || s.Size < 0 || s.Offset+s.Size > total {
 			return decrypted, fmt.Errorf("classic: video sample offset out of container bounds (offset=%d size=%d)", s.Offset, s.Size)
 		}
-		if decryptOneVideoSample(buf[s.Offset:s.Offset+s.Size], blk, iv, &ctBuf) {
+		if decryptOneVideoSampleFallback(buf[s.Offset:s.Offset+s.Size], blk, iv, &ctBuf) {
 			decrypted++
 		}
 	}
@@ -772,10 +825,56 @@ func decryptMP4InPlace(buf []byte, keysByTrack map[string]TrackKey, patchBoxes b
 }
 
 type streamSampleCipher struct {
-	name    string
-	isVideo bool
-	blk     cipher.Block
-	iv      []byte
+	name          string
+	isVideo       bool
+	sched         aescbc.DecryptSchedule
+	fallbackBlock cipher.Block // non-nil only for non-16-byte AES keys (AES-192/256)
+	iv            [aescbc.IVSize]byte
+}
+
+func newStreamSampleCipher(trackName string, isVideo bool, key, iv []byte) (*streamSampleCipher, error) {
+	if len(iv) != aes.BlockSize {
+		return nil, fmt.Errorf("classic: %s IV must be 16 bytes, got %d", trackName, len(iv))
+	}
+	sc := &streamSampleCipher{
+		name:    trackName,
+		isVideo: isVideo,
+	}
+	copy(sc.iv[:], iv)
+	if len(key) == aescbc.KeySize {
+		if err := sc.sched.Init(key); err != nil {
+			return nil, fmt.Errorf("classic: %s key: %w", trackName, err)
+		}
+		return sc, nil
+	}
+	blk, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, fmt.Errorf("classic: %s key: %w", trackName, err)
+	}
+	sc.fallbackBlock = blk
+	return sc, nil
+}
+
+func (sc *streamSampleCipher) decryptSample(sample []byte, ctBuf *[]byte) bool {
+	if sc == nil {
+		return false
+	}
+	if sc.isVideo {
+		if sc.fallbackBlock == nil {
+			return decryptOneVideoSampleSched(sample, &sc.sched, &sc.iv)
+		}
+		return decryptOneVideoSampleFallback(sample, sc.fallbackBlock, sc.iv[:], ctBuf)
+	}
+	nblk := len(sample) &^ (aes.BlockSize - 1)
+	if nblk <= 0 {
+		return false
+	}
+	if sc.fallbackBlock == nil {
+		sc.sched.DecryptBlocks(sample[:nblk], &sc.iv)
+	} else {
+		cipher.NewCBCDecrypter(sc.fallbackBlock, sc.iv[:]).CryptBlocks(sample[:nblk], sample[:nblk])
+	}
+	return true
 }
 
 type streamSample struct {
@@ -784,7 +883,17 @@ type streamSample struct {
 	cipher *streamSampleCipher
 }
 
-func decryptOneVideoSample(sample []byte, blk cipher.Block, iv []byte, ctBuf *[]byte) bool {
+// decryptOneVideoSampleSched decrypts a Classic video sample in place using the
+// hardware-accelerated Stride-2 pattern kernel (offset 16, 2:30 = 32B/512B).
+func decryptOneVideoSampleSched(sample []byte, sched *aescbc.DecryptSchedule, iv *[aescbc.IVSize]byte) bool {
+	if len(sample) < classicVideoOffset+aescbc.BlockSize {
+		return false
+	}
+	sched.DecryptPattern(sample[classicVideoOffset:], iv, classicVideoCryptBlocks, classicVideoSkipBlocks)
+	return true
+}
+
+func decryptOneVideoSampleFallback(sample []byte, blk cipher.Block, iv []byte, ctBuf *[]byte) bool {
 	type span struct{ pos, n int }
 	var chunks []span
 	totalBytes := 0
@@ -856,18 +965,9 @@ func buildStreamDecryptionPlan(moovBuf []byte, keysByTrack map[string]TrackKey, 
 		if !ok {
 			continue
 		}
-		blk, err := aes.NewCipher(tk.Key)
+		sc, err := newStreamSampleCipher(trackName, trackName == "video", tk.Key, tk.IV)
 		if err != nil {
-			return nil, nil, false, nil, wrapDecryptErr(fmt.Errorf("classic: %s key: %w", trackName, err))
-		}
-		if len(tk.IV) != aes.BlockSize {
-			return nil, nil, false, nil, wrapDecryptErr(fmt.Errorf("classic: %s IV must be 16 bytes, got %d", trackName, len(tk.IV)))
-		}
-		sc := &streamSampleCipher{
-			name:    trackName,
-			isVideo: trackName == "video",
-			blk:     blk,
-			iv:      append([]byte(nil), tk.IV...),
+			return nil, nil, false, nil, wrapDecryptErr(err)
 		}
 		for _, tr := range matching {
 			spans, err := extractTrackSamplesBounded(moovBuf, tr.stbl, containerSize)
@@ -1114,16 +1214,8 @@ func DecryptMP4Stream(ctx context.Context, r io.Reader, w io.Writer, keysByTrack
 		if _, err := io.ReadFull(br, sampleBuf); err != nil {
 			return nil, wrapInputTruncErr(err)
 		}
-		if s.cipher.isVideo {
-			if decryptOneVideoSample(sampleBuf, s.cipher.blk, s.cipher.iv, &ctBuf) {
-				tracksDecrypted[s.cipher.name]++
-			}
-		} else {
-			nblk := (len(sampleBuf) / aes.BlockSize) * aes.BlockSize
-			if nblk > 0 {
-				cipher.NewCBCDecrypter(s.cipher.blk, s.cipher.iv).CryptBlocks(sampleBuf[:nblk], sampleBuf[:nblk])
-				tracksDecrypted[s.cipher.name]++
-			}
+		if s.cipher.decryptSample(sampleBuf, &ctBuf) {
+			tracksDecrypted[s.cipher.name]++
 		}
 		if _, err := w.Write(sampleBuf); err != nil {
 			return nil, err
@@ -1366,16 +1458,8 @@ func decryptTailMoovSeekable(ctx context.Context, rs io.ReadSeeker, w io.Writer,
 				return nil, wrapInputTruncErr(err)
 			}
 			s := reg.sample
-			if s.cipher.isVideo {
-				if decryptOneVideoSample(sampleBuf, s.cipher.blk, s.cipher.iv, &ctBuf) {
-					tracksDecrypted[s.cipher.name]++
-				}
-			} else {
-				nblk := (len(sampleBuf) / aes.BlockSize) * aes.BlockSize
-				if nblk > 0 {
-					cipher.NewCBCDecrypter(s.cipher.blk, s.cipher.iv).CryptBlocks(sampleBuf[:nblk], sampleBuf[:nblk])
-					tracksDecrypted[s.cipher.name]++
-				}
+			if s.cipher.decryptSample(sampleBuf, &ctBuf) {
+				tracksDecrypted[s.cipher.name]++
 			}
 			if _, err := w.Write(sampleBuf); err != nil {
 				return nil, err

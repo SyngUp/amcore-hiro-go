@@ -1,13 +1,12 @@
 package fairplay
 
 import (
-	"crypto/aes"
-	"crypto/cipher"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sync"
+
+	"github.com/SyngUp/amcore-hiro-go/internal/aescbc"
 )
 
 // KeySize and IVSize are the byte lengths of a FairPlay AES-128-CBC content
@@ -21,39 +20,20 @@ const (
 
 // aesCBCKey holds an expanded AES-128-CBC decryption schedule for one content key.
 type aesCBCKey struct {
-	key   [KeySize]byte
+	sched aescbc.DecryptSchedule
 	iv    [IVSize]byte
-	decRK [11][16]byte
-
-	blkOnce sync.Once
-	blk     cipher.Block
 }
 
 func newAESCBCKey(key [KeySize]byte, iv [IVSize]byte) (*aesCBCKey, error) {
-	return &aesCBCKey{
-		key:   key,
-		iv:    iv,
-		decRK: expandAES128DecryptKeys(key),
-	}, nil
-}
-
-func (k *aesCBCKey) stdBlock() cipher.Block {
-	k.blkOnce.Do(func() {
-		blk, err := aes.NewCipher(k.key[:])
-		if err != nil {
-			panic(err)
-		}
-		k.blk = blk
-	})
-	return k.blk
+	k := &aesCBCKey{iv: iv}
+	if err := k.sched.Init(key[:]); err != nil {
+		return nil, err
+	}
+	return k, nil
 }
 
 func (k *aesCBCKey) decryptSample(sample []byte) {
-	aligned := len(sample) &^ 15
-	if aligned == 0 {
-		return
-	}
-	cbcDecryptAES128(k, sample[:aligned])
+	k.sched.DecryptBlocks(sample, &k.iv)
 }
 
 // Key is an immutable, hardware-accelerated FairPlay AES-128-CBC content key.
@@ -101,8 +81,9 @@ func (k *Key) KeyBytes() []byte {
 	if k == nil || k.aes == nil {
 		return nil
 	}
+	raw := k.aes.sched.Key()
 	out := make([]byte, KeySize)
-	copy(out, k.aes.key[:])
+	copy(out, raw[:])
 	return out
 }
 
@@ -121,8 +102,9 @@ func (k *Key) MarshalBinary() ([]byte, error) {
 	if k == nil || k.aes == nil {
 		return nil, errors.New("fairplay: nil key")
 	}
+	raw := k.aes.sched.Key()
 	out := make([]byte, BinaryKeySize)
-	copy(out[:KeySize], k.aes.key[:])
+	copy(out[:KeySize], raw[:])
 	copy(out[KeySize:], k.aes.iv[:])
 	return out, nil
 }

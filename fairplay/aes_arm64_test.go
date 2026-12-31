@@ -10,16 +10,13 @@ import (
 	"testing"
 )
 
-func TestARM64CryptoKernelAllSizesAndAlignments(t *testing.T) {
-	if !hasARM64AES {
-		t.Skip("CPU does not advertise ARMv8 AES crypto extensions")
-	}
+func TestARM64KeyDecryptSampleAllSizesAndAlignments(t *testing.T) {
 	rng := rand.New(rand.NewSource(2026))
 	var key, iv [16]byte
 	rng.Read(key[:])
 	rng.Read(iv[:])
 
-	k, err := newAESCBCKey(key, iv)
+	k, err := NewKey(key[:], iv[:])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,12 +32,12 @@ func TestARM64CryptoKernelAllSizesAndAlignments(t *testing.T) {
 		for _, align := range []int{0, 1, 7, 15} {
 			src := raw[align : align+sz]
 			got := bytes.Clone(src)
-			cbcDecryptARM64Asm(&k.decRK, &k.iv, &got[0], blocks)
+			k.DecryptSample(got)
 
 			want := bytes.Clone(src)
 			cipher.NewCBCDecrypter(stdBlk, iv[:]).CryptBlocks(want, want)
 			if !bytes.Equal(got, want) {
-				t.Fatalf("ARM64 AESD mismatch at blocks=%d align=%d", blocks, align)
+				t.Fatalf("FairPlay arm64 mismatch at blocks=%d align=%d", blocks, align)
 			}
 		}
 	}
