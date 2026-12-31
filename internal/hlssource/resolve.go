@@ -293,11 +293,15 @@ func (r *resolver) resolve(ctx context.Context) (Set, error) {
 				// Dispatch can return the same URL with updated renditions.
 				// Only a master read during this selection can serve both
 				// sources. Never fall back to the older cached copy.
-				r.CatalogCache.Forget(r.Storefront, r.SongID, uri)
 				deferred = false
 			}
 			start = time.Now()
 			set, err = r.master(ctx, "device", uri)
+			if uri == catalogURL && !slices.Equal(set.Variants, catalog.Variants) {
+				// An independent validation of identical renditions does not
+				// invalidate the public inventory or extend its lifetime.
+				r.CatalogCache.Forget(r.Storefront, r.SongID, uri)
+			}
 			if r.Timings != nil {
 				elapsed(&r.Timings.DeviceMaster, start)
 			}
