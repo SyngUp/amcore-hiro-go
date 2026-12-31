@@ -27,9 +27,28 @@ func ALACSatisfiesCeiling(variants []hls.AudioVariant, maxSampleRate, maxBitDept
 	return hls.MasterSatisfiesALAC(variants, maxSampleRate, maxBitDepth)
 }
 
+// CatalogMasterCache shares parsed public catalog masters for up to 30s.
+// Use a separate cache per client trust boundary. Device and media playlists
+// always use the current caller's fetcher.
+type CatalogMasterCache = hlssource.CatalogCache
+
+// NewCatalogMasterCache creates a concurrent, byte-bounded in-memory cache.
+func NewCatalogMasterCache() *CatalogMasterCache {
+	return hlssource.NewCatalogCache()
+}
+
+// EnhancedTimings reports cumulative selection stage durations and cache hits.
+type EnhancedTimings = hlssource.Timings
+
 // EnhancedSelectOptions configures [ResolveEnhancedVariants] and [SelectEnhancedStream].
 type EnhancedSelectOptions struct {
-	// SongID is the catalog Adam ID being resolved (used for diagnostics).
+	// CatalogCache enables reuse by Storefront, SongID and exact signed
+	// catalog URL. Both identifiers must be non-empty to enable reuse.
+	CatalogCache *CatalogMasterCache
+	Storefront   string
+	// Timings is optional and must belong to one caller at a time.
+	Timings *EnhancedTimings
+	// SongID is the catalog Adam ID being resolved.
 	SongID string
 	// Codec is a concrete HLS codec (e.g. "alac", "aac", "ec3"). Leave it
 	// empty only for an inventory of all codecs with ResolveEnhancedVariants.
@@ -112,6 +131,7 @@ func (o EnhancedSelectOptions) fetch(ctx context.Context, rawURL string) (string
 func (o EnhancedSelectOptions) resolve(ctx context.Context, selection *EnhancedSelection) (*EnhancedVariants, error) {
 	codec := hls.NormalizeAudioCodec(o.Codec)
 	opts := hlssource.Options{
+		CatalogCache: o.CatalogCache, Storefront: o.Storefront, SongID: o.SongID, Timings: o.Timings,
 		Catalog: o.EnhancedHLS, Codec: o.Codec, HiRes: o.HiResLossless,
 		Limits:      hls.SelectOptions{MaxSampleRate: o.MaxSampleRate, MaxBitDepth: o.MaxBitDepth, MaxBitRate: o.MaxBitRate},
 		FetchMaster: o.fetch, FetchMedia: o.fetch, Device: o.DeviceManifest, Invalidate: o.InvalidateDeviceManifest,

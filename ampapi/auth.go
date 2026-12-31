@@ -1,11 +1,13 @@
 package ampapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"strings"
@@ -311,11 +313,46 @@ func (c *Client) scrapeWebToken(ctx context.Context) (webToken, error) {
 	if err != nil {
 		return webToken{}, err
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
+		resp.Body.Close()
 		return webToken{}, fmt.Errorf("ampapi: fetch Apple Music web player failed: %s", resp.Status)
 	}
-	body, err := ReadLimited(resp.Body, maxWebPlayerPageBytes)
+	// With HTTP/2 the first required script can share the connection with
+	// the tail of a large page. Only start a fully delimited first match;
+	// all other paths and transports keep the sequential fallback.
+	var firstPath string
+	var firstBody []byte
+	var firstErr error
+	var page io.Reader = resp.Body
+	var wg sync.WaitGroup
+	var cancel context.CancelFunc
+	if resp.ProtoMajor == 2 && c.gate.InFlight() < c.gate.MaxParallel() {
+		const prefixSize = 32 << 10
+		prefix, err := io.ReadAll(io.LimitReader(page, prefixSize))
+		if err != nil {
+			resp.Body.Close()
+			return webToken{}, err
+		}
+		page = io.MultiReader(bytes.NewReader(prefix), page)
+		if m := indexJSPattern.FindIndex(prefix); len(prefix) == prefixSize && m != nil &&
+			m[1] < len(prefix) && (prefix[m[1]] == '"' || prefix[m[1]] == '\'') {
+			firstPath = string(prefix[m[0]:m[1]])
+			var child context.Context
+			child, cancel = context.WithCancel(ctx)
+			wg.Go(func() { firstBody, firstErr = c.webPlayerScript(child, firstPath) })
+		}
+	}
+	body, err := ReadLimited(page, maxWebPlayerPageBytes)
+	// Close returns the shared permit before waiting for the script. A
+	// single-slot gate would otherwise wait for itself on the next GET.
+	resp.Body.Close()
+	if cancel != nil {
+		if err != nil {
+			cancel()
+		}
+		wg.Wait()
+		cancel()
+	}
 	if err != nil {
 		return webToken{}, err
 	}
@@ -332,23 +369,10 @@ func (c *Client) scrapeWebToken(ctx context.Context) (webToken, error) {
 		}
 		seen[jsPath] = struct{}{}
 
-		jsURL := strings.TrimRight(c.webPlayerBase, "/") + jsPath
-		jsReq, err := http.NewRequestWithContext(ctx, http.MethodGet, jsURL, nil)
-		if err != nil {
-			return webToken{}, err
+		jsBody, readErr := firstBody, firstErr
+		if jsPath != firstPath {
+			jsBody, readErr = c.webPlayerScript(ctx, jsPath)
 		}
-		jsReq.Header.Set("User-Agent", defaultUserAgent)
-		jsResp, err := c.doAppleRequest(ctx, jsReq, false)
-		if err != nil {
-			return webToken{}, err
-		}
-		jsBody, readErr := func() ([]byte, error) {
-			defer jsResp.Body.Close()
-			if jsResp.StatusCode >= 300 {
-				return nil, fmt.Errorf("ampapi: fetch Apple Music web player script %s failed: %s", jsPath, jsResp.Status)
-			}
-			return ReadLimited(jsResp.Body, maxWebPlayerJSBytes)
-		}()
 		if readErr != nil {
 			return webToken{}, readErr
 		}
@@ -364,6 +388,23 @@ func (c *Client) scrapeWebToken(ctx context.Context) (webToken, error) {
 		}
 	}
 	return webToken{}, fmt.Errorf("ampapi: cannot find Apple Music authorization token in %d index bundles", len(seen))
+}
+
+func (c *Client) webPlayerScript(ctx context.Context, path string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(c.webPlayerBase, "/")+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", defaultUserAgent)
+	resp, err := c.doAppleRequest(ctx, req, false)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("ampapi: fetch Apple Music web player script %s failed: %s", path, resp.Status)
+	}
+	return ReadLimited(resp.Body, maxWebPlayerJSBytes)
 }
 
 // RunTokenRefresher checks for an existing web-player token approaching its

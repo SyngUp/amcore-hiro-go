@@ -431,3 +431,172 @@ func TestCacheClearDetachesInFlight(t *testing.T) {
 		t.Fatal("in-flight entry published into cache after Clear")
 	}
 }
+
+func TestCacheDoBatchChunksPublishesBeforeTail(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		cache := NewCache[int, int](4096)
+		cache.Put(2, 20, 1, time.Minute)
+		tail := make(chan struct{})
+		var chunks [][]int
+		var seen []int
+		partial := errors.New("partial")
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			got, err := cache.DoBatchChunks(t.Context(), []int{1, 2, 3, 1, 4, 5, 6}, time.Minute, nil, 2, func(_ context.Context, keys []int) (map[int]int, error) {
+				chunks = append(chunks, keys)
+				if keys[0] == 4 {
+					<-tail
+					return batchValues(4), partial
+				}
+				return batchValues(keys...), nil
+			}, func(k, v int) {
+				if cached, ok := cache.Get(k); !ok || cached != v {
+					t.Errorf("unpublished callback %d=%d", k, v)
+				}
+				seen = append(seen, k)
+			})
+			if !errors.Is(err, partial) || !maps.Equal(got, batchValues(1, 2, 3, 4)) {
+				t.Errorf("partial = %v, %v", got, err)
+			}
+		}()
+		synctest.Wait()
+		if !slices.Equal(seen, []int{2, 1, 3}) {
+			t.Errorf("before release: got %v, want cache hit and first group", seen)
+		}
+		// Even the not-yet-started third group must already be coalesced.
+		go func() {
+			_, err := cache.DoBatch(t.Context(), []int{6}, time.Minute, nil, func(context.Context, []int) (map[int]int, error) {
+				t.Error("duplicate tail request")
+				return nil, nil
+			})
+			if !errors.Is(err, partial) {
+				t.Errorf("joined error = %v", err)
+			}
+		}()
+		synctest.Wait()
+		close(tail)
+		<-done
+		synctest.Wait()
+		if !slices.Equal(seen, []int{2, 1, 3, 4}) || len(chunks) != 2 || !slices.Equal(chunks[0], []int{1, 3}) || !slices.Equal(chunks[1], []int{4, 5}) {
+			t.Fatalf("callbacks %v, groups %v", seen, chunks)
+		}
+	})
+}
+
+func TestCacheDoBatchChunksReleasesCompletedKeys(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"cancel", "panic"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				cache := NewCache[int, int](4096)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				ownerDone := make(chan struct{})
+				var upstream context.Context
+				firstReady := make(chan struct{})
+				release := make(chan struct{})
+				go func() {
+					defer close(ownerDone)
+					defer func() {
+						if p := recover(); (mode == "panic" && p != "stop") || (mode == "cancel" && p != nil) {
+							t.Errorf("unexpected panic: %v", p)
+						}
+					}()
+					_, err := cache.DoBatchChunks(ctx, []int{1, 2}, time.Minute, nil, 1, func(ctx context.Context, keys []int) (map[int]int, error) {
+						if keys[0] == 2 {
+							upstream = ctx
+							<-ctx.Done()
+							return nil, ctx.Err()
+						}
+						return batchValues(1), nil
+					}, func(k, v int) {
+						close(firstReady)
+						<-release
+						if mode == "panic" {
+							panic("stop")
+						}
+					})
+					if !errors.Is(err, context.Canceled) {
+						t.Errorf("owner: %v", err)
+					}
+				}()
+				<-firstReady
+				other, detach := context.WithCancel(t.Context())
+				defer detach()
+				go func() {
+					_, err := cache.DoBatch(other, []int{2}, time.Minute, nil, nil)
+					if !errors.Is(err, context.Canceled) {
+						t.Errorf("joiner: %v", err)
+					}
+				}()
+				synctest.Wait()
+				if mode == "cancel" {
+					cancel()
+				}
+				close(release)
+				<-ownerDone
+				if upstream.Err() != nil {
+					t.Fatal("live waiter lost its shared request")
+				}
+				detach()
+				synctest.Wait()
+				if upstream.Err() == nil {
+					t.Fatal("completed first key pinned the tail")
+				}
+			})
+		})
+	}
+}
+
+func TestCacheDoBatchChunksSkipsAbandonedGroups(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		cache := NewCache[int, int](4096)
+		owner, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ownerDone := make(chan struct{})
+		release := make(chan struct{})
+		var groups [][]int
+		go func() {
+			defer close(ownerDone)
+			_, err := cache.DoBatchChunks(owner, []int{1, 2, 3, 4, 5, 6}, time.Minute, nil, 2, func(ctx context.Context, ids []int) (map[int]int, error) {
+				groups = append(groups, ids)
+				switch ids[0] {
+				case 1:
+					<-release
+					return batchValues(ids...), nil
+				case 5:
+					if len(ids) == 1 {
+						return batchValues(5), nil
+					}
+				}
+				return nil, errors.New("unexpected group")
+			}, nil)
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("owner: %v", err)
+			}
+		}()
+		synctest.Wait()
+		go func() {
+			got, err := cache.Do(t.Context(), 5, time.Minute, nil, nil)
+			if err != nil || got != 50 {
+				t.Errorf("joined tail = %d, %v", got, err)
+			}
+		}()
+		synctest.Wait()
+		cancel()
+		<-ownerDone
+		cache.Put(3, 333, 1, time.Minute)
+		close(release)
+		synctest.Wait()
+		if len(groups) != 2 || !slices.Equal(groups[1], []int{5}) {
+			t.Fatalf("fetched groups %v", groups)
+		}
+		if got, ok := cache.Get(3); !ok || got != 333 {
+			t.Fatalf("overwrote replacement: %v, %v", got, ok)
+		}
+	})
+}

@@ -736,3 +736,113 @@ func TestAccountStorefrontRenewsOnlyForRemainingWaiters(t *testing.T) {
 		}
 	})
 }
+
+func TestWebPlayerReleasesPageBeforeBundle(t *testing.T) {
+	t.Parallel()
+	gate := NewRequestGate(1, 10, 1)
+	var paths []string
+	transport := storefrontTransport(func(req *http.Request) (*http.Response, error) {
+		paths = append(paths, req.URL.Path)
+		body := `<script src="/assets/index-test.js"></script>`
+		if len(paths) == 2 {
+			body = makeTestJWT("WebPlayKid", time.Now().Add(6*time.Hour))
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	c := NewClient(Config{Gate: gate, HTTPClient: &http.Client{Transport: transport}})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, err := c.DeveloperToken(ctx); err != nil || len(paths) != 2 || gate.InFlight() != 0 {
+		t.Fatalf("paths=%v, err=%v, in flight=%d", paths, err, gate.InFlight())
+	}
+}
+
+func TestRequestTimingsSeparateReadinessAdmissionAndAttempts(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		gate := NewRequestGate(1, 100, 1)
+		var calls int
+		c := NewClient(Config{
+			DisableEdge: true, Gate: gate,
+			DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) {
+				time.Sleep(30 * time.Millisecond)
+				return "test", time.Time{}, nil
+			},
+			RetryDelay: func(http.Header) time.Duration { return 100 * time.Millisecond },
+			HTTPClient: &http.Client{Transport: storefrontTransport(func(*http.Request) (*http.Response, error) {
+				time.Sleep(20 * time.Millisecond)
+				calls++
+				status := http.StatusOK
+				if calls == 1 {
+					status = http.StatusTooManyRequests
+				}
+				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}"))}, nil
+			})},
+		})
+		ctx, snapshot := WithRequestTimings(t.Context())
+		if _, _, err := c.DoRaw(ctx, RequestOptions{PathOrURL: "/v1/catalog/us/songs/1"}); err != nil {
+			t.Fatal(err)
+		}
+		got := snapshot()
+		if got.Ready != 30*time.Millisecond || got.GateWait != 100*time.Millisecond || got.Request != 40*time.Millisecond || got.Attempts != 2 || got.RateLimited != 1 {
+			t.Fatalf("timings=%+v", got)
+		}
+	})
+}
+
+func TestWebPlayerOverlapsRequiredBundleAndHTTP2PageTail(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		gate := NewRequestGate(2, 10, 1)
+		var bundles atomic.Int32
+		transport := storefrontTransport(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "" || req.URL.Path == "/" {
+				reader, writer := io.Pipe()
+				go func() {
+					defer writer.Close()
+					_, _ = io.WriteString(writer, `<script src="/assets/index-test.js"></script>`+strings.Repeat(" ", 64<<10))
+					time.Sleep(300 * time.Millisecond)
+					_, _ = io.WriteString(writer, `<script src="/assets/index-test.js"></script>`)
+				}()
+				return &http.Response{StatusCode: 200, ProtoMajor: 2, Body: reader}, nil
+			}
+			bundles.Add(1)
+			time.Sleep(500 * time.Millisecond)
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(makeTestJWT("WebPlayKid", time.Now().Add(6*time.Hour))))}, nil
+		})
+		c := NewClient(Config{Gate: gate, HTTPClient: &http.Client{Transport: transport}})
+		start := time.Now()
+		if _, err := c.DeveloperToken(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed != 500*time.Millisecond || bundles.Load() != 1 || gate.InFlight() != 0 {
+			t.Fatalf("elapsed=%v, bundle requests=%d, in flight=%d", elapsed, bundles.Load(), gate.InFlight())
+		}
+	})
+}
+
+func TestWebPlayerPageReadErrorCancelsAndJoinsBundle(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		gate := NewRequestGate(2, 10, 1)
+		started := make(chan struct{})
+		reader, writer := io.Pipe()
+		go func() {
+			_, _ = io.WriteString(writer, `<script src="/assets/index-test.js"></script>`+strings.Repeat(" ", 64<<10))
+			<-started
+			writer.CloseWithError(io.ErrUnexpectedEOF)
+		}()
+		transport := storefrontTransport(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "" || req.URL.Path == "/" {
+				return &http.Response{StatusCode: 200, ProtoMajor: 2, Body: reader}, nil
+			}
+			close(started)
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})
+		c := NewClient(Config{Gate: gate, HTTPClient: &http.Client{Transport: transport}})
+		if _, err := c.DeveloperToken(t.Context()); !errors.Is(err, io.ErrUnexpectedEOF) || gate.InFlight() != 0 {
+			t.Fatalf("page error=%v, in flight=%d", err, gate.InFlight())
+		}
+	})
+}

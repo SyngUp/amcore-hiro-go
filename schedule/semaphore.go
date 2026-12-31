@@ -191,13 +191,17 @@ type Semaphore struct {
 	inUse   int
 	arrival uint64
 	waiters waiterHeap
+	pacer   *gatePacer // optional, only for RequestGate
 }
 
 type semaphoreWaiter struct {
-	ready   chan struct{}
-	rank    contextRank
-	arrival uint64
-	index   int
+	ready    chan struct{}
+	rank     contextRank
+	arrival  uint64
+	index    int
+	host     string
+	canceled <-chan struct{}
+	retry    bool // wake without a permit to recheck cancellation or cooldown
 }
 
 type waiterHeap []*semaphoreWaiter
@@ -205,10 +209,14 @@ type waiterHeap []*semaphoreWaiter
 func (h waiterHeap) Len() int { return len(h) }
 
 func (h waiterHeap) Less(i, j int) bool {
-	if h[i].rank != h[j].rank {
-		return h[i].rank.higherThan(h[j].rank)
+	return h[i].before(h[j])
+}
+
+func (w *semaphoreWaiter) before(other *semaphoreWaiter) bool {
+	if w.rank != other.rank {
+		return w.rank.higherThan(other.rank)
 	}
-	return h[i].arrival < h[j].arrival
+	return w.arrival < other.arrival
 }
 
 func (h waiterHeap) Swap(i, j int) {
@@ -266,11 +274,7 @@ func (s *Semaphore) SetLimit(limit int) {
 	}
 	s.mu.Lock()
 	s.limit = limit
-	for s.inUse < s.limit && s.waiters.Len() > 0 {
-		w := heap.Pop(&s.waiters).(*semaphoreWaiter)
-		s.inUse++
-		close(w.ready)
-	}
+	s.grantLocked()
 	s.mu.Unlock()
 }
 
@@ -301,19 +305,31 @@ func (s *Semaphore) TryAcquire() (func(), bool) {
 
 // Acquire waits for a permit and returns an idempotent release function.
 func (s *Semaphore) Acquire(ctx context.Context) (func(), error) {
+	return s.acquire(ctx, "", false)
+}
+
+func (s *Semaphore) acquire(ctx context.Context, host string, paced bool) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
-	if s.inUse < s.limit && s.waiters.Len() == 0 {
+	q := &s.waiters
+	if paced {
+		q = &s.pacer.waiters
+	}
+	if s.inUse < s.limit && q.Len() == 0 && (!paced || s.pacer.admitLocked(s)) {
 		s.inUse++
 		s.mu.Unlock()
 		return s.releaseFunc(), nil
 	}
 	w := &semaphoreWaiter{
 		ready:   make(chan struct{}),
+		host:    host,
 		rank:    rawContextPriority(ctx),
 		arrival: s.arrival,
+	}
+	if paced {
+		w.canceled = ctx.Done()
 	}
 	s.arrival++
 	// Subscribe before exposing the waiter to releaseLocked. Promoters invoke
@@ -324,18 +340,21 @@ func (s *Semaphore) Acquire(ctx context.Context) (func(), error) {
 			s.mu.Lock()
 			if w.index >= 0 && r.higherThan(w.rank) {
 				w.rank = r
-				heap.Fix(&s.waiters, w.index)
+				heap.Fix(q, w.index)
 			}
 			s.mu.Unlock()
 		})
 		defer p.removeListener(id)
 		w.rank = rank
 	}
-	heap.Push(&s.waiters, w)
+	heap.Push(q, w)
 	s.mu.Unlock()
 
 	select {
 	case <-w.ready:
+		if w.retry {
+			return nil, ctx.Err()
+		}
 		if err := ctx.Err(); err != nil {
 			s.mu.Lock()
 			s.releaseLocked()
@@ -346,11 +365,16 @@ func (s *Semaphore) Acquire(ctx context.Context) (func(), error) {
 	case <-ctx.Done():
 		s.mu.Lock()
 		if w.index >= 0 {
-			heap.Remove(&s.waiters, w.index)
+			heap.Remove(q, w.index)
+			if paced {
+				s.pacer.stopIfIdleLocked()
+			}
 			s.mu.Unlock()
 			return nil, ctx.Err()
 		}
-		s.releaseLocked()
+		if !w.retry {
+			s.releaseLocked()
+		}
 		s.mu.Unlock()
 		return nil, ctx.Err()
 	}
@@ -372,8 +396,29 @@ func (s *Semaphore) releaseFunc() func() {
 
 func (s *Semaphore) releaseLocked() {
 	s.inUse--
-	for s.inUse < s.limit && s.waiters.Len() > 0 {
-		w := heap.Pop(&s.waiters).(*semaphoreWaiter)
+	s.grantLocked()
+}
+
+func (s *Semaphore) grantLocked() {
+	for s.inUse < s.limit {
+		q := &s.waiters
+		if p := s.pacer; p != nil && p.waiters.Len() > 0 && (q.Len() == 0 || p.waiters[0].before((*q)[0])) {
+			w := p.waiters[0]
+			if p.unavailable(w) {
+				heap.Pop(&p.waiters)
+				p.stopIfIdleLocked()
+				w.retry = true
+				close(w.ready)
+				continue
+			}
+			if p.admitLocked(s) {
+				q = &p.waiters
+			}
+		}
+		if q.Len() == 0 {
+			return
+		}
+		w := heap.Pop(q).(*semaphoreWaiter)
 		s.inUse++
 		close(w.ready)
 	}

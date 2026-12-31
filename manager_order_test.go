@@ -238,9 +238,8 @@ func testManagerPrefetchKeysBackgroundPriorityDoesNotPreempt(t *testing.T) {
 	}
 
 	// Test 2: Hold the 1-slot StoreGate busy with a Dispatch call, enqueue two
-	// PrefetchKeys calls (BackgroundPriority) so the second parks in rateSem's
-	// priority heap, then enqueue a foreground PrepareKeys call, and verify
-	// foreground cuts ahead of the queued background prefetch.
+	// PrefetchKeys calls (BackgroundPriority), then enqueue a foreground
+	// PrepareKeys call. Foreground must cut ahead of both queued prefetches.
 	dispDone := make(chan struct{})
 	go func() {
 		defer close(dispDone)
@@ -268,7 +267,7 @@ func testManagerPrefetchKeysBackgroundPriorityDoesNotPreempt(t *testing.T) {
 	close(releaseBlocker)
 	<-dispDone
 	<-fgDone
-	// Wait for all 3 FPS calls (bg1 head, fg1 promoted ahead of bg2, bg2 last).
+	// Wait for all 3 FPS calls (foreground, then both background calls).
 	for range 3 {
 		select {
 		case <-allDone:
@@ -280,8 +279,8 @@ func testManagerPrefetchKeysBackgroundPriorityDoesNotPreempt(t *testing.T) {
 	mu.Lock()
 	gotOrder := append([]string(nil), order...)
 	mu.Unlock()
-	if len(gotOrder) != 3 || gotOrder[1] != "foreground" || gotOrder[2] != "background" {
-		t.Fatalf("priority order = %v, want foreground to cut ahead of queued background ([background foreground background])", gotOrder)
+	if len(gotOrder) != 3 || gotOrder[0] != "foreground" || gotOrder[1] != "background" || gotOrder[2] != "background" {
+		t.Fatalf("priority order = %v, want foreground to cut ahead of queued background ([foreground background background])", gotOrder)
 	}
 
 	// Test 3: Calling PrefetchKeys with canceled context is a safe no-op.

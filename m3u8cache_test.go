@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/internal/requesttrace"
 	"github.com/SyngUp/amcore-hiro-go/internal/teststate"
 )
 
@@ -69,6 +70,7 @@ func testManagerM3U8CachesSingleflightsAndInvalidates(t *testing.T) {
 		if n == 1 {
 			firstStarted <- struct{}{}
 			<-gate
+			time.Sleep(40 * time.Millisecond)
 		}
 		dsid := r.Header.Get("X-Dsid")
 		url := "https://cdn.example/" + dsid + "/v" + strconv.Itoa(int(n)) + ".m3u8"
@@ -92,11 +94,18 @@ func testManagerM3U8CachesSingleflightsAndInvalidates(t *testing.T) {
 	var wg sync.WaitGroup
 	results := make([]string, 4)
 	errs := make([]error, 4)
+	var attempts atomic.Int32
 	for i := range 4 {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			results[idx], errs[idx] = mgr.M3U8(usCtx, "999")
+			ctx, trace := requesttrace.Start(usCtx)
+			results[idx], errs[idx] = mgr.M3U8(ctx, "999")
+			stats := trace.Snapshot()
+			if stats.Request != time.Duration(stats.Attempts)*40*time.Millisecond {
+				t.Errorf("misattributed dispatch time: %+v", stats)
+			}
+			attempts.Add(int32(stats.Attempts))
 		}(i)
 	}
 	<-firstStarted
@@ -114,6 +123,10 @@ func testManagerM3U8CachesSingleflightsAndInvalidates(t *testing.T) {
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("concurrent M3U8 calls = %d, want 1", calls.Load())
+	}
+
+	if attempts.Load() != 1 {
+		t.Fatalf("one flight attributed to %d calls", attempts.Load())
 	}
 
 	// Subsequent call hits cache.
@@ -178,9 +191,13 @@ func TestDispatchRetries429And503ViaStoreGate(t *testing.T) {
 	cl.retryBackoff = func(int) time.Duration { return time.Millisecond }
 	cl.retryDelay = func(http.Header) time.Duration { return time.Millisecond }
 
-	res, err := cl.Dispatch(context.Background(), "1440857781")
+	traced, trace := requesttrace.Start(context.Background())
+	res, err := cl.Dispatch(traced, "1440857781")
 	if err != nil {
 		t.Fatalf("Dispatch failed after transient retries: %v", err)
+	}
+	if got := trace.Snapshot(); got.Attempts != 3 || got.RateLimited != 1 || got.Request <= 0 || got.GateWait <= 0 {
+		t.Fatalf("dispatch timings=%+v", got)
 	}
 	if calls.Load() != 3 {
 		t.Fatalf("attempts = %d, want 3", calls.Load())

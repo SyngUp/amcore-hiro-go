@@ -53,13 +53,7 @@ func TestByteBudgetFIFOAndCancelNoLeak(t *testing.T) {
 	}()
 
 	// Wait until waiter1 is queued, then cancel it and verify no leak.
-	for {
-		b.mu.Lock()
-		nWait := len(b.waiters)
-		b.mu.Unlock()
-		if nWait == 1 {
-			break
-		}
+	for b.Waiting() != 1 {
 		time.Sleep(time.Millisecond)
 	}
 	cancel1()
@@ -77,13 +71,7 @@ func TestByteBudgetFIFOAndCancelNoLeak(t *testing.T) {
 		}
 		waiter2Done <- n
 	}()
-	for {
-		b.mu.Lock()
-		nWait := len(b.waiters)
-		b.mu.Unlock()
-		if nWait == 1 {
-			break
-		}
+	for b.Waiting() != 1 {
 		time.Sleep(time.Millisecond)
 	}
 	b.Release(80)

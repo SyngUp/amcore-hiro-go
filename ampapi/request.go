@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/SyngUp/amcore-hiro-go/internal/requesttrace"
 	"github.com/SyngUp/amcore-hiro-go/internal/tokenctx"
 )
 
@@ -231,7 +232,15 @@ func (c *Client) DoRaw(ctx context.Context, opts RequestOptions) ([]byte, http.H
 		userHdr = "Media-User-Token"
 	}
 
+	trace := requesttrace.From(ctx)
+	var readyStart time.Time
+	if trace != nil {
+		readyStart = time.Now()
+	}
 	devToken, err := c.webToken.get(ctx)
+	if trace != nil {
+		trace.AddReady(time.Since(readyStart))
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -464,4 +473,17 @@ func (c *Client) DoJSON(ctx context.Context, opts RequestOptions, out any) error
 		return err
 	}
 	return json.Unmarshal(raw, out)
+}
+
+// RequestTimings sums initial client readiness, admission waits (including
+// cooldown) and HTTP time through response headers for paced requests.
+// Concurrent work can overlap. Cache hits and other callers' shared work
+// contribute no attempts.
+type RequestTimings = requesttrace.Timings
+
+// WithRequestTimings returns a context and a concurrency-safe snapshot
+// function for a catalog operation. No URLs or headers are collected.
+func WithRequestTimings(ctx context.Context) (context.Context, func() RequestTimings) {
+	ctx, trace := requesttrace.Start(ctx)
+	return ctx, trace.Snapshot
 }

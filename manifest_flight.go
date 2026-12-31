@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/internal/requesttrace"
 )
 
 // A manifest fetch may outlive the last waiter (e.g. speculative playback).
@@ -36,7 +37,7 @@ func resolveManifest[T any](ctx context.Context, m *Manager, flights map[string]
 		f.promoter.PromoteFromContext(ctx)
 	} else {
 		base, cancel := detachedFlightContext(ctx, detachedFlightTimeout)
-		promoter, work := ampapi.NewPriorityPromoter(base)
+		promoter, work := ampapi.NewPriorityPromoter(requesttrace.Inherit(base, ctx))
 		f = &manifestFlight[T]{done: make(chan struct{}), promoter: promoter}
 		flights[key] = f
 		m.manifestMu.Unlock()

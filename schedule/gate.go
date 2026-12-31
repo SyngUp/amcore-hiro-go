@@ -2,7 +2,6 @@ package schedule
 
 import (
 	"context"
-	"errors"
 	"io"
 	"log/slog"
 	"math/rand/v2"
@@ -13,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/SyngUp/amcore-hiro-go/internal/requesttrace"
 	"golang.org/x/time/rate"
 )
 
@@ -27,7 +27,6 @@ const MaxCooldown = 60 * time.Second
 // It is safe for concurrent use.
 type RequestGate struct {
 	concurrency *Semaphore
-	rateSem     *Semaphore
 	limiter     *rate.Limiter
 	active      atomic.Int64
 
@@ -54,13 +53,14 @@ func NewRequestGate(maxParallel, requestsPerSecond, burst int) *RequestGate {
 	if burst <= 0 {
 		burst = 1
 	}
-	return &RequestGate{
+	g := &RequestGate{
 		concurrency:   NewSemaphore(maxParallel),
-		rateSem:       NewSemaphore(1),
 		limiter:       rate.NewLimiter(rate.Limit(requestsPerSecond), burst),
 		hostCooldowns: make(map[string]time.Time),
 		curRPS:        float64(requestsPerSecond),
 	}
+	g.concurrency.pacer = &gatePacer{gate: g}
+	return g
 }
 
 // EnableAdaptiveRate turns on lightweight AIMD (Additive Increase /
@@ -218,9 +218,14 @@ func (g *RequestGate) acquireHost(ctx context.Context, host string, rateLimited 
 	}
 	g.active.Add(1)
 	for {
-		if err := g.waitCooldown(ctx, host); err != nil {
-			g.active.Add(-1)
-			return nil, err
+		// The Store's shared cooldown is part of paced admission. Keep
+		// those callers in the heap so they do not race at expiry. A
+		// single host's cooldown must never park another host's requests.
+		if !rateLimited || host != "" {
+			if err := g.waitCooldown(ctx, host); err != nil {
+				g.active.Add(-1)
+				return nil, err
+			}
 		}
 		release, err := g.tryAdmit(ctx, host, rateLimited)
 		if err != nil {
@@ -236,59 +241,66 @@ func (g *RequestGate) acquireHost(ctx context.Context, host string, rateLimited 
 	}
 }
 
-// tryAdmit returns a nil permit to restart cooldown waiting. Do not hold
-// the shared pacer during a host-specific cooldown: unrelated hosts may
-// still be eligible even when they are rate-limited too.
-func (g *RequestGate) tryAdmit(ctx context.Context, host string, rateLimited bool) (func(), error) {
-	if rateLimited {
-		// A single priority-ordered pacer avoids a herd of timer wakeups.
-		releaseRate, err := g.rateSem.Acquire(ctx)
-		if err != nil {
-			return nil, err
-		}
-		defer releaseRate()
-	}
+// Both lanes stay priority ordered until a slot is free. During a token
+// wait the unpaced lane can still run. All fields are protected by the
+// concurrency semaphore's mutex. At most one timer wakes the paced lane.
+type gatePacer struct {
+	gate    *RequestGate
+	waiters waiterHeap
+	timer   *time.Timer
+}
 
-	for !g.coolingDown(host) {
-		release, err := g.concurrency.Acquire(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if g.coolingDown(host) {
-			release()
-			return nil, nil
-		}
-		if !rateLimited {
-			return release, nil
-		}
-		// Reserve only after acquiring concurrency and give it back during
-		// token sleeps so unthrottled artwork and manifests can still run.
-		now := time.Now()
-		res := g.limiter.ReserveN(now, 1)
-		if !res.OK() {
-			release()
-			return nil, errors.New("schedule: request rate limiter cannot admit request")
-		}
-		if delay := res.DelayFrom(now); delay > 0 {
-			res.CancelAt(now)
-			release()
-			timer := time.NewTimer(delay)
-			select {
-			case <-timer.C:
-			case <-ctx.Done():
-				timer.Stop()
-				return nil, ctx.Err()
-			}
-			continue
-		}
-		if g.coolingDown(host) {
-			res.CancelAt(now)
-			release()
-			return nil, nil
-		}
-		return release, nil
+// Cancellation can race the permit handoff before the waiter gets a
+// chance to remove itself. Skip that waiter without spending a token.
+func (p *gatePacer) unavailable(w *semaphoreWaiter) bool {
+	select {
+	case <-w.canceled:
+		return true
+	default:
+		return w.host != "" && p.gate.coolingDown(w.host)
 	}
-	return nil, nil
+}
+
+func (p *gatePacer) admitLocked(s *Semaphore) bool {
+	if p.timer != nil {
+		return false
+	}
+	delay := time.Until(p.gate.cooldownDeadline(""))
+	if delay <= 0 {
+		now := time.Now()
+		// The gate always configures a positive rate and a burst of at least 1.
+		res := p.gate.limiter.ReserveN(now, 1)
+		delay = res.DelayFrom(now)
+		if delay <= 0 {
+			return true
+		}
+		res.CancelAt(now)
+	}
+	p.timer = time.AfterFunc(delay, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		p.timer = nil
+		s.grantLocked()
+	})
+	return false
+}
+
+// A callback already running will clear the timer under the same lock.
+func (p *gatePacer) stopIfIdleLocked() {
+	if len(p.waiters) == 0 && p.timer != nil && p.timer.Stop() {
+		p.timer = nil
+	}
+}
+
+// A cooldown may start while this caller is queued. Restart without
+// holding a permit so unrelated hosts can continue.
+func (g *RequestGate) tryAdmit(ctx context.Context, host string, rateLimited bool) (func(), error) {
+	release, err := g.concurrency.acquire(ctx, host, rateLimited)
+	if release != nil && g.coolingDown(host) {
+		release()
+		return nil, nil
+	}
+	return release, err
 }
 
 func requestHost(req *http.Request) string {
@@ -302,13 +314,32 @@ func requestHost(req *http.Request) string {
 // Rate-limited requests automatically report header latency to [RequestGate.ObserveSuccess],
 // excluding local admission waits and response body reads.
 func (g *RequestGate) Do(ctx context.Context, client *http.Client, req *http.Request, rateLimited bool) (*http.Response, error) {
+	// Unpaced bootstrap requests are already included in Ready.
+	var trace *requesttrace.Trace
+	var waiting time.Time
+	if rateLimited {
+		trace = requesttrace.From(ctx)
+		if trace != nil {
+			waiting = time.Now()
+		}
+	}
 	release, err := g.acquireHost(ctx, requestHost(req), rateLimited)
+	if trace != nil {
+		trace.AddWait(time.Since(waiting))
+	}
 	if err != nil {
 		return nil, err
 	}
 	start := time.Now()
 	resp, err := client.Do(req)
 	rtt := time.Since(start)
+	if trace != nil {
+		var status int
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		trace.Attempt(rtt, status)
+	}
 	if err != nil || resp == nil {
 		release()
 		return nil, err

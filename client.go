@@ -27,6 +27,7 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/classic"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/internal/plist"
+	"github.com/SyngUp/amcore-hiro-go/internal/requesttrace"
 	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
 
@@ -658,6 +659,7 @@ func (c *Client) doStoreRequest(
 	c.storeInFlight.Add(1)
 	defer c.storeInFlight.Add(-1)
 
+	trace := requesttrace.From(ctx)
 	maxRetries := schedule.EffectiveMaxRetries(ctx, storeMaxRetries)
 	backoffFn := c.retryBackoff
 	if backoffFn == nil {
@@ -671,7 +673,14 @@ func (c *Client) doStoreRequest(
 		var release func()
 		if c.storeGate != nil {
 			var err error
+			var start time.Time
+			if trace != nil {
+				start = time.Now()
+			}
 			release, err = c.storeGate.Acquire(ctx, true)
+			if trace != nil {
+				trace.AddWait(time.Since(start))
+			}
 			if err != nil {
 				return 0, nil, nil, err
 			}
@@ -683,8 +692,20 @@ func (c *Client) doStoreRequest(
 		reqStart := time.Now()
 		status, respHdr, respBody, err := c.store.RequestWithOptions(reqCtx, c.session, method, rawURL, extraHeaders, body, opts)
 		reqRTT := time.Since(reqStart)
+		if trace != nil {
+			trace.Attempt(reqRTT, status)
+		}
 		reqTimedOut := errors.Is(context.Cause(reqCtx), cdnhttp.ErrTransferStalled) && ctx.Err() == nil
 		reqCancel()
+		// Publish server backpressure before handing this slot to a waiter.
+		throttled := err == nil && (status == http.StatusTooManyRequests || (isRetryableStoreStatus(status) && respHdr.Get("Retry-After") != ""))
+		var delay time.Duration
+		if throttled {
+			delay = delayFn(respHdr)
+			if c.storeGate != nil {
+				c.storeGate.Penalize(delay)
+			}
+		}
 		if release != nil {
 			release()
 		}
@@ -700,11 +721,7 @@ func (c *Client) doStoreRequest(
 		if status == http.StatusOK && c.storeGate != nil {
 			c.storeGate.ObserveSuccess(reqRTT)
 		}
-		if status == http.StatusTooManyRequests || (isRetryableStoreStatus(status) && respHdr.Get("Retry-After") != "") {
-			delay := delayFn(respHdr)
-			if c.storeGate != nil {
-				c.storeGate.Penalize(delay)
-			}
+		if throttled {
 			if attempt >= maxRetries {
 				return status, respHdr, respBody, nil
 			}
