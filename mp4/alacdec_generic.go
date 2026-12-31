@@ -11,3 +11,7 @@ func decodeALACRiceHot(
 ) (outPos, outRem int, outHistory uint32, zeroRun bool) {
 	return decodeALACRiceHotPureGo(basePtr, outPtr, pos, fastBitLimit, rem, bps, limit, history, riceMult)
 }
+
+func alacLPCPredictSIMD(out, errBuf []int32, coefs []int16, qShift, extShift uint32) bool {
+	return false
+}

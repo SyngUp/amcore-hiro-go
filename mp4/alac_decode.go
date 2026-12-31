@@ -627,6 +627,58 @@ func alacLPCPredictInto(out, errBuf []int32, coefs []int16, lpcQuant, bps int) {
 		return
 	}
 
+	// SIMD fast path for Apple Music / FFmpeg orders 4, 6, 8, 10, 12.
+	// Guarded by bps <= 31 (no -2^31 difference) and bps - lpcQuant <= 24
+	// (total adaptation step sum <= 78 * 2^24 < 2^31, ensuring exact
+	// monotonic exclusive-prefix-sum early-stop equivalence).
+	if bps >= 1 && bps <= 31 && lpcQuant >= 1 && lpcQuant <= 15 && bps-lpcQuant <= 24 {
+		if alacLPCPredictSIMD(out, errBuf, coefs, uint32(lpcQuant), uint32(extShift)) {
+			return
+		}
+	}
+
+	alacLPCPredictBodyPureGo(out, errBuf, coefs, lpcQuant, extShift)
+}
+
+// alacLPCPredictPureGo is the full pure-Go reference implementation of
+// alacLPCPredictInto, used both as fallback and as bit-exact test oracle.
+func alacLPCPredictPureGo(out, errBuf []int32, coefs []int16, lpcQuant, bps int) {
+	n := len(errBuf)
+	if n == 0 {
+		return
+	}
+	extShift := uint(32 - bps)
+	_ = out[n-1]
+	_ = errBuf[n-1]
+
+	order := len(coefs)
+	out[0] = (errBuf[0] << extShift) >> extShift
+	if order == 0 {
+		for i := 1; i < n; i++ {
+			out[i] = (errBuf[i] << extShift) >> extShift
+		}
+		return
+	}
+	if order == 31 {
+		alacLPCPredictDelta(out, errBuf, bps)
+		return
+	}
+	lim := order + 1
+	if lim > n {
+		lim = n
+	}
+	for i := 1; i < lim; i++ {
+		out[i] = ((out[i-1] + errBuf[i]) << extShift) >> extShift
+	}
+	if n <= order+1 {
+		return
+	}
+	alacLPCPredictBodyPureGo(out, errBuf, coefs, lpcQuant, extShift)
+}
+
+func alacLPCPredictBodyPureGo(out, errBuf []int32, coefs []int16, lpcQuant int, extShift uint) {
+	n := len(errBuf)
+	order := len(coefs)
 	qShift := uint(lpcQuant)
 	qRound := int32(1) << (qShift - 1)
 
