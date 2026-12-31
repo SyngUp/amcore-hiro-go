@@ -8,16 +8,46 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 
 	mp4ff "github.com/Eyevinn/mp4ff/mp4"
+
+	"github.com/SyngUp/amcore-hiro-go/internal/aescbc"
 )
+
+const (
+	cbc1StackBufSize     = 4096
+	maxCBC1PooledBufSize = 4 << 20
+)
+
+var cbc1ScratchPool = sync.Pool{}
+
+func acquireCBC1Scratch(n int) (*[]byte, []byte) {
+	if p, ok := cbc1ScratchPool.Get().(*[]byte); ok {
+		if cap(*p) >= n {
+			return p, (*p)[:n]
+		}
+		*p = make([]byte, n)
+		return p, *p
+	}
+	b := make([]byte, n)
+	return &b, b
+}
+
+func releaseCBC1Scratch(p *[]byte) {
+	if p != nil && cap(*p) <= maxCBC1PooledBufSize {
+		cbc1ScratchPool.Put(p)
+	}
+}
 
 // CBCSDecrypter decrypts ISO/IEC 23001-7 CBCS (AES-128-CBC with optional
 // subsample clear/protected ranges and crypt:skip block patterns such as 1:9
 // for FairPlay H.264/HEVC video).
 type cbcsDecrypter struct {
-	block           cipher.Block
-	defaultIV       []byte
+	sched           aescbc.DecryptSchedule
+	fallbackBlock   cipher.Block // non-nil only for non-16-byte AES keys (AES-192/256)
+	defaultIV       [aescbc.IVSize]byte
+	hasDefaultIV    bool
 	cryptBlocks     int
 	skipBlocks      int
 	chainSubsamples bool // ISO/IEC 23001-7 §10.2 cbc1 continuous-chain compact-scatter
@@ -98,19 +128,29 @@ func (d fixedContentIVDecrypter) FastPath() bool {
 }
 
 func newCBCSDecrypter(key, defaultIV []byte, cryptByteBlock, skipByteBlock byte) (*cbcsDecrypter, error) {
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, fmt.Errorf("mp4: cbcs key: %w", err)
-	}
 	if len(defaultIV) != 0 && len(defaultIV) != 8 && len(defaultIV) != 16 {
 		return nil, fmt.Errorf("mp4: cbcs default IV must be 0, 8, or 16 bytes, got %d", len(defaultIV))
 	}
-	return &cbcsDecrypter{
-		block:       block,
-		defaultIV:   bytes.Clone(defaultIV),
+	d := &cbcsDecrypter{
 		cryptBlocks: int(cryptByteBlock),
 		skipBlocks:  int(skipByteBlock),
-	}, nil
+	}
+	if len(key) == aescbc.KeySize {
+		if err := d.sched.Init(key); err != nil {
+			return nil, fmt.Errorf("mp4: cbcs key: %w", err)
+		}
+	} else {
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			return nil, fmt.Errorf("mp4: cbcs key: %w", err)
+		}
+		d.fallbackBlock = block
+	}
+	if len(defaultIV) > 0 {
+		copy(d.defaultIV[:], defaultIV)
+		d.hasDefaultIV = true
+	}
+	return d, nil
 }
 
 // newCBC1Decrypter creates an ISO/IEC 23001-7 §10.2 cbc1 decrypter that chains
@@ -126,27 +166,155 @@ func newCBC1Decrypter(key, defaultIV []byte) (*cbcsDecrypter, error) {
 
 // DecryptSample decrypts sample in place using CBCS subsample and pattern rules.
 func (d *cbcsDecrypter) DecryptSample(sample []byte, enc SampleEncryption) error {
-	ivSrc := enc.IV
-	if len(ivSrc) == 0 {
-		ivSrc = d.defaultIV
+	if d.fallbackBlock != nil {
+		return d.decryptSampleFallback(sample, enc)
 	}
-	if len(ivSrc) != 8 && len(ivSrc) != 16 {
-		return fmt.Errorf("mp4: cbcs sample IV must be 8 or 16 bytes, got %d", len(ivSrc))
+	var fullIV [aescbc.IVSize]byte
+	if len(enc.IV) > 0 {
+		if len(enc.IV) != 8 && len(enc.IV) != 16 {
+			return fmt.Errorf("mp4: cbcs sample IV must be 8 or 16 bytes, got %d", len(enc.IV))
+		}
+		copy(fullIV[:], enc.IV)
+	} else if d.hasDefaultIV {
+		fullIV = d.defaultIV
+	} else {
+		return fmt.Errorf("mp4: cbcs sample IV must be 8 or 16 bytes, got 0")
 	}
-	var fullIV [aes.BlockSize]byte
-	copy(fullIV[:], ivSrc)
 
 	if len(enc.SubSamples) == 0 {
-		d.decryptRegion(sample, fullIV)
+		d.decryptRegion(sample, &fullIV)
 		return nil
 	}
 	if d.chainSubsamples && d.cryptBlocks == 0 && d.skipBlocks == 0 && len(enc.SubSamples) > 1 {
 		// ISO/IEC 23001-7 §10.2 cbc1: senc subsample ranges may split a 16-byte
-		// CBC block across boundaries. Compact every encrypted region into one
-		// continuous stream, decrypt it as a single CBC chain, then scatter
-		// the result back so all clear regions stay byte-identical.
+		// CBC block across boundaries. Validate bounds first; when no block is
+		// split across subsample boundaries, chain in place with zero copies.
+		// Otherwise compact into a stack/pooled scratch buffer, decrypt as one
+		// CBC chain, and scatter back so all clear regions stay byte-identical.
+		cursor := 0
+		totalProtected := 0
+		hasUnaligned := false
+		hasSplitBlock := false
+		for _, sub := range enc.SubSamples {
+			cursor += int(sub.BytesOfClearData)
+			start := cursor
+			size := int(sub.BytesOfProtectedData)
+			cursor = start + size
+			if start < 0 || size < 0 || cursor < start || cursor > len(sample) {
+				return fmt.Errorf("mp4: cbcs subsample exceeds sample length (%d > %d)", cursor, len(sample))
+			}
+			if size > 0 {
+				if hasUnaligned {
+					hasSplitBlock = true
+				} else if size&(aescbc.BlockSize-1) != 0 {
+					hasUnaligned = true
+				}
+				totalProtected += size
+			}
+		}
+		if totalProtected < aescbc.BlockSize {
+			return nil
+		}
+		if !hasSplitBlock {
+			chainIV := fullIV
+			var nextIV [aescbc.IVSize]byte
+			cursor = 0
+			for _, sub := range enc.SubSamples {
+				cursor += int(sub.BytesOfClearData)
+				size := int(sub.BytesOfProtectedData)
+				aligned := size &^ (aescbc.BlockSize - 1)
+				if aligned > 0 {
+					region := sample[cursor : cursor+aligned]
+					copy(nextIV[:], region[aligned-aescbc.BlockSize:aligned])
+					d.sched.DecryptBlocks(region, &chainIV)
+					chainIV = nextIV
+				}
+				cursor += size
+			}
+			return nil
+		}
+		var stackBuf [cbc1StackBufSize]byte
+		var pooled *[]byte
+		var encrypted []byte
+		if totalProtected <= len(stackBuf) {
+			encrypted = stackBuf[:totalProtected]
+		} else {
+			pooled, encrypted = acquireCBC1Scratch(totalProtected)
+		}
+		off := 0
+		cursor = 0
+		for _, sub := range enc.SubSamples {
+			cursor += int(sub.BytesOfClearData)
+			size := int(sub.BytesOfProtectedData)
+			if size > 0 {
+				copy(encrypted[off:off+size], sample[cursor:cursor+size])
+				off += size
+			}
+			cursor += size
+		}
+		aligned := totalProtected &^ (aescbc.BlockSize - 1)
+		if aligned > 0 {
+			d.sched.DecryptBlocks(encrypted[:aligned], &fullIV)
+		}
+		off = 0
+		cursor = 0
+		for _, sub := range enc.SubSamples {
+			cursor += int(sub.BytesOfClearData)
+			size := int(sub.BytesOfProtectedData)
+			if size > 0 {
+				copy(sample[cursor:cursor+size], encrypted[off:off+size])
+				off += size
+			}
+			cursor += size
+		}
+		releaseCBC1Scratch(pooled)
+		return nil
+	}
+	cursor := 0
+	for _, sub := range enc.SubSamples {
+		cursor += int(sub.BytesOfClearData)
+		end := cursor + int(sub.BytesOfProtectedData)
+		if cursor < 0 || end < cursor || end > len(sample) {
+			return fmt.Errorf("mp4: cbcs subsample exceeds sample length (%d > %d)", end, len(sample))
+		}
+		if end > cursor {
+			d.decryptRegion(sample[cursor:end], &fullIV)
+		}
+		cursor = end
+	}
+	return nil
+}
+
+func (d *cbcsDecrypter) decryptRegion(region []byte, iv *[aescbc.IVSize]byte) {
+	if len(region) < aescbc.BlockSize {
+		return
+	}
+	if d.cryptBlocks == 0 || d.skipBlocks == 0 {
+		d.sched.DecryptBlocks(region, iv)
+		return
+	}
+	d.sched.DecryptPattern(region, iv, d.cryptBlocks, d.skipBlocks)
+}
+
+func (d *cbcsDecrypter) decryptSampleFallback(sample []byte, enc SampleEncryption) error {
+	var fullIV [aescbc.IVSize]byte
+	if len(enc.IV) > 0 {
+		if len(enc.IV) != 8 && len(enc.IV) != 16 {
+			return fmt.Errorf("mp4: cbcs sample IV must be 8 or 16 bytes, got %d", len(enc.IV))
+		}
+		copy(fullIV[:], enc.IV)
+	} else if d.hasDefaultIV {
+		fullIV = d.defaultIV
+	} else {
+		return fmt.Errorf("mp4: cbcs sample IV must be 8 or 16 bytes, got 0")
+	}
+
+	if len(enc.SubSamples) == 0 {
+		d.decryptRegionFallback(sample, fullIV)
+		return nil
+	}
+	if d.chainSubsamples && d.cryptBlocks == 0 && d.skipBlocks == 0 && len(enc.SubSamples) > 1 {
 		encrypted := make([]byte, 0, len(sample))
-		positions := make([]struct{ start, size int }, 0, len(enc.SubSamples))
 		cursor := 0
 		for _, sub := range enc.SubSamples {
 			cursor += int(sub.BytesOfClearData)
@@ -157,17 +325,19 @@ func (d *cbcsDecrypter) DecryptSample(sample []byte, enc SampleEncryption) error
 				return fmt.Errorf("mp4: cbcs subsample exceeds sample length (%d > %d)", cursor, len(sample))
 			}
 			encrypted = append(encrypted, sample[start:cursor]...)
-			positions = append(positions, struct{ start, size int }{start, size})
 		}
-		aligned := (len(encrypted) / aes.BlockSize) * aes.BlockSize
+		aligned := len(encrypted) &^ (aescbc.BlockSize - 1)
 		if aligned > 0 {
-			mode := cipher.NewCBCDecrypter(d.block, fullIV[:])
-			mode.CryptBlocks(encrypted[:aligned], encrypted[:aligned])
+			cipher.NewCBCDecrypter(d.fallbackBlock, fullIV[:]).CryptBlocks(encrypted[:aligned], encrypted[:aligned])
 		}
 		off := 0
-		for _, pos := range positions {
-			copy(sample[pos.start:pos.start+pos.size], encrypted[off:off+pos.size])
-			off += pos.size
+		cursor = 0
+		for _, sub := range enc.SubSamples {
+			cursor += int(sub.BytesOfClearData)
+			size := int(sub.BytesOfProtectedData)
+			copy(sample[cursor:cursor+size], encrypted[off:off+size])
+			off += size
+			cursor += size
 		}
 		return nil
 	}
@@ -179,43 +349,40 @@ func (d *cbcsDecrypter) DecryptSample(sample []byte, enc SampleEncryption) error
 			return fmt.Errorf("mp4: cbcs subsample exceeds sample length (%d > %d)", end, len(sample))
 		}
 		if end > cursor {
-			d.decryptRegion(sample[cursor:end], fullIV)
+			d.decryptRegionFallback(sample[cursor:end], fullIV)
 		}
 		cursor = end
 	}
 	return nil
 }
 
-func (d *cbcsDecrypter) decryptRegion(region []byte, iv [aes.BlockSize]byte) {
-	if len(region) < aes.BlockSize {
+func (d *cbcsDecrypter) decryptRegionFallback(region []byte, iv [aescbc.IVSize]byte) {
+	if len(region) < aescbc.BlockSize {
 		return
 	}
 	if d.cryptBlocks == 0 || d.skipBlocks == 0 {
-		aligned := (len(region) / aes.BlockSize) * aes.BlockSize
+		aligned := len(region) &^ (aescbc.BlockSize - 1)
 		if aligned == 0 {
 			return
 		}
-		mode := cipher.NewCBCDecrypter(d.block, iv[:])
-		mode.CryptBlocks(region[:aligned], region[:aligned])
+		cipher.NewCBCDecrypter(d.fallbackBlock, iv[:]).CryptBlocks(region[:aligned], region[:aligned])
 		return
 	}
-	cryptBytes := d.cryptBlocks * aes.BlockSize
-	patternBytes := (d.cryptBlocks + d.skipBlocks) * aes.BlockSize
+	cryptBytes := d.cryptBlocks * aescbc.BlockSize
+	patternBytes := (d.cryptBlocks + d.skipBlocks) * aescbc.BlockSize
 	chainIV := iv
-	var nextIV [aes.BlockSize]byte
+	var nextIV [aescbc.BlockSize]byte
 	for idx := 0; idx < len(region); idx += patternBytes {
 		cryptEnd := idx + cryptBytes
 		if cryptEnd > len(region) {
 			cryptEnd = len(region)
 		}
-		aligned := ((cryptEnd - idx) / aes.BlockSize) * aes.BlockSize
+		aligned := (cryptEnd - idx) &^ (aescbc.BlockSize - 1)
 		if aligned == 0 {
 			break
 		}
-		// Save last ciphertext block before in-place CBC decryption for chaining.
-		copy(nextIV[:], region[idx+aligned-aes.BlockSize:idx+aligned])
-		mode := cipher.NewCBCDecrypter(d.block, chainIV[:])
-		mode.CryptBlocks(region[idx:idx+aligned], region[idx:idx+aligned])
+		copy(nextIV[:], region[idx+aligned-aescbc.BlockSize:idx+aligned])
+		cipher.NewCBCDecrypter(d.fallbackBlock, chainIV[:]).CryptBlocks(region[idx:idx+aligned], region[idx:idx+aligned])
 		chainIV = nextIV
 	}
 }
