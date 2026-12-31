@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 
 	mp4ff "github.com/Eyevinn/mp4ff/mp4"
@@ -838,5 +839,514 @@ func TestProgressiveMuxPreservesLudtAndExposesLoudness(t *testing.T) {
 	}
 	if sRes.Loudness == nil || sRes.Loudness.LKFS != -16.0 {
 		t.Fatalf("DecryptAudioSamples Loudness = %+v, want -16", sRes.Loudness)
+	}
+}
+
+type recordingDecodedALACHandler struct {
+	initInfo     SampleStreamInfo
+	initErr      error
+	sampleErr    error
+	decodedErr   error
+	failAtSample int
+	onSamplesHit int
+	rawSamples   [][]byte
+	pcm          [][][]int32 // [packet][channel][sample]
+	indices      []int
+}
+
+func (h *recordingDecodedALACHandler) OnInit(info SampleStreamInfo) error {
+	h.initInfo = info
+	return h.initErr
+}
+
+func (h *recordingDecodedALACHandler) OnSamples(_ context.Context, samples [][]byte, baseSampleIndex int) error {
+	h.onSamplesHit++
+	if h.sampleErr != nil {
+		return h.sampleErr
+	}
+	for i, s := range samples {
+		h.rawSamples = append(h.rawSamples, slices.Clone(s))
+		h.indices = append(h.indices, baseSampleIndex+i)
+	}
+	return nil
+}
+
+func (h *recordingDecodedALACHandler) OnDecodedALAC(_ context.Context, channels [][]int32, sampleCount int, sampleIndex int) error {
+	if h.decodedErr != nil && (h.failAtSample <= 0 || sampleIndex == h.failAtSample) {
+		return h.decodedErr
+	}
+	frame := make([][]int32, len(channels))
+	for ch := range channels {
+		if len(channels[ch]) != sampleCount {
+			return errors.New("channel slice length mismatch")
+		}
+		frame[ch] = slices.Clone(channels[ch])
+	}
+	h.pcm = append(h.pcm, frame)
+	h.indices = append(h.indices, sampleIndex)
+	return nil
+}
+
+func buildEncryptedALACTestWire(t *testing.T, params ALACParams, sampleRate uint32, frags [][][]byte) ([]byte, SampleDecrypter) {
+	t.Helper()
+	keyBytes := bytes.Repeat([]byte{0x42}, 16)
+	ivBytes := bytes.Repeat([]byte{0x13}, 16)
+	fpKey, err := fairplay.NewKey(keyBytes, ivBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := NewFairPlayDecrypter(fpKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	init := mp4ff.CreateEmptyInit()
+	trak := init.AddEmptyTrack(sampleRate, "audio", "und")
+	alacEntry := makeALACSampleEntry("enca", params, sampleRate)
+	sinf := &mp4ff.SinfBox{}
+	sinf.AddChild(&mp4ff.FrmaBox{DataFormat: "alac"})
+	sinf.AddChild(&mp4ff.SchmBox{SchemeType: "cbcs", SchemeVersion: 0x00010000})
+	schi := &mp4ff.SchiBox{}
+	schi.AddChild(&mp4ff.TencBox{
+		DefaultIsProtected: 1,
+		DefaultKID:         bytes.Repeat([]byte{0xaa}, 16),
+		DefaultConstantIV:  ivBytes,
+	})
+	sinf.AddChild(schi)
+	alacEntry.AddChild(sinf)
+	trak.Mdia.Minf.Stbl.Stsd.AddChild(alacEntry)
+
+	var inBuf bytes.Buffer
+	if err := init.Encode(&inBuf); err != nil {
+		t.Fatal(err)
+	}
+	var decodeTime uint64
+	for fi, pkts := range frags {
+		frag, err := mp4ff.CreateFragment(uint32(fi+1), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, plain := range pkts {
+			enc := encryptFairPlaySample(t, keyBytes, ivBytes, plain)
+			frag.AddFullSample(mp4ff.FullSample{
+				Sample:     mp4ff.Sample{Flags: 0x02000000, Dur: params.MaxSamplesPerFrame, Size: uint32(len(enc))},
+				DecodeTime: decodeTime,
+				Data:       enc,
+			})
+			decodeTime += uint64(params.MaxSamplesPerFrame)
+		}
+		if err := frag.Encode(&inBuf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return inBuf.Bytes(), dec
+}
+
+func assertALACReportEqual(t *testing.T, label string, got, want *ALACRepairReport) {
+	t.Helper()
+	if (got == nil) != (want == nil) {
+		t.Fatalf("%s: ALACReport nil mismatch: got=%+v want=%+v", label, got, want)
+	}
+	if got == nil {
+		return
+	}
+	if got.PatchedPackets != want.PatchedPackets ||
+		got.DamagedEscapeFrames != want.DamagedEscapeFrames ||
+		got.InvisibleDamagedFrames != want.InvisibleDamagedFrames ||
+		got.ConcealedEscapeFrames != want.ConcealedEscapeFrames ||
+		got.EscapeFrames != want.EscapeFrames ||
+		got.OversizeFrames != want.OversizeFrames ||
+		got.TotalPackets != want.TotalPackets ||
+		got.SamplesPerFrame != want.SamplesPerFrame ||
+		got.BitDepth != want.BitDepth ||
+		got.SampleRate != want.SampleRate ||
+		!slices.Equal(got.DamagedFrameIndices, want.DamagedFrameIndices) ||
+		!slices.Equal(got.DamagedFrames, want.DamagedFrames) {
+		t.Fatalf("%s: ALACReport mismatch:\n  got =%+v\n  want=%+v", label, got, want)
+	}
+}
+
+func TestDecodedALACSampleHandler_FullParityAndBoundaries(t *testing.T) {
+	t.Parallel()
+	// Use 4096-sample stereo escape frames? No, 64-sample 24-bit stereo frames
+	// keep the test fast while exercising multi-worker batching and concealment.
+	// With MaxSamplesPerFrame=64, 2ch, 40 packets per fragment exercises 4 workers
+	// (40 / 6 >= 4) and cross-fragment lookahead; a second test below uses
+	// MaxSamplesPerFrame=4096 with >64 packets to exercise multi-batch splits.
+	params := ALACParams{
+		MaxSamplesPerFrame: 64,
+		SampleSize:         24,
+		RiceHistoryMult:    40,
+		RiceInitialHistory: 10,
+		RiceLimit:          14,
+		Channels:           2,
+		SampleRate:         96000,
+	}
+
+	makePkt := func(idx int, dmg string) []byte {
+		l, r := makeSmoothWave(64, 24, idx*64)
+		switch dmg {
+		case "visible":
+			return buildTestEscapePacket(t, 24, 2, l, r, []byte{0xde, 0xad, 0xbe, 0xef})
+		case "hidden":
+			p := buildTestEscapePacket(t, 24, 2, l, r, nil)
+			p[len(p)-1] |= 0x05 // keeps 0b111 END, dirties trailing pad bits
+			return p
+		default:
+			return buildTestEscapePacket(t, 24, 2, l, r, nil)
+		}
+	}
+
+	// Fragment 0 (20 pkts): damaged at 0 (visible), 7 (hidden), 19 (cross-frag pendingEscape).
+	// Fragment 1 (20 pkts): damaged at 0 (right after pendingEscape!), 10 (visible), 19 (EOF pendingEscape).
+	frag0 := make([][]byte, 20)
+	frag1 := make([][]byte, 20)
+	for i := range 20 {
+		dmg0 := ""
+		switch i {
+		case 0, 19:
+			dmg0 = "visible"
+		case 7:
+			dmg0 = "hidden"
+		}
+		frag0[i] = makePkt(i, dmg0)
+
+		dmg1 := ""
+		switch i {
+		case 0, 10:
+			dmg1 = "visible"
+		case 19:
+			dmg1 = "hidden"
+		}
+		frag1[i] = makePkt(20+i, dmg1)
+	}
+	wire, dec := buildEncryptedALACTestWire(t, params, 96000, [][][]byte{frag0, frag1})
+	keyOf := func(int, bool) (SampleDecrypter, error) { return dec, nil }
+
+	for _, repair := range []ALACRepairMode{ALACRepairNone, ALACRepairTerminatorsOnly, ALACRepairConceal} {
+		for _, verifyInline := range []bool{false, true} {
+			// Baseline 2-pass reference (DecryptToProgressiveM4A + SampleObserver).
+			var wantM4A memWriteSeeker
+			baseObs := &recordingSampleHandler{}
+			baseRes, err := DecryptToProgressiveM4A(context.Background(), bytes.NewReader(wire), &wantM4A, keyOf, ProgressiveDecryptOptions{
+				VerifyInline:   verifyInline,
+				ALACRepair:     repair,
+				Workers:        2,
+				SampleObserver: baseObs,
+			})
+			if err != nil {
+				t.Fatalf("baseline repair=%v verify=%v: %v", repair, verifyInline, err)
+			}
+			refDec, err := NewALACDecoder(params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantPCM := make([][][]int32, len(baseObs.samples))
+			for i, pkt := range baseObs.samples {
+				ch, n, err := refDec.DecodePacket(pkt)
+				if err != nil {
+					t.Fatalf("ref decode %d: %v", i, err)
+				}
+				frame := make([][]int32, len(ch))
+				for c := range ch {
+					frame[c] = slices.Clone(ch[c][:n])
+				}
+				wantPCM[i] = frame
+			}
+
+			for _, workers := range []int{1, 4} {
+				// 1. DecryptAudioSamples with DecodedALACSampleHandler.
+				fh := &recordingDecodedALACHandler{}
+				sRes, err := DecryptAudioSamples(context.Background(), bytes.NewReader(wire), keyOf, ProgressiveDecryptOptions{
+					VerifyInline: verifyInline,
+					ALACRepair:   repair,
+					Workers:      workers,
+				}, fh)
+				if err != nil {
+					t.Fatalf("DecryptAudioSamples fused repair=%v verify=%v w=%d: %v", repair, verifyInline, workers, err)
+				}
+				if fh.onSamplesHit != 0 {
+					t.Fatalf("OnSamples unexpectedly called %d times for ALAC DecodedALACSampleHandler", fh.onSamplesHit)
+				}
+				if sRes.SampleCount != baseRes.SampleCount || len(fh.pcm) != len(wantPCM) || !slices.Equal(fh.indices, baseObs.indices) {
+					t.Fatalf("sample count/indices mismatch (repair=%v verify=%v w=%d): got=%d/%v want=%d/%v",
+						repair, verifyInline, workers, len(fh.pcm), fh.indices, len(wantPCM), baseObs.indices)
+				}
+				if sRes.InlineVerify.Verified != baseRes.InlineVerify.Verified || (sRes.InlineVerify.Err == nil) != (baseRes.InlineVerify.Err == nil) {
+					t.Fatalf("InlineVerify mismatch (repair=%v verify=%v w=%d): got=%+v want=%+v",
+						repair, verifyInline, workers, sRes.InlineVerify, baseRes.InlineVerify)
+				}
+				assertALACReportEqual(t, "DecryptAudioSamples", sRes.InlineVerify.ALACReport, baseRes.InlineVerify.ALACReport)
+				for i := range wantPCM {
+					for c := range wantPCM[i] {
+						if !slices.Equal(fh.pcm[i][c], wantPCM[i][c]) {
+							t.Fatalf("PCM mismatch repair=%v verify=%v w=%d pkt=%d ch=%d", repair, verifyInline, workers, i, c)
+						}
+					}
+				}
+
+				// 2. DecryptToProgressiveM4A with SampleObserver implementing DecodedALACSampleHandler.
+				var gotM4A memWriteSeeker
+				fo := &recordingDecodedALACHandler{}
+				mRes, err := DecryptToProgressiveM4A(context.Background(), bytes.NewReader(wire), &gotM4A, keyOf, ProgressiveDecryptOptions{
+					VerifyInline:   verifyInline,
+					ALACRepair:     repair,
+					Workers:        workers,
+					SampleObserver: fo,
+				})
+				if err != nil {
+					t.Fatalf("DecryptToProgressiveM4A fused repair=%v verify=%v w=%d: %v", repair, verifyInline, workers, err)
+				}
+				if fo.onSamplesHit != 0 {
+					t.Fatalf("SampleObserver OnSamples unexpectedly called %d times", fo.onSamplesHit)
+				}
+				if !bytes.Equal(gotM4A.Bytes(), wantM4A.Bytes()) {
+					t.Fatalf("M4A output bytes differ from baseline (repair=%v verify=%v w=%d)", repair, verifyInline, workers)
+				}
+				if mRes.InlineVerify.Verified != baseRes.InlineVerify.Verified || (mRes.InlineVerify.Err == nil) != (baseRes.InlineVerify.Err == nil) {
+					t.Fatalf("M4A InlineVerify mismatch: got=%+v want=%+v", mRes.InlineVerify, baseRes.InlineVerify)
+				}
+				assertALACReportEqual(t, "DecryptToProgressiveM4A", mRes.InlineVerify.ALACReport, baseRes.InlineVerify.ALACReport)
+				for i := range wantPCM {
+					for c := range wantPCM[i] {
+						if !slices.Equal(fo.pcm[i][c], wantPCM[i][c]) {
+							t.Fatalf("Observer PCM mismatch repair=%v verify=%v w=%d pkt=%d ch=%d", repair, verifyInline, workers, i, c)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Error propagation: OnDecodedALAC error mid-fragment & corrupt packet error (w=1 and w=4).
+	wantErr := errors.New("stop decoded")
+	for _, workers := range []int{1, 4} {
+		fh := &recordingDecodedALACHandler{decodedErr: wantErr, failAtSample: 5}
+		if _, err := DecryptAudioSamples(context.Background(), bytes.NewReader(wire), keyOf, ProgressiveDecryptOptions{
+			VerifyInline: true,
+			ALACRepair:   ALACRepairConceal,
+			Workers:      workers,
+		}, fh); !errors.Is(err, wantErr) {
+			t.Fatalf("w=%d OnDecodedALAC err = %v, want %v", workers, err, wantErr)
+		}
+	}
+
+	// Corrupt ALAC packet must return an error cleanly.
+	badFrag := slices.Clone(frag0)
+	badFrag[8] = []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+	badWire, badDec := buildEncryptedALACTestWire(t, params, 96000, [][][]byte{badFrag})
+	badKeyOf := func(int, bool) (SampleDecrypter, error) { return badDec, nil }
+	for _, workers := range []int{1, 4} {
+		fh := &recordingDecodedALACHandler{}
+		if _, err := DecryptAudioSamples(context.Background(), bytes.NewReader(badWire), badKeyOf, ProgressiveDecryptOptions{
+			VerifyInline: true,
+			ALACRepair:   ALACRepairConceal,
+			Workers:      workers,
+		}, fh); err == nil {
+			t.Fatalf("w=%d expected decode error on corrupt ALAC packet", workers)
+		}
+	}
+}
+
+func TestDecodedALACSampleHandler_MultiBatchBoundaryConceal(t *testing.T) {
+	t.Parallel()
+	// 4096-sample 2ch frames -> 32 KiB per slot -> 2 MiB slab caps each batch at
+	// 64 packets, so a 72-packet fragment splits into two 36-packet batches.
+	// Place damaged escape frames right on the batch-0/batch-1 boundary (index 35)
+	// and at the fragment end (index 71) to exercise on-demand lookahead decryption
+	// without double-decrypting index 36.
+	params := ALACParams{
+		MaxSamplesPerFrame: 4096,
+		SampleSize:         16,
+		RiceHistoryMult:    40,
+		RiceInitialHistory: 10,
+		RiceLimit:          14,
+		Channels:           2,
+		SampleRate:         44100,
+	}
+	l0, r0 := makeSmoothWave(4096, 16, 0)
+	cleanPkt := buildTestEscapePacket(t, 16, 2, l0, r0, nil)
+	dmgPkt := buildTestEscapePacket(t, 16, 2, l0, r0, []byte{0xde, 0xad, 0xbe, 0xef})
+
+	frag0 := make([][]byte, 72)
+	for i := range frag0 {
+		if i == 0 || i == 35 || i == 36 || i == 71 {
+			frag0[i] = bytes.Clone(dmgPkt)
+		} else {
+			frag0[i] = bytes.Clone(cleanPkt)
+		}
+	}
+	frag1 := [][]byte{bytes.Clone(cleanPkt), bytes.Clone(cleanPkt)}
+
+	wire, dec := buildEncryptedALACTestWire(t, params, 44100, [][][]byte{frag0, frag1})
+	keyOf := func(int, bool) (SampleDecrypter, error) { return dec, nil }
+
+	baseH := &recordingSampleHandler{}
+	baseRes, err := DecryptAudioSamples(context.Background(), bytes.NewReader(wire), keyOf, ProgressiveDecryptOptions{
+		VerifyInline: true,
+		ALACRepair:   ALACRepairConceal,
+		Workers:      4,
+	}, baseH)
+	if err != nil {
+		t.Fatalf("baseline: %v", err)
+	}
+
+	fusedH := &recordingDecodedALACHandler{}
+	fusedRes, err := DecryptAudioSamples(context.Background(), bytes.NewReader(wire), keyOf, ProgressiveDecryptOptions{
+		VerifyInline: true,
+		ALACRepair:   ALACRepairConceal,
+		Workers:      4,
+	}, fusedH)
+	if err != nil {
+		t.Fatalf("fused: %v", err)
+	}
+
+	assertALACReportEqual(t, "multi-batch", fusedRes.InlineVerify.ALACReport, baseRes.InlineVerify.ALACReport)
+	if fusedRes.InlineVerify.Err != nil || !fusedRes.InlineVerify.Verified {
+		t.Fatalf("InlineVerify = %+v", fusedRes.InlineVerify)
+	}
+	refDec, err := NewALACDecoder(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fusedH.pcm) != len(baseH.samples) {
+		t.Fatalf("got %d packets, want %d", len(fusedH.pcm), len(baseH.samples))
+	}
+	for i, pkt := range baseH.samples {
+		ch, n, err := refDec.DecodePacket(pkt)
+		if err != nil {
+			t.Fatalf("ref decode %d: %v", i, err)
+		}
+		for c := range ch {
+			if !slices.Equal(fusedH.pcm[i][c], ch[c][:n]) {
+				t.Fatalf("multi-batch PCM mismatch at pkt=%d ch=%d", i, c)
+			}
+		}
+	}
+}
+
+func TestDecodedALACSampleHandler_NonALACFallback(t *testing.T) {
+	t.Parallel()
+	aacEntry := mp4ff.NewAudioSampleEntryBox("mp4a")
+	aacEntry.ChannelCount = 2
+	aacEntry.SampleRate = 48000
+	aacEntry.AddChild(mp4ff.CreateEsdsBox([]byte{0x11, 0x90}))
+
+	frag := make([][]byte, 8)
+	for i := range frag {
+		frag[i] = makeValidAACPacket(48, byte(i))
+	}
+	wire := buildFragmentedAudioStream(t, 48000, aacEntry, 1024, [][][]byte{frag}, 0, false)
+	noopKey := func(int, bool) (SampleDecrypter, error) {
+		return SampleDecrypterFunc(func([]byte, SampleEncryption) error { return nil }), nil
+	}
+
+	h := &recordingDecodedALACHandler{}
+	res, err := DecryptAudioSamples(context.Background(), bytes.NewReader(wire), noopKey, ProgressiveDecryptOptions{
+		VerifyInline: true,
+	}, h)
+	if err != nil {
+		t.Fatalf("DecryptAudioSamples AAC: %v", err)
+	}
+	if res.Codec != "mp4a" || len(h.pcm) != 0 || h.onSamplesHit == 0 || len(h.rawSamples) != 8 {
+		t.Fatalf("AAC fallback failed: codec=%s pcm=%d onSamplesHit=%d raw=%d", res.Codec, len(h.pcm), h.onSamplesHit, len(h.rawSamples))
+	}
+}
+
+func TestDecodedALACSampleHandler_MultiChannelAndConcurrentPools(t *testing.T) {
+	t.Parallel()
+	// 1. Multi-channel (4ch) ALAC exercises non-pooled decoder & >2ch slab views.
+	pkt4ch, err := os.ReadFile("testdata/apple-4ch.alac")
+	if err != nil {
+		t.Fatal(err)
+	}
+	params4ch := ALACParams{
+		MaxSamplesPerFrame: 4096,
+		SampleSize:         24,
+		RiceHistoryMult:    40,
+		RiceInitialHistory: 10,
+		RiceLimit:          14,
+		Channels:           4,
+		SampleRate:         44100,
+	}
+	frag4ch := make([][]byte, 16)
+	for i := range frag4ch {
+		frag4ch[i] = bytes.Clone(pkt4ch)
+	}
+	wire4ch, dec4ch := buildEncryptedALACTestWire(t, params4ch, 44100, [][][]byte{frag4ch})
+	key4ch := func(int, bool) (SampleDecrypter, error) { return dec4ch, nil }
+	want4ch, wantN, err := DecodeALACPacket(pkt4ch, params4ch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, workers := range []int{1, 4} {
+		h := &recordingDecodedALACHandler{}
+		res, err := DecryptAudioSamples(context.Background(), bytes.NewReader(wire4ch), key4ch, ProgressiveDecryptOptions{
+			VerifyInline: true,
+			ALACRepair:   ALACRepairConceal,
+			Workers:      workers,
+		}, h)
+		if err != nil || !res.InlineVerify.Verified || res.InlineVerify.Err != nil {
+			t.Fatalf("4ch w=%d: res=%+v err=%v", workers, res, err)
+		}
+		if len(h.pcm) != 16 {
+			t.Fatalf("4ch w=%d: got %d packets, want 16", workers, len(h.pcm))
+		}
+		for i, frame := range h.pcm {
+			if len(frame) != 4 {
+				t.Fatalf("4ch pkt %d: got %d channels", i, len(frame))
+			}
+			for c := range 4 {
+				if len(frame[c]) != wantN || !slices.Equal(frame[c], want4ch[c][:wantN]) {
+					t.Fatalf("4ch pkt %d ch %d mismatch", i, c)
+				}
+			}
+		}
+	}
+
+	// 2. Concurrent stereo streams share pooled decoders and slabs cleanly under -race.
+	params2ch := ALACParams{
+		MaxSamplesPerFrame: 64,
+		SampleSize:         16,
+		RiceHistoryMult:    40,
+		RiceInitialHistory: 10,
+		RiceLimit:          14,
+		Channels:           2,
+		SampleRate:         44100,
+	}
+	l0, r0 := makeSmoothWave(64, 16, 0)
+	clean2ch := buildTestEscapePacket(t, 16, 2, l0, r0, nil)
+	frag2ch := make([][]byte, 24)
+	for i := range frag2ch {
+		frag2ch[i] = bytes.Clone(clean2ch)
+	}
+	wire2ch, dec2ch := buildEncryptedALACTestWire(t, params2ch, 44100, [][][]byte{frag2ch})
+	key2ch := func(int, bool) (SampleDecrypter, error) { return dec2ch, nil }
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h := &recordingDecodedALACHandler{}
+			res, err := DecryptAudioSamples(context.Background(), bytes.NewReader(wire2ch), key2ch, ProgressiveDecryptOptions{
+				VerifyInline: true,
+				ALACRepair:   ALACRepairConceal,
+				Workers:      4,
+			}, h)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if !res.InlineVerify.Verified || res.InlineVerify.Err != nil || len(h.pcm) != 24 {
+				errCh <- errors.New("unexpected concurrent fused result")
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }

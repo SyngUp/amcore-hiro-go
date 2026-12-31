@@ -27,9 +27,11 @@
 //   - Zero-load ReadAt box probes for audio stream info, embedded lyrics, and
 //     catalog IDs ([ProbeAudioInfo], [ReadLyrics], [ReadCatalogID]) plus
 //     ISO/IEC 14496-12 loudness parsing ([ReadLoudness], [Loudness]).
-//   - Pure-Go ALAC packet inspection, escape-frame tail validation, terminator
-//     repair, and opt-in bilateral 2x2 VAR / two-sided AR single-sample error
-//     concealment ([InspectALACPacket], [PatchALACPacketTerminator],
+//   - Pure-Go ALAC packet decoding, single-pass decode+inspection, escape-frame
+//     tail validation, terminator repair, and opt-in bilateral 2x2 VAR /
+//     two-sided AR single-sample error concealment ([ALACDecoder],
+//     [ALACDecoder.DecodeAndInspectPacket], [DecodedALACSampleHandler],
+//     [InspectALACPacket], [PatchALACPacketTerminator],
 //     [ConcealALACEscapePacket], [ALACRepairMode], [RepairALAC],
 //     [RepairALACWithOptions], [RepairALACTerminators]) plus MP4 box/sample/ALAC
 //     layout verification ([VerifyMP4Layout], [ScanALACPackets]) without external

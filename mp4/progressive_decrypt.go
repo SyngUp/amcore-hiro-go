@@ -19,7 +19,86 @@ const (
 	dolbyMinPacketsPerWorker = 32
 	aacMinPacketsPerWorker   = 64
 	fastDecryptParallelBytes = 1 << 20
+	alacFusedBatchMaxBytes   = 2 << 20
+	alacFusedBatchMaxInts    = alacFusedBatchMaxBytes / 4
 )
+
+var (
+	alacFusedDecoderPool sync.Pool // *ALACDecoder with 2ch x 4096-sample scratch
+	alacFusedSlabPool    sync.Pool // *[]int32 with cap <= alacFusedBatchMaxInts
+)
+
+func acquirePooledALACDecoder(params ALACParams) (*ALACDecoder, error) {
+	if params.MaxSamplesPerFrame <= 4096 && params.Channels <= 2 {
+		if err := params.validate(); err != nil {
+			return nil, err
+		}
+		if v := alacFusedDecoderPool.Get(); v != nil {
+			d := v.(*ALACDecoder)
+			d.params = params
+			d.views = d.views[:int(params.Channels)]
+			return d, nil
+		}
+		d, err := NewALACDecoder(ALACParams{
+			MaxSamplesPerFrame: 4096,
+			SampleSize:         params.SampleSize,
+			RiceHistoryMult:    params.RiceHistoryMult,
+			RiceInitialHistory: params.RiceInitialHistory,
+			RiceLimit:          params.RiceLimit,
+			Channels:           2,
+			SampleRate:         params.SampleRate,
+		})
+		if err != nil {
+			return nil, err
+		}
+		d.params = params
+		d.views = d.views[:int(params.Channels)]
+		return d, nil
+	}
+	return NewALACDecoder(params)
+}
+
+func releasePooledALACDecoder(d *ALACDecoder) {
+	if d == nil {
+		return
+	}
+	if len(d.res[0]) == 4096 && len(d.out) == 2 && cap(d.views) == 2 {
+		d.views = d.views[:2]
+		alacFusedDecoderPool.Put(d)
+	}
+}
+
+func acquireALACSlab(need int) []int32 {
+	if need <= alacFusedBatchMaxInts {
+		if v := alacFusedSlabPool.Get(); v != nil {
+			s := *v.(*[]int32)
+			if cap(s) >= need {
+				return s[:need]
+			}
+			alacFusedSlabPool.Put(v)
+		}
+	}
+	return make([]int32, need)
+}
+
+func releaseALACSlab(s []int32) {
+	if cap(s) > 0 && cap(s) <= alacFusedBatchMaxInts {
+		s = s[:0]
+		alacFusedSlabPool.Put(&s)
+	}
+}
+
+func (m *ProgressiveMuxer) releaseALACResources() {
+	for i, d := range m.alacDecoders {
+		releasePooledALACDecoder(d)
+		m.alacDecoders[i] = nil
+	}
+	m.alacDecoders = nil
+	releaseALACSlab(m.alacSlab)
+	m.alacSlab = nil
+	m.alacDecodedCounts = nil
+	m.alacBatchViews = nil
+}
 
 // activeDirectCompute tracks goroutines actively executing fragment CPU
 // decrypt+verify work (not I/O-waiting streams) so concurrent streams share
@@ -210,6 +289,30 @@ type SampleStreamHandler interface {
 	OnSamples(ctx context.Context, samples [][]byte, baseSampleIndex int) error
 }
 
+// DecodedALACSampleHandler is an optional extension of [SampleStreamHandler]
+// for consumers (such as direct ALAC-to-FLAC transcoders or streaming
+// ReplayGain analyzers) that decode every ALAC packet delivered by
+// [DecryptAudioSamples] or [DecryptToProgressiveM4A] (via
+// [ProgressiveDecryptOptions.SampleObserver]).
+//
+// When a handler implements DecodedALACSampleHandler and the input track is
+// ALAC, [ProgressiveMuxer] fuses inline ALAC bitstream verification with PCM
+// decoding into a single pass via [ALACDecoder.DecodeAndInspectPacket],
+// eliminating the redundant bitstream inspection scan while preserving all
+// [ALACRepairMode] semantics (including terminator patching and cross-fragment
+// escape-frame concealment) and adaptive multi-core parallelism.
+//
+// For ALAC tracks, [ProgressiveMuxer] invokes OnDecodedALAC in chronological
+// sample order instead of [SampleStreamHandler.OnSamples]. For non-ALAC tracks
+// (AAC, AC-3, E-AC-3), [SampleStreamHandler.OnSamples] is called as usual.
+//
+// The channels slices passed to OnDecodedALAC alias internal decoder buffers
+// and are valid only for the duration of the call.
+type DecodedALACSampleHandler interface {
+	SampleStreamHandler
+	OnDecodedALAC(ctx context.Context, channels [][]int32, sampleCount int, sampleIndex int) error
+}
+
 // DecryptAudioSamples streams an encrypted (or clear) fragmented MP4 from r
 // through [DecryptFragments], fusing in-place sample decryption with adaptive
 // multi-core inline bitstream verification and ALAC escape repair/concealment
@@ -310,6 +413,10 @@ func (m *ProgressiveMuxer) WriteFragment(ctx context.Context, frag *FragmentInpu
 		return fmt.Errorf("progressive mux: %d samples but %d sample metas", n, len(metas))
 	}
 
+	if m.decodedALACHandler != nil {
+		return m.writeALACFragmentFused(ctx, frag, priorSamples)
+	}
+
 	m.damagedLocalIndices = m.damagedLocalIndices[:0]
 	// Decrypt (for indices >= frag.DecryptFrom) and/or run inline bitstream
 	// verification while sample bytes remain hot in CPU cache.
@@ -370,6 +477,19 @@ func (m *ProgressiveMuxer) WriteFragment(ctx context.Context, frag *FragmentInpu
 			return err
 		}
 	}
+
+	return m.writeProgressiveFragmentOutput(frag, writeCount, deferLast, priorSamples)
+}
+
+func (m *ProgressiveMuxer) writeProgressiveFragmentOutput(
+	frag *FragmentInput,
+	writeCount int,
+	deferLast bool,
+	priorSamples uint64,
+) error {
+	samples := frag.Samples
+	metas := frag.Metas
+	n := len(samples)
 
 	// Record chunk metadata and write decrypted (and possibly repaired) payload.
 	m.chunkOffsets = append(m.chunkOffsets, m.outMdatDataPos+m.outMdatWritten)
@@ -432,12 +552,13 @@ func (m *ProgressiveMuxer) recordSampleTiming(meta SampleMeta) {
 	}
 }
 
-func (m *ProgressiveMuxer) concealOrPatchALACPacket(pkt, nextPkt []byte, sampleNum int) {
+func (m *ProgressiveMuxer) concealOrPatchALACPacket(pkt, nextPkt []byte, sampleNum int) (concealed bool) {
 	st := InspectALACPacket(pkt, m.alacParams)
 	if st.NeedsRepair() {
 		if ConcealALACEscapePacket(pkt, nextPkt, m.alacParams) {
 			m.concealedEscapeFrames++
 			m.repairedPackets++
+			concealed = true
 		} else if PatchALACPacketTerminator(pkt, st.BodyEndBit) {
 			m.repairedPackets++
 		}
@@ -449,6 +570,7 @@ func (m *ProgressiveMuxer) concealOrPatchALACPacket(pkt, nextPkt []byte, sampleN
 		}
 		m.unterminated++
 	}
+	return concealed
 }
 
 func (m *ProgressiveMuxer) flushPendingEscape(ctx context.Context, nextPkt []byte) error {
@@ -459,7 +581,24 @@ func (m *ProgressiveMuxer) flushPendingEscape(ctx context.Context, nextPkt []byt
 	}
 	m.concealOrPatchALACPacket(pe.pkt, nextPkt, pe.sampleNum)
 
-	if m.sampleHandler != nil {
+	if m.decodedALACHandler != nil {
+		if len(pe.pkt) > 0 {
+			if err := m.ensureALACDecoders(1); err != nil {
+				return err
+			}
+			ch, cnt, err := m.alacDecoders[0].DecodePacket(pe.pkt)
+			if err != nil {
+				return fmt.Errorf("mp4: decode ALAC packet %d: %w", pe.sampleNum, err)
+			}
+			if err := m.decodedALACHandler.OnDecodedALAC(ctx, ch, cnt, pe.sampleNum-1); err != nil {
+				return err
+			}
+		}
+		if m.sampleHandler != nil {
+			m.sampleCount++
+			return nil
+		}
+	} else if m.sampleHandler != nil {
 		if len(pe.pkt) > 0 {
 			if err := m.sampleHandler.OnSamples(ctx, [][]byte{pe.pkt}, pe.sampleNum-1); err != nil {
 				return err
@@ -467,8 +606,7 @@ func (m *ProgressiveMuxer) flushPendingEscape(ctx context.Context, nextPkt []byt
 		}
 		m.sampleCount++
 		return nil
-	}
-	if m.opts.SampleObserver != nil && len(pe.pkt) > 0 {
+	} else if m.opts.SampleObserver != nil && len(pe.pkt) > 0 {
 		if err := m.opts.SampleObserver.OnSamples(ctx, [][]byte{pe.pkt}, pe.sampleNum-1); err != nil {
 			return err
 		}
@@ -488,6 +626,439 @@ func (m *ProgressiveMuxer) flushPendingEscape(ctx context.Context, nextPkt []byt
 	m.outMdatWritten += uint64(sz)
 	m.totalDuration += uint64(pe.meta.Duration)
 	return nil
+}
+
+func (m *ProgressiveMuxer) ensureALACDecoders(count int) error {
+	if len(m.alacDecoders) >= count {
+		return nil
+	}
+	for len(m.alacDecoders) < count {
+		dec, err := acquirePooledALACDecoder(m.alacParams)
+		if err != nil {
+			return err
+		}
+		m.alacDecoders = append(m.alacDecoders, dec)
+	}
+	return nil
+}
+
+func decryptOneSample(dec SampleDecrypter, samples [][]byte, encs []SampleEncryption, i int) error {
+	var enc SampleEncryption
+	if len(encs) > 0 {
+		enc = encs[i]
+	}
+	return dec.DecryptSample(samples[i], enc)
+}
+
+func (m *ProgressiveMuxer) writeALACFragmentFused(ctx context.Context, frag *FragmentInput, priorSamples uint64) error {
+	samples := frag.Samples
+	metas := frag.Metas
+	n := len(samples)
+	decryptFrom := frag.DecryptFrom
+
+	if decryptFrom < n && len(frag.Encs) > 0 && len(frag.Encs) != n {
+		return fmt.Errorf("mp4: %d samples but %d senc entries", n, len(frag.Encs))
+	}
+
+	// Conceal any damaged escape sample held over from the previous fragment now
+	// that samples[0] can be decrypted as right-side lookahead.
+	if m.pendingEscape != nil {
+		if decryptFrom == 0 {
+			if err := decryptOneSample(frag.Decrypter, samples, frag.Encs, 0); err != nil {
+				return err
+			}
+			decryptFrom = 1
+		}
+		if err := m.flushPendingEscape(ctx, samples[0]); err != nil {
+			return err
+		}
+	}
+
+	active := int(activeDirectCompute.Add(1))
+	defer activeDirectCompute.Add(-1)
+
+	maxW := resolveProgressiveMaxWorkers(m.opts.Workers)
+	numWorkers := 1
+	if maxW > 1 && n >= alacMinPacketsPerWorker*2 {
+		budget := maxW
+		if active > 1 {
+			budget = max(1, maxW/active)
+		}
+		numWorkers = min(budget, n/alacMinPacketsPerWorker)
+		if numWorkers < 1 {
+			numWorkers = 1
+		}
+	}
+
+	shouldInspect := m.shouldInspectSamples()
+	repairMode := m.opts.ALACRepair
+	baseSampleNum := int(priorSamples) + 1
+	deferLast := false
+
+	if numWorkers <= 1 {
+		if err := m.ensureALACDecoders(1); err != nil {
+			return err
+		}
+		dec0 := m.alacDecoders[0]
+		var res fragmentVerifyResult
+		for i := 0; i < n; i++ {
+			if i&63 == 0 && ctx != nil {
+				if err := ctx.Err(); err != nil {
+					m.mergeVerifyResult(res)
+					return err
+				}
+			}
+			if i >= decryptFrom {
+				if err := decryptOneSample(frag.Decrypter, samples, frag.Encs, i); err != nil {
+					m.mergeVerifyResult(res)
+					return err
+				}
+				decryptFrom = i + 1
+			}
+			pkt := samples[i]
+			sampleNum := baseSampleNum + i
+			ch, cnt, st, err := dec0.DecodeAndInspectPacket(pkt)
+			if err != nil {
+				if res.parseErrSample == 0 {
+					res.parseErrSample = sampleNum
+				}
+				m.mergeVerifyResult(res)
+				return fmt.Errorf("mp4: decode ALAC packet %d: %w", sampleNum, err)
+			}
+			if shouldInspect {
+				if recordALACInspection(&res, pkt, st, m.alacParams, repairMode, i, sampleNum) {
+					if i == n-1 {
+						m.pendingEscape = &pendingEscapeSample{
+							pkt:       append([]byte(nil), pkt...),
+							meta:      metas[i],
+							sampleNum: sampleNum,
+						}
+						deferLast = true
+						break
+					}
+					if i+1 >= decryptFrom {
+						if err := decryptOneSample(frag.Decrypter, samples, frag.Encs, i+1); err != nil {
+							m.mergeVerifyResult(res)
+							return err
+						}
+						decryptFrom = i + 2
+					}
+					if m.concealOrPatchALACPacket(pkt, samples[i+1], sampleNum) {
+						ch, cnt, err = dec0.DecodePacket(pkt)
+						if err != nil {
+							m.mergeVerifyResult(res)
+							return fmt.Errorf("mp4: decode concealed ALAC packet %d: %w", sampleNum, err)
+						}
+					}
+				}
+			}
+			if err := m.decodedALACHandler.OnDecodedALAC(ctx, ch, cnt, sampleNum-1); err != nil {
+				m.mergeVerifyResult(res)
+				return err
+			}
+		}
+		res.damagedLocalIndices = nil
+		m.mergeVerifyResult(res)
+	} else {
+		channels := int(m.alacParams.Channels)
+		maxN := int(m.alacParams.MaxSamplesPerFrame)
+		slotInts := channels * maxN
+		batchCap := alacFusedBatchMaxInts / slotInts
+		if batchCap < alacMinPacketsPerWorker*2 {
+			batchCap = alacMinPacketsPerWorker * 2
+		}
+		if batchCap > n {
+			batchCap = n
+		}
+		if maxBatchWorkers := batchCap / alacMinPacketsPerWorker; numWorkers > maxBatchWorkers {
+			numWorkers = max(1, maxBatchWorkers)
+		}
+		numBatches := (n + batchCap - 1) / batchCap
+		batchStep := (n + numBatches - 1) / numBatches
+
+		if err := m.ensureALACDecoders(numWorkers); err != nil {
+			return err
+		}
+		needSlab := batchStep * slotInts
+		if cap(m.alacSlab) < needSlab {
+			releaseALACSlab(m.alacSlab)
+			m.alacSlab = acquireALACSlab(needSlab)
+		} else {
+			m.alacSlab = m.alacSlab[:needSlab]
+		}
+		if cap(m.alacDecodedCounts) < batchStep {
+			m.alacDecodedCounts = make([]int, batchStep)
+		} else {
+			m.alacDecodedCounts = m.alacDecodedCounts[:batchStep]
+		}
+		if cap(m.alacBatchViews) < channels {
+			m.alacBatchViews = make([][]int32, channels)
+		} else {
+			m.alacBatchViews = m.alacBatchViews[:channels]
+		}
+
+		for bStart := 0; bStart < n; bStart += batchStep {
+			bEnd := min(bStart+batchStep, n)
+			bLen := bEnd - bStart
+			batchWorkers := min(numWorkers, max(1, bLen/alacMinPacketsPerWorker))
+
+			if cap(m.verifyResults) < batchWorkers {
+				m.verifyResults = make([]fragmentVerifyResult, batchWorkers)
+			} else {
+				m.verifyResults = m.verifyResults[:batchWorkers]
+				clear(m.verifyResults)
+			}
+			results := m.verifyResults
+			base := bLen / batchWorkers
+			rem := bLen % batchWorkers
+
+			var wg sync.WaitGroup
+			wg.Add(batchWorkers - 1)
+			for w := 1; w < batchWorkers; w++ {
+				start := bStart + w*base + min(w, rem)
+				end := start + base
+				if w < rem {
+					end++
+				}
+				go func(worker, start, end int) {
+					defer wg.Done()
+					results[worker] = m.processALACDecodeRange(
+						ctx, samples, bStart, start, end, baseSampleNum,
+						frag.Decrypter, frag.Encs, decryptFrom,
+						m.alacDecoders[worker], m.alacSlab, m.alacDecodedCounts,
+						channels, maxN, shouldInspect,
+					)
+				}(w, start, end)
+			}
+
+			end0 := bStart + base
+			if rem > 0 {
+				end0++
+			}
+			results[0] = m.processALACDecodeRange(
+				ctx, samples, bStart, bStart, end0, baseSampleNum,
+				frag.Decrypter, frag.Encs, decryptFrom,
+				m.alacDecoders[0], m.alacSlab, m.alacDecodedCounts,
+				channels, maxN, shouldInspect,
+			)
+			wg.Wait()
+
+			for w := range batchWorkers {
+				if results[w].decryptErr != nil {
+					if ctx != nil && ctx.Err() != nil {
+						return ctx.Err()
+					}
+					return results[w].decryptErr
+				}
+			}
+			for w := range batchWorkers {
+				if results[w].packetErr != nil {
+					return results[w].packetErr
+				}
+			}
+
+			m.damagedLocalIndices = m.damagedLocalIndices[:0]
+			for w := range batchWorkers {
+				m.mergeVerifyResult(results[w])
+			}
+			if bEnd > decryptFrom {
+				decryptFrom = bEnd
+			}
+
+			if repairMode == ALACRepairConceal && len(m.damagedLocalIndices) > 0 {
+				var slotDst [8][]int32
+				dst := slotDst[:channels]
+				for _, localIdx := range m.damagedLocalIndices {
+					sampleNum := baseSampleNum + localIdx
+					if localIdx == n-1 {
+						m.pendingEscape = &pendingEscapeSample{
+							pkt:       append([]byte(nil), samples[localIdx]...),
+							meta:      metas[localIdx],
+							sampleNum: sampleNum,
+						}
+						deferLast = true
+						continue
+					}
+					if localIdx+1 >= decryptFrom {
+						if err := decryptOneSample(frag.Decrypter, samples, frag.Encs, localIdx+1); err != nil {
+							return err
+						}
+						decryptFrom = localIdx + 2
+					}
+					if m.concealOrPatchALACPacket(samples[localIdx], samples[localIdx+1], sampleNum) {
+						slotBase := (localIdx - bStart) * slotInts
+						for c := range channels {
+							dst[c] = m.alacSlab[slotBase+c*maxN : slotBase+(c+1)*maxN]
+						}
+						cnt, _, err := m.alacDecoders[0].decodeAndInspectInto(samples[localIdx], dst)
+						if err != nil {
+							return fmt.Errorf("mp4: decode concealed ALAC packet %d: %w", sampleNum, err)
+						}
+						m.alacDecodedCounts[localIdx-bStart] = cnt
+					}
+				}
+			}
+
+			deliverEnd := bEnd
+			if deferLast && deliverEnd == n {
+				deliverEnd = n - 1
+			}
+			views := m.alacBatchViews
+			for i := bStart; i < deliverEnd; i++ {
+				slotBase := (i - bStart) * slotInts
+				cnt := m.alacDecodedCounts[i-bStart]
+				for c := range channels {
+					end := slotBase + c*maxN + cnt
+					views[c] = m.alacSlab[slotBase+c*maxN : end : end]
+				}
+				if err := m.decodedALACHandler.OnDecodedALAC(ctx, views, cnt, baseSampleNum+i-1); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	writeCount := n
+	if deferLast {
+		writeCount = n - 1
+	}
+	if writeCount == 0 {
+		return nil
+	}
+	if m.sampleHandler != nil {
+		m.sampleCount += writeCount
+		return nil
+	}
+	return m.writeProgressiveFragmentOutput(frag, writeCount, deferLast, priorSamples)
+}
+
+func (m *ProgressiveMuxer) processALACDecodeRange(
+	ctx context.Context,
+	samples [][]byte,
+	batchStart, start, end int,
+	baseSampleNum int,
+	dec SampleDecrypter,
+	encs []SampleEncryption,
+	decryptFrom int,
+	alacDec *ALACDecoder,
+	slab []int32,
+	decodedCounts []int,
+	channels, maxN int,
+	shouldInspect bool,
+) fragmentVerifyResult {
+	var res fragmentVerifyResult
+	hasEncs := len(encs) > 0
+	var zeroEnc SampleEncryption
+	alacParams := m.alacParams
+	repairMode := m.opts.ALACRepair
+	slotInts := channels * maxN
+	var slotDst [8][]int32
+	dst := slotDst[:channels]
+
+	for i := start; i < end; i++ {
+		if (i-start)&63 == 0 && ctx != nil {
+			if err := ctx.Err(); err != nil {
+				res.decryptErr = err
+				return res
+			}
+		}
+		pkt := samples[i]
+		if i >= decryptFrom {
+			enc := zeroEnc
+			if hasEncs {
+				enc = encs[i]
+			}
+			if err := dec.DecryptSample(pkt, enc); err != nil {
+				res.decryptErr = err
+				return res
+			}
+		}
+
+		sampleNum := baseSampleNum + i
+		slotBase := (i - batchStart) * slotInts
+		for c := range channels {
+			dst[c] = slab[slotBase+c*maxN : slotBase+(c+1)*maxN]
+		}
+		cnt, st, err := alacDec.decodeAndInspectInto(pkt, dst)
+		if err != nil {
+			res.parseErrSample = sampleNum
+			res.packetErrSample = sampleNum
+			res.packetErr = fmt.Errorf("mp4: decode ALAC packet %d: %w", sampleNum, err)
+			return res
+		}
+		decodedCounts[i-batchStart] = cnt
+		if shouldInspect {
+			recordALACInspection(&res, pkt, st, alacParams, repairMode, i, sampleNum)
+		}
+	}
+	return res
+}
+
+// recordALACInspection applies inline verification accounting and in-place
+// terminator patching (or flags damaged escape frames for concealment) for a
+// single packet whose ALACPacketInspection has already been computed. It
+// returns true when the packet is deferred for ALACRepairConceal.
+func recordALACInspection(
+	res *fragmentVerifyResult,
+	pkt []byte,
+	st ALACPacketInspection,
+	alacParams ALACParams,
+	repairMode ALACRepairMode,
+	localIdx int,
+	sampleNum int,
+) bool {
+	if !st.Valid() {
+		if res.parseErrSample == 0 {
+			res.parseErrSample = sampleNum
+		}
+		return false
+	}
+	if st.IsEscape {
+		res.escapeFrames++
+	}
+	verdict := alacPacketVerdict(pkt, st, alacParams)
+	damagedEscape := st.DamagedEscape()
+	if damagedEscape {
+		res.damagedEscapeFrames++
+		if st.InvisibleDamagedEscape() {
+			res.invisibleDamagedFrames++
+		}
+		if repairMode == ALACRepairConceal && st.NeedsRepair() {
+			if len(res.damagedFrameIndices) < maxInlineALACDamageIndices {
+				res.damagedFrameIndices = append(res.damagedFrameIndices, sampleNum)
+				res.damagedFrames = append(res.damagedFrames, ALACDamagedFrame{Index: sampleNum, Verdict: verdict})
+			}
+			res.damagedLocalIndices = append(res.damagedLocalIndices, localIdx)
+			return true
+		}
+	}
+	patched := false
+	if st.NeedsRepair() && repairMode != ALACRepairNone {
+		if PatchALACPacketTerminator(pkt, st.BodyEndBit) {
+			res.repairedPackets++
+			patched = true
+		}
+	}
+	if !damagedEscape && patched && verdict == ALACVerdictOversize {
+		res.oversizeFrames++
+	}
+	if damagedEscape || patched {
+		if len(res.damagedFrameIndices) < maxInlineALACDamageIndices {
+			res.damagedFrameIndices = append(res.damagedFrameIndices, sampleNum)
+			res.damagedFrames = append(res.damagedFrames, ALACDamagedFrame{Index: sampleNum, Verdict: verdict})
+		}
+	}
+	if patched {
+		st = inspectALACTail(pkt, st.BodyEndBit, st.IsEscape)
+	}
+	if st.CleanTerminator() || (repairMode == ALACRepairNone && st.NeedsRepair()) {
+		return false
+	}
+	if res.unterminated == 0 {
+		res.firstUnterminated = sampleNum
+	}
+	res.unterminated++
+	return false
 }
 
 func (m *ProgressiveMuxer) processFragmentSamples(
@@ -668,57 +1239,7 @@ func (m *ProgressiveMuxer) processSampleRange(
 		switch codec {
 		case "alac":
 			st := InspectALACPacket(pkt, alacParams)
-			if !st.Valid() {
-				if res.parseErrSample == 0 {
-					res.parseErrSample = sampleNum
-				}
-				continue
-			}
-			if st.IsEscape {
-				res.escapeFrames++
-			}
-			verdict := alacPacketVerdict(pkt, st, alacParams)
-			damagedEscape := st.DamagedEscape()
-			if damagedEscape {
-				res.damagedEscapeFrames++
-				if st.InvisibleDamagedEscape() {
-					res.invisibleDamagedFrames++
-				}
-				if repairMode == ALACRepairConceal && st.NeedsRepair() {
-					if len(res.damagedFrameIndices) < maxInlineALACDamageIndices {
-						res.damagedFrameIndices = append(res.damagedFrameIndices, sampleNum)
-						res.damagedFrames = append(res.damagedFrames, ALACDamagedFrame{Index: sampleNum, Verdict: verdict})
-					}
-					res.damagedLocalIndices = append(res.damagedLocalIndices, i)
-					continue
-				}
-			}
-			patched := false
-			if st.NeedsRepair() && repairMode != ALACRepairNone {
-				if PatchALACPacketTerminator(pkt, st.BodyEndBit) {
-					res.repairedPackets++
-					patched = true
-				}
-			}
-			if !damagedEscape && patched && verdict == ALACVerdictOversize {
-				res.oversizeFrames++
-			}
-			if damagedEscape || patched {
-				if len(res.damagedFrameIndices) < maxInlineALACDamageIndices {
-					res.damagedFrameIndices = append(res.damagedFrameIndices, sampleNum)
-					res.damagedFrames = append(res.damagedFrames, ALACDamagedFrame{Index: sampleNum, Verdict: verdict})
-				}
-			}
-			if patched {
-				st = InspectALACPacket(pkt, alacParams)
-			}
-			if st.CleanTerminator() || (repairMode == ALACRepairNone && st.NeedsRepair()) {
-				continue
-			}
-			if res.unterminated == 0 {
-				res.firstUnterminated = sampleNum
-			}
-			res.unterminated++
+			recordALACInspection(&res, pkt, st, alacParams, repairMode, i, sampleNum)
 		case "ec-3", "ac-3":
 			if verifyInline && res.packetErr == nil {
 				if err := verifyDolbyPacket(codec, pkt); err != nil {

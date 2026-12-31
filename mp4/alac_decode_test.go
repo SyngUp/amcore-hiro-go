@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -246,6 +247,185 @@ func TestNewALACDecoderValidation(t *testing.T) {
 	}
 	if _, _, err := dec.DecodePacket(nil); err == nil {
 		t.Fatal("expected error for empty packet")
+	}
+	if _, _, st, err := dec.DecodeAndInspectPacket(nil); err == nil || st.Valid() {
+		t.Fatalf("expected error and invalid inspection for empty packet, got st=%+v err=%v", st, err)
+	}
+}
+
+func TestALACDecodeAndInspectParity(t *testing.T) {
+	t.Parallel()
+	_, _, pt := loadFairPlayGolden(t)
+	goldenParams := ALACParams{
+		MaxSamplesPerFrame: 4096,
+		SampleSize:         16,
+		RiceHistoryMult:    40,
+		RiceInitialHistory: 10,
+		RiceLimit:          14,
+		Channels:           2,
+		SampleRate:         44100,
+	}
+
+	assertParity := func(t *testing.T, label string, pkt []byte, params ALACParams) {
+		t.Helper()
+		want := InspectALACPacket(pkt, params)
+		dec, err := NewALACDecoder(params)
+		if err != nil {
+			t.Fatalf("%s: NewALACDecoder: %v", label, err)
+		}
+		_, _, got, decErr := dec.DecodeAndInspectPacket(pkt)
+		if got != want {
+			t.Fatalf("%s: DecodeAndInspectPacket=%+v, want InspectALACPacket=%+v (err=%v)", label, got, want, decErr)
+		}
+		if got.Valid() != (decErr == nil) {
+			t.Fatalf("%s: Valid()=%v but err=%v", label, got.Valid(), decErr)
+		}
+	}
+
+	// 1. Real Apple ALAC packet + every byte truncation, plus synthetic FairPlay golden.
+	applePkt, err := os.ReadFile("testdata/apple-rice-ffff.alac")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := NewALACDecoder(goldenParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sample := range [][]byte{applePkt, pt} {
+		for cut := 0; cut <= len(sample); cut++ {
+			sub := sample[:cut]
+			want := InspectALACPacket(sub, goldenParams)
+			_, _, got, decErr := dec.DecodeAndInspectPacket(sub)
+			if got != want || got.Valid() != (decErr == nil) {
+				t.Fatalf("truncation cut=%d/%d: got=%+v (err=%v), want=%+v", cut, len(sample), got, decErr, want)
+			}
+		}
+	}
+
+	// 2. Edge RiceLimit values (including 0 and 32).
+	for _, limit := range []uint8{0, 1, 14, 31, 32} {
+		p := goldenParams
+		p.RiceLimit = limit
+		assertParity(t, "RiceLimit", pt, p)
+	}
+
+	// 3. Random single-bit corruptions (on real Apple ALAC packet) and random fuzz packets.
+	rng := rand.New(rand.NewPCG(42, 99))
+	buf := make([]byte, len(applePkt))
+	for trial := range 500 {
+		copy(buf, applePkt)
+		bit := rng.IntN(len(buf) * 8)
+		buf[bit/8] ^= 1 << uint(7-(bit&7))
+		want := InspectALACPacket(buf, goldenParams)
+		_, _, got, decErr := dec.DecodeAndInspectPacket(buf)
+		if got != want || got.Valid() != (decErr == nil) {
+			t.Fatalf("bitflip trial %d (bit=%d): got=%+v (err=%v), want=%+v", trial, bit, got, decErr, want)
+		}
+	}
+	for trial := range 500 {
+		n := rng.IntN(256)
+		fuzz := make([]byte, n)
+		for j := range fuzz {
+			fuzz[j] = byte(rng.Uint32())
+		}
+		want := InspectALACPacket(fuzz, goldenParams)
+		_, _, got, decErr := dec.DecodeAndInspectPacket(fuzz)
+		if got != want || got.Valid() != (decErr == nil) {
+			t.Fatalf("fuzz trial %d (len=%d): got=%+v (err=%v), want=%+v", trial, n, got, decErr, want)
+		}
+	}
+
+	// 5. Reference Apple & legacy FFmpeg packets (1..8 channels, aux FIL/DSE, delta, silence, 0xffff Rice).
+	for _, tc := range []struct {
+		file           string
+		maxN           uint32
+		bits, channels uint8
+		initHist, lim  uint8
+	}{
+		{"apple-1ch.alac", 4096, 16, 1, 10, 14},
+		{"apple-2ch.alac", 4096, 32, 2, 10, 14},
+		{"apple-aux.alac", 4096, 16, 2, 10, 14},
+		{"apple-aux-tail.alac", 4096, 16, 2, 10, 14},
+		{"apple-aux-multi.alac", 4096, 20, 3, 10, 14},
+		{"apple-4ch.alac", 4096, 24, 4, 10, 14},
+		{"apple-5ch.alac", 4096, 16, 5, 10, 14},
+		{"apple-6ch.alac", 4096, 20, 6, 10, 14},
+		{"apple-7ch.alac", 4096, 24, 7, 10, 14},
+		{"apple-8ch.alac", 4096, 32, 8, 10, 14},
+		{"apple-delta.alac", 4096, 16, 2, 0, 4},
+		{"apple-silence.alac", 65536, 16, 1, 10, 14},
+		{"apple-rice-ffff.alac", 4096, 16, 2, 10, 14},
+		{"ffmpeg-rice-ffff.alac", 4096, 16, 2, 10, 14},
+	} {
+		pkt, err := os.ReadFile("testdata/" + tc.file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := ALACParams{
+			MaxSamplesPerFrame: tc.maxN,
+			SampleSize:         tc.bits,
+			RiceHistoryMult:    40,
+			RiceInitialHistory: tc.initHist,
+			RiceLimit:          tc.lim,
+			Channels:           tc.channels,
+			SampleRate:         44100,
+		}
+		assertParity(t, tc.file, pkt, p)
+	}
+
+	// 6. Clean, visible damaged, invisible damaged, and FIL(0)-lookalike escape packets.
+	escParams := ALACParams{
+		MaxSamplesPerFrame: 64,
+		SampleSize:         24,
+		RiceHistoryMult:    40,
+		RiceInitialHistory: 10,
+		RiceLimit:          14,
+		Channels:           2,
+		SampleRate:         96000,
+	}
+	l, r := makeSmoothWave(64, 24, 0)
+	cleanEsc := buildTestEscapePacket(t, 24, 2, l, r, nil)
+	visDamaged := buildTestEscapePacket(t, 24, 2, l, r, []byte{0xde, 0xad, 0xbe, 0xef})
+	invDamaged := bytes.Clone(cleanEsc)
+	invDamaged[len(invDamaged)-1] |= 0x05 // keeps 0b111 END tag, dirties trailing pad bits
+	filLookalike := bytes.Clone(cleanEsc)
+	writeALACBits(filLookalike, 23+64*2*24, 0b110_0000_00, 9)
+
+	for name, pkt := range map[string][]byte{
+		"escape-clean":         cleanEsc,
+		"escape-visible":       visDamaged,
+		"escape-invisible":     invDamaged,
+		"escape-fil-lookalike": filLookalike,
+	} {
+		assertParity(t, name, pkt, escParams)
+	}
+}
+
+func TestALACDecodeAndInspectZeroAllocs(t *testing.T) {
+	pkt, err := os.ReadFile("testdata/apple-rice-ffff.alac")
+	if err != nil {
+		t.Fatal(err)
+	}
+	params := ALACParams{
+		MaxSamplesPerFrame: 4096,
+		SampleSize:         16,
+		RiceHistoryMult:    40,
+		RiceInitialHistory: 10,
+		RiceLimit:          14,
+		Channels:           2,
+		SampleRate:         44100,
+	}
+	dec, err := NewALACDecoder(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		_, _, st, err := dec.DecodeAndInspectPacket(pkt)
+		if err != nil || !st.CleanTerminator() {
+			t.Fatalf("apple DecodeAndInspectPacket: st=%+v err=%v", st, err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("DecodeAndInspectPacket allocs/op = %v, want 0", allocs)
 	}
 }
 
