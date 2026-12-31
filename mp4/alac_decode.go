@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
+	"unsafe"
 )
 
 const maxALACDecodeFrameSamples = 65536
@@ -396,6 +397,62 @@ func readALACExtraBits(br *fastALACBitReader, elemCh, extraBits, totalSamples in
 	return nil
 }
 
+// decodeALACRiceHotPureGo is the pure-Go fallback (and reference oracle) for
+// decodeALACRiceHot. Caller guarantees signModifier == 0,
+// fastBitLimit <= (len(buf)-8)*8, 1 <= limit < 32, 1 <= bps <= 32, and outPtr
+// points to at least rem int32 elements.
+//
+//go:noinline
+func decodeALACRiceHotPureGo(
+	basePtr, outPtr unsafe.Pointer,
+	pos, fastBitLimit, rem, bps, limit int,
+	history, riceMult uint32,
+) (outPos, outRem int, outHistory uint32, zeroRun bool) {
+	sh64Bps := uint(64 - bps) & 63
+	for rem > 0 && pos <= fastBitLimit {
+		w := binary.BigEndian.Uint64((*(*[8]byte)(unsafe.Add(basePtr, uintptr(pos>>3))))[:]) << (uint(pos) & 7)
+
+		k := bits.Len32((history>>9)+3) - 1
+		if k > limit {
+			k = limit
+		}
+		decay := history - ((history * riceMult) >> 9)
+		ones := bits.LeadingZeros64(^w)
+
+		var x uint32
+		if ones > 8 {
+			x = uint32((w << 9) >> sh64Bps)
+			pos += 9 + bps
+		} else {
+			prefix := ones + 1
+			// Also exact for k == 1: suffix is 0 or 1 so suffix > 1 is false,
+			// x = (ones<<1)-ones = ones, and pos += prefix + 1 - 1 = prefix.
+			suffix := uint32((w << (uint(prefix) & 63)) >> (uint(64-k) & 63))
+			x = (uint32(ones) << (uint(k) & 31)) - uint32(ones)
+			if suffix > 1 {
+				x += suffix - 1
+				pos += prefix + k
+			} else {
+				pos += prefix + k - 1
+			}
+		}
+
+		*(*int32)(outPtr) = int32(x>>1) ^ -int32(x&1)
+		outPtr = unsafe.Add(outPtr, 4)
+
+		if x > 0xffff {
+			history = 0xffff
+		} else {
+			history = decay + x*riceMult
+		}
+		if history < 128 && rem > 1 {
+			return pos, rem, history, true
+		}
+		rem--
+	}
+	return pos, rem, history, false
+}
+
 // A requested prefix can end within a run. Validate against the full
 // channel length while only materializing the samples requested by out.
 func decodeALACRiceInto(br *fastALACBitReader, out []int32, frameSamples, bps int, riceMult uint32, params *ALACParams) error {
@@ -416,48 +473,53 @@ func decodeALACRiceInto(br *fastALACBitReader, out []int32, frameSamples, bps in
 	history := uint32(params.RiceInitialHistory)
 	signModifier := uint32(0)
 	limit := int(params.RiceLimit)
-	sh64Bps := uint(64 - bps)
 
 	i := 0
-	// Hot path: guaranteed >= 57 valid bits ahead in w (pos <= totalBits-64),
-	// which always covers both normal Rice samples (<= 9+32=41 bits) and escape
-	// samples (9+bps <= 41 bits) from the single in-bounds uint64 load.
-	for i < totalSamples && pos >= 0 && pos <= fastBitLimit {
-		k := bits.Len32((history>>9)+3) - 1
-		if k > limit {
-			k = limit
-		}
-		w := binary.BigEndian.Uint64(buf[pos>>3:]) << (uint(pos) & 7)
-		ones := bits.LeadingZeros64(^w)
-
-		var x uint32
-		if ones > 8 {
-			x = uint32((w << 9) >> sh64Bps)
-			pos += 9 + bps
-		} else {
-			prefix := ones + 1
-			x = uint32(ones)
-			if k == 1 {
-				pos += prefix
+	// Hot path: guaranteed >= 57 valid bits ahead (pos <= fastBitLimit),
+	// covering normal Rice samples (<= 9+31=40 bits) and escape samples
+	// (9+bps <= 41 bits) from a single in-bounds uint64 load.
+	if fastBitLimit >= 0 && limit >= 1 && limit < 32 && bps >= 1 && bps <= 32 {
+		basePtr := unsafe.Pointer(unsafe.SliceData(buf))
+		outBase := unsafe.Pointer(unsafe.SliceData(out))
+		for i < totalSamples && pos >= 0 && pos <= fastBitLimit {
+			var zeroRun bool
+			if signModifier != 0 {
+				// Peel the single sample with signModifier == 1 immediately
+				// following a zero-run so decodeALACRiceHot never carries it
+				// and legacy FFmpeg 0xffff clamp detection remains exact.
+				k := bits.Len32((history>>9)+3) - 1
+				if k > limit {
+					k = limit
+				}
+				x, nextPos, err := decodeALACScalarExact(buf, pos, totalBits, k, bps, limit)
+				if err != nil {
+					br.pos = pos
+					return err
+				}
+				pos = nextPos
+				clamp := br.rice.clamp(x, signModifier, buf, params)
+				x += signModifier
+				history = alacRiceHistory(history, x, riceMult, clamp)
+				signModifier = 0
+				out[i] = int32(x>>1) ^ -int32(x&1)
+				zeroRun = history < 128 && i+1 < totalSamples
+				if !zeroRun {
+					i++
+					continue
+				}
 			} else {
-				suffix := uint32((w << (uint(prefix) & 63)) >> (uint(64-k) & 63))
-				x = (x << (uint(k) & 31)) - x
-				if suffix > 1 {
-					x += suffix - 1
-					pos += prefix + k
-				} else {
-					pos += prefix + k - 1
+				var rem int
+				pos, rem, history, zeroRun = decodeALACRiceHot(
+					basePtr, unsafe.Add(outBase, uintptr(i)*4),
+					pos, fastBitLimit, totalSamples-i, bps, limit,
+					history, riceMult,
+				)
+				i = totalSamples - rem
+				if !zeroRun {
+					break
 				}
 			}
-		}
-
-		clamp := br.rice.clamp(x, signModifier, buf, params)
-		x += signModifier
-		history = alacRiceHistory(history, x, riceMult, clamp)
-		signModifier = 0
-		out[i] = int32(x>>1) ^ -int32(x&1)
-
-		if history < 128 && i+1 < totalSamples {
+			// Zero-run handling (history < 128 && i+1 < totalSamples).
 			run, next, modifier, err := decodeALACRun(buf, pos, totalBits, history, limit, frameSamples-i-1)
 			if err != nil {
 				br.pos = pos
@@ -467,11 +529,12 @@ func decodeALACRiceInto(br *fastALACBitReader, out []int32, frameSamples, bps in
 			clear(out[i+1 : min(i+1+run, totalSamples)])
 			i += run
 			history = 0
+			i++
 		}
-		i++
 	}
 
-	// Tail path: near the end of the packet, use exact bounds-checked reader.
+	// Tail path: near the end of the packet (or non-standard limit/bps),
+	// use exact bounds-checked reader.
 	for i < totalSamples {
 		k := bits.Len32((history>>9)+3) - 1
 		if k > limit {
