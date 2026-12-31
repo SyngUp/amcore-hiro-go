@@ -55,7 +55,7 @@ loop_m8_aligned:
 	VPMOVZXBD (DX), Y2              // 8 bytes -> 8 x uint32
 	VMOVDQU   (SI), Y1
 	VPSLLD    $8, Y1, Y1
-	VPORD     Y2, Y1, Y1
+	VPOR      Y2, Y1, Y1
 	VPSLLD    X0, Y1, Y1
 	VPSRAD    X0, Y1, Y1
 	VMOVDQU   Y1, (DI)
@@ -96,7 +96,7 @@ loop_m8_unaligned:
 	VPMOVZXBD X1, Y2                // 8 x uint32
 	VMOVDQU   (SI), Y1
 	VPSLLD    $8, Y1, Y1
-	VPORD     Y2, Y1, Y1
+	VPOR      Y2, Y1, Y1
 	VPSLLD    X0, Y1, Y1
 	VPSRAD    X0, Y1, Y1
 	VMOVDQU   Y1, (DI)
@@ -225,11 +225,11 @@ loop_s8_aligned_mix:
 	VPSUBD    Y9, Y6, Y9            // rv
 	VPADDD    Y8, Y9, Y6            // lv = rv + c1
 	VPSLLD    $8, Y6, Y6
-	VPORD     Y4, Y6, Y6
+	VPOR      Y4, Y6, Y6
 	VPSLLD    X0, Y6, Y6
 	VPSRAD    X0, Y6, Y6
 	VPSLLD    $8, Y9, Y9
-	VPORD     Y5, Y9, Y9
+	VPOR      Y5, Y9, Y9
 	VPSLLD    X0, Y9, Y9
 	VPSRAD    X0, Y9, Y9
 	VMOVDQU   Y6, (DI)
@@ -255,11 +255,11 @@ loop_s8_aligned_nomix:
 	VMOVDQU   (SI), Y6
 	VMOVDQU   (R9), Y8
 	VPSLLD    $8, Y6, Y6
-	VPORD     Y4, Y6, Y6
+	VPOR      Y4, Y6, Y6
 	VPSLLD    X0, Y6, Y6
 	VPSRAD    X0, Y6, Y6
 	VPSLLD    $8, Y8, Y8
-	VPORD     Y5, Y8, Y8
+	VPOR      Y5, Y8, Y8
 	VPSLLD    X0, Y8, Y8
 	VPSRAD    X0, Y8, Y8
 	VMOVDQU   Y6, (DI)
@@ -319,11 +319,11 @@ loop_s8_unaligned_mix:
 	VPSUBD    Y9, Y6, Y9            // rv
 	VPADDD    Y8, Y9, Y6            // lv
 	VPSLLD    $8, Y6, Y6
-	VPORD     Y4, Y6, Y6
+	VPOR      Y4, Y6, Y6
 	VPSLLD    X0, Y6, Y6
 	VPSRAD    X0, Y6, Y6
 	VPSLLD    $8, Y9, Y9
-	VPORD     Y5, Y9, Y9
+	VPOR      Y5, Y9, Y9
 	VPSLLD    X0, Y9, Y9
 	VPSRAD    X0, Y9, Y9
 	VMOVDQU   Y6, (DI)
@@ -355,11 +355,11 @@ loop_s8_unaligned_nomix:
 	VMOVDQU   (SI), Y6
 	VMOVDQU   (R9), Y8
 	VPSLLD    $8, Y6, Y6
-	VPORD     Y4, Y6, Y6
+	VPOR      Y4, Y6, Y6
 	VPSLLD    X0, Y6, Y6
 	VPSRAD    X0, Y6, Y6
 	VPSLLD    $8, Y8, Y8
-	VPORD     Y5, Y8, Y8
+	VPOR      Y5, Y8, Y8
 	VPSLLD    X0, Y8, Y8
 	VPSRAD    X0, Y8, Y8
 	VMOVDQU   Y6, (DI)

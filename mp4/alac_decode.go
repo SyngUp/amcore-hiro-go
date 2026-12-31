@@ -605,7 +605,6 @@ func decodeALACRiceHotPureGo(
 		}
 
 		*(*int32)(outPtr) = int32(x>>1) ^ -int32(x&1)
-		outPtr = unsafe.Add(outPtr, 4)
 
 		if x > 0xffff {
 			history = 0xffff
@@ -616,6 +615,9 @@ func decodeALACRiceHotPureGo(
 			return pos, rem, history, true
 		}
 		rem--
+		if rem > 0 {
+			outPtr = unsafe.Add(outPtr, 4)
+		}
 	}
 	return pos, rem, history, false
 }

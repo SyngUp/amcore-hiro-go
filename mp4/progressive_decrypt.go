@@ -908,7 +908,8 @@ func (m *ProgressiveMuxer) writeALACFragmentFused(ctx context.Context, frag *Fra
 				slotBase := (i - bStart) * slotInts
 				cnt := m.alacDecodedCounts[i-bStart]
 				for c := range channels {
-					views[c] = m.alacSlab[slotBase+c*maxN : slotBase+c*maxN+cnt]
+					end := slotBase + c*maxN + cnt
+					views[c] = m.alacSlab[slotBase+c*maxN : end : end]
 				}
 				if err := m.decodedALACHandler.OnDecodedALAC(ctx, views, cnt, baseSampleNum+i-1); err != nil {
 					return err
