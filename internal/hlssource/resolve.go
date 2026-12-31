@@ -17,6 +17,7 @@ import (
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/hls"
 	"github.com/SyngUp/amcore-hiro-go/internal/mediahttp"
+	"github.com/SyngUp/amcore-hiro-go/internal/requesttrace"
 	"github.com/SyngUp/amcore-hiro-go/schedule"
 )
 
@@ -44,6 +45,10 @@ type Stream struct {
 type Timings struct {
 	CatalogMaster, DeviceManifest, DeviceMaster, MediaPlaylist time.Duration
 	CatalogHits                                                int
+	// Only the caller starting a native flight owns its Store attempts.
+	// DeviceManifest also includes cache hits, joined flights and remote calls.
+	StoreWait, StoreRequest time.Duration
+	StoreAttempts, Store429 int
 }
 
 func elapsed(total *time.Duration, start time.Time) {
@@ -266,9 +271,19 @@ func (r *resolver) resolve(ctx context.Context) (Set, error) {
 			return Set{}, err
 		}
 		start := time.Now()
-		uri, err := r.Device(ctx)
+		deviceCtx := ctx
+		var trace *requesttrace.Trace
+		if r.Timings != nil {
+			deviceCtx, trace = requesttrace.Start(ctx)
+		}
+		uri, err := r.Device(deviceCtx)
 		if r.Timings != nil {
 			elapsed(&r.Timings.DeviceManifest, start)
+			stats := trace.Snapshot()
+			r.Timings.StoreWait += stats.GateWait
+			r.Timings.StoreRequest += stats.Request
+			r.Timings.StoreAttempts += stats.Attempts
+			r.Timings.Store429 += stats.RateLimited
 		}
 		noHLS = errors.Is(err, fairplay.ErrNoHLSPlaylist)
 		if err != nil && (!noHLS || stopped(ctx, err)) {

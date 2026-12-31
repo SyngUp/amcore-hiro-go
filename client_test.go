@@ -99,3 +99,45 @@ func TestSongLyricsPreservesRefreshSessionExpiredError(t *testing.T) {
 		t.Fatalf("SongLyrics err = %v, want wrapped 403 rejection", err)
 	}
 }
+
+func TestStoreCooldownPrecedesPermitHandoff(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		entered, respond := make(chan struct{}), make(chan struct{})
+		var calls int
+		cl := newDispatchTestClient(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
+			calls++
+			status := http.StatusOK
+			if calls == 1 {
+				close(entered)
+				<-respond
+				status = http.StatusTooManyRequests
+			}
+			return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
+		}))
+		cl.storeGate = ampapi.NewRequestGate(1, 10, 10)
+		cl.retryDelay = func(http.Header) time.Duration {
+			time.Sleep(25 * time.Millisecond)
+			return time.Second
+		}
+		ctx := schedule.WithMaxRetries(t.Context(), 0)
+		start := time.Now()
+		done := make(chan time.Duration, 2)
+		run := func() {
+			_, _, _, err := cl.doStoreRequest(ctx, http.MethodPost, DispatchURL, nil, nil, account.RequestOptions{})
+			if err != nil {
+				t.Error(err)
+			}
+			done <- time.Since(start)
+		}
+		go run()
+		<-entered
+		go run()
+		synctest.Wait()
+		close(respond)
+		<-done
+		if elapsed := <-done; elapsed != 1025*time.Millisecond || calls != 2 || cl.storeGate.InFlight() != 0 {
+			t.Fatalf("elapsed=%v calls=%d in flight=%d", elapsed, calls, cl.storeGate.InFlight())
+		}
+	})
+}

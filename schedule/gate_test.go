@@ -484,15 +484,15 @@ func TestRequestGateInteractiveOvertakesQueuedJobs(t *testing.T) {
 			}()
 			synctest.Wait()
 		}
-		// The first caller already owns the pacer while waiting on
-		// concurrency. Only callers still queued at the pacer compete.
+		// No queued caller owns a slot yet. The interactive caller goes
+		// first, then equal-priority background callers in arrival order.
 		enqueue(WithPriority(ctx, BackgroundPriority), "head")
 		enqueue(WithPriority(ctx, BackgroundPriority), "sync")
 		enqueue(ctx, "interactive")
 		release()
 		first, second, third := <-order, <-order, <-order
 		synctest.Wait()
-		if first != "head" || second != "interactive" || third != "sync" || gate.InFlight() != 0 {
+		if first != "interactive" || second != "head" || third != "sync" || gate.InFlight() != 0 {
 			t.Fatalf("order = %s, %s, %s; in flight = %d", first, second, third, gate.InFlight())
 		}
 	})
@@ -597,6 +597,111 @@ func TestRequestGateRelearnsSustainedSlowerBaselineAndReset(t *testing.T) {
 		}
 		if r := gate.CurrentRate(); r != 10 {
 			t.Fatalf("rate after ResetAdaptiveBaseline + 2s route = %v, want 10", r)
+		}
+	})
+}
+
+func TestRequestGatePromotedJobGetsNextSlot(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		for _, full := range []bool{true, false} {
+			gate := NewRequestGate(1, 5, 1)
+			ctx := t.Context()
+			release, err := gate.Acquire(ctx, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !full {
+				release()
+			}
+			type admission struct {
+				id int
+				at time.Duration
+			}
+			order := make(chan admission, 3)
+			start := time.Now()
+			enqueue := func(ctx context.Context, id int) {
+				go func() {
+					done, err := gate.Acquire(ctx, true)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					order <- admission{id, time.Since(start)}
+					done()
+				}()
+				synctest.Wait()
+			}
+			job := WithPriority(ctx, 7)
+			promoter, promoted := NewPriorityPromoter(WithSubpriority(job, 9))
+			enqueue(WithSubpriority(job, 2), 2)
+			enqueue(WithSubpriority(job, 1), 1)
+			enqueue(promoted, 9)
+			promoter.PromoteFromContext(ctx)
+			if full {
+				release()
+			}
+			for i, want := range []int{9, 1, 2} {
+				got := <-order
+				if got.id != want || got.at != time.Duration(i+1)*200*time.Millisecond {
+					t.Errorf("full=%v, slot %d: %+v, want id=%d at %dms", full, i, got, want, (i+1)*200)
+				}
+			}
+			synctest.Wait()
+			if gate.InFlight() != 0 {
+				t.Fatalf("in flight=%d", gate.InFlight())
+			}
+		}
+	})
+}
+
+func TestRequestGateSkipsCoolingAndCanceledWaiters(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		g := NewRequestGate(1, 2, 1)
+		ctx := t.Context()
+		held, err := g.Acquire(ctx, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		type result struct {
+			host string
+			at   time.Duration
+			err  error
+		}
+		results := make(chan result, 3)
+		enqueue := func(ctx context.Context, host string) {
+			go func() {
+				release, err := g.acquireHost(ctx, host, true)
+				results <- result{host, time.Since(start), err}
+				if release != nil {
+					release()
+				}
+			}()
+			synctest.Wait()
+		}
+		canceled, cancel := context.WithCancel(ctx)
+		defer cancel()
+		enqueue(canceled, "removed")
+		enqueue(ctx, "limited")
+		enqueue(ctx, "ready")
+		cancel()
+		g.PenalizeHost("limited", time.Second)
+		held()
+		got := make(map[string]result)
+		for range 3 {
+			r := <-results
+			got[r.host] = r
+		}
+		for _, want := range []result{{"removed", 0, context.Canceled}, {"ready", 0, nil}, {"limited", time.Second, nil}} {
+			if got[want.host] != want {
+				t.Fatalf("got %+v, want %+v", got[want.host], want)
+			}
+		}
+		synctest.Wait()
+		if g.InFlight() != 0 {
+			t.Fatalf("in flight=%d", g.InFlight())
 		}
 	})
 }
