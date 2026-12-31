@@ -29,6 +29,7 @@ const (
 	defaultEdgeTLSHandshakeTimeout   = 15 * time.Second
 	defaultEdgeResponseHeaderTimeout = 30 * time.Second
 	defaultEdgeMaxParallel           = 16
+	defaultTLSSessionCacheSize       = 128
 	maxTrackedBadIPs                 = 64
 )
 
@@ -138,18 +139,20 @@ type EdgeTransportOptions struct {
 // non-keep-alive hedge *http.Transport, per-host bad-IP deprioritization,
 // dynamic proxy hot-switching, and optional pinned CDN edge IP pooling.
 type EdgeTransport struct {
-	transport      *http.Transport
-	hedgeTransport *http.Transport
-	borrowed       http.RoundTripper
-	baseProxy      func(*http.Request) (*url.URL, error)
-	baseDial       func(ctx context.Context, network, addr string) (net.Conn, error)
-	lookupIPAddr   func(ctx context.Context, host string) ([]net.IPAddr, error)
-	proxyURL       func() string
-	pinnedIPs      func() []netip.Addr
-	pinnedHosts    map[string]struct{}
-	now            func() time.Time
-	badIPTTL       time.Duration
-	rrCounter      atomic.Uint64
+	transport          *http.Transport
+	hedgeTransport     *http.Transport
+	borrowed           http.RoundTripper
+	baseProxy          func(*http.Request) (*url.URL, error)
+	baseDial           func(ctx context.Context, network, addr string) (net.Conn, error)
+	lookupIPAddr       func(ctx context.Context, host string) ([]net.IPAddr, error)
+	proxyURL           func() string
+	pinnedIPs          func() []netip.Addr
+	pinnedHosts        map[string]struct{}
+	sessionCache       *resettableSessionCache
+	hasCustomTLSDialer bool
+	now                func() time.Time
+	badIPTTL           time.Duration
+	rrCounter          atomic.Uint64
 
 	proxyMu  sync.Mutex
 	inited   bool
@@ -161,6 +164,103 @@ type EdgeTransport struct {
 	cover         *coverPool
 	lastPinnedIPs []netip.Addr
 	badIPs        map[string]time.Time // "host|ip" -> expiry
+	conns         map[string]map[*trackedEdgeConn]struct{}
+}
+
+// resettableSessionCache wraps an LRU tls.ClientSessionCache so proxy or
+// pinned-IP pool switches can atomically discard prior session tickets across
+// all transports cloned from the same EdgeTransport.
+type resettableSessionCache struct {
+	capacity int
+	inner    atomic.Pointer[tls.ClientSessionCache]
+}
+
+func newResettableSessionCache(capacity int) *resettableSessionCache {
+	c := &resettableSessionCache{capacity: capacity}
+	c.Reset()
+	return c
+}
+
+func (c *resettableSessionCache) Reset() {
+	if c == nil {
+		return
+	}
+	cache := tls.NewLRUClientSessionCache(c.capacity)
+	c.inner.Store(&cache)
+}
+
+func (c *resettableSessionCache) Get(sessionKey string) (*tls.ClientSessionState, bool) {
+	if c == nil {
+		return nil, false
+	}
+	if p := c.inner.Load(); p != nil {
+		return (*p).Get(sessionKey)
+	}
+	return nil, false
+}
+
+func (c *resettableSessionCache) Put(sessionKey string, cs *tls.ClientSessionState) {
+	if c == nil {
+		return
+	}
+	if p := c.inner.Load(); p != nil {
+		(*p).Put(sessionKey, cs)
+	}
+}
+
+// trackedEdgeConn wraps a direct keep-alive net.Conn owned by EdgeTransport's
+// primary transport so MarkBadIP can evict only idle/returning sockets for the
+// degraded (host, ip) pair without closing healthy idle connections.
+//
+// Lock discipline: never hold et.mu while acquiring tc.mu or calling tc.Close,
+// and never hold tc.mu while acquiring et.mu or calling tc.Close.
+type trackedEdgeConn struct {
+	net.Conn
+	et  *EdgeTransport
+	key string
+	ip  string
+
+	mu      sync.Mutex
+	idle    bool
+	tainted bool
+	h2      bool
+	closed  bool
+}
+
+func (tc *trackedEdgeConn) Close() error {
+	tc.mu.Lock()
+	if tc.closed {
+		tc.mu.Unlock()
+		return nil
+	}
+	tc.closed = true
+	tc.idle = false
+	tc.mu.Unlock()
+
+	tc.et.untrackConn(tc)
+	return tc.Conn.Close()
+}
+
+func unwrapTrackedEdgeConn(c net.Conn) (*trackedEdgeConn, bool) {
+	isH2 := false
+	for c != nil {
+		if tc, ok := c.(*trackedEdgeConn); ok {
+			return tc, isH2
+		}
+		if tlsConn, ok := c.(*tls.Conn); ok {
+			if tlsConn.ConnectionState().NegotiatedProtocol == "h2" {
+				isH2 = true
+			}
+			c = tlsConn.NetConn()
+			continue
+		}
+		if unwrapper, ok := c.(interface{ NetConn() net.Conn }); ok {
+			c = unwrapper.NetConn()
+			continue
+		}
+		break
+	}
+	return nil, isH2
 }
 
 // NewEdgeTransport constructs an [EdgeTransport] from opts. A wrapped
@@ -225,15 +325,22 @@ func NewEdgeTransport(opts EdgeTransportOptions) *EdgeTransport {
 	if disableH2 {
 		transport.ForceAttemptHTTP2 = false
 		transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
-		var tlsCfg *tls.Config
-		if transport.TLSClientConfig != nil {
-			tlsCfg = transport.TLSClientConfig.Clone()
-		} else {
-			tlsCfg = &tls.Config{}
-		}
-		tlsCfg.NextProtos = []string{"http/1.1"}
-		transport.TLSClientConfig = tlsCfg
 	}
+	var tlsCfg *tls.Config
+	if transport.TLSClientConfig != nil {
+		tlsCfg = transport.TLSClientConfig.Clone()
+	} else {
+		tlsCfg = &tls.Config{}
+	}
+	if disableH2 {
+		tlsCfg.NextProtos = []string{"http/1.1"}
+	}
+	var sessionCache *resettableSessionCache
+	if !tlsCfg.SessionTicketsDisabled && tlsCfg.ClientSessionCache == nil {
+		sessionCache = newResettableSessionCache(defaultTLSSessionCacheSize)
+		tlsCfg.ClientSessionCache = sessionCache
+	}
+	transport.TLSClientConfig = tlsCfg
 
 	baseDial := opts.DialContext
 	if baseDial == nil {
@@ -261,16 +368,18 @@ func NewEdgeTransport(opts EdgeTransportOptions) *EdgeTransport {
 	}
 
 	et := &EdgeTransport{
-		transport:    transport,
-		baseProxy:    transport.Proxy,
-		baseDial:     baseDial,
-		lookupIPAddr: lookup,
-		proxyURL:     opts.ProxyURL,
-		pinnedIPs:    opts.PinnedIPs,
-		pinnedHosts:  pinnedHosts,
-		now:          time.Now,
-		badIPTTL:     badIPTTL,
-		badIPs:       make(map[string]time.Time),
+		transport:          transport,
+		baseProxy:          transport.Proxy,
+		baseDial:           baseDial,
+		lookupIPAddr:       lookup,
+		proxyURL:           opts.ProxyURL,
+		pinnedIPs:          opts.PinnedIPs,
+		pinnedHosts:        pinnedHosts,
+		sessionCache:       sessionCache,
+		hasCustomTLSDialer: transport.DialTLSContext != nil || transport.DialTLS != nil,
+		now:                time.Now,
+		badIPTTL:           badIPTTL,
+		badIPs:             make(map[string]time.Time),
 	}
 	et.lastPinnedIPs = et.currentPinnedIPs()
 	transport.Proxy = et.proxyForRequest
@@ -336,8 +445,9 @@ func (et *EdgeTransport) closeDefaultIdle() {
 	}
 }
 
-// MarkBadIP records ip as degraded for host for BadIPTTL. When newly degraded,
-// idle keep-alive connections are evicted so subsequent requests dial fresh.
+// MarkBadIP records ip as degraded for host for BadIPTTL. Idle keep-alive
+// connections to that (host, ip) pair are evicted without disturbing healthy
+// idle connections to sibling edge IPs or other hosts.
 func (et *EdgeTransport) MarkBadIP(host, ip string) {
 	et.markBadIP(host, ip, nil)
 }
@@ -370,11 +480,89 @@ func (et *EdgeTransport) markBadIP(host, ip string, route *coverRoute) {
 	newlyDegraded := !existed || !now.Before(exp)
 	et.badIPs[key] = now.Add(et.badIPTTL)
 	retired := et.cover.remove(host, ip)
+	var tracked []*trackedEdgeConn
+	if set := et.conns[key]; len(set) > 0 {
+		tracked = make([]*trackedEdgeConn, 0, len(set))
+		for tc := range set {
+			tracked = append(tracked, tc)
+		}
+	}
 	et.mu.Unlock()
 	closeCoverPools(retired)
-	if newlyDegraded && et.transport != nil {
+	hasH2 := false
+	for _, tc := range tracked {
+		tc.mu.Lock()
+		tc.tainted = true
+		if tc.h2 {
+			hasH2 = true
+		}
+		shouldClose := tc.idle && !tc.h2 && !tc.closed
+		tc.mu.Unlock()
+		if shouldClose {
+			_ = tc.Close()
+		}
+	}
+	if newlyDegraded && et.transport != nil && (hasH2 || et.hasCustomTLSDialer) {
 		et.transport.CloseIdleConnections()
 	}
+}
+
+func (et *EdgeTransport) resetSessionCache() {
+	if et != nil && et.sessionCache != nil {
+		et.sessionCache.Reset()
+	}
+}
+
+func (et *EdgeTransport) trackConn(ctx context.Context, canonHost, ip string, conn net.Conn) net.Conn {
+	if conn == nil || canonHost == "" || ip == "" || ctx == nil {
+		return conn
+	}
+	// Only track keep-alive connections opened on behalf of EdgeTransport.RoundTrip
+	// (not hedgeTransport, which disables keep-alives, and not external CloneTransport
+	// callers that do not run EdgeTransport's httptrace hooks).
+	if _, isHedge := hedgeDialFromContext(ctx); isHedge {
+		return conn
+	}
+	if _, fromRT := ctx.Value(peerIPContextKey{}).(*atomic.Pointer[string]); !fromRT {
+		return conn
+	}
+	key := badIPKey(canonHost, ip)
+	tc := &trackedEdgeConn{
+		Conn: conn,
+		et:   et,
+		key:  key,
+		ip:   ip,
+	}
+	now := et.now()
+	et.mu.Lock()
+	if exp, bad := et.badIPs[key]; bad && now.Before(exp) {
+		tc.tainted = true
+	}
+	if et.conns == nil {
+		et.conns = make(map[string]map[*trackedEdgeConn]struct{})
+	}
+	set := et.conns[key]
+	if set == nil {
+		set = make(map[*trackedEdgeConn]struct{})
+		et.conns[key] = set
+	}
+	set[tc] = struct{}{}
+	et.mu.Unlock()
+	return tc
+}
+
+func (et *EdgeTransport) untrackConn(tc *trackedEdgeConn) {
+	if et == nil || tc == nil {
+		return
+	}
+	et.mu.Lock()
+	if set := et.conns[tc.key]; set != nil {
+		delete(set, tc)
+		if len(set) == 0 {
+			delete(et.conns, tc.key)
+		}
+	}
+	et.mu.Unlock()
 }
 
 // ClearBadIPs clears all tracked degraded edge IPs and evicts idle connections.
@@ -450,7 +638,9 @@ func (et *EdgeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	host := canonicalHost(req.URL.Hostname())
 	var peerIP atomic.Pointer[string]
 	var logicalIP atomic.Pointer[string]
+	var activeConn atomic.Pointer[trackedEdgeConn]
 	var gotConn atomic.Bool
+	reqRetryable := req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
 	ctx = context.WithValue(ctx, peerIPContextKey{}, &logicalIP)
 	trace := &httptrace.ClientTrace{
 		ConnectDone: func(_, addr string, _ error) {
@@ -461,10 +651,49 @@ func (et *EdgeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 		},
 		GotConn: func(info httptrace.GotConnInfo) {
+			tc, isH2 := unwrapTrackedEdgeConn(info.Conn)
+			if tc != nil {
+				tc.mu.Lock()
+				if isH2 {
+					tc.h2 = true
+				}
+				tc.idle = false
+				reject := tc.tainted && !tc.h2 && info.Reused && reqRetryable
+				tc.mu.Unlock()
+				if reject {
+					// Closing before any request bytes are written makes net/http's
+					// Transport treat the failure as nothingWrittenError and retry
+					// cleanly on a fresh dial to a healthy edge IP.
+					activeConn.Store(nil)
+					gotConn.Store(false)
+					_ = tc.Close()
+					return
+				}
+				activeConn.Store(tc)
+			} else {
+				activeConn.Store(nil)
+			}
 			gotConn.Store(true)
-			if info.Conn != nil && info.Conn.RemoteAddr() != nil {
+			if tc != nil && tc.ip != "" {
+				ip := tc.ip
+				peerIP.Store(&ip)
+			} else if info.Conn != nil && info.Conn.RemoteAddr() != nil {
 				if ip := remoteAddrIP(info.Conn.RemoteAddr().String()); ip != "" {
 					peerIP.Store(&ip)
+				}
+			}
+		},
+		PutIdleConn: func(err error) {
+			if err != nil {
+				return
+			}
+			if tc := activeConn.Load(); tc != nil {
+				tc.mu.Lock()
+				tc.idle = true
+				shouldClose := tc.tainted && !tc.h2 && !tc.closed
+				tc.mu.Unlock()
+				if shouldClose {
+					_ = tc.Close()
 				}
 			}
 		},
@@ -511,14 +740,15 @@ func (et *EdgeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		peerIP:     peer,
 		reqCtx:     ctx,
 		degraded:   degraded,
+		conn:       activeConn.Load(),
 	}
 	return resp, nil
 }
 
 // WatchingBody wraps an HTTP response body returned by [EdgeTransport]. If a
 // read fails or stalls (other than caller cancellation) or the response had a
-// degraded status (5xx/408/429), it marks the edge IP bad and evicts idle
-// keep-alive connections on Close.
+// degraded status (5xx/408/429), it marks the edge IP bad and evicts that
+// degraded connection on Close without disturbing healthy idle sockets.
 type WatchingBody struct {
 	io.ReadCloser
 	et       *EdgeTransport
@@ -528,6 +758,7 @@ type WatchingBody struct {
 	degraded bool
 	reported atomic.Bool
 	route    *coverRoute
+	conn     *trackedEdgeConn
 }
 
 // PeerIP returns the remote IP address observed for this response's connection.
@@ -552,12 +783,25 @@ func (b *WatchingBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// Close closes the underlying body and evicts idle keep-alive connections if
-// this response encountered a degraded status or body error/stall.
+// Close closes the underlying body and evicts the degraded connection if this
+// response encountered a degraded status or body error/stall.
 func (b *WatchingBody) Close() error {
 	err := b.ReadCloser.Close()
-	if b.route == nil && (b.degraded || b.reported.Load()) && b.et != nil && b.et.transport != nil {
-		b.et.transport.CloseIdleConnections()
+	if b.route == nil && (b.degraded || b.reported.Load()) && b.et != nil {
+		if b.conn != nil {
+			b.conn.mu.Lock()
+			b.conn.tainted = true
+			hasH2 := b.conn.h2
+			shouldClose := b.conn.idle && !b.conn.h2 && !b.conn.closed
+			b.conn.mu.Unlock()
+			if shouldClose {
+				_ = b.conn.Close()
+			} else if hasH2 && b.et.transport != nil {
+				b.et.transport.CloseIdleConnections()
+			}
+		} else if b.et.transport != nil && b.et.hasCustomTLSDialer {
+			b.et.transport.CloseIdleConnections()
+		}
 	}
 	return err
 }
@@ -595,6 +839,7 @@ func (et *EdgeTransport) syncProxy() (*url.URL, uint64, error) {
 	et.proxyMu.Unlock()
 	closeCoverPools(retired)
 	if changed {
+		et.resetSessionCache()
 		et.closeDefaultIdle()
 	}
 	return parsed, gen, parseErr
@@ -660,8 +905,11 @@ func (et *EdgeTransport) syncPinnedIPs() {
 	}
 	et.mu.Unlock()
 	closeCoverPools(retired)
-	if changed && et.transport != nil {
-		et.transport.CloseIdleConnections()
+	if changed {
+		et.resetSessionCache()
+		if et.transport != nil {
+			et.transport.CloseIdleConnections()
+		}
 	}
 }
 
@@ -676,7 +924,11 @@ func (et *EdgeTransport) dialContext(ctx context.Context, network, addr string) 
 	}
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil || net.ParseIP(host) != nil {
-		return et.baseDial(ctx, network, addr)
+		conn, dialErr := et.baseDial(ctx, network, addr)
+		if dialErr == nil && conn != nil && err == nil {
+			return et.trackConn(ctx, canonicalHost(host), normalizeIPString(host), conn), nil
+		}
+		return conn, dialErr
 	}
 	canonHost := canonicalHost(host)
 	hint, isHedge := hedgeDialFromContext(ctx)
@@ -719,20 +971,33 @@ func (et *EdgeTransport) dialContext(ctx context.Context, network, addr string) 
 
 	if !isHedge && hint.avoidIP == "" && !et.hasBadIPForHost(canonHost) {
 		conn, dialErr := et.baseDial(ctx, network, addr)
-		if dialErr == nil && conn != nil && conn.RemoteAddr() != nil {
-			if p, ok := ctx.Value(peerIPContextKey{}).(*atomic.Pointer[string]); ok && p != nil && p.Load() == nil {
-				recordDialedIP(ctx, remoteAddrIP(conn.RemoteAddr().String()))
+		if dialErr == nil && conn != nil {
+			var ip string
+			if conn.RemoteAddr() != nil {
+				ip = remoteAddrIP(conn.RemoteAddr().String())
+				if p, ok := ctx.Value(peerIPContextKey{}).(*atomic.Pointer[string]); ok && p != nil && p.Load() == nil {
+					recordDialedIP(ctx, ip)
+				}
 			}
+			return et.trackConn(ctx, canonHost, ip, conn), nil
 		}
 		return conn, dialErr
 	}
 	addrs, err := et.lookupIPAddr(ctx, host)
 	if err != nil || len(addrs) == 0 {
-		return et.baseDial(ctx, network, addr)
+		conn, dialErr := et.baseDial(ctx, network, addr)
+		if dialErr == nil && conn != nil && conn.RemoteAddr() != nil {
+			return et.trackConn(ctx, canonHost, remoteAddrIP(conn.RemoteAddr().String()), conn), nil
+		}
+		return conn, dialErr
 	}
 	ordered := et.orderIPs(canonHost, network, addrs, hint.avoidIP, isHedge)
 	if len(ordered) == 0 {
-		return et.baseDial(ctx, network, addr)
+		conn, dialErr := et.baseDial(ctx, network, addr)
+		if dialErr == nil && conn != nil && conn.RemoteAddr() != nil {
+			return et.trackConn(ctx, canonHost, remoteAddrIP(conn.RemoteAddr().String()), conn), nil
+		}
+		return conn, dialErr
 	}
 	return et.dialOrderedIPs(ctx, network, canonHost, port, ordered)
 }
@@ -744,13 +1009,14 @@ func (et *EdgeTransport) dialOrderedIPs(ctx context.Context, network, canonHost,
 			return nil, ctx.Err()
 		}
 		target := net.JoinHostPort(ipAddr.String(), port)
-		recordDialedIP(ctx, ipAddr.IP.String())
+		ipStr := normalizeIPString(ipAddr.IP.String())
+		recordDialedIP(ctx, ipStr)
 		conn, dialErr := et.baseDial(ctx, network, target)
 		if dialErr == nil {
-			return conn, nil
+			return et.trackConn(ctx, canonHost, ipStr, conn), nil
 		}
 		if !isCallerCanceled(ctx) {
-			et.MarkBadIP(canonHost, ipAddr.IP.String())
+			et.MarkBadIP(canonHost, ipStr)
 		}
 		lastErr = dialErr
 	}
