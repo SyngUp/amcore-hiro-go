@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	maxSongBatchSize        = 300
-	maxAlbumBatchSize       = 12
+	maxSongBatchSize = 300
+	// MaxAlbumBatchSize bounds one album request, after cache hits are removed.
+	MaxAlbumBatchSize       = 12
 	defaultStationNextLimit = 10
 )
 
@@ -859,8 +860,8 @@ func (c *Client) AlbumsBatch(ctx context.Context, storefront string, ids []strin
 		return out, nil
 	}
 	endpoint := fmt.Sprintf("%s/v1/catalog/%s/albums", c.apiBase, url.PathEscape(storefront))
-	for start := 0; start < len(unique); start += maxAlbumBatchSize {
-		chunk := unique[start:min(start+maxAlbumBatchSize, len(unique))]
+	for start := 0; start < len(unique); start += MaxAlbumBatchSize {
+		chunk := unique[start:min(start+MaxAlbumBatchSize, len(unique))]
 		var resp struct {
 			Data []rawAlbum `json:"data"`
 		}

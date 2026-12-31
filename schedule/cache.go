@@ -161,6 +161,24 @@ func (c *Cache[K, V]) DoBatch(
 	costFn func(V) int64,
 	fetch func(context.Context, []K) (map[K]V, error),
 ) (map[K]V, error) {
+	return c.DoBatchChunks(ctx, keys, ttl, costFn, 0, fetch, nil)
+}
+
+// DoBatchChunks registers the same flights as DoBatch, then fetches new
+// misses serially in groups of at most size (all at once for size <= 0).
+// A fetch error stops subsequent groups. Successful groups become visible to
+// other callers immediately. The optional ready callback runs on the caller,
+// outside cache locks, for cache hits first and then flights in input order.
+// Treat values as read-only. Cancellation does not retract earlier callbacks.
+func (c *Cache[K, V]) DoBatchChunks(
+	ctx context.Context,
+	keys []K,
+	ttl time.Duration,
+	costFn func(V) int64,
+	size int,
+	fetch func(context.Context, []K) (map[K]V, error),
+	ready func(K, V),
+) (map[K]V, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -176,8 +194,15 @@ func (c *Cache[K, V]) DoBatch(
 			unique = append(unique, key)
 		}
 	}
+	if size <= 0 {
+		size = len(unique)
+	}
 	if c == nil {
-		return fetch(ctx, unique)
+		if size >= len(unique) && ready == nil {
+			return fetch(ctx, unique)
+		}
+		// Retain the same chunk and callback semantics without storing values.
+		c, ttl = NewCache[K, V](0), 0
 	}
 
 	values := make(map[K]V, len(unique))
@@ -206,13 +231,28 @@ func (c *Cache[K, V]) DoBatch(
 
 		go func() {
 			defer cancel()
-			fetched, err := fetch(batchCtx, slices.Clone(missing))
-			fetchErr = err
-			c.publishBatch(missing, waiting, fetched, err, ttl, costFn)
+			for rest := missing; len(rest) != 0; {
+				n := min(size, len(rest))
+				group := rest[:n]
+				rest = rest[n:]
+				fetched, err := fetch(batchCtx, slices.Clone(group))
+				if err != nil {
+					fetchErr = err
+				}
+				c.publishBatch(group, waiting, fetched, err, ttl, costFn, len(rest) > 0)
+				if len(rest) > 0 && (err != nil || batchCtx.Err() != nil) {
+					// Fail unattempted keys without accepting out-of-group values.
+					if err == nil {
+						err = batchCtx.Err()
+					}
+					c.publishBatch(rest, waiting, nil, err, 0, nil, false)
+					return
+				}
+			}
 		}()
 	} else {
 		g.mu.Unlock()
-		if len(waiting) == 0 {
+		if len(waiting) == 0 && ready == nil {
 			return values, nil
 		}
 	}
@@ -222,17 +262,43 @@ func (c *Cache[K, V]) DoBatch(
 		}
 	}
 
+	next := 0
+	if ready != nil {
+		// Release unfinished flights if a callback panics.
+		defer func() {
+			if p := recover(); p != nil {
+				canceled, cancel := context.WithCancel(ctx)
+				cancel()
+				for _, key := range unique[next:] {
+					if call := waiting[key]; call != nil {
+						g.wait(canceled, key, call)
+					}
+				}
+				panic(p)
+			}
+		}()
+		for _, key := range unique {
+			if value, ok := values[key]; ok && ctx.Err() == nil {
+				ready(key, value)
+			}
+		}
+	}
+
 	// Even after cancellation, visit every call to detach this waiter.
 	// Waiting in input order makes error selection deterministic.
 	var firstErr error
-	for _, key := range unique {
+	for i, key := range unique {
 		if call := waiting[key]; call != nil {
 			result, err := g.wait(ctx, key, call)
+			next = i + 1
 			if err != nil && firstErr == nil {
 				firstErr = err
 			}
 			if result.present {
 				values[key] = result.value
+				if ready != nil && ctx.Err() == nil {
+					ready(key, result.value)
+				}
 			}
 		}
 	}
@@ -266,7 +332,7 @@ func (c *Cache[K, V]) registerBatchLocked(keys []K, calls map[K]*cacheCall[V], p
 	}
 }
 
-func (c *Cache[K, V]) publishBatch(keys []K, calls map[K]*cacheCall[V], fetched map[K]V, err error, ttl time.Duration, costFn func(V) int64) {
+func (c *Cache[K, V]) publishBatch(keys []K, calls map[K]*cacheCall[V], fetched map[K]V, err error, ttl time.Duration, costFn func(V) int64, more bool) {
 	var costs []int64
 	if ttl > 0 && costFn != nil {
 		costs = make([]int64, len(keys))
@@ -296,6 +362,12 @@ func (c *Cache[K, V]) publishBatch(keys []K, calls map[K]*cacheCall[V], fetched 
 				}
 				c.putLocked(key, call.val.value, cost, ttl)
 			}
+		}
+		// A published key no longer owns the rest of the fetch. Last-waiter
+		// cancellation may still race with done, so retire its vote only once.
+		if more && call.waiters > 0 {
+			call.cancel()
+			call.cancel = func() {}
 		}
 		close(call.done)
 	}
