@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
+	"math"
 	"math/rand"
 	"sync"
 	"testing"
@@ -114,9 +115,9 @@ func TestDecryptPatternMatchesStdlibMatrix(t *testing.T) {
 		{1, 10000},
 		{2, 10000},
 		{3, 10000},
-		{1, 1 << 50},
-		{2, 1 << 50},
-		{5, 1 << 50},
+		{1, math.MaxInt},
+		{2, math.MaxInt},
+		{5, math.MaxInt},
 	}
 
 	sizes := []int{
