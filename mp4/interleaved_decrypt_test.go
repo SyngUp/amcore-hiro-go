@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2009,5 +2010,795 @@ func BenchmarkMuxInterleavedMP4_StreamingDecrypt_VsTwoStep(b *testing.B) {
 				b.Fatal(err)
 			}
 		}
+	})
+}
+
+// sparseReadSeeker simulates a huge MP4 file in memory without allocating
+// multi-megabyte mdat payloads (returns zero bytes beyond prefix).
+type sparseReadSeeker struct {
+	prefix []byte
+	total  int64
+	pos    int64
+}
+
+func (s *sparseReadSeeker) Read(p []byte) (int, error) {
+	if s.pos >= s.total {
+		return 0, io.EOF
+	}
+	rem := s.total - s.pos
+	n := int64(len(p))
+	if n > rem {
+		n = rem
+	}
+	for i := int64(0); i < n; i++ {
+		off := s.pos + i
+		if off < int64(len(s.prefix)) {
+			p[i] = s.prefix[off]
+		} else {
+			p[i] = 0
+		}
+	}
+	s.pos += n
+	return int(n), nil
+}
+
+func (s *sparseReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	var next int64
+	switch whence {
+	case io.SeekStart:
+		next = offset
+	case io.SeekCurrent:
+		next = s.pos + offset
+	case io.SeekEnd:
+		next = s.total + offset
+	default:
+		return 0, errors.New("invalid whence")
+	}
+	if next < 0 {
+		return 0, errors.New("negative seek position")
+	}
+	s.pos = next
+	return next, nil
+}
+
+// encodeBoxBytes encodes an mp4ff.Box into raw bytes for test assembly.
+func encodeBoxBytes(t *testing.T, b mp4ff.Box) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := b.Encode(&buf); err != nil {
+		t.Fatalf("encode %s: %v", b.Type(), err)
+	}
+	return buf.Bytes()
+}
+
+// buildCustomEncryptedSingleTrackFMP4 creates a single-track fMP4 with full
+// control over stbl extra boxes (e.g., init seig sgpd) and per-fragment extra
+// traf boxes (seig/roll/saiz/saio/senc) plus optional raw mdat prefix bytes.
+type customFragInput struct {
+	samples         []syntheticSample
+	extraTrafBoxes  [][]byte // inserted between tfdt and trun
+	mdatPrefix      []byte   // bytes placed at start of mdat before sample data
+	saioFixupBoxIdx []int    // indices in extraTrafBoxes that are saio boxes needing offset = moofLen + 8
+}
+
+func buildCustomEncryptedSingleTrackFMP4(
+	t *testing.T,
+	handlerType string,
+	timescale uint32,
+	entry encryptedEntrySpec,
+	extraStblBoxes [][]byte,
+	frags []customFragInput,
+) []byte {
+	t.Helper()
+	isVideo := handlerType == "vide"
+	ftyp := makeTestBox("ftyp", []byte("isom\x00\x00\x00\x00isomiso6mp42"))
+
+	stsdPayload := make([]byte, 8)
+	binary.BigEndian.PutUint32(stsdPayload[4:8], 1)
+	stsdPayload = append(stsdPayload, makeSampleEntryForEncryptTest(entry)...)
+	stsd := makeTestBox("stsd", stsdPayload)
+	hdlr := makeSyntheticHdlr(handlerType)
+
+	tkhdIn := parsedTkhd{
+		TrackID: 1,
+		Matrix:  identityMatrix36,
+		Width:   entry.width,
+		Height:  entry.height,
+	}
+	if !isVideo {
+		tkhdIn.Volume = 0x0100
+	}
+	mvhd := encodeMvhdBox(1000, 0, 2)
+	tkhd := encodeTkhdBox(tkhdIn, 1, 0, isVideo)
+	mdhd := encodeMdhdBox(parsedMdhd{Timescale: timescale}, 0)
+
+	stblChildren := [][]byte{
+		stsd,
+		makeTestBox("stts", make([]byte, 8)),
+		makeTestBox("stsc", make([]byte, 8)),
+		makeTestBox("stsz", make([]byte, 12)),
+		makeTestBox("stco", make([]byte, 8)),
+	}
+	stblChildren = append(stblChildren, extraStblBoxes...)
+	stbl, _ := encodeContainerBox("stbl", stblChildren...)
+	var mediaHdr []byte
+	if isVideo {
+		mediaHdr = encodeDefaultVmhdBox()
+	} else {
+		mediaHdr = encodeDefaultSmhdBox()
+	}
+	minf, _ := encodeContainerBox("minf", mediaHdr, encodeDefaultDinfBox(), stbl)
+	mdia, _ := encodeContainerBox("mdia", mdhd, hdlr, minf)
+	trak, _ := encodeContainerBox("trak", tkhd, mdia)
+
+	trexPayload := make([]byte, 24)
+	binary.BigEndian.PutUint32(trexPayload[4:8], 1)
+	binary.BigEndian.PutUint32(trexPayload[8:12], 1)
+	mvex, _ := encodeContainerBox("mvex", makeTestBox("trex", trexPayload))
+	moov, _ := encodeContainerBox("moov", mvhd, trak, mvex)
+
+	var out bytes.Buffer
+	out.Write(ftyp)
+	out.Write(moov)
+
+	var decodeTime uint64
+	for fi, frag := range frags {
+		mfhdPayload := make([]byte, 8)
+		binary.BigEndian.PutUint32(mfhdPayload[4:8], uint32(fi+1))
+		mfhd := makeTestBox("mfhd", mfhdPayload)
+
+		tfhdPayload := make([]byte, 8)
+		tfhdPayload[1] = 0x02 // default-base-is-moof
+		binary.BigEndian.PutUint32(tfhdPayload[4:8], 1)
+		tfhd := makeTestBox("tfhd", tfhdPayload)
+
+		tfdtPayload := make([]byte, 12)
+		tfdtPayload[0] = 1
+		binary.BigEndian.PutUint64(tfdtPayload[4:12], decodeTime)
+		tfdt := makeTestBox("tfdt", tfdtPayload)
+
+		trunPayload := make([]byte, 12+len(frag.samples)*12)
+		trunFlags := uint32(0x000701)
+		trunPayload[1] = byte(trunFlags >> 16)
+		trunPayload[2] = byte(trunFlags >> 8)
+		trunPayload[3] = byte(trunFlags)
+		binary.BigEndian.PutUint32(trunPayload[4:8], uint32(len(frag.samples)))
+
+		buildMoof := func(dataOff int32, saioOff uint32) []byte {
+			binary.BigEndian.PutUint32(trunPayload[8:12], uint32(dataOff))
+			off := 12
+			for _, s := range frag.samples {
+				binary.BigEndian.PutUint32(trunPayload[off:off+4], s.duration)
+				binary.BigEndian.PutUint32(trunPayload[off+4:off+8], uint32(len(s.data)))
+				binary.BigEndian.PutUint32(trunPayload[off+8:off+12], 0x02000000)
+				off += 12
+			}
+			trun := makeTestBox("trun", trunPayload)
+			children := make([][]byte, 0, 3+len(frag.extraTrafBoxes))
+			children = append(children, tfhd, tfdt)
+			for idx, box := range frag.extraTrafBoxes {
+				cp := bytes.Clone(box)
+				for _, fixIdx := range frag.saioFixupBoxIdx {
+					if idx == fixIdx && len(cp) >= 4 {
+						binary.BigEndian.PutUint32(cp[len(cp)-4:], saioOff)
+					}
+				}
+				children = append(children, cp)
+			}
+			children = append(children, trun)
+			traf, _ := encodeContainerBox("traf", children...)
+			moof, _ := encodeContainerBox("moof", mfhd, traf)
+			return moof
+		}
+
+		moof0 := buildMoof(0, 0)
+		moof := buildMoof(int32(len(moof0)+8+len(frag.mdatPrefix)), uint32(len(moof0)+8))
+		var mdatBody bytes.Buffer
+		mdatBody.Write(frag.mdatPrefix)
+		for _, s := range frag.samples {
+			mdatBody.Write(s.data)
+			decodeTime += uint64(s.duration)
+		}
+		out.Write(moof)
+		out.Write(makeTestBox("mdat", mdatBody.Bytes()))
+	}
+	return out.Bytes()
+}
+
+func makeTypedSaizBox(auxType string, auxParam uint32, sizes []byte) []byte {
+	var p []byte
+	if auxType != "" {
+		p = append(p, 0, 0, 0, 1) // flags = 1
+		p = append(p, []byte(auxType)...)
+		p = binary.BigEndian.AppendUint32(p, auxParam)
+	} else {
+		p = append(p, 0, 0, 0, 0)
+	}
+	p = append(p, 0) // default_sample_info_size = 0
+	p = binary.BigEndian.AppendUint32(p, uint32(len(sizes)))
+	p = append(p, sizes...)
+	return makeTestBox("saiz", p)
+}
+
+func makeTypedSaioBox(auxType string, auxParam uint32, offset uint32) []byte {
+	var p []byte
+	if auxType != "" {
+		p = append(p, 0, 0, 0, 1) // flags = 1
+		p = append(p, []byte(auxType)...)
+		p = binary.BigEndian.AppendUint32(p, auxParam)
+	} else {
+		p = append(p, 0, 0, 0, 0)
+	}
+	p = binary.BigEndian.AppendUint32(p, 1) // entry_count = 1
+	p = binary.BigEndian.AppendUint32(p, offset)
+	return makeTestBox("saio", p)
+}
+
+func TestMuxInterleavedMP4_StreamingDecrypt_CodexReviewRegressions(t *testing.T) {
+	avcC := makeTestBox("avcC", []byte{1, 0x64, 0, 0x28, 0xFF, 0xE1, 0, 2, 0x67, 0x64})
+	esds := makeTestBox("esds", []byte{0, 0, 0, 0, 0x03, 0x19, 0, 0, 0, 0x04, 0x11, 0x40, 0x15, 0, 0, 0, 0, 0x01, 0xF4, 0, 0, 0x01, 0xF4, 0, 0x05, 0x02, 0x11, 0x90, 0x06, 0x01, 0x02})
+
+	aClear := buildSyntheticTrackMP4(t, syntheticTrackSpec{
+		handlerType: "soun",
+		codec:       "mp4a",
+		timescale:   48000,
+		extraBoxes:  [][]byte{esds},
+		fragmented:  true,
+		fragSize:    16,
+		samples:     makeDeterministicSamples(32, 48, 1024, 0x22, nil, 1),
+	})
+
+	key1 := bytes.Repeat([]byte{0x11}, 16)
+	iv1 := bytes.Repeat([]byte{0x21}, 16)
+	kid1 := bytes.Repeat([]byte{0xA1}, 16)
+	kid2 := bytes.Repeat([]byte{0xB2}, 16)
+
+	// Blocker 1: Pass 2 must cap sample, IV, and SubSamples slices to cap==len
+	// so concurrent custom SampleDecrypters calling append on 8B IV / sample /
+	// subsamples cannot corrupt adjacent entries or race under -race.
+	t.Run("B1_ThreeIndexSliceCapIsolation_NoDataRaceWithAppendDecrypter", func(t *testing.T) {
+		vPlain := makeDeterministicSamples(32, 128, 3000, 0x31, nil, 8)
+		vPlain[3].data = nil // include a zero-length sample as well
+		encSamples := make([]syntheticSample, len(vPlain))
+		ivs := make([][]byte, len(vPlain))
+		subs := make([][]mp4ff.SubSamplePattern, len(vPlain))
+		for i, s := range vPlain {
+			iv := make([]byte, 8)
+			binary.BigEndian.PutUint64(iv, uint64(0x9000+i))
+			ivs[i] = iv
+			var pat []mp4ff.SubSamplePattern
+			if len(s.data) > 8 {
+				pat = []mp4ff.SubSamplePattern{{BytesOfClearData: 8, BytesOfProtectedData: uint32(len(s.data) - 8)}}
+			}
+			subs[i] = pat
+			encSamples[i] = syntheticSample{
+				data:     encryptSampleCTRForTest(key1, iv, s.data, pat),
+				duration: s.duration,
+				isSync:   s.isSync,
+			}
+		}
+		vEnc := buildEncryptedFMP4(t, encTrackBuildSpec{
+			handlerType: "vide",
+			timescale:   90000,
+			width:       640 << 16,
+			height:      360 << 16,
+			matrix:      identityMatrix36,
+			entries: []encryptedEntrySpec{{
+				handlerType: "vide",
+				codec:       "avc1",
+				width:       640 << 16,
+				height:      360 << 16,
+				extraBoxes:  [][]byte{avcC},
+				encrypted:   true,
+				scheme:      "cenc",
+				kid:         kid1,
+				ivSize:      8,
+			}},
+			fragments: []encFragmentSpec{{
+				samples:    encSamples,
+				ivs:        ivs,
+				subsamples: subs,
+			}},
+		})
+
+		baseDec, err := NewCENCDecrypter(key1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Custom decrypter intentionally calls append on enc.IV, sample, and
+		// enc.SubSamples under DecryptWorkers=2 to catch any leaked slice capacity.
+		appendDec := SampleDecrypterFunc(func(sample []byte, enc SampleEncryption) error {
+			if cap(sample) != len(sample) {
+				return fmt.Errorf("sample cap %d != len %d", cap(sample), len(sample))
+			}
+			if cap(enc.IV) != len(enc.IV) {
+				return fmt.Errorf("IV cap %d != len %d", cap(enc.IV), len(enc.IV))
+			}
+			if cap(enc.SubSamples) != len(enc.SubSamples) {
+				return fmt.Errorf("SubSamples cap %d != len %d", cap(enc.SubSamples), len(enc.SubSamples))
+			}
+			paddedIV := append(enc.IV, 0, 0, 0, 0, 0, 0, 0, 0)
+			_ = append(sample, 0xFE)
+			_ = append(enc.SubSamples, mp4ff.SubSamplePattern{BytesOfClearData: 1, BytesOfProtectedData: 1})
+			return baseDec.DecryptSample(sample, SampleEncryption{IV: paddedIV[:16], SubSamples: enc.SubSamples})
+		})
+
+		var out bytes.Buffer
+		if _, err := MuxInterleavedMP4(context.Background(), bytes.NewReader(vEnc), bytes.NewReader(aClear), &out, InterleavedMuxOptions{
+			InterleaveWindow: 2 * time.Second, // put all 32 samples in one chunk to guarantee worker fan-out
+			DecryptWorkers:   2,
+			VideoDecrypt:     &InterleavedTrackDecrypt{KeyOf: func(int, bool) (SampleDecrypter, error) { return appendDec, nil }},
+		}); err != nil {
+			t.Fatalf("MuxInterleavedMP4(appendDec): %v", err)
+		}
+		muxed := out.Bytes()
+		outV, err := readSourceTrack(context.Background(), bytes.NewReader(muxed), "vide")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, got := range outV.Samples {
+			gotBytes := muxed[got.Offset : got.Offset+int64(got.Size)]
+			if !bytes.Equal(gotBytes, vPlain[i].data) {
+				t.Fatalf("sample %d payload mismatch after concurrent append decrypter", i)
+			}
+		}
+	})
+
+	// Blocker 2: seig followed by roll must not be shadowed by mp4ff's TrafBox.Sbgp/Sgpd
+	// shortcuts; partial clear/encrypted seig, index 65538, and init stbl seig indices
+	// must all resolve accurately.
+	t.Run("B2_SeigShadowedByRoll_PartialClear_Index65538_And_InitSeig", func(t *testing.T) {
+		vPlain := makeDeterministicSamples(8, 128, 3000, 0x41, nil, 4)
+		// Fragment 0: sample 0 clear (idx 65538), samples 1..3 encrypted (idx 65537).
+		// Fragment 1: all 4 samples clear via init stbl seig entry 1.
+		// Both fragments append roll sgpd+sbgp AFTER seig so mp4ff shortcuts point to roll.
+		frag0Samples := make([]syntheticSample, 4)
+		frag0Samples[0] = vPlain[0] // clear!
+		for i := 1; i < 4; i++ {
+			frag0Samples[i] = syntheticSample{
+				data:     encryptSampleCBCSForTest(key1, iv1, vPlain[i].data, 0, 0, nil),
+				duration: vPlain[i].duration,
+				isSync:   vPlain[i].isSync,
+			}
+		}
+		frag1Samples := append([]syntheticSample(nil), vPlain[4:8]...) // all clear!
+
+		initSeigSgpd := encodeBoxBytes(t, &mp4ff.SgpdBox{
+			Version:       1,
+			GroupingType:  "seig",
+			DefaultLength: 20,
+			SampleGroupEntries: []mp4ff.SampleGroupEntry{
+				&mp4ff.SeigSampleGroupEntry{IsProtected: 0, KID: make([]byte, 16)},
+			},
+		})
+		frag0SeigSgpd := encodeBoxBytes(t, &mp4ff.SgpdBox{
+			Version:      1,
+			GroupingType: "seig",
+			SampleGroupEntries: []mp4ff.SampleGroupEntry{
+				// 65537: protected matching tenc
+				&mp4ff.SeigSampleGroupEntry{IsProtected: 1, PerSampleIVSize: 0, KID: kid1, ConstantIV: iv1},
+				// 65538: clear
+				&mp4ff.SeigSampleGroupEntry{IsProtected: 0, KID: make([]byte, 16)},
+			},
+			DescriptionLengths: []uint32{37, 20},
+		})
+		frag0SeigSbgp := encodeBoxBytes(t, &mp4ff.SbgpBox{
+			GroupingType:            "seig",
+			SampleCounts:            []uint32{1, 3},
+			GroupDescriptionIndices: []uint32{sbgpFragmentIndexBase + 2, sbgpFragmentIndexBase + 1}, // 65538, 65537
+		})
+		frag1SeigSbgp := encodeBoxBytes(t, &mp4ff.SbgpBox{
+			GroupingType:            "seig",
+			SampleCounts:            []uint32{4},
+			GroupDescriptionIndices: []uint32{1}, // references init stbl seig entry 1 (clear)
+		})
+		rollSgpd := encodeBoxBytes(t, &mp4ff.SgpdBox{
+			Version:            1,
+			GroupingType:       "roll",
+			DefaultLength:      2,
+			SampleGroupEntries: []mp4ff.SampleGroupEntry{&mp4ff.RollSampleGroupEntry{RollDistance: -1}},
+		})
+		rollSbgp := encodeBoxBytes(t, &mp4ff.SbgpBox{
+			GroupingType:            "roll",
+			SampleCounts:            []uint32{4},
+			GroupDescriptionIndices: []uint32{sbgpFragmentIndexBase + 1},
+		})
+
+		vEnc := buildCustomEncryptedSingleTrackFMP4(t, "vide", 90000, encryptedEntrySpec{
+			handlerType: "vide",
+			codec:       "avc1",
+			width:       640 << 16,
+			height:      360 << 16,
+			extraBoxes:  [][]byte{avcC},
+			encrypted:   true,
+			scheme:      "cbcs",
+			kid:         kid1,
+			ivSize:      0,
+			constIV:     iv1,
+		}, [][]byte{initSeigSgpd}, []customFragInput{
+			{samples: frag0Samples, extraTrafBoxes: [][]byte{frag0SeigSgpd, frag0SeigSbgp, rollSgpd, rollSbgp}},
+			{samples: frag1Samples, extraTrafBoxes: [][]byte{frag1SeigSbgp, rollSgpd, rollSbgp}},
+		})
+
+		dec, err := NewCBCSDecrypter(key1, iv1, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if _, err := MuxInterleavedMP4(context.Background(), bytes.NewReader(vEnc), bytes.NewReader(aClear), &out, InterleavedMuxOptions{
+			VideoDecrypt: &InterleavedTrackDecrypt{KeyOf: func(int, bool) (SampleDecrypter, error) { return dec, nil }},
+		}); err != nil {
+			t.Fatalf("MuxInterleavedMP4(seig+roll): %v", err)
+		}
+		muxed := out.Bytes()
+		if bytes.Contains(muxed, []byte("seig")) {
+			t.Fatal("output moov still contains seig")
+		}
+		if !bytes.Contains(muxed, []byte("roll")) {
+			t.Fatal("output moov lost non-encryption roll sample group")
+		}
+		outV, err := readSourceTrack(context.Background(), bytes.NewReader(muxed), "vide")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, got := range outV.Samples {
+			if !bytes.Equal(muxed[got.Offset:got.Offset+int64(got.Size)], vPlain[i].data) {
+				t.Fatalf("sample %d payload mismatch (clear sample mis-decrypted or encrypted sample missed)", i)
+			}
+		}
+	})
+
+	// Blocker 3: seig changing KID, encryption pattern, or per_sample_iv_size
+	// under the same descIndex must be explicitly rejected in Pass 1.
+	t.Run("B3_SeigKeyPatternOrIVSizeChangeRejected", func(t *testing.T) {
+		vSamples := makeDeterministicSamples(4, 128, 3000, 0x51, nil, 4)
+		cases := []struct {
+			name    string
+			tenc    encryptedEntrySpec
+			seig    *mp4ff.SeigSampleGroupEntry
+			wantErr string
+		}{
+			{
+				name:    "KIDChange",
+				tenc:    encryptedEntrySpec{handlerType: "vide", codec: "avc1", width: 640 << 16, height: 360 << 16, extraBoxes: [][]byte{avcC}, encrypted: true, scheme: "cbcs", kid: kid1, ivSize: 0, constIV: iv1, cryptBlocks: 1, skipBlocks: 9},
+				seig:    &mp4ff.SeigSampleGroupEntry{IsProtected: 1, CryptByteBlock: 1, SkipByteBlock: 9, PerSampleIVSize: 0, KID: kid2, ConstantIV: iv1},
+				wantErr: "seig changes KID",
+			},
+			{
+				name:    "PatternChange",
+				tenc:    encryptedEntrySpec{handlerType: "vide", codec: "avc1", width: 640 << 16, height: 360 << 16, extraBoxes: [][]byte{avcC}, encrypted: true, scheme: "cbcs", kid: kid1, ivSize: 0, constIV: iv1, cryptBlocks: 1, skipBlocks: 9},
+				seig:    &mp4ff.SeigSampleGroupEntry{IsProtected: 1, CryptByteBlock: 0, SkipByteBlock: 0, PerSampleIVSize: 0, KID: kid1, ConstantIV: iv1},
+				wantErr: "seig changes encryption pattern",
+			},
+			{
+				name:    "IVSizeChange",
+				tenc:    encryptedEntrySpec{handlerType: "vide", codec: "avc1", width: 640 << 16, height: 360 << 16, extraBoxes: [][]byte{avcC}, encrypted: true, scheme: "cenc", kid: kid1, ivSize: 8},
+				seig:    &mp4ff.SeigSampleGroupEntry{IsProtected: 1, PerSampleIVSize: 16, KID: kid1},
+				wantErr: "seig changes per_sample_iv_size",
+			},
+		}
+		dec, _ := NewCBCSDecrypter(key1, iv1, 1, 9)
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				seigSgpd := encodeBoxBytes(t, &mp4ff.SgpdBox{
+					Version:            1,
+					GroupingType:       "seig",
+					DefaultLength:      uint32(tc.seig.Size()),
+					SampleGroupEntries: []mp4ff.SampleGroupEntry{tc.seig},
+				})
+				seigSbgp := encodeBoxBytes(t, &mp4ff.SbgpBox{
+					GroupingType:            "seig",
+					SampleCounts:            []uint32{uint32(len(vSamples))},
+					GroupDescriptionIndices: []uint32{sbgpFragmentIndexBase + 1},
+				})
+				vEnc := buildCustomEncryptedSingleTrackFMP4(t, "vide", 90000, tc.tenc, nil, []customFragInput{
+					{samples: vSamples, extraTrafBoxes: [][]byte{seigSgpd, seigSbgp}},
+				})
+				var out bytes.Buffer
+				_, err := MuxInterleavedMP4(context.Background(), bytes.NewReader(vEnc), bytes.NewReader(aClear), &out, InterleavedMuxOptions{
+					VideoDecrypt: &InterleavedTrackDecrypt{KeyOf: func(int, bool) (SampleDecrypter, error) { return dec, nil }},
+				})
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected error containing %q, got: %v", tc.wantErr, err)
+				}
+			})
+		}
+	})
+
+	// Blocker 4: Multi-group saiz/saio must pair strictly by (aux_info_type, param)
+	// across traf.Children, and orphan/mismatched encryption saiz/saio must fail
+	// loudly instead of copying CENC ciphertext into plaintext output.
+	t.Run("B4_MultiGroupAndIncompleteSaizSaio", func(t *testing.T) {
+		vPlain := makeDeterministicSamples(4, 128, 3000, 0x61, nil, 4)
+		encSamples := make([]syntheticSample, len(vPlain))
+		var auxData bytes.Buffer
+		sizes := make([]byte, len(vPlain))
+		for i, s := range vPlain {
+			iv := make([]byte, 8)
+			binary.BigEndian.PutUint64(iv, uint64(0x5000+i))
+			auxData.Write(iv)
+			sizes[i] = 8
+			encSamples[i] = syntheticSample{
+				data:     encryptSampleCTRForTest(key1, iv, s.data, nil),
+				duration: s.duration,
+				isSync:   s.isSync,
+			}
+		}
+		cencEntry := encryptedEntrySpec{
+			handlerType: "vide",
+			codec:       "avc1",
+			width:       640 << 16,
+			height:      360 << 16,
+			extraBoxes:  [][]byte{avcC},
+			encrypted:   true,
+			scheme:      "cenc",
+			kid:         kid1,
+			ivSize:      8,
+		}
+		dec, _ := NewCENCDecrypter(key1)
+
+		t.Run("CencAuxFollowedByOtherAuxTypeDecrypts", func(t *testing.T) {
+			cencSaiz := makeTypedSaizBox("cenc", 0, sizes)
+			cencSaio := makeTypedSaioBox("cenc", 0, 0)
+			otherSaiz := makeTypedSaizBox("abcd", 0, []byte{4, 4, 4, 4})
+			otherSaio := makeTypedSaioBox("abcd", 0, 0)
+			vEnc := buildCustomEncryptedSingleTrackFMP4(t, "vide", 90000, cencEntry, nil, []customFragInput{{
+				samples:         encSamples,
+				extraTrafBoxes:  [][]byte{cencSaiz, cencSaio, otherSaiz, otherSaio},
+				mdatPrefix:      auxData.Bytes(),
+				saioFixupBoxIdx: []int{1},
+			}})
+			var out bytes.Buffer
+			if _, err := MuxInterleavedMP4(context.Background(), bytes.NewReader(vEnc), bytes.NewReader(aClear), &out, InterleavedMuxOptions{
+				VideoDecrypt: &InterleavedTrackDecrypt{KeyOf: func(int, bool) (SampleDecrypter, error) { return dec, nil }},
+			}); err != nil {
+				t.Fatalf("MuxInterleavedMP4(multi-group saiz/saio): %v", err)
+			}
+			muxed := out.Bytes()
+			outV, err := readSourceTrack(context.Background(), bytes.NewReader(muxed), "vide")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, got := range outV.Samples {
+				if !bytes.Equal(muxed[got.Offset:got.Offset+int64(got.Size)], vPlain[i].data) {
+					t.Fatalf("sample %d payload mismatch (CENC ciphertext leaked as clear!)", i)
+				}
+			}
+		})
+
+		t.Run("OrphanSaizWithoutSaioRejected", func(t *testing.T) {
+			vEnc := buildCustomEncryptedSingleTrackFMP4(t, "vide", 90000, cencEntry, nil, []customFragInput{{
+				samples:        encSamples,
+				extraTrafBoxes: [][]byte{makeTypedSaizBox("cenc", 0, sizes)},
+			}})
+			var out bytes.Buffer
+			_, err := MuxInterleavedMP4(context.Background(), bytes.NewReader(vEnc), bytes.NewReader(aClear), &out, InterleavedMuxOptions{
+				VideoDecrypt: &InterleavedTrackDecrypt{KeyOf: func(int, bool) (SampleDecrypter, error) { return dec, nil }},
+			})
+			if err == nil || !strings.Contains(err.Error(), "incomplete encryption auxiliary info") {
+				t.Fatalf("expected incomplete aux info error, got: %v", err)
+			}
+		})
+
+		t.Run("OrphanSaioWithoutSaizRejected", func(t *testing.T) {
+			vEnc := buildCustomEncryptedSingleTrackFMP4(t, "vide", 90000, cencEntry, nil, []customFragInput{{
+				samples:         encSamples,
+				extraTrafBoxes:  [][]byte{makeTypedSaioBox("cenc", 0, 0)},
+				mdatPrefix:      auxData.Bytes(),
+				saioFixupBoxIdx: []int{0},
+			}})
+			var out bytes.Buffer
+			_, err := MuxInterleavedMP4(context.Background(), bytes.NewReader(vEnc), bytes.NewReader(aClear), &out, InterleavedMuxOptions{
+				VideoDecrypt: &InterleavedTrackDecrypt{KeyOf: func(int, bool) (SampleDecrypter, error) { return dec, nil }},
+			})
+			if err == nil || !strings.Contains(err.Error(), "incomplete encryption auxiliary info") {
+				t.Fatalf("expected incomplete aux info error, got: %v", err)
+			}
+		})
+
+		t.Run("MismatchedAuxParamRejected", func(t *testing.T) {
+			vEnc := buildCustomEncryptedSingleTrackFMP4(t, "vide", 90000, cencEntry, nil, []customFragInput{{
+				samples:         encSamples,
+				extraTrafBoxes:  [][]byte{makeTypedSaizBox("cenc", 1, sizes), makeTypedSaioBox("cenc", 2, 0)},
+				mdatPrefix:      auxData.Bytes(),
+				saioFixupBoxIdx: []int{1},
+			}})
+			var out bytes.Buffer
+			_, err := MuxInterleavedMP4(context.Background(), bytes.NewReader(vEnc), bytes.NewReader(aClear), &out, InterleavedMuxOptions{
+				VideoDecrypt: &InterleavedTrackDecrypt{KeyOf: func(int, bool) (SampleDecrypter, error) { return dec, nil }},
+			})
+			if err == nil || !strings.Contains(err.Error(), "mismatched encryption saiz/saio key") {
+				t.Fatalf("expected mismatched aux key error, got: %v", err)
+			}
+		})
+	})
+
+	// Real Bug 6: Non-subsample senc with mismatched IV width (e.g. tenc=8B, senc=16B)
+	// and external saiz/saio with unparsed trailing bytes must be rejected.
+	t.Run("RB6_ExactSencAndExternalAuxLengthValidation", func(t *testing.T) {
+		vSamples := makeDeterministicSamples(4, 128, 3000, 0x71, nil, 4)
+		dec, _ := NewCENCDecrypter(key1)
+
+		t.Run("SencNonSubsampleIVWidthMismatchRejected", func(t *testing.T) {
+			// tenc says 8-byte IV, but senc carries 16-byte IVs (64 bytes for 4 samples).
+			var sencP []byte
+			sencP = binary.BigEndian.AppendUint32(sencP, 0) // flags = 0 (no subsamples)
+			sencP = binary.BigEndian.AppendUint32(sencP, uint32(len(vSamples)))
+			sencP = append(sencP, make([]byte, len(vSamples)*16)...)
+			vEnc := buildCustomEncryptedSingleTrackFMP4(t, "vide", 90000, encryptedEntrySpec{
+				handlerType: "vide", codec: "avc1", width: 640 << 16, height: 360 << 16,
+				extraBoxes: [][]byte{avcC}, encrypted: true, scheme: "cenc", kid: kid1, ivSize: 8,
+			}, nil, []customFragInput{{
+				samples:        vSamples,
+				extraTrafBoxes: [][]byte{makeTestBox("senc", sencP)},
+			}})
+			var out bytes.Buffer
+			_, err := MuxInterleavedMP4(context.Background(), bytes.NewReader(vEnc), bytes.NewReader(aClear), &out, InterleavedMuxOptions{
+				VideoDecrypt: &InterleavedTrackDecrypt{KeyOf: func(int, bool) (SampleDecrypter, error) { return dec, nil }},
+			})
+			if err == nil || !strings.Contains(err.Error(), "payload length") {
+				t.Fatalf("expected senc payload length mismatch error, got: %v", err)
+			}
+		})
+
+		t.Run("SencZeroIVWithTrailingBytesRejected", func(t *testing.T) {
+			var sencP []byte
+			sencP = binary.BigEndian.AppendUint32(sencP, 0) // flags = 0
+			sencP = binary.BigEndian.AppendUint32(sencP, uint32(len(vSamples)))
+			sencP = append(sencP, make([]byte, len(vSamples)*8)...) // unexpected bytes with ivSize=0
+			vEnc := buildCustomEncryptedSingleTrackFMP4(t, "vide", 90000, encryptedEntrySpec{
+				handlerType: "vide", codec: "avc1", width: 640 << 16, height: 360 << 16,
+				extraBoxes: [][]byte{avcC}, encrypted: true, scheme: "cbcs", kid: kid1, ivSize: 0, constIV: iv1,
+			}, nil, []customFragInput{{
+				samples:        vSamples,
+				extraTrafBoxes: [][]byte{makeTestBox("senc", sencP)},
+			}})
+			cbcsDec, _ := NewCBCSDecrypter(key1, iv1, 0, 0)
+			var out bytes.Buffer
+			_, err := MuxInterleavedMP4(context.Background(), bytes.NewReader(vEnc), bytes.NewReader(aClear), &out, InterleavedMuxOptions{
+				VideoDecrypt: &InterleavedTrackDecrypt{KeyOf: func(int, bool) (SampleDecrypter, error) { return cbcsDec, nil }},
+			})
+			if err == nil || !strings.Contains(err.Error(), "payload length") {
+				t.Fatalf("expected senc payload length mismatch error for ivSize=0, got: %v", err)
+			}
+		})
+
+		t.Run("ExternalSaizTrailingBytesRejected", func(t *testing.T) {
+			// Each entry: 8B IV + 2B subsample_count(1) + 6B pattern + 4B extra trailing garbage = 20B.
+			var aux bytes.Buffer
+			sizes := make([]byte, len(vSamples))
+			for i, s := range vSamples {
+				aux.Write(make([]byte, 8))
+				entry := binary.BigEndian.AppendUint16(nil, 1)
+				entry = binary.BigEndian.AppendUint16(entry, 4)
+				entry = binary.BigEndian.AppendUint32(entry, uint32(len(s.data)-4))
+				entry = append(entry, 0xDE, 0xAD, 0xBE, 0xEF) // trailing unparsed bytes
+				aux.Write(entry)
+				sizes[i] = byte(8 + len(entry))
+			}
+			vEnc := buildCustomEncryptedSingleTrackFMP4(t, "vide", 90000, encryptedEntrySpec{
+				handlerType: "vide", codec: "avc1", width: 640 << 16, height: 360 << 16,
+				extraBoxes: [][]byte{avcC}, encrypted: true, scheme: "cenc", kid: kid1, ivSize: 8,
+			}, nil, []customFragInput{{
+				samples:         vSamples,
+				extraTrafBoxes:  [][]byte{makeTypedSaizBox("cenc", 0, sizes), makeTypedSaioBox("cenc", 0, 0)},
+				mdatPrefix:      aux.Bytes(),
+				saioFixupBoxIdx: []int{1},
+			}})
+			var out bytes.Buffer
+			_, err := MuxInterleavedMP4(context.Background(), bytes.NewReader(vEnc), bytes.NewReader(aClear), &out, InterleavedMuxOptions{
+				VideoDecrypt: &InterleavedTrackDecrypt{KeyOf: func(int, bool) (SampleDecrypter, error) { return dec, nil }},
+			})
+			if err == nil || !strings.Contains(err.Error(), "trailing unparsed auxiliary bytes") {
+				t.Fatalf("expected trailing unparsed auxiliary bytes error, got: %v", err)
+			}
+		})
+	})
+
+	// Real Bug 7: Single encrypted sample > 64 MiB must be rejected in Pass 1,
+	// and single samples in (16 MiB, 64 MiB] must use an ephemeral buffer that
+	// is never retained on interleavedDecryptBuf.slab.
+	t.Run("RB7_OversizedEncryptedSampleCapAndEphemeralSlab", func(t *testing.T) {
+		t.Run("Pass1RejectsSampleOver64MiB", func(t *testing.T) {
+			oversized := uint32(maxInterleavedDecryptSampleBytes + 1)
+			ftyp := makeTestBox("ftyp", []byte("isom\x00\x00\x00\x00isomiso6mp42"))
+			stsdP := make([]byte, 8)
+			binary.BigEndian.PutUint32(stsdP[4:8], 1)
+			stsdP = append(stsdP, makeSampleEntryForEncryptTest(encryptedEntrySpec{
+				handlerType: "vide", codec: "avc1", width: 640 << 16, height: 360 << 16,
+				extraBoxes: [][]byte{avcC}, encrypted: true, scheme: "cbcs", kid: kid1, ivSize: 0, constIV: iv1,
+			})...)
+			stbl, _ := encodeContainerBox("stbl",
+				makeTestBox("stsd", stsdP),
+				makeTestBox("stts", make([]byte, 8)),
+				makeTestBox("stsc", make([]byte, 8)),
+				makeTestBox("stsz", make([]byte, 12)),
+				makeTestBox("stco", make([]byte, 8)),
+			)
+			minf, _ := encodeContainerBox("minf", encodeDefaultVmhdBox(), encodeDefaultDinfBox(), stbl)
+			mdia, _ := encodeContainerBox("mdia", encodeMdhdBox(parsedMdhd{Timescale: 90000}, 0), makeSyntheticHdlr("vide"), minf)
+			trak, _ := encodeContainerBox("trak", encodeTkhdBox(parsedTkhd{TrackID: 1, Matrix: identityMatrix36, Width: 640 << 16, Height: 360 << 16}, 1, 0, true), mdia)
+			trexP := make([]byte, 24)
+			binary.BigEndian.PutUint32(trexP[4:8], 1)
+			binary.BigEndian.PutUint32(trexP[8:12], 1)
+			mvex, _ := encodeContainerBox("mvex", makeTestBox("trex", trexP))
+			moov, _ := encodeContainerBox("moov", encodeMvhdBox(1000, 0, 2), trak, mvex)
+
+			mfhdP := make([]byte, 8)
+			binary.BigEndian.PutUint32(mfhdP[4:8], 1)
+			tfhdP := make([]byte, 8)
+			tfhdP[1] = 0x02
+			binary.BigEndian.PutUint32(tfhdP[4:8], 1)
+			trunP := make([]byte, 24)
+			trunP[2] = 0x07
+			trunP[3] = 0x01
+			binary.BigEndian.PutUint32(trunP[4:8], 1)
+			binary.BigEndian.PutUint32(trunP[12:16], 3000)
+			binary.BigEndian.PutUint32(trunP[16:20], oversized)
+			binary.BigEndian.PutUint32(trunP[20:24], 0x02000000)
+			moof0, _ := encodeContainerBox("moof", makeTestBox("mfhd", mfhdP), func() []byte {
+				b, _ := encodeContainerBox("traf", makeTestBox("tfhd", tfhdP), makeTestBox("trun", trunP))
+				return b
+			}())
+			binary.BigEndian.PutUint32(trunP[8:12], uint32(len(moof0)+8))
+			moof, _ := encodeContainerBox("moof", makeTestBox("mfhd", mfhdP), func() []byte {
+				b, _ := encodeContainerBox("traf", makeTestBox("tfhd", tfhdP), makeTestBox("trun", trunP))
+				return b
+			}())
+
+			var prefix bytes.Buffer
+			prefix.Write(ftyp)
+			prefix.Write(moov)
+			prefix.Write(moof)
+			var mdatHdr [8]byte
+			binary.BigEndian.PutUint32(mdatHdr[0:4], 8+oversized)
+			copy(mdatHdr[4:8], "mdat")
+			prefix.Write(mdatHdr[:])
+
+			sparseVideo := &sparseReadSeeker{
+				prefix: prefix.Bytes(),
+				total:  int64(prefix.Len()) + int64(oversized),
+			}
+			cbcsDec, _ := NewCBCSDecrypter(key1, iv1, 0, 0)
+			var keyCalls atomic.Int32
+			var out bytes.Buffer
+			_, err := MuxInterleavedMP4(context.Background(), sparseVideo, bytes.NewReader(aClear), &out, InterleavedMuxOptions{
+				VideoDecrypt: &InterleavedTrackDecrypt{
+					KeyOf: func(int, bool) (SampleDecrypter, error) {
+						keyCalls.Add(1)
+						return cbcsDec, nil
+					},
+				},
+			})
+			if err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
+				t.Fatalf("expected oversized encrypted sample error, got: %v", err)
+			}
+			if keyCalls.Load() != 0 || out.Len() != 0 {
+				t.Fatalf("oversized sample must fail in Pass 1 (keyCalls=%d outLen=%d)", keyCalls.Load(), out.Len())
+			}
+		})
+
+		t.Run("EphemeralSlabNotRetainedOver16MiB", func(t *testing.T) {
+			var buf interleavedDecryptBuf
+			defer buf.release()
+
+			normal, err := buf.acquireSlab(1 << 20)
+			if err != nil || len(normal) != 1<<20 {
+				t.Fatalf("acquireSlab(1MiB): len=%d err=%v", len(normal), err)
+			}
+			origCap := cap(buf.slab)
+
+			bigNeed := maxPooledSlabBytes + 4096
+			ephemeral, err := buf.acquireSlab(bigNeed)
+			if err != nil || len(ephemeral) != bigNeed {
+				t.Fatalf("acquireSlab(>16MiB): len=%d err=%v", len(ephemeral), err)
+			}
+			if cap(buf.slab) != origCap {
+				t.Fatalf("oversized ephemeral slab was retained on buf.slab (cap %d != %d)", cap(buf.slab), origCap)
+			}
+			if _, err := buf.acquireSlab(maxInterleavedDecryptSampleBytes + 1); err == nil {
+				t.Fatal("expected acquireSlab(>64MiB) to fail")
+			}
+		})
 	})
 }

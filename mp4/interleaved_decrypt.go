@@ -14,20 +14,31 @@ import (
 )
 
 const (
-	maxInterleavedStsdEntries       = 4096
-	maxInterleavedDecryptBatchBytes = maxPooledSlabBytes
-	maxInterleavedAuxInfoBytes      = maxMetaBoxBytes
+	maxInterleavedStsdEntries        = 4096
+	maxInterleavedDecryptBatchBytes  = maxPooledSlabBytes       // 16 MiB pooled slab cap
+	maxInterleavedDecryptSampleBytes = maxRefragmentSampleBytes // 64 MiB hard cap per encrypted sample
+	maxInterleavedAuxInfoBytes       = maxMetaBoxBytes
 )
 
 // stsdDescEnc records per-sample-description-entry encryption parameters
-// parsed from an input stsd box before stripping sinf/encv/enca.
+// parsed from an input stsd box before stripping sinf/encv/enca, together
+// with the active KID/pattern/IV-size baseline bound for this descIndex.
 type stsdDescEnc struct {
-	encrypted          bool
-	scheme             string // "cbcs", "cbc1", "cbc2", "cenc"
-	perSampleIVSize    byte
-	constantIV         []byte
-	defaultIsProtected byte
-	hasTenc            bool
+	encrypted            bool
+	scheme               string // "cbcs", "cbc1", "cbc2", "cenc"
+	perSampleIVSize      byte
+	constantIV           []byte
+	defaultIsProtected   byte
+	defaultKID           mp4ff.UUID
+	cryptByteBlock       byte
+	skipByteBlock        byte
+	hasTenc              bool
+	hasActiveParams      bool
+	activeKID            mp4ff.UUID
+	activeCryptByteBlock byte
+	activeSkipByteBlock  byte
+	activeIVSize         byte
+	activeConstIV        []byte
 }
 
 // encryptedRun describes a contiguous range of samples [startSample, endSample)
@@ -39,7 +50,7 @@ type encryptedRun struct {
 	encrypted     bool   // false for clear fragments / clear stsd entries
 	ivSize        uint8  // 0, 8, or 16 bytes per sample in trackEncryption.ivArena
 	ivArenaOff    int    // byte offset into trackEncryption.ivArena (-1 when ivSize == 0)
-	constIV       []byte // shared tenc constant IV (used when ivSize == 0)
+	constIV       []byte // shared tenc/seig constant IV (used when ivSize == 0)
 	subMetaOff    int    // base index into trackEncryption.subOffsets (-1 when no subsamples)
 }
 
@@ -47,12 +58,15 @@ type encryptedRun struct {
 // an encrypted source track so Pass 2 can decrypt chunks in place with minimal
 // heap overhead and GC pressure.
 type trackEncryption struct {
-	descs      []stsdDescEnc // 1-indexed (len = srcStsdEntryCount + 1)
-	origToOut  []uint32      // 1-indexed: source stsd index -> deduplicated output stsd index
-	runs       []encryptedRun
-	ivArena    []byte
-	subArena   []mp4ff.SubSamplePattern
-	subOffsets []uint32
+	descs              []stsdDescEnc // 1-indexed (len = srcStsdEntryCount + 1)
+	origToOut          []uint32      // 1-indexed: source stsd index -> deduplicated output stsd index
+	initSeigEntries    []*mp4ff.SeigSampleGroupEntry
+	initSeigDefaultIdx uint32
+	initSeigSbgp       *mp4ff.SbgpBox
+	runs               []encryptedRun
+	ivArena            []byte
+	subArena           []mp4ff.SubSamplePattern
+	subOffsets         []uint32
 }
 
 func (e *trackEncryption) mapOutDesc(origDesc uint32) uint32 {
@@ -265,8 +279,19 @@ func stripAndParseEncryptedStsd(stsdRaw []byte, stsdHdr int, handlerType string)
 				desc.hasTenc = true
 				desc.defaultIsProtected = tenc.DefaultIsProtected
 				desc.perSampleIVSize = tenc.DefaultPerSampleIVSize
+				desc.cryptByteBlock = tenc.DefaultCryptByteBlock
+				desc.skipByteBlock = tenc.DefaultSkipByteBlock
+				desc.defaultKID = bytes.Clone(tenc.DefaultKID)
 				if len(tenc.DefaultConstantIV) > 0 {
 					desc.constantIV = bytes.Clone(tenc.DefaultConstantIV)
+				}
+				if tenc.DefaultIsProtected != 0 {
+					desc.hasActiveParams = true
+					desc.activeKID = desc.defaultKID
+					desc.activeCryptByteBlock = desc.cryptByteBlock
+					desc.activeSkipByteBlock = desc.skipByteBlock
+					desc.activeIVSize = desc.perSampleIVSize
+					desc.activeConstIV = desc.constantIV
 				}
 			}
 			descs[idx] = desc
@@ -343,6 +368,91 @@ func stripAndParseEncryptedStsd(stsdRaw []byte, stsdHdr int, handlerType string)
 	}, nil
 }
 
+// attachInitSeigGroups retains stbl-level seig sample group tables inside
+// track.Enc so fragment-level sbgp boxes referencing 1..N init seig entries
+// resolve accurately, while keeping seig stripped from output moov.
+func attachInitSeigGroups(enc *trackEncryption, seigSgpds []*mp4ff.SgpdBox, seigSbgps []*mp4ff.SbgpBox) error {
+	if enc == nil {
+		return nil
+	}
+	if len(seigSgpds) > 1 {
+		return errors.New("duplicate stbl seig sgpd boxes")
+	}
+	if len(seigSbgps) > 1 {
+		return errors.New("duplicate stbl seig sbgp boxes")
+	}
+	if len(seigSgpds) == 1 {
+		sgpd := seigSgpds[0]
+		entries := make([]*mp4ff.SeigSampleGroupEntry, len(sgpd.SampleGroupEntries))
+		for i, raw := range sgpd.SampleGroupEntries {
+			entry, ok := raw.(*mp4ff.SeigSampleGroupEntry)
+			if !ok {
+				return fmt.Errorf("stbl seig sgpd entry %d has unexpected type %T", i+1, raw)
+			}
+			entries[i] = entry
+		}
+		if sgpd.DefaultGroupDescriptionIndex > 0 && int(sgpd.DefaultGroupDescriptionIndex) > len(entries) {
+			return fmt.Errorf("stbl seig sgpd default index %d out of range [1..%d]",
+				sgpd.DefaultGroupDescriptionIndex, len(entries))
+		}
+		enc.initSeigEntries = entries
+		enc.initSeigDefaultIdx = sgpd.DefaultGroupDescriptionIndex
+	}
+	if len(seigSbgps) == 1 {
+		enc.initSeigSbgp = seigSbgps[0]
+	}
+	return nil
+}
+
+func validateEncryptedSampleSize(track *parsedTrack, sampleIdx int) error {
+	sz := uint64(track.Samples[sampleIdx].Size)
+	if sz > maxInterleavedDecryptSampleBytes {
+		return fmt.Errorf("mp4: encrypted sample %d size %d exceeds maximum %d bytes",
+			sampleIdx, sz, maxInterleavedDecryptSampleBytes)
+	}
+	return nil
+}
+
+func validateAndBindSeigEntry(desc *stsdDescEnc, entry *mp4ff.SeigSampleGroupEntry, moofStart int64, origDesc uint32) error {
+	if entry == nil || entry.IsProtected == 0 {
+		return nil
+	}
+	if desc.hasActiveParams {
+		if len(entry.KID) > 0 && len(desc.activeKID) > 0 && !bytes.Equal(entry.KID, desc.activeKID) {
+			return fmt.Errorf("mp4: fragment at %d seig changes KID for sample description %d (unsupported under per-desc KeySource)",
+				moofStart, origDesc)
+		}
+		if entry.CryptByteBlock != desc.activeCryptByteBlock || entry.SkipByteBlock != desc.activeSkipByteBlock {
+			return fmt.Errorf("mp4: fragment at %d seig changes encryption pattern (%d:%d != %d:%d) for sample description %d",
+				moofStart, entry.CryptByteBlock, entry.SkipByteBlock, desc.activeCryptByteBlock, desc.activeSkipByteBlock, origDesc)
+		}
+		if entry.PerSampleIVSize != desc.activeIVSize {
+			return fmt.Errorf("mp4: fragment at %d seig changes per_sample_iv_size (%d != %d) for sample description %d",
+				moofStart, entry.PerSampleIVSize, desc.activeIVSize, origDesc)
+		}
+		if entry.PerSampleIVSize == 0 && len(entry.ConstantIV) > 0 {
+			if len(desc.activeConstIV) > 0 && !bytes.Equal(entry.ConstantIV, desc.activeConstIV) {
+				return fmt.Errorf("mp4: fragment at %d seig changes constant IV for sample description %d",
+					moofStart, origDesc)
+			}
+			if len(desc.activeConstIV) == 0 {
+				desc.activeConstIV = bytes.Clone(entry.ConstantIV)
+			}
+		}
+		return nil
+	}
+
+	desc.hasActiveParams = true
+	desc.activeKID = bytes.Clone(entry.KID)
+	desc.activeCryptByteBlock = entry.CryptByteBlock
+	desc.activeSkipByteBlock = entry.SkipByteBlock
+	desc.activeIVSize = entry.PerSampleIVSize
+	if len(entry.ConstantIV) > 0 {
+		desc.activeConstIV = bytes.Clone(entry.ConstantIV)
+	}
+	return nil
+}
+
 // indexProgressiveEncryption records encryptedRun entries for non-fragmented
 // samples indexed directly from moov/stbl.
 func indexProgressiveEncryption(track *parsedTrack, stscEntries []stscEntry, numChunks uint32, hasStblEncAux bool) error {
@@ -352,6 +462,9 @@ func indexProgressiveEncryption(track *parsedTrack, stscEntries []stscEntry, num
 	if hasStblEncAux {
 		return errors.New("progressive encrypted track with stbl senc/saiz/saio is not supported")
 	}
+	if track.Enc.initSeigSbgp != nil || track.Enc.initSeigDefaultIdx > 0 {
+		return errors.New("progressive encrypted track with stbl seig sample groups is not supported")
+	}
 	sampleIdx := 0
 	for i, entry := range stscEntries {
 		lastChunk := numChunks
@@ -359,7 +472,7 @@ func indexProgressiveEncryption(track *parsedTrack, stscEntries []stscEntry, num
 			lastChunk = stscEntries[i+1].firstChunk - 1
 		}
 		origDesc := entry.sampleDescIndex
-		desc := track.Enc.descs[origDesc]
+		desc := &track.Enc.descs[origDesc]
 		count := int(uint64(lastChunk-entry.firstChunk+1) * uint64(entry.samplesPerChunk))
 		runEnd := sampleIdx + count
 
@@ -379,8 +492,15 @@ func indexProgressiveEncryption(track *parsedTrack, stscEntries []stscEntry, num
 				}
 			}
 		}
-		if encrypted && desc.perSampleIVSize > 0 {
-			return fmt.Errorf("progressive encrypted track (desc %d) requires per-sample IVs without fragment senc", origDesc)
+		if encrypted {
+			if desc.perSampleIVSize > 0 {
+				return fmt.Errorf("progressive encrypted track (desc %d) requires per-sample IVs without fragment senc", origDesc)
+			}
+			for k := sampleIdx; k < runEnd; k++ {
+				if err := validateEncryptedSampleSize(track, k); err != nil {
+					return err
+				}
+			}
 		}
 
 		if n := len(track.Enc.runs); n > 0 &&
@@ -406,53 +526,310 @@ func indexProgressiveEncryption(track *parsedTrack, stscEntries []stscEntry, num
 	return nil
 }
 
-func isEncAuxInfo(saiz *mp4ff.SaizBox, scheme string) bool {
-	if saiz == nil {
-		return false
+type auxInfoKey struct {
+	typ   string
+	param uint32
+}
+
+func saizAuxKey(b *mp4ff.SaizBox) auxInfoKey {
+	if b.Flags&1 == 0 {
+		return auxInfoKey{}
 	}
-	if saiz.Flags&1 == 0 {
-		return true
+	return auxInfoKey{typ: b.AuxInfoType, param: b.AuxInfoTypeParameter}
+}
+
+func saioAuxKey(b *mp4ff.SaioBox) auxInfoKey {
+	if b.Flags&1 == 0 {
+		return auxInfoKey{}
 	}
-	switch saiz.AuxInfoType {
-	case "", "cenc", "cbcs", "cbc1", "cbc2", "piff", scheme:
+	return auxInfoKey{typ: b.AuxInfoType, param: b.AuxInfoTypeParameter}
+}
+
+func isEncAuxInfoKey(k auxInfoKey, scheme string) bool {
+	if k.typ == "" {
+		return k.param == 0
+	}
+	switch k.typ {
+	case "cenc", "cbcs", "cbc1", "cbc2", "piff", scheme:
 		return true
 	default:
 		return false
 	}
 }
 
-func trafSeigOverride(traf *mp4ff.TrafBox, fragCount uint64) (seig *mp4ff.SeigSampleGroupEntry, ok bool) {
-	if traf == nil || traf.Sbgp == nil || traf.Sgpd == nil {
-		return nil, false
+// collectTrafEncAuxBoxes scans all traf.Children for encryption-typed saiz and
+// saio boxes (never relying on mp4ff's last-box-wins shortcut fields), pairing
+// them strictly by (aux_info_type, aux_info_type_parameter).
+func collectTrafEncAuxBoxes(traf *mp4ff.TrafBox, scheme string, hasSenc bool, moofStart int64) (
+	encSaiz *mp4ff.SaizBox,
+	encSaio *mp4ff.SaioBox,
+	hasEncAux bool,
+	err error,
+) {
+	if traf == nil {
+		return nil, nil, false, nil
 	}
-	if traf.Sbgp.GroupingType != "seig" || traf.Sgpd.GroupingType != "seig" {
-		return nil, false
+	var (
+		saizByKey map[auxInfoKey]*mp4ff.SaizBox
+		saioByKey map[auxInfoKey]*mp4ff.SaioBox
+	)
+	for _, ch := range traf.Children {
+		switch b := ch.(type) {
+		case *mp4ff.SaizBox:
+			k := saizAuxKey(b)
+			if !isEncAuxInfoKey(k, scheme) {
+				continue
+			}
+			if saizByKey == nil {
+				saizByKey = make(map[auxInfoKey]*mp4ff.SaizBox, 1)
+			}
+			if _, dup := saizByKey[k]; dup {
+				return nil, nil, true, fmt.Errorf("mp4: duplicate encryption saiz (%q, %d) at moof %d", k.typ, k.param, moofStart)
+			}
+			saizByKey[k] = b
+		case *mp4ff.SaioBox:
+			k := saioAuxKey(b)
+			if !isEncAuxInfoKey(k, scheme) {
+				continue
+			}
+			if saioByKey == nil {
+				saioByKey = make(map[auxInfoKey]*mp4ff.SaioBox, 1)
+			}
+			if _, dup := saioByKey[k]; dup {
+				return nil, nil, true, fmt.Errorf("mp4: duplicate encryption saio (%q, %d) at moof %d", k.typ, k.param, moofStart)
+			}
+			saioByKey[k] = b
+		}
 	}
-	if len(traf.Sbgp.SampleCounts) != 1 || len(traf.Sbgp.GroupDescriptionIndices) != 1 {
-		return nil, false
+
+	if len(saizByKey) == 0 && len(saioByKey) == 0 {
+		return nil, nil, false, nil
 	}
-	if uint64(traf.Sbgp.SampleCounts[0]) < fragCount {
-		return nil, false
+
+	// When senc is present, senc itself carries the per-sample IVs/subsamples
+	// and real Apple CBCS streams can emit stale saio alongside senc; still
+	// disambiguate encryption saiz cleanly.
+	if hasSenc {
+		if len(saizByKey) > 1 {
+			return nil, nil, true, fmt.Errorf("mp4: ambiguous encryption saiz boxes (%d) at moof %d", len(saizByKey), moofStart)
+		}
+		for _, sz := range saizByKey {
+			encSaiz = sz
+		}
+		return encSaiz, nil, true, nil
 	}
-	idx := traf.Sbgp.GroupDescriptionIndices[0]
-	if idx <= sbgpFragmentIndexBase {
-		return nil, false
+
+	// Without senc, encryption saiz and saio must form a single unambiguous
+	// matched pair by (aux_info_type, aux_info_type_parameter).
+	if len(saizByKey) == 0 || len(saioByKey) == 0 {
+		return nil, nil, true, fmt.Errorf("mp4: incomplete encryption auxiliary info at moof %d (%d saiz, %d saio)",
+			moofStart, len(saizByKey), len(saioByKey))
 	}
-	localIdx := int(idx - sbgpFragmentIndexBase - 1)
-	if localIdx < 0 || localIdx >= len(traf.Sgpd.SampleGroupEntries) {
-		return nil, false
+	if len(saizByKey) > 1 || len(saioByKey) > 1 {
+		return nil, nil, true, fmt.Errorf("mp4: ambiguous encryption auxiliary info pairs at moof %d (%d saiz, %d saio)",
+			moofStart, len(saizByKey), len(saioByKey))
 	}
-	entry, ok := traf.Sgpd.SampleGroupEntries[localIdx].(*mp4ff.SeigSampleGroupEntry)
-	return entry, ok
+	for k, sz := range saizByKey {
+		so, ok := saioByKey[k]
+		if !ok {
+			return nil, nil, true, fmt.Errorf("mp4: mismatched encryption saiz/saio key (%q, %d) at moof %d",
+				k.typ, k.param, moofStart)
+		}
+		return sz, so, true, nil
+	}
+	return nil, nil, false, nil
+}
+
+type resolvedFragmentSeig struct {
+	sampleProtected []bool // nil when uniform across fragment; otherwise length == fragCount
+	anyProtected    bool
+	allProtected    bool
+}
+
+// resolveFragmentSeig scans all traf.Children for seig sgpd/sbgp boxes (never
+// relying on mp4ff's last-box-wins TrafBox.Sbgp/Sgpd fields), resolves both
+// fragment-local (65537, 65538, ...) and init-level (1..N) indices, and
+// validates that no protected seig entry alters the descIndex's KID, pattern,
+// per-sample IV size, or constant IV.
+func resolveFragmentSeig(
+	traf *mp4ff.TrafBox,
+	enc *trackEncryption,
+	desc *stsdDescEnc,
+	origDesc uint32,
+	moofStart int64,
+	fragCount uint64,
+) (resolvedFragmentSeig, error) {
+	var (
+		fragSgpd *mp4ff.SgpdBox
+		fragSbgp *mp4ff.SbgpBox
+	)
+	for _, ch := range traf.Children {
+		switch b := ch.(type) {
+		case *mp4ff.SgpdBox:
+			if b.GroupingType != "seig" {
+				continue
+			}
+			if fragSgpd != nil {
+				return resolvedFragmentSeig{}, fmt.Errorf("mp4: duplicate fragment seig sgpd at moof %d", moofStart)
+			}
+			fragSgpd = b
+		case *mp4ff.SbgpBox:
+			if b.GroupingType != "seig" {
+				continue
+			}
+			if fragSbgp != nil {
+				return resolvedFragmentSeig{}, fmt.Errorf("mp4: duplicate fragment seig sbgp at moof %d", moofStart)
+			}
+			fragSbgp = b
+		}
+	}
+
+	var fragEntries []*mp4ff.SeigSampleGroupEntry
+	if fragSgpd != nil {
+		fragEntries = make([]*mp4ff.SeigSampleGroupEntry, len(fragSgpd.SampleGroupEntries))
+		for i, raw := range fragSgpd.SampleGroupEntries {
+			entry, ok := raw.(*mp4ff.SeigSampleGroupEntry)
+			if !ok {
+				return resolvedFragmentSeig{}, fmt.Errorf("mp4: fragment seig sgpd entry %d at moof %d has unexpected type %T",
+					i+1, moofStart, raw)
+			}
+			fragEntries[i] = entry
+		}
+	}
+
+	resolveIndex := func(idx uint32, allowLocalUnbiased bool) (*mp4ff.SeigSampleGroupEntry, error) {
+		switch {
+		case idx == 0:
+			return nil, nil
+		case idx == sbgpFragmentIndexBase:
+			return nil, fmt.Errorf("mp4: invalid fragment seig index %d at moof %d", idx, moofStart)
+		case idx > sbgpFragmentIndexBase:
+			local := int(idx - sbgpFragmentIndexBase - 1)
+			if local < 0 || local >= len(fragEntries) {
+				return nil, fmt.Errorf("mp4: fragment seig index %d out of range at moof %d", idx, moofStart)
+			}
+			return fragEntries[local], nil
+		default:
+			if allowLocalUnbiased && int(idx) <= len(fragEntries) {
+				return fragEntries[idx-1], nil
+			}
+			initIdx := int(idx - 1)
+			if initIdx < 0 || initIdx >= len(enc.initSeigEntries) {
+				return nil, fmt.Errorf("mp4: seig init index %d out of range (init count %d) at moof %d",
+					idx, len(enc.initSeigEntries), moofStart)
+			}
+			return enc.initSeigEntries[initIdx], nil
+		}
+	}
+
+	defaultProtected := !desc.hasTenc || desc.defaultIsProtected != 0
+
+	// No explicit fragment seig sbgp: check fragment sgpd v2 default, then init sgpd v2 default.
+	if fragSbgp == nil {
+		var defaultEntry *mp4ff.SeigSampleGroupEntry
+		var err error
+		switch {
+		case fragSgpd != nil && fragSgpd.DefaultGroupDescriptionIndex > 0:
+			defaultEntry, err = resolveIndex(fragSgpd.DefaultGroupDescriptionIndex, true)
+		case enc.initSeigDefaultIdx > 0:
+			defaultEntry, err = resolveIndex(enc.initSeigDefaultIdx, false)
+		}
+		if err != nil {
+			return resolvedFragmentSeig{}, err
+		}
+		if defaultEntry != nil {
+			if err := validateAndBindSeigEntry(desc, defaultEntry, moofStart, origDesc); err != nil {
+				return resolvedFragmentSeig{}, err
+			}
+			prot := defaultEntry.IsProtected != 0
+			return resolvedFragmentSeig{anyProtected: prot, allProtected: prot}, nil
+		}
+		return resolvedFragmentSeig{anyProtected: defaultProtected, allProtected: defaultProtected}, nil
+	}
+
+	// Explicit fragment seig sbgp: expand and validate every sample's group entry.
+	if len(fragSbgp.SampleCounts) != len(fragSbgp.GroupDescriptionIndices) {
+		return resolvedFragmentSeig{}, fmt.Errorf("mp4: malformed fragment seig sbgp count mismatch at moof %d", moofStart)
+	}
+	protected := make([]bool, fragCount)
+	pos := uint64(0)
+	for i, cnt := range fragSbgp.SampleCounts {
+		if cnt == 0 {
+			return resolvedFragmentSeig{}, fmt.Errorf("mp4: zero sample count in fragment seig sbgp at moof %d", moofStart)
+		}
+		if pos+uint64(cnt) > fragCount {
+			return resolvedFragmentSeig{}, fmt.Errorf("mp4: fragment seig sbgp covers %d samples, fragment has %d at moof %d",
+				pos+uint64(cnt), fragCount, moofStart)
+		}
+		idx := fragSbgp.GroupDescriptionIndices[i]
+		entry, err := resolveIndex(idx, false)
+		if err != nil {
+			return resolvedFragmentSeig{}, err
+		}
+		var isProt bool
+		if entry == nil {
+			isProt = defaultProtected
+		} else {
+			if err := validateAndBindSeigEntry(desc, entry, moofStart, origDesc); err != nil {
+				return resolvedFragmentSeig{}, err
+			}
+			isProt = entry.IsProtected != 0
+		}
+		for k := uint64(0); k < uint64(cnt); k++ {
+			protected[pos+k] = isProt
+		}
+		pos += uint64(cnt)
+	}
+	for k := pos; k < fragCount; k++ {
+		protected[k] = defaultProtected
+	}
+
+	anyProt := false
+	allProt := true
+	for _, p := range protected {
+		if p {
+			anyProt = true
+		} else {
+			allProt = false
+		}
+	}
+	if allProt || !anyProt {
+		return resolvedFragmentSeig{anyProtected: anyProt, allProtected: allProt}, nil
+	}
+	return resolvedFragmentSeig{
+		sampleProtected: protected,
+		anyProtected:    true,
+		allProtected:    false,
+	}, nil
+}
+
+// sencRawDataLen returns the exact byte length of the sample auxiliary payload
+// inside senc (after the box header, 4-byte version/flags, and 4-byte sample_count).
+func sencRawDataLen(traf *mp4ff.TrafBox, senc *mp4ff.SencBox, moofBuf []byte, moofStart int64) (uint64, error) {
+	hdrLen := uint64(8)
+	// For a standard senc (not PIFF UUID senc, where mp4ff sets subHdr.Hdrlen = 8),
+	// check whether the box used a 16-byte extended largesize header.
+	if traf.Senc == senc && int64(senc.StartPos) >= moofStart {
+		rel := int64(senc.StartPos) - moofStart
+		if rel+4 <= int64(len(moofBuf)) && binary.BigEndian.Uint32(moofBuf[rel:rel+4]) == 1 {
+			hdrLen = 16
+		}
+	}
+	minSize := hdrLen + 8
+	if senc.Size() < minSize {
+		return 0, fmt.Errorf("mp4: malformed senc size %d", senc.Size())
+	}
+	return senc.Size() - minSize, nil
 }
 
 // indexFragmentEncryption parses per-fragment encryption metadata (senc, PIFF
-// UUID senc, or external saiz/saio) for one target traf and appends compact
-// entries into track.Enc.
+// UUID senc, seig, or external saiz/saio) for one target traf and appends
+// compact entries into track.Enc.
 func indexFragmentEncryption(
 	src io.ReadSeeker,
 	fileSize int64,
 	moof *mp4ff.MoofBox,
+	moofBuf []byte,
 	moofStart int64,
 	traf *mp4ff.TrafBox,
 	track *parsedTrack,
@@ -465,7 +842,7 @@ func indexFragmentEncryption(
 	}
 	startIdx := int(priorSamples)
 	endIdx := int(priorSamples + fragCount)
-	desc := track.Enc.descs[origDesc]
+	desc := &track.Enc.descs[origDesc]
 
 	senc := trafSenc(traf)
 	if !desc.encrypted {
@@ -483,78 +860,162 @@ func indexFragmentEncryption(
 		return nil
 	}
 
+	seigState, err := resolveFragmentSeig(traf, track.Enc, desc, origDesc, moofStart, fragCount)
+	if err != nil {
+		return err
+	}
+
+	encSaiz, encSaio, hasEncAux, err := collectTrafEncAuxBoxes(traf, desc.scheme, senc != nil, moofStart)
+	if err != nil {
+		return err
+	}
+
+	// Whole fragment marked clear by seig or tenc.DefaultIsProtected == 0.
+	if !seigState.anyProtected {
+		track.Enc.runs = append(track.Enc.runs, encryptedRun{
+			startSample:   startIdx,
+			endSample:     endIdx,
+			origDescIndex: origDesc,
+			encrypted:     false,
+			ivArenaOff:    -1,
+			subMetaOff:    -1,
+		})
+		return nil
+	}
+
 	ivSize := desc.perSampleIVSize
 	constIV := desc.constantIV
-	defaultProtected := !desc.hasTenc || desc.defaultIsProtected != 0
-	seig, hasSeig := trafSeigOverride(traf, fragCount)
-	if hasSeig {
-		if seig.IsProtected == 0 {
-			defaultProtected = false
-		} else {
-			defaultProtected = true
-			ivSize = seig.PerSampleIVSize
-			if len(seig.ConstantIV) > 0 {
-				constIV = bytes.Clone(seig.ConstantIV)
-			}
+	if desc.hasActiveParams {
+		ivSize = desc.activeIVSize
+		if len(desc.activeConstIV) > 0 {
+			constIV = desc.activeConstIV
 		}
 	}
 
 	// Case 1: Fragment carries a standard senc or PIFF UUID senc box.
 	if senc != nil {
-		if ok, parsed := traf.ContainsSencBox(); ok && !parsed {
-			skipParse := ivSize == 0 && desc.scheme != "cenc" && senc.Flags&0x2 == 0 && !hasSeig
-			if !skipParse && senc.SampleCount > 0 {
-				if err := parseTrafSenc(traf, ivSize, moof.StartPos); err != nil {
-					return fmt.Errorf("mp4: parse senc at moof %d: %w", moofStart, err)
-				}
+		rawLen, err := sencRawDataLen(traf, senc, moofBuf, moofStart)
+		if err != nil {
+			return err
+		}
+		hasSubsFlag := senc.Flags&mp4ff.UseSubSampleEncryption != 0
+		if !hasSubsFlag {
+			wantLen := uint64(senc.SampleCount) * uint64(ivSize)
+			if rawLen != wantLen {
+				return fmt.Errorf("mp4: senc at moof %d payload length %d does not match %d samples * %d-byte IV",
+					moofStart, rawLen, senc.SampleCount, ivSize)
 			}
+		}
+		if senc.ReadButNotParsed() && senc.SampleCount > 0 && rawLen > 0 {
+			if err := senc.ParseReadBox(ivSize, encSaiz); err != nil {
+				return fmt.Errorf("mp4: parse senc at moof %d: %w", moofStart, err)
+			}
+		}
+		if ivSize == 0 && desc.hasTenc && len(senc.IVs) > 0 {
+			return fmt.Errorf("mp4: senc at moof %d contains %d-byte IVs but tenc/seig declares per_sample_iv_size 0",
+				moofStart, len(senc.IVs[0]))
 		}
 		n := max(len(senc.IVs), len(senc.SubSamples))
 		if n > 0 {
 			if uint64(n) != fragCount {
 				return fmt.Errorf("mp4: senc at moof %d has %d entries for %d samples", moofStart, n, fragCount)
 			}
-			return appendSencRun(track, origDesc, startIdx, endIdx, constIV, senc.IVs, senc.SubSamples)
+			return appendMaskedSampleRuns(track, origDesc, startIdx, endIdx, constIV, senc.IVs, senc.SubSamples, seigState.sampleProtected)
 		}
 		if desc.scheme == "cenc" {
 			return fmt.Errorf("mp4: senc at moof %d has 0 entries for %d samples", moofStart, fragCount)
 		}
-		// Constant-IV CBCS/CBC1/CBC2 senc with ivSize == 0 and no subsamples
-		// falls through to default constant-IV handling below.
+		if ivSize > 0 {
+			return fmt.Errorf("mp4: senc at moof %d has 0 IVs for %d samples with per_sample_iv_size %d",
+				moofStart, fragCount, ivSize)
+		}
+		// Constant-IV CBCS/CBC1/CBC2 senc with ivSize == 0, no subsamples, and
+		// 0 payload bytes falls through to default constant-IV handling below.
 	}
 
-	// Case 2: No senc, check external sample auxiliary info (saiz + saio).
-	if senc == nil && traf.Saiz != nil && traf.Saio != nil && isEncAuxInfo(traf.Saiz, desc.scheme) {
-		parsed, err := indexExternalAuxInfo(src, fileSize, moofStart, traf, track, origDesc, startIdx, endIdx, ivSize, constIV)
+	// Case 2: No senc, parse matched external sample auxiliary info (saiz + saio).
+	if senc == nil && hasEncAux {
+		parsed, err := indexExternalAuxInfo(
+			src, fileSize, moofStart, traf, encSaiz, encSaio,
+			track, origDesc, startIdx, endIdx, ivSize, constIV, seigState.sampleProtected,
+		)
 		if err != nil {
 			return err
 		}
 		if parsed {
 			return nil
 		}
-	}
-
-	// Case 3: No per-sample senc/aux data — determine whether fragment is
-	// constant-IV encrypted or an unencrypted clear fragment.
-	encrypted := false
-	switch desc.scheme {
-	case "cenc":
-		if defaultProtected && len(constIV) > 0 {
-			encrypted = true
+		if ivSize > 0 {
+			return fmt.Errorf("mp4: encryption saiz/saio at moof %d has zero auxiliary bytes with per_sample_iv_size %d",
+				moofStart, ivSize)
 		}
-	default:
-		encrypted = defaultProtected
 	}
 
-	track.Enc.runs = append(track.Enc.runs, encryptedRun{
-		startSample:   startIdx,
-		endSample:     endIdx,
-		origDescIndex: origDesc,
-		encrypted:     encrypted,
-		ivArenaOff:    -1,
-		constIV:       constIV,
-		subMetaOff:    -1,
-	})
+	// Case 3: No per-sample senc/aux data — determine whether protected samples
+	// use constant-IV encryption or constitute a genuine CENC clear-lead fragment.
+	if desc.scheme == "cenc" && len(constIV) == 0 {
+		track.Enc.runs = append(track.Enc.runs, encryptedRun{
+			startSample:   startIdx,
+			endSample:     endIdx,
+			origDescIndex: origDesc,
+			encrypted:     false,
+			ivArenaOff:    -1,
+			subMetaOff:    -1,
+		})
+		return nil
+	}
+	if ivSize > 0 {
+		return fmt.Errorf("mp4: fragment at %d missing senc/saiz/saio for per_sample_iv_size %d", moofStart, ivSize)
+	}
+	return appendMaskedSampleRuns(track, origDesc, startIdx, endIdx, constIV, nil, nil, seigState.sampleProtected)
+}
+
+// appendMaskedSampleRuns splits [startIdx, endIdx) into contiguous clear and
+// encrypted runs according to sampleProtected (nil means all encrypted),
+// enforcing maxInterleavedDecryptSampleBytes on every encrypted sample.
+func appendMaskedSampleRuns(
+	track *parsedTrack,
+	origDesc uint32,
+	startIdx, endIdx int,
+	constIV []byte,
+	ivs []mp4ff.InitializationVector,
+	subs [][]mp4ff.SubSamplePattern,
+	sampleProtected []bool,
+) error {
+	if sampleProtected == nil {
+		return appendSencRun(track, origDesc, startIdx, endIdx, constIV, ivs, subs)
+	}
+	count := endIdx - startIdx
+	for cur := 0; cur < count; {
+		prot := sampleProtected[cur]
+		end := cur + 1
+		for end < count && sampleProtected[end] == prot {
+			end++
+		}
+		if !prot {
+			track.Enc.runs = append(track.Enc.runs, encryptedRun{
+				startSample:   startIdx + cur,
+				endSample:     startIdx + end,
+				origDescIndex: origDesc,
+				encrypted:     false,
+				ivArenaOff:    -1,
+				subMetaOff:    -1,
+			})
+		} else {
+			var subIVs []mp4ff.InitializationVector
+			if len(ivs) > 0 {
+				subIVs = ivs[cur:end]
+			}
+			var subPats [][]mp4ff.SubSamplePattern
+			if len(subs) > 0 {
+				subPats = subs[cur:end]
+			}
+			if err := appendSencRun(track, origDesc, startIdx+cur, startIdx+end, constIV, subIVs, subPats); err != nil {
+				return err
+			}
+		}
+		cur = end
+	}
 	return nil
 }
 
@@ -567,6 +1028,11 @@ func appendSencRun(
 	subs [][]mp4ff.SubSamplePattern,
 ) error {
 	count := endIdx - startIdx
+	for k := startIdx; k < endIdx; k++ {
+		if err := validateEncryptedSampleSize(track, k); err != nil {
+			return err
+		}
+	}
 	enc := track.Enc
 	run := encryptedRun{
 		startSample:   startIdx,
@@ -612,7 +1078,7 @@ func appendSencRun(
 		}
 		run.subMetaOff = len(enc.subOffsets)
 		for k := range count {
-			if len(enc.subArena) > math.MaxUint32 {
+			if uint64(len(enc.subArena)) > math.MaxUint32 {
 				return errors.New("mp4: subsample metadata table overflow")
 			}
 			enc.subOffsets = append(enc.subOffsets, uint32(len(enc.subArena)))
@@ -633,7 +1099,7 @@ func appendSencRun(
 				enc.subArena = append(enc.subArena, sampleSubs...)
 			}
 		}
-		if len(enc.subArena) > math.MaxUint32 {
+		if uint64(len(enc.subArena)) > math.MaxUint32 {
 			return errors.New("mp4: subsample metadata table overflow")
 		}
 		enc.subOffsets = append(enc.subOffsets, uint32(len(enc.subArena)))
@@ -644,20 +1110,21 @@ func appendSencRun(
 }
 
 // indexExternalAuxInfo parses ISO/IEC 23001-7 sample auxiliary information
-// referenced by traf/saiz + traf/saio when senc is omitted.
+// referenced by a matched (saiz, saio) pair when senc is omitted.
 func indexExternalAuxInfo(
 	src io.ReadSeeker,
 	fileSize int64,
 	moofStart int64,
 	traf *mp4ff.TrafBox,
+	saiz *mp4ff.SaizBox,
+	saio *mp4ff.SaioBox,
 	track *parsedTrack,
 	origDesc uint32,
 	startIdx, endIdx int,
 	ivSize byte,
 	constIV []byte,
+	sampleProtected []bool,
 ) (bool, error) {
-	saiz := traf.Saiz
-	saio := traf.Saio
 	count := endIdx - startIdx
 	if uint64(saiz.SampleCount) != uint64(count) {
 		return false, fmt.Errorf("mp4: saiz sample count %d != fragment sample count %d", saiz.SampleCount, count)
@@ -770,8 +1237,9 @@ func indexExternalAuxInfo(
 			sz := int(sz32)
 			entry := buf[cur : cur+sz]
 			cur += sz
+			isProt := sampleProtected == nil || sampleProtected[i]
 			if sz == 0 {
-				if ivSize > 0 {
+				if isProt && ivSize > 0 {
 					return false, fmt.Errorf("mp4: saiz entry %d has zero size with per_sample_iv_size %d", i, ivSize)
 				}
 				continue
@@ -790,8 +1258,12 @@ func indexExternalAuxInfo(
 				return false, fmt.Errorf("mp4: truncated saiz subsample count at sample %d", i)
 			}
 			subCnt := int(binary.BigEndian.Uint16(rem[0:2]))
-			if len(rem) < 2+subCnt*6 {
+			wantRem := 2 + subCnt*6
+			if len(rem) < wantRem {
 				return false, fmt.Errorf("mp4: truncated saiz subsample table at sample %d", i)
+			}
+			if len(rem) != wantRem {
+				return false, fmt.Errorf("mp4: saiz sample %d has %d trailing unparsed auxiliary bytes", i, len(rem)-wantRem)
 			}
 			patterns := make([]mp4ff.SubSamplePattern, subCnt)
 			off := 2
@@ -806,7 +1278,7 @@ func indexExternalAuxInfo(
 		}
 	}
 
-	if err := appendSencRun(track, origDesc, startIdx, endIdx, constIV, ivs, subs); err != nil {
+	if err := appendMaskedSampleRuns(track, origDesc, startIdx, endIdx, constIV, ivs, subs, sampleProtected); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -820,20 +1292,23 @@ type interleavedDecryptBuf struct {
 	encs    []SampleEncryption
 }
 
+// acquireSlab returns a buffer of exactly need bytes. Batches up to
+// maxPooledSlabBytes (16 MiB) reuse b.slab via payloadSlabs; an oversized
+// single sample in (16 MiB, 64 MiB] uses an ephemeral one-shot allocation
+// so large buffers are never retained across chunks or leaked into pools.
 func (b *interleavedDecryptBuf) acquireSlab(need int) ([]byte, error) {
 	if need <= 0 {
 		return nil, nil
 	}
-	if uint64(need) > defaultMaxFragmentMdatBytes {
-		return nil, fmt.Errorf("mp4: chunk decrypt batch size %d exceeds limit %d", need, defaultMaxFragmentMdatBytes)
+	if uint64(need) > maxInterleavedDecryptSampleBytes {
+		return nil, fmt.Errorf("mp4: chunk decrypt batch size %d exceeds limit %d", need, maxInterleavedDecryptSampleBytes)
+	}
+	if need > maxPooledSlabBytes {
+		return make([]byte, need), nil
 	}
 	if cap(b.slab) < need {
 		releasePayloadSlab(b.slab)
-		if need <= maxPooledSlabBytes {
-			b.slab = acquirePayloadSlab(need, maxPooledSlabBytes)
-		} else {
-			b.slab = make([]byte, need)
-		}
+		b.slab = acquirePayloadSlab(need, maxPooledSlabBytes)
 	} else {
 		b.slab = b.slab[:need]
 	}
@@ -917,11 +1392,12 @@ func streamDecryptedChunkSamples(
 			var batchBytes uint64
 			for batchEnd < subEnd {
 				sz := uint64(track.Samples[batchEnd].Size)
+				if sz > maxInterleavedDecryptSampleBytes {
+					return totalWritten, fmt.Errorf("mp4: encrypted sample %d size %d exceeds maximum %d bytes",
+						batchEnd, sz, maxInterleavedDecryptSampleBytes)
+				}
 				if batchEnd > batchStart && batchBytes+sz > maxInterleavedDecryptBatchBytes {
 					break
-				}
-				if sz > defaultMaxFragmentMdatBytes-batchBytes {
-					return totalWritten, fmt.Errorf("mp4: sample %d size %d exceeds decrypt limit", batchEnd, sz)
 				}
 				batchBytes += sz
 				batchEnd++
@@ -938,13 +1414,14 @@ func streamDecryptedChunkSamples(
 			}
 
 			// Read samples into slab, coalescing adjacent source ranges into
-			// single Seek + ReadFull calls while validating sample bounds.
+			// single Seek + ReadFull calls while validating sample bounds and
+			// capping every sample slice to cap == len via three-index slicing.
 			decBuf.samples = decBuf.samples[:0]
 			slabOff := 0
 			for i := batchStart; i < batchEnd; {
 				s := &track.Samples[i]
 				if s.Size == 0 {
-					decBuf.samples = append(decBuf.samples, slab[slabOff:slabOff])
+					decBuf.samples = append(decBuf.samples, slab[slabOff:slabOff:slabOff])
 					i++
 					continue
 				}
@@ -955,13 +1432,14 @@ func streamDecryptedChunkSamples(
 				readStart := s.Offset
 				readEnd := readStart + int64(s.Size)
 				readSlabStart := slabOff
-				decBuf.samples = append(decBuf.samples, slab[slabOff:slabOff+int(s.Size)])
-				slabOff += int(s.Size)
+				nextOff := slabOff + int(s.Size)
+				decBuf.samples = append(decBuf.samples, slab[slabOff:nextOff:nextOff])
+				slabOff = nextOff
 				j := i + 1
 				for j < batchEnd {
 					sj := &track.Samples[j]
 					if sj.Size == 0 {
-						decBuf.samples = append(decBuf.samples, slab[slabOff:slabOff])
+						decBuf.samples = append(decBuf.samples, slab[slabOff:slabOff:slabOff])
 						j++
 						continue
 					}
@@ -973,8 +1451,9 @@ func streamDecryptedChunkSamples(
 							j, sj.Offset, sj.Size, track.SourceFileSize)
 					}
 					readEnd += int64(sj.Size)
-					decBuf.samples = append(decBuf.samples, slab[slabOff:slabOff+int(sj.Size)])
-					slabOff += int(sj.Size)
+					nextOff = slabOff + int(sj.Size)
+					decBuf.samples = append(decBuf.samples, slab[slabOff:nextOff:nextOff])
+					slabOff = nextOff
 					j++
 				}
 				if _, err := src.Seek(readStart, io.SeekStart); err != nil {
@@ -986,26 +1465,32 @@ func streamDecryptedChunkSamples(
 				i = j
 			}
 
-			// Build per-sample SampleEncryption slice reusing decBuf.encs.
+			// Build per-sample SampleEncryption slice reusing decBuf.encs,
+			// capping every IV and SubSamples slice to cap == len so concurrent
+			// SampleDecrypter workers can never mutate neighboring entries via append.
 			var encs []SampleEncryption
 			needEncs := run.ivSize > 0 || run.subMetaOff >= 0 || len(run.constIV) > 0
 			if needEncs {
 				decBuf.encs = decBuf.encs[:0]
 				ivW := int(run.ivSize)
+				var cappedConstIV []byte
+				if len(run.constIV) > 0 {
+					cappedConstIV = run.constIV[:len(run.constIV):len(run.constIV)]
+				}
 				for i := batchStart; i < batchEnd; i++ {
 					localIdx := i - run.startSample
 					var se SampleEncryption
 					if ivW > 0 {
 						off := run.ivArenaOff + localIdx*ivW
-						se.IV = enc.ivArena[off : off+ivW]
-					} else if len(run.constIV) > 0 {
-						se.IV = run.constIV
+						se.IV = enc.ivArena[off : off+ivW : off+ivW]
+					} else if len(cappedConstIV) > 0 {
+						se.IV = cappedConstIV
 					}
 					if run.subMetaOff >= 0 {
 						subStart := enc.subOffsets[run.subMetaOff+localIdx]
 						subEndOff := enc.subOffsets[run.subMetaOff+localIdx+1]
 						if subEndOff > subStart {
-							se.SubSamples = enc.subArena[subStart:subEndOff]
+							se.SubSamples = enc.subArena[subStart:subEndOff:subEndOff]
 						}
 					}
 					decBuf.encs = append(decBuf.encs, se)

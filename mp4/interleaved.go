@@ -42,6 +42,11 @@ func isPrintableFourCC(s string) bool {
 
 // InterleavedTrackDecrypt configures inline decryption for one encrypted
 // input track in [MuxInterleavedMP4] and [MuxInterleavedMP4File].
+//
+// Individual encrypted samples are capped at 64 MiB (matching
+// [DecryptStream]'s refragment sample limit); Pass 2 decrypts chunks in
+// bounded pooled slabs (up to 16 MiB) and uses ephemeral one-shot buffers for
+// any single sample between 16 MiB and 64 MiB.
 type InterleavedTrackDecrypt struct {
 	// KeyOf resolves the 1-based stsd [SampleDecrypter] (same contract as
 	// [DecryptStream]). If nil, the source track must be unencrypted.

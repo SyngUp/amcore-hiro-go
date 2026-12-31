@@ -934,6 +934,8 @@ func parseStblBoxWithDecrypt(stblRaw []byte, track *parsedTrack, fileSize int64,
 		co64Raw       []byte
 		sgpdBox       []*mp4ff.SgpdBox
 		sbgpBox       []*mp4ff.SbgpBox
+		seigSgpds     []*mp4ff.SgpdBox
+		seigSbgps     []*mp4ff.SbgpBox
 		hasStblEncAux bool
 	)
 
@@ -967,16 +969,24 @@ func parseStblBoxWithDecrypt(stblRaw []byte, track *parsedTrack, fileSize int64,
 			if err != nil {
 				return fmt.Errorf("decode sgpd: %w", err)
 			}
-			if sgpd, ok := box.(*mp4ff.SgpdBox); ok && !isEncryptionGroupingType(sgpd.GroupingType) {
-				sgpdBox = append(sgpdBox, sgpd)
+			if sgpd, ok := box.(*mp4ff.SgpdBox); ok {
+				if sgpd.GroupingType == "seig" {
+					seigSgpds = append(seigSgpds, sgpd)
+				} else if !isEncryptionGroupingType(sgpd.GroupingType) {
+					sgpdBox = append(sgpdBox, sgpd)
+				}
 			}
 		case "sbgp":
 			box, err := mp4ff.DecodeBox(0, bytes.NewReader(child))
 			if err != nil {
 				return fmt.Errorf("decode sbgp: %w", err)
 			}
-			if sbgp, ok := box.(*mp4ff.SbgpBox); ok && !isEncryptionGroupingType(sbgp.GroupingType) {
-				sbgpBox = append(sbgpBox, sbgp)
+			if sbgp, ok := box.(*mp4ff.SbgpBox); ok {
+				if sbgp.GroupingType == "seig" {
+					seigSbgps = append(seigSbgps, sbgp)
+				} else if !isEncryptionGroupingType(sbgp.GroupingType) {
+					sbgpBox = append(sbgpBox, sbgp)
+				}
 			}
 		}
 		off = end
@@ -1009,6 +1019,9 @@ func parseStblBoxWithDecrypt(stblRaw []byte, track *parsedTrack, fileSize int64,
 		track.Enc = enc
 		if enc != nil {
 			outStsdHdr = 8
+			if err := attachInitSeigGroups(enc, seigSgpds, seigSbgps); err != nil {
+				return fmt.Errorf("parse stbl seig: %w", err)
+			}
 		}
 	} else {
 		codec, entryCount, err := inspectStsdHeader(stsdRaw, stsdHdr)
@@ -1741,7 +1754,7 @@ func indexFragmentedSamples(
 						track.HandlerType, moofSpan.start, origDescIdx, track.SrcStsdEntryCount)
 				}
 				if track.Enc != nil && fragCount > 0 {
-					if err := indexFragmentEncryption(src, fileSize, moof, moofSpan.start, traf, track, origDescIdx, priorSamples, fragCount); err != nil {
+					if err := indexFragmentEncryption(src, fileSize, moof, moofBuf, moofSpan.start, traf, track, origDescIdx, priorSamples, fragCount); err != nil {
 						return err
 					}
 				}
