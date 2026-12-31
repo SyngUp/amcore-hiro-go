@@ -218,9 +218,14 @@ func (g *RequestGate) acquireHost(ctx context.Context, host string, rateLimited 
 	}
 	g.active.Add(1)
 	for {
-		if err := g.waitCooldown(ctx, host); err != nil {
-			g.active.Add(-1)
-			return nil, err
+		// The Store's shared cooldown is part of paced admission. Keep
+		// those callers in the heap so they do not race at expiry. A
+		// single host's cooldown must never park another host's requests.
+		if !rateLimited || host != "" {
+			if err := g.waitCooldown(ctx, host); err != nil {
+				g.active.Add(-1)
+				return nil, err
+			}
 		}
 		release, err := g.tryAdmit(ctx, host, rateLimited)
 		if err != nil {
@@ -240,9 +245,9 @@ func (g *RequestGate) acquireHost(ctx context.Context, host string, rateLimited 
 // wait the unpaced lane can still run. All fields are protected by the
 // concurrency semaphore's mutex. At most one timer wakes the paced lane.
 type gatePacer struct {
-	gate     *RequestGate
-	waiters  waiterHeap
-	sleeping bool
+	gate    *RequestGate
+	waiters waiterHeap
+	timer   *time.Timer
 }
 
 // Cancellation can race the permit handoff before the waiter gets a
@@ -252,30 +257,39 @@ func (p *gatePacer) unavailable(w *semaphoreWaiter) bool {
 	case <-w.canceled:
 		return true
 	default:
-		return p.gate.coolingDown(w.host)
+		return w.host != "" && p.gate.coolingDown(w.host)
 	}
 }
 
 func (p *gatePacer) admitLocked(s *Semaphore) bool {
-	if p.sleeping {
+	if p.timer != nil {
 		return false
 	}
-	now := time.Now()
-	// The gate always configures a positive rate and a burst of at least 1.
-	res := p.gate.limiter.ReserveN(now, 1)
-	delay := res.DelayFrom(now)
+	delay := time.Until(p.gate.cooldownDeadline(""))
 	if delay <= 0 {
-		return true
+		now := time.Now()
+		// The gate always configures a positive rate and a burst of at least 1.
+		res := p.gate.limiter.ReserveN(now, 1)
+		delay = res.DelayFrom(now)
+		if delay <= 0 {
+			return true
+		}
+		res.CancelAt(now)
 	}
-	res.CancelAt(now)
-	p.sleeping = true
-	time.AfterFunc(delay, func() {
+	p.timer = time.AfterFunc(delay, func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		p.sleeping = false
+		p.timer = nil
 		s.grantLocked()
 	})
 	return false
+}
+
+// A callback already running will clear the timer under the same lock.
+func (p *gatePacer) stopIfIdleLocked() {
+	if len(p.waiters) == 0 && p.timer != nil && p.timer.Stop() {
+		p.timer = nil
+	}
 }
 
 // A cooldown may start while this caller is queued. Restart without

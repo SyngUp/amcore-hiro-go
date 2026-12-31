@@ -705,3 +705,50 @@ func TestRequestGateSkipsCoolingAndCanceledWaiters(t *testing.T) {
 		}
 	})
 }
+
+func TestRequestGateKeepsRankAndFIFOThroughStoreCooldown(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		g := NewRequestGate(1, 10, 6)
+		ctx := t.Context()
+		held, err := g.Acquire(ctx, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		order := make(chan int, 5)
+		start := time.Now()
+		enqueue := func(c context.Context, id int) {
+			go func() {
+				done, err := g.Acquire(c, true)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if elapsed := time.Since(start); elapsed != time.Second {
+					t.Errorf("request %d admitted at %v", id, elapsed)
+				}
+				order <- id
+				done()
+			}()
+			synctest.Wait()
+		}
+		job := WithPriority(ctx, 5)
+		for i := range 3 {
+			enqueue(job, i)
+		}
+		g.Penalize(time.Second)
+		held()
+		synctest.Wait()
+		enqueue(job, 3)
+		enqueue(ctx, 4)
+		for _, want := range []int{4, 0, 1, 2, 3} {
+			if got := <-order; got != want {
+				t.Errorf("admission=%d, want %d", got, want)
+			}
+		}
+		synctest.Wait()
+		if g.InFlight() != 0 {
+			t.Fatalf("in flight=%d", g.InFlight())
+		}
+	})
+}

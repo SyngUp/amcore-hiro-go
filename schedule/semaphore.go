@@ -366,6 +366,9 @@ func (s *Semaphore) acquire(ctx context.Context, host string, paced bool) (func(
 		s.mu.Lock()
 		if w.index >= 0 {
 			heap.Remove(q, w.index)
+			if paced {
+				s.pacer.stopIfIdleLocked()
+			}
 			s.mu.Unlock()
 			return nil, ctx.Err()
 		}
@@ -403,6 +406,7 @@ func (s *Semaphore) grantLocked() {
 			w := p.waiters[0]
 			if p.unavailable(w) {
 				heap.Pop(&p.waiters)
+				p.stopIfIdleLocked()
 				w.retry = true
 				close(w.ready)
 				continue
