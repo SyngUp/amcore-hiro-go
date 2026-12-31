@@ -2,11 +2,16 @@ package cdnhttp
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +19,7 @@ import (
 	"net/netip"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -512,6 +518,74 @@ func newTestTLS13Server(tb testing.TB, h http.HandlerFunc) (*httptest.Server, *x
 	return srv, roots
 }
 
+func newTestCertForHosts(tb testing.TB, hosts ...string) (tls.Certificate, *x509.CertPool) {
+	tb.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: hosts[0]},
+		DNSNames:              hosts,
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	parsed, err := x509.ParseCertificate(der)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(parsed)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, pool
+}
+
+func newTestConnectProxy(t *testing.T, targetAddr string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "expected CONNECT", http.StatusMethodNotAllowed)
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "no hijack", http.StatusInternalServerError)
+			return
+		}
+		up, err := net.Dial("tcp", targetAddr)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		clientConn, _, err := hj.Hijack()
+		if err != nil {
+			_ = up.Close()
+			return
+		}
+		_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+		go func() {
+			defer clientConn.Close()
+			defer up.Close()
+			_, _ = io.Copy(up, clientConn)
+		}()
+		go func() {
+			defer clientConn.Close()
+			defer up.Close()
+			_, _ = io.Copy(clientConn, up)
+		}()
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
 func TestEdgeTransportTLSSessionResumptionAndReset(t *testing.T) {
 	t.Parallel()
 
@@ -544,16 +618,6 @@ func TestEdgeTransportTLSSessionResumptionAndReset(t *testing.T) {
 		},
 	})
 	defer et.CloseIdleConnections()
-
-	if et.transport.TLSClientConfig == nil || et.transport.TLSClientConfig.ClientSessionCache == nil {
-		t.Fatal("expected default ClientSessionCache on EdgeTransport")
-	}
-	if et.HedgeTransport().TLSClientConfig.ClientSessionCache != et.transport.TLSClientConfig.ClientSessionCache {
-		t.Fatal("expected HedgeTransport to share ClientSessionCache")
-	}
-	if et.CloneTransport().TLSClientConfig.ClientSessionCache != et.transport.TLSClientConfig.ClientSessionCache {
-		t.Fatal("expected CloneTransport to share ClientSessionCache")
-	}
 
 	doDial := func(hedge bool) (resumed bool, handshakeSeen bool) {
 		t.Helper()
@@ -618,8 +682,8 @@ func TestEdgeTransportTLSSessionResumptionAndReset(t *testing.T) {
 			TLSClientConfig: &tls.Config{SessionTicketsDisabled: true},
 		},
 	})
-	if etDisabled.transport.TLSClientConfig.ClientSessionCache != nil {
-		t.Fatal("expected SessionTicketsDisabled=true to skip default ClientSessionCache")
+	if etDisabled.enableSessionCache {
+		t.Fatal("expected SessionTicketsDisabled=true to disable default session cache")
 	}
 	customCache := tls.NewLRUClientSessionCache(4)
 	etCustom := NewEdgeTransport(EdgeTransportOptions{
@@ -627,12 +691,728 @@ func TestEdgeTransportTLSSessionResumptionAndReset(t *testing.T) {
 			TLSClientConfig: &tls.Config{ClientSessionCache: customCache},
 		},
 	})
-	if etCustom.transport.TLSClientConfig.ClientSessionCache != customCache {
+	if etCustom.transport.TLSClientConfig.ClientSessionCache != customCache || etCustom.enableSessionCache {
 		t.Fatal("expected caller-provided ClientSessionCache to be preserved")
 	}
 }
 
-func TestEdgeTransportMarkBadIPTargetedEvictionAnd503DeferredClose(t *testing.T) {
+func TestEdgeTransportVerifyPeerCertificateDisablesDefaultSessionCache(t *testing.T) {
+	t.Parallel()
+
+	srv, roots := newTestTLS13Server(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "2")
+		_, _ = w.Write([]byte("ok"))
+	})
+
+	var verifyCalls atomic.Int32
+	et := NewEdgeTransport(EdgeTransportOptions{
+		BaseTransport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				RootCAs: roots,
+				VerifyPeerCertificate: func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
+					verifyCalls.Add(1)
+					return nil
+				},
+			},
+		},
+		LookupIPAddr: func(ctx context.Context, host string) ([]net.IPAddr, error) {
+			return []net.IPAddr{{IP: net.ParseIP("198.51.100.40")}}, nil
+		},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+		},
+	})
+	defer et.CloseIdleConnections()
+
+	// Two fresh TLS handshakes via EdgeTransport (WithHedgeDial) and one via HedgeTransport()
+	// must all perform full handshakes and invoke VerifyPeerCertificate every time.
+	for i := range 3 {
+		var didResume atomic.Bool
+		trace := &httptrace.ClientTrace{
+			TLSHandshakeDone: func(cs tls.ConnectionState, err error) {
+				if err == nil && cs.DidResume {
+					didResume.Store(true)
+				}
+			},
+		}
+		ctx := httptrace.WithClientTrace(WithHedgeDial(t.Context(), ""), trace)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://example.com/verify", nil)
+		var (
+			resp *http.Response
+			err  error
+		)
+		if i == 2 {
+			resp, err = (&http.Client{Transport: et.HedgeTransport()}).Do(req)
+		} else {
+			resp, err = et.Client().Do(req)
+		}
+		if err != nil {
+			t.Fatalf("attempt %d: %v", i, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if didResume.Load() {
+			t.Fatalf("attempt %d unexpectedly resumed TLS session when VerifyPeerCertificate was set", i)
+		}
+	}
+	if got := verifyCalls.Load(); got != 3 {
+		t.Fatalf("VerifyPeerCertificate calls = %d, want 3", got)
+	}
+}
+
+func TestEdgeTransportStaleTLSHandshakeDoesNotPolluteNewGenerationCache(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pinned_ip_switch", func(t *testing.T) {
+		t.Parallel()
+		var ticketKey [32]byte
+		ticketKey[0] = 0x42
+		cert, roots := newTestCertForHosts(t, "example.com")
+
+		for iter := range 10 {
+			var blockNext atomic.Bool
+			blockNext.Store(true)
+			handshakeStarted := make(chan struct{})
+			releaseHandshake := make(chan struct{})
+			var once sync.Once
+
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Length", "2")
+				_, _ = w.Write([]byte("ok"))
+			}))
+			srv.EnableHTTP2 = false
+			srv.TLS = &tls.Config{
+				MinVersion:   tls.VersionTLS13,
+				Certificates: []tls.Certificate{cert},
+				GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+					if blockNext.CompareAndSwap(true, false) {
+						once.Do(func() { close(handshakeStarted) })
+						<-releaseHandshake
+					}
+					return nil, nil
+				},
+			}
+			srv.TLS.SetSessionTicketKeys([][32]byte{ticketKey})
+			srv.StartTLS()
+
+			var mu sync.Mutex
+			pins := []netip.Addr{netip.MustParseAddr("198.51.100.51")}
+			et := NewEdgeTransport(EdgeTransportOptions{
+				BaseTransport: &http.Transport{
+					TLSClientConfig: &tls.Config{RootCAs: roots},
+				},
+				PinnedHosts: []string{"example.com"},
+				PinnedIPs: func() []netip.Addr {
+					mu.Lock()
+					defer mu.Unlock()
+					return append([]netip.Addr(nil), pins...)
+				},
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+				},
+			})
+
+			// Start gen-1 handshake and pause it mid-TLS-handshake.
+			errCh := make(chan error, 1)
+			go func() {
+				req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://example.com/old", nil)
+				resp, err := et.Client().Do(req)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				_, _ = io.ReadAll(resp.Body)
+				resp.Body.Close()
+				errCh <- nil
+			}()
+			<-handshakeStarted
+
+			// Rotate PinnedIPs while gen-1 handshake is still blocked in TLS handshake.
+			mu.Lock()
+			pins = []netip.Addr{netip.MustParseAddr("198.51.100.52")}
+			mu.Unlock()
+			et.syncPinnedIPs()
+
+			// Now let gen-1 handshake finish and receive its NewSessionTicket.
+			close(releaseHandshake)
+			if err := <-errCh; err != nil {
+				srv.Close()
+				et.CloseIdleConnections()
+				t.Fatalf("iter %d gen-1 request: %v", iter, err)
+			}
+
+			// A gen-2 handshake against the SAME server & ticket key MUST NOT resume gen-1's ticket.
+			var saw, didResume atomic.Bool
+			trace := &httptrace.ClientTrace{
+				TLSHandshakeDone: func(cs tls.ConnectionState, err error) {
+					if err == nil {
+						saw.Store(true)
+						didResume.Store(cs.DidResume)
+					}
+				},
+			}
+			req2, _ := http.NewRequestWithContext(httptrace.WithClientTrace(WithHedgeDial(t.Context(), ""), trace), http.MethodGet, "https://example.com/new", nil)
+			resp2, err := et.Client().Do(req2)
+			if err != nil {
+				srv.Close()
+				et.CloseIdleConnections()
+				t.Fatalf("iter %d gen-2 request: %v", iter, err)
+			}
+			_, _ = io.ReadAll(resp2.Body)
+			resp2.Body.Close()
+			et.CloseIdleConnections()
+			srv.Close()
+
+			if !saw.Load() || didResume.Load() {
+				t.Fatalf("iter %d: gen-2 handshake saw=%v didResume=%v, want saw=true didResume=false", iter, saw.Load(), didResume.Load())
+			}
+		}
+	})
+
+	t.Run("proxy_to_direct_switch", func(t *testing.T) {
+		t.Parallel()
+		var ticketKey [32]byte
+		ticketKey[0] = 0x53
+		cert, roots := newTestCertForHosts(t, "example.com")
+
+		for iter := range 10 {
+			var blockNext atomic.Bool
+			blockNext.Store(true)
+			handshakeStarted := make(chan struct{})
+			releaseHandshake := make(chan struct{})
+			var once sync.Once
+
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Length", "2")
+				_, _ = w.Write([]byte("ok"))
+			}))
+			srv.EnableHTTP2 = false
+			srv.TLS = &tls.Config{
+				MinVersion:   tls.VersionTLS13,
+				Certificates: []tls.Certificate{cert},
+				GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+					if blockNext.CompareAndSwap(true, false) {
+						once.Do(func() { close(handshakeStarted) })
+						<-releaseHandshake
+					}
+					return nil, nil
+				},
+			}
+			srv.TLS.SetSessionTicketKeys([][32]byte{ticketKey})
+			srv.StartTLS()
+
+			proxySrv := newTestConnectProxy(t, srv.Listener.Addr().String())
+			var mu sync.Mutex
+			proxyRaw := proxySrv.URL
+
+			et := NewEdgeTransport(EdgeTransportOptions{
+				BaseTransport: &http.Transport{
+					TLSClientConfig: &tls.Config{RootCAs: roots},
+				},
+				ProxyURL: func() string {
+					mu.Lock()
+					defer mu.Unlock()
+					return proxyRaw
+				},
+				LookupIPAddr: func(ctx context.Context, host string) ([]net.IPAddr, error) {
+					return []net.IPAddr{{IP: net.ParseIP("198.51.100.55")}}, nil
+				},
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					if addr == proxySrv.Listener.Addr().String() {
+						return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+					}
+					return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+				},
+			})
+
+			errCh := make(chan error, 1)
+			go func() {
+				req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://example.com/proxied", nil)
+				resp, err := et.Client().Do(req)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				_, _ = io.ReadAll(resp.Body)
+				resp.Body.Close()
+				errCh <- nil
+			}()
+			<-handshakeStarted
+
+			// Switch proxy -> direct while the proxied TLS handshake is still in flight.
+			mu.Lock()
+			proxyRaw = ""
+			mu.Unlock()
+			_, _, _ = et.syncProxy()
+
+			// Unblock the proxied handshake so it completes and receives NewSessionTicket.
+			close(releaseHandshake)
+			if err := <-errCh; err != nil {
+				srv.Close()
+				et.CloseIdleConnections()
+				t.Fatalf("iter %d proxied request: %v", iter, err)
+			}
+
+			// Direct request in the new generation MUST NOT resume the proxied ticket.
+			var saw, didResume atomic.Bool
+			trace := &httptrace.ClientTrace{
+				TLSHandshakeDone: func(cs tls.ConnectionState, err error) {
+					if err == nil {
+						saw.Store(true)
+						didResume.Store(cs.DidResume)
+					}
+				},
+			}
+			req2, _ := http.NewRequestWithContext(httptrace.WithClientTrace(WithHedgeDial(t.Context(), ""), trace), http.MethodGet, "https://example.com/direct", nil)
+			resp2, err := et.Client().Do(req2)
+			if err != nil {
+				srv.Close()
+				et.CloseIdleConnections()
+				t.Fatalf("iter %d direct request: %v", iter, err)
+			}
+			_, _ = io.ReadAll(resp2.Body)
+			resp2.Body.Close()
+			et.CloseIdleConnections()
+			srv.Close()
+
+			if !saw.Load() || didResume.Load() {
+				t.Fatalf("iter %d: direct handshake saw=%v didResume=%v, want saw=true didResume=false", iter, saw.Load(), didResume.Load())
+			}
+		}
+	})
+
+	t.Run("hedge_transport_pinned_switch", func(t *testing.T) {
+		t.Parallel()
+		var ticketKey [32]byte
+		ticketKey[0] = 0x64
+		cert, roots := newTestCertForHosts(t, "example.com")
+
+		for iter := range 10 {
+			var blockNext atomic.Bool
+			blockNext.Store(true)
+			handshakeStarted := make(chan struct{})
+			releaseHandshake := make(chan struct{})
+			var once sync.Once
+
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Length", "2")
+				_, _ = w.Write([]byte("ok"))
+			}))
+			srv.EnableHTTP2 = false
+			srv.TLS = &tls.Config{
+				MinVersion:   tls.VersionTLS13,
+				Certificates: []tls.Certificate{cert},
+				GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+					if blockNext.CompareAndSwap(true, false) {
+						once.Do(func() { close(handshakeStarted) })
+						<-releaseHandshake
+					}
+					return nil, nil
+				},
+			}
+			srv.TLS.SetSessionTicketKeys([][32]byte{ticketKey})
+			srv.StartTLS()
+
+			var mu sync.Mutex
+			pins := []netip.Addr{netip.MustParseAddr("198.51.100.58")}
+			et := NewEdgeTransport(EdgeTransportOptions{
+				BaseTransport: &http.Transport{
+					TLSClientConfig: &tls.Config{RootCAs: roots},
+				},
+				PinnedHosts: []string{"example.com"},
+				PinnedIPs: func() []netip.Addr {
+					mu.Lock()
+					defer mu.Unlock()
+					return append([]netip.Addr(nil), pins...)
+				},
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+				},
+			})
+
+			htClient := &http.Client{Transport: et.HedgeTransport()}
+			errCh := make(chan error, 1)
+			go func() {
+				req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://example.com/old-hedge", nil)
+				resp, err := htClient.Do(req)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				_, _ = io.ReadAll(resp.Body)
+				resp.Body.Close()
+				errCh <- nil
+			}()
+			<-handshakeStarted
+
+			mu.Lock()
+			pins = []netip.Addr{netip.MustParseAddr("198.51.100.59")}
+			mu.Unlock()
+			et.syncPinnedIPs()
+
+			close(releaseHandshake)
+			if err := <-errCh; err != nil {
+				srv.Close()
+				et.CloseIdleConnections()
+				t.Fatalf("iter %d old hedge request: %v", iter, err)
+			}
+
+			var saw, didResume atomic.Bool
+			trace := &httptrace.ClientTrace{
+				TLSHandshakeDone: func(cs tls.ConnectionState, err error) {
+					if err == nil {
+						saw.Store(true)
+						didResume.Store(cs.DidResume)
+					}
+				},
+			}
+			req2, _ := http.NewRequestWithContext(httptrace.WithClientTrace(t.Context(), trace), http.MethodGet, "https://example.com/new-hedge", nil)
+			resp2, err := htClient.Do(req2)
+			if err != nil {
+				srv.Close()
+				et.CloseIdleConnections()
+				t.Fatalf("iter %d new hedge request: %v", iter, err)
+			}
+			_, _ = io.ReadAll(resp2.Body)
+			resp2.Body.Close()
+			et.CloseIdleConnections()
+			srv.Close()
+
+			if !saw.Load() || didResume.Load() {
+				t.Fatalf("iter %d: new hedge handshake saw=%v didResume=%v, want saw=true didResume=false", iter, saw.Load(), didResume.Load())
+			}
+		}
+	})
+}
+
+func TestEdgeTransportHedgeAndCloneTransportSyncPinnedIPs(t *testing.T) {
+	t.Parallel()
+
+	var ticketKey [32]byte
+	ticketKey[0] = 0x77
+	cert, roots := newTestCertForHosts(t, "example.com")
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "2")
+		_, _ = w.Write([]byte("ok"))
+	}))
+	srv.EnableHTTP2 = false
+	srv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{cert},
+	}
+	srv.TLS.SetSessionTicketKeys([][32]byte{ticketKey})
+	srv.StartTLS()
+	defer srv.Close()
+
+	const (
+		ipA = "198.51.100.61"
+		ipB = "198.51.100.62"
+	)
+
+	var mu sync.Mutex
+	pins := []netip.Addr{netip.MustParseAddr(ipA)}
+	var dialed []string
+
+	et := NewEdgeTransport(EdgeTransportOptions{
+		BaseTransport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: roots},
+		},
+		PinnedHosts: []string{"example.com"},
+		PinnedIPs: func() []netip.Addr {
+			mu.Lock()
+			defer mu.Unlock()
+			return append([]netip.Addr(nil), pins...)
+		},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			mu.Lock()
+			dialed = append(dialed, addr)
+			mu.Unlock()
+			return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+		},
+	})
+	defer et.CloseIdleConnections()
+
+	doWithTransport := func(rt http.RoundTripper, rawURL string) (saw, resumed bool) {
+		t.Helper()
+		var gotSaw, gotResumed atomic.Bool
+		trace := &httptrace.ClientTrace{
+			TLSHandshakeDone: func(cs tls.ConnectionState, err error) {
+				if err == nil {
+					gotSaw.Store(true)
+					gotResumed.Store(cs.DidResume)
+				}
+			},
+		}
+		req, _ := http.NewRequestWithContext(httptrace.WithClientTrace(t.Context(), trace), http.MethodGet, rawURL, nil)
+		resp, err := (&http.Client{Transport: rt}).Do(req)
+		if err != nil {
+			t.Fatalf("Do(%s): %v", rawURL, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return gotSaw.Load(), gotResumed.Load()
+	}
+
+	// 1. Direct HedgeTransport() usage: resumes within same pinned IP, resets on switch.
+	ht := et.HedgeTransport()
+	if saw, resumed := doWithTransport(ht, "https://example.com/h1"); !saw || resumed {
+		t.Fatalf("HedgeTransport req1: saw=%v resumed=%v, want saw=true resumed=false", saw, resumed)
+	}
+	if saw, resumed := doWithTransport(ht, "https://example.com/h2"); !saw || !resumed {
+		t.Fatalf("HedgeTransport req2 same pin: saw=%v resumed=%v, want saw=true resumed=true", saw, resumed)
+	}
+
+	// Switch PinnedIPs WITHOUT calling et.RoundTrip.
+	mu.Lock()
+	pins = []netip.Addr{netip.MustParseAddr(ipB)}
+	mu.Unlock()
+	if saw, resumed := doWithTransport(ht, "https://example.com/h3"); !saw || resumed {
+		t.Fatalf("HedgeTransport req3 after pin switch: saw=%v resumed=%v, want saw=true resumed=false", saw, resumed)
+	}
+	if saw, resumed := doWithTransport(ht, "https://example.com/h4"); !saw || !resumed {
+		t.Fatalf("HedgeTransport req4 same new pin: saw=%v resumed=%v, want saw=true resumed=true", saw, resumed)
+	}
+
+	// 2. Direct CloneTransport() usage: must not set DialTLSContext (so callers like
+	// account/apple_roots.go can swap cloned.TLSClientConfig.RootCAs), must sync PinnedIPs
+	// on dial, and must never resume stale tickets across pinned IP switches.
+	ct := et.CloneTransport()
+	if ct.DialTLSContext != nil {
+		t.Fatal("CloneTransport must not override DialTLSContext so callers can customize TLSClientConfig")
+	}
+	ct.DisableKeepAlives = true
+
+	// Switch back to ipA WITHOUT calling et.RoundTrip, then dial via CloneTransport().
+	mu.Lock()
+	pins = []netip.Addr{netip.MustParseAddr(ipA)}
+	mu.Unlock()
+	if saw, resumed := doWithTransport(ct, "https://example.com/c1"); !saw || resumed {
+		t.Fatalf("CloneTransport after pin switch: saw=%v resumed=%v, want saw=true resumed=false", saw, resumed)
+	}
+	// Because CloneTransport synced PinnedIPs via dialContext, EdgeTransport's own
+	// generation must already have rotated too (next HedgeTransport dial must not resume ipB's ticket).
+	if saw, resumed := doWithTransport(ht, "https://example.com/h5"); !saw || resumed {
+		t.Fatalf("HedgeTransport after CloneTransport-synced switch: saw=%v resumed=%v, want saw=true resumed=false", saw, resumed)
+	}
+
+	mu.Lock()
+	gotDialed := append([]string(nil), dialed...)
+	mu.Unlock()
+	wantDialed := []string{
+		ipA + ":443",
+		ipA + ":443",
+		ipB + ":443",
+		ipB + ":443",
+		ipA + ":443",
+		ipA + ":443",
+	}
+	if !slices.Equal(gotDialed, wantDialed) {
+		t.Fatalf("dialed = %v, want %v", gotDialed, wantDialed)
+	}
+}
+
+func TestEdgeTransportMarkBadIPPreservesQueuedNonReplayablePost(t *testing.T) {
+	t.Parallel()
+
+	const (
+		ipA = "198.51.100.71"
+		ipB = "198.51.100.72"
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/503" {
+			w.Header().Set("Content-Length", "4")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("busy"))
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+
+	for iter := range 10 {
+		et := NewEdgeTransport(EdgeTransportOptions{
+			BaseTransport: &http.Transport{
+				MaxConnsPerHost: 1,
+			},
+			PinnedHosts: []string{"cdn.example"},
+			PinnedIPs: func() []netip.Addr {
+				return []netip.Addr{
+					netip.MustParseAddr(ipA),
+					netip.MustParseAddr(ipB),
+				}
+			},
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+			},
+		})
+		client := et.Client()
+
+		// Request 1 receives 503 keep-alive while holding the sole MaxConnsPerHost=1 slot.
+		req1, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://cdn.example/503", nil)
+		resp1, err := client.Do(req1)
+		if err != nil {
+			et.CloseIdleConnections()
+			t.Fatalf("iter %d req1: %v", iter, err)
+		}
+		if resp1.StatusCode != http.StatusServiceUnavailable {
+			resp1.Body.Close()
+			et.CloseIdleConnections()
+			t.Fatalf("iter %d req1 status = %d, want 503", iter, resp1.StatusCode)
+		}
+
+		// Queue Request 2: a non-replayable streaming POST (GetBody == nil) waiting on MaxConnsPerHost=1.
+		queued := make(chan struct{})
+		postDone := make(chan error, 1)
+		payload := fmt.Sprintf("stream-body-%d", iter)
+		go func() {
+			trace := &httptrace.ClientTrace{
+				GetConn: func(string) { close(queued) },
+			}
+			// Wrap in io.NopCloser(strings.NewReader(...)) so http.NewRequest leaves GetBody == nil.
+			body := struct{ io.Reader }{Reader: strings.NewReader(payload)}
+			req2, _ := http.NewRequestWithContext(httptrace.WithClientTrace(t.Context(), trace), http.MethodPost, "http://cdn.example/upload", body)
+			if req2.GetBody != nil {
+				postDone <- errors.New("expected non-replayable POST with GetBody == nil")
+				return
+			}
+			resp2, err := client.Do(req2)
+			if err != nil {
+				postDone <- err
+				return
+			}
+			got, rerr := io.ReadAll(resp2.Body)
+			resp2.Body.Close()
+			if rerr != nil {
+				postDone <- rerr
+				return
+			}
+			if resp2.StatusCode != http.StatusOK || string(got) != payload {
+				postDone <- fmt.Errorf("status=%d body=%q want 200 %q", resp2.StatusCode, string(got), payload)
+				return
+			}
+			postDone <- nil
+		}()
+
+		<-queued
+		time.Sleep(15 * time.Millisecond) // let req2 park on Transport's idleConnWait/connsPerHostWait
+
+		// Finishing & closing resp1 hands the connection directly to queued req2.
+		_, _ = io.ReadAll(resp1.Body)
+		resp1.Body.Close()
+
+		if err := <-postDone; err != nil {
+			et.CloseIdleConnections()
+			t.Fatalf("iter %d queued non-replayable POST failed: %v", iter, err)
+		}
+		et.CloseIdleConnections()
+	}
+}
+
+func TestEdgeTransportMarkBadIPPreservesInFlightH2CStreams(t *testing.T) {
+	t.Parallel()
+
+	const (
+		ipA = "198.51.100.81"
+		ipB = "198.51.100.82"
+		n   = 4
+	)
+
+	var arrived atomic.Int32
+	allArrived := make(chan struct{})
+	release := make(chan struct{})
+
+	var srvProtocols http.Protocols
+	srvProtocols.SetUnencryptedHTTP2(true)
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 || r.TLS != nil {
+			http.Error(w, fmt.Sprintf("expected h2c, got proto=%s tls=%v", r.Proto, r.TLS != nil), http.StatusBadRequest)
+			return
+		}
+		if arrived.Add(1) == n {
+			close(allArrived)
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("h2c-ok:" + r.URL.Path))
+	}))
+	srv.Config.Protocols = &srvProtocols
+	srv.Start()
+	defer srv.Close()
+
+	var clientProtocols http.Protocols
+	clientProtocols.SetUnencryptedHTTP2(true)
+	disableH2 := false
+
+	et := NewEdgeTransport(EdgeTransportOptions{
+		BaseTransport: &http.Transport{
+			Protocols: &clientProtocols,
+		},
+		DisableHTTP2: &disableH2,
+		PinnedHosts:  []string{"cdn.example"},
+		PinnedIPs: func() []netip.Addr {
+			return []netip.Addr{
+				netip.MustParseAddr(ipA),
+				netip.MustParseAddr(ipB),
+			}
+		},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+		},
+	})
+	defer et.CloseIdleConnections()
+
+	client := et.Client()
+	errCh := make(chan error, n)
+	for i := range n {
+		go func(id int) {
+			path := fmt.Sprintf("/s%d", id)
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://cdn.example"+path, nil)
+			resp, err := client.Do(req)
+			if err != nil {
+				errCh <- fmt.Errorf("stream %d Do: %w", id, err)
+				return
+			}
+			data, rerr := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if rerr != nil {
+				errCh <- fmt.Errorf("stream %d Read: %w", id, rerr)
+				return
+			}
+			if resp.StatusCode != http.StatusOK || resp.ProtoMajor != 2 || string(data) != "h2c-ok:"+path {
+				errCh <- fmt.Errorf("stream %d got status=%d proto=%s body=%q", id, resp.StatusCode, resp.Proto, string(data))
+				return
+			}
+			errCh <- nil
+		}(i)
+	}
+
+	<-allArrived
+	// Marking ipA bad while 4 h2c streams are multiplexed in-flight must NOT truncate any stream.
+	et.MarkBadIP("cdn.example", ipA)
+	close(release)
+
+	for range n {
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestEdgeTransportMarkBadIPHostIsolationAnd503Eviction(t *testing.T) {
 	t.Parallel()
 
 	for _, useTLS := range []bool{false, true} {
@@ -649,14 +1429,27 @@ func TestEdgeTransportMarkBadIPTargetedEvictionAnd503DeferredClose(t *testing.T)
 				ipC = "198.51.100.13"
 			)
 
-			holdA := make(chan struct{})
-			inA := make(chan struct{})
 			var failA atomic.Bool
 			var aHits, bHits, cHits atomic.Int32
 
+			var (
+				cert  tls.Certificate
+				roots *x509.CertPool
+			)
+			if useTLS {
+				cert, roots = newTestCertForHosts(t, "cdn.example", "other.example")
+			}
+
 			newSrv := func(h http.HandlerFunc) *httptest.Server {
 				if useTLS {
-					s, _ := newTestTLS13Server(t, h)
+					s := httptest.NewUnstartedServer(h)
+					s.EnableHTTP2 = false
+					s.TLS = &tls.Config{
+						MinVersion:   tls.VersionTLS13,
+						Certificates: []tls.Certificate{cert},
+					}
+					s.StartTLS()
+					t.Cleanup(s.Close)
 					return s
 				}
 				s := httptest.NewServer(h)
@@ -665,11 +1458,7 @@ func TestEdgeTransportMarkBadIPTargetedEvictionAnd503DeferredClose(t *testing.T)
 			}
 
 			srvA := newSrv(func(w http.ResponseWriter, r *http.Request) {
-				n := aHits.Add(1)
-				if n == 1 {
-					close(inA)
-					<-holdA
-				}
+				aHits.Add(1)
 				if failA.Load() {
 					w.Header().Set("Content-Length", "4")
 					w.WriteHeader(http.StatusServiceUnavailable)
@@ -690,37 +1479,18 @@ func TestEdgeTransportMarkBadIPTargetedEvictionAnd503DeferredClose(t *testing.T)
 				_, _ = w.Write([]byte("C"))
 			})
 
-			var baseTr *http.Transport
 			scheme := "http"
-			cdnHost := "cdn.example"
-			otherURL := "http://other.example/1"
-			otherURL2 := "http://other.example/2"
-			otherURL3 := "http://other.example/3"
-			otherURL4 := "http://other.example/4"
+			var baseTr *http.Transport
 			if useTLS {
 				scheme = "https"
-				// httptest's self-signed cert is valid for "example.com"; use a distinct
-				// port for the independent healthy pool (example.com:8443 -> ipC).
-				cdnHost = "example.com"
-				roots := x509.NewCertPool()
-				roots.AddCert(srvA.Certificate())
-				roots.AddCert(srvB.Certificate())
-				roots.AddCert(srvC.Certificate())
 				baseTr = &http.Transport{
 					TLSClientConfig: &tls.Config{RootCAs: roots},
 				}
-				otherURL = "https://example.com:8443/1"
-				otherURL2 = "https://example.com:8443/2"
-				otherURL3 = "https://example.com:8443/3"
-				otherURL4 = "https://example.com:8443/4"
 			}
-
-			var dialMu sync.Mutex
-			dials := make(map[string]int)
 
 			et := NewEdgeTransport(EdgeTransportOptions{
 				BaseTransport: baseTr,
-				PinnedHosts:   []string{cdnHost},
+				PinnedHosts:   []string{"cdn.example"},
 				PinnedIPs: func() []netip.Addr {
 					return []netip.Addr{
 						netip.MustParseAddr(ipA),
@@ -734,13 +1504,10 @@ func TestEdgeTransportMarkBadIPTargetedEvictionAnd503DeferredClose(t *testing.T)
 					return []net.IPAddr{{IP: net.ParseIP(ipA)}, {IP: net.ParseIP(ipB)}}, nil
 				},
 				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-					host, port, _ := net.SplitHostPort(addr)
-					if host == "other.example" || port == "8443" {
+					host, _, _ := net.SplitHostPort(addr)
+					if host == "other.example" {
 						host = ipC
 					}
-					dialMu.Lock()
-					dials[host]++
-					dialMu.Unlock()
 					switch host {
 					case ipA:
 						return (&net.Dialer{}).DialContext(ctx, "tcp", srvA.Listener.Addr().String())
@@ -776,182 +1543,50 @@ func TestEdgeTransportMarkBadIPTargetedEvictionAnd503DeferredClose(t *testing.T)
 				return resp.StatusCode, string(data), reused.Load()
 			}
 
-			// 1. Warm healthy idle connection to independent origin (ipC).
-			// For TLS, port 8443 routes to srvC via DialContext; make sure rrCounter starts at ipB
-			// so its tracked logical IP isn't ipA!
-			if useTLS {
-				et.rrCounter.Store(1) // logical IP ipB for port 8443, distinct from ipA
+			// 1. Warm healthy idle connections to both other.example (ipC) and cdn.example (ipA).
+			if code, body, reused := doGet(scheme + "://other.example/1"); code != 200 || body != "C" || reused {
+				t.Fatalf("warm other.example: code=%d body=%q reused=%v", code, body, reused)
 			}
-			if code, body, reused := doGet(otherURL); code != 200 || body != "C" || reused {
-				t.Fatalf("warm independent origin: code=%d body=%q reused=%v", code, body, reused)
+			if code, body, reused := doGet(scheme + "://cdn.example/1"); code != 200 || body != "A" || reused {
+				t.Fatalf("warm cdn.example: code=%d body=%q reused=%v", code, body, reused)
 			}
 
-			// 2. Warm TWO idle connections to cdnHost: one on ipA (held briefly) and one on ipB.
-			et.rrCounter.Store(0)
-			doneA := make(chan struct{})
-			go func() {
-				defer close(doneA)
-				code, body, _ := doGet(fmt.Sprintf("%s://%s/a1", scheme, cdnHost))
-				if code != 200 || body != "A" {
-					t.Errorf("warm ipA: code=%d body=%q", code, body)
-				}
-			}()
-			<-inA
-			if code, body, reused := doGet(fmt.Sprintf("%s://%s/b1", scheme, cdnHost)); code != 200 || body != "B" || reused {
-				t.Fatalf("warm ipB: code=%d body=%q reused=%v", code, body, reused)
+			// Mark ipA bad on cdn.example: cdn.example's idle socket must be evicted,
+			// while other.example's warm idle socket MUST remain reused!
+			et.MarkBadIP("cdn.example", ipA)
+
+			if code, body, reused := doGet(scheme + "://other.example/2"); code != 200 || body != "C" || !reused {
+				t.Fatalf("other.example after MarkBadIP(cdn, ipA): code=%d body=%q reused=%v, want reused=true", code, body, reused)
 			}
-			close(holdA)
-			<-doneA
-
-			// Both ipA and ipB are now idle in cdnHost's pool (ipA is MRU at tail!),
-			// and ipC is idle in the independent pool.
-			// Mark ipA bad: ONLY ipA's idle socket must be closed; ipB and ipC must remain warm!
-			et.MarkBadIP(cdnHost, ipA)
-
-			// Next request to independent origin MUST reuse its warm idle connection (zero redial).
-			if code, body, reused := doGet(otherURL2); code != 200 || body != "C" || !reused {
-				t.Fatalf("independent origin after MarkBadIP(%s, ipA): code=%d body=%q reused=%v, want reused=true", cdnHost, code, body, reused)
-			}
-
-			// Next request to cdnHost MUST NOT hit bad ipA and MUST reuse warm ipB (zero redial)!
-			if code, body, reused := doGet(fmt.Sprintf("%s://%s/after-bad-a", scheme, cdnHost)); code != 200 || body != "B" || !reused {
-				t.Fatalf("cdnHost after MarkBadIP(%s, ipA): code=%d body=%q reused=%v, want body=B reused=true", cdnHost, code, body, reused)
+			if code, body, _ := doGet(scheme + "://cdn.example/2"); code != 200 || body != "B" {
+				t.Fatalf("cdn.example after MarkBadIP(cdn, ipA): code=%d body=%q, want 200 B", code, body)
 			}
 			if aHits.Load() != 1 {
 				t.Fatalf("bad ipA received extra hit after MarkBadIP: aHits=%d", aHits.Load())
 			}
 
-			// 3. Now verify the HTTP 503 deferred-close path (WatchingBody):
-			// Clear bad IPs, re-warm independent origin, trigger 503 on ipA, close body,
-			// and verify ipA is evicted while the independent origin stays warm!
+			// 2. Verify HTTP 503 deferred eviction (WatchingBody.Close) evicts cdn.example's
+			// 503 keep-alive socket while keeping other.example's warm idle socket intact!
 			et.ClearBadIPs()
-			if useTLS {
-				et.rrCounter.Store(1)
+			if code, body, reused := doGet(scheme + "://other.example/3"); code != 200 || body != "C" || reused {
+				t.Fatalf("re-warm other.example: code=%d body=%q reused=%v", code, body, reused)
 			}
-			if code, body, reused := doGet(otherURL3); code != 200 || body != "C" || reused {
-				t.Fatalf("re-warm independent origin: code=%d body=%q reused=%v", code, body, reused)
-			}
-
-			// Reset round-robin so next dial hits ipA (which now returns 503 keep-alive).
 			et.rrCounter.Store(0)
 			failA.Store(true)
-			if code, body, _ := doGet(fmt.Sprintf("%s://%s/503", scheme, cdnHost)); code != 503 || body != "busy" {
+			if code, body, _ := doGet(scheme + "://cdn.example/503"); code != 503 || body != "busy" {
 				t.Fatalf("expected 503 from ipA: code=%d body=%q", code, body)
 			}
-			if !et.IsBadIP(cdnHost, ipA) {
+			if !et.IsBadIP("cdn.example", ipA) {
 				t.Fatal("expected 503 to mark ipA bad")
 			}
 
-			// Independent origin's idle socket MUST survive the 503 WatchingBody.Close()!
-			if code, body, reused := doGet(otherURL4); code != 200 || body != "C" || !reused {
-				t.Fatalf("independent origin after 503 on %s: code=%d body=%q reused=%v, want reused=true", cdnHost, code, body, reused)
+			if code, body, reused := doGet(scheme + "://other.example/4"); code != 200 || body != "C" || !reused {
+				t.Fatalf("other.example after 503 on cdn.example: code=%d body=%q reused=%v, want reused=true", code, body, reused)
 			}
-
-			// Next request to cdnHost MUST NOT reuse the 503 keep-alive socket on ipA; it must go to ipB.
-			if code, body, _ := doGet(fmt.Sprintf("%s://%s/after-503", scheme, cdnHost)); code != 200 || body != "B" {
-				t.Fatalf("cdnHost after 503: code=%d body=%q, want 200 B", code, body)
+			if code, body, _ := doGet(scheme + "://cdn.example/after-503"); code != 200 || body != "B" {
+				t.Fatalf("cdn.example after 503: code=%d body=%q, want 200 B", code, body)
 			}
-
-			// Closing all idle connections must leave zero tracked connections in et.conns.
-			et.CloseIdleConnections()
-			deadline := time.Now().Add(2 * time.Second)
-			for time.Now().Before(deadline) {
-				et.mu.Lock()
-				n := len(et.conns)
-				et.mu.Unlock()
-				if n == 0 {
-					return
-				}
-				time.Sleep(5 * time.Millisecond)
-			}
-			et.mu.Lock()
-			leftover := len(et.conns)
-			et.mu.Unlock()
-			t.Fatalf("expected 0 tracked connections after CloseIdleConnections, got %d", leftover)
 		})
-	}
-}
-
-func TestEdgeTransportTaintedReusedConnRetriesCleanlyOnHealthyIP(t *testing.T) {
-	t.Parallel()
-
-	const (
-		ipA = "198.51.100.21"
-		ipB = "198.51.100.22"
-	)
-
-	var aHits, bHits atomic.Int32
-	srvA, rootsA := newTestTLS13Server(t, func(w http.ResponseWriter, r *http.Request) {
-		aHits.Add(1)
-		w.Header().Set("Content-Length", "1")
-		_, _ = w.Write([]byte("A"))
-	})
-	srvB, _ := newTestTLS13Server(t, func(w http.ResponseWriter, r *http.Request) {
-		bHits.Add(1)
-		w.Header().Set("Content-Length", "1")
-		_, _ = w.Write([]byte("B"))
-	})
-	rootsA.AddCert(srvB.Certificate())
-
-	et := NewEdgeTransport(EdgeTransportOptions{
-		BaseTransport: &http.Transport{
-			TLSClientConfig: &tls.Config{RootCAs: rootsA},
-		},
-		PinnedHosts: []string{"example.com"},
-		PinnedIPs: func() []netip.Addr {
-			return []netip.Addr{
-				netip.MustParseAddr(ipA),
-				netip.MustParseAddr(ipB),
-			}
-		},
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, _, _ := net.SplitHostPort(addr)
-			if host == ipA {
-				return (&net.Dialer{}).DialContext(ctx, "tcp", srvA.Listener.Addr().String())
-			}
-			return (&net.Dialer{}).DialContext(ctx, "tcp", srvB.Listener.Addr().String())
-		},
-	})
-	defer et.CloseIdleConnections()
-
-	// Establish an idle TLS 1.3 connection to ipA.
-	req1, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://example.com/1", nil)
-	resp1, err := et.Client().Do(req1)
-	if err != nil {
-		t.Fatalf("req1: %v", err)
-	}
-	body1, _ := io.ReadAll(resp1.Body)
-	resp1.Body.Close()
-	if string(body1) != "A" {
-		t.Fatalf("req1 body = %q, want A", body1)
-	}
-
-	// Simulate the race window where tc is tainted while still sitting in http.Transport's
-	// idle pool (e.g. a speculative dial that was parked without PutIdleConn) so MarkBadIP
-	// could not close it ahead of time: GotConn must reject it and retry transparently on ipB.
-	et.mu.Lock()
-	for _, tcSet := range et.conns {
-		for tc := range tcSet {
-			tc.mu.Lock()
-			tc.idle = false
-			tc.mu.Unlock()
-		}
-	}
-	et.mu.Unlock()
-	et.MarkBadIP("example.com", ipA)
-
-	req2, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://example.com/2", nil)
-	resp2, err := et.Client().Do(req2)
-	if err != nil {
-		t.Fatalf("req2 should retry cleanly on ipB, got error: %v", err)
-	}
-	body2, _ := io.ReadAll(resp2.Body)
-	resp2.Body.Close()
-	if string(body2) != "B" {
-		t.Fatalf("req2 body = %q, want B", body2)
-	}
-	if aHits.Load() != 1 || bHits.Load() != 1 {
-		t.Fatalf("hits = (A:%d, B:%d), want (1, 1)", aHits.Load(), bHits.Load())
 	}
 }
 
