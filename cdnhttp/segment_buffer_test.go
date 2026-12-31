@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"testing"
 	"testing/synctest"
+	"time"
 )
 
 func BenchmarkFetchSegment(b *testing.B) {
@@ -113,9 +114,14 @@ func TestSegmentBufferLifetime(t *testing.T) {
 // Exercise a resumed prefix so the policy sees only bytes still outstanding.
 func TestSegmentedLateAdmission(t *testing.T) {
 	t.Parallel()
-	for _, cancelEarly := range []bool{false, true} {
+	for _, mode := range []string{"complete", "cancel", "slow"} {
 		synctest.Test(t, func(t *testing.T) {
 			const size = 64 << 10
+			cancelEarly := mode != "complete"
+			rangeIndex := 3
+			if mode == "slow" {
+				rangeIndex = 2 // admitted before the first primary chunk completes
+			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			primaryCtx, stop := context.WithCancelCause(ctx)
@@ -132,7 +138,11 @@ func TestSegmentedLateAdmission(t *testing.T) {
 				uri: "https://example.test/stream", sink: sink,
 				tryParallel: func(remaining, chunk int64, workers int) func() {
 					calls++
-					if remaining != int64((4-calls)*size) || chunk != size || workers != 3-calls {
+					wantWorkers := 2
+					if calls == 2 && mode != "slow" {
+						wantWorkers = 1
+					}
+					if remaining != int64((wantWorkers+1)*size) || chunk != size || workers != wantWorkers {
 						t.Errorf("boundary %d remaining=%d chunk=%d workers=%d", calls, remaining, chunk, workers)
 					}
 					if calls == 1 {
@@ -147,10 +157,10 @@ func TestSegmentedLateAdmission(t *testing.T) {
 				},
 				client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 					requests++
-					if got := r.Header.Get("Range"); got != fmt.Sprintf("bytes=%d-%d", 3*size, 4*size-1) {
+					if got := r.Header.Get("Range"); got != fmt.Sprintf("bytes=%d-%d", rangeIndex*size, (rangeIndex+1)*size-1) {
 						return nil, fmt.Errorf("unexpected Range %s", got)
 					}
-					return &http.Response{StatusCode: 206, Header: http.Header{"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", 3*size, 4*size-1, 4*size)}}, ContentLength: size, Body: io.NopCloser(bytes.NewReader(bytes.Repeat([]byte{4}, size)))}, nil
+					return &http.Response{StatusCode: 206, Header: http.Header{"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", rangeIndex*size, (rangeIndex+1)*size-1, 4*size)}}, ContentLength: size, Body: io.NopCloser(bytes.NewReader(bytes.Repeat([]byte{4}, size)))}, nil
 				})},
 			}
 			done := make(chan error, 1)
@@ -159,7 +169,12 @@ func TestSegmentedLateAdmission(t *testing.T) {
 			if calls != 1 || requests != 0 {
 				t.Fatalf("issued Range before admission: calls=%d requests=%d", calls, requests)
 			}
-			if _, err := writer.Write(bytes.Repeat([]byte{2}, size)); err != nil {
+			n := size
+			if mode == "slow" {
+				time.Sleep(time.Second)
+				n = size / 2
+			}
+			if _, err := writer.Write(bytes.Repeat([]byte{2}, n)); err != nil {
 				t.Fatal(err)
 			}
 			synctest.Wait()

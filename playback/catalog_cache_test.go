@@ -194,3 +194,69 @@ func TestCatalogMasterCacheIsolatesCanceledWaiter(t *testing.T) {
 		}
 	})
 }
+
+func TestCatalogCacheDoesNotSupplyDeviceMasterFromPreviousSelection(t *testing.T) {
+	t.Parallel()
+	const url = "https://example.test/master"
+	var masters, dispatches int
+	opts := EnhancedSelectOptions{
+		CatalogCache: NewCatalogMasterCache(), Storefront: "jp", SongID: "42", EnhancedHLS: url,
+		HiResLossless: true, MaxSampleRate: 96000,
+		DeviceManifest: func(context.Context) (string, error) {
+			dispatches++
+			return url, nil
+		},
+		FetchText: func(_ context.Context, uri string) (string, error) {
+			if uri != url {
+				return makeMediaPlaylist("test.mp4"), nil
+			}
+			masters++
+			if masters == 1 {
+				return makeMasterPlaylist(`#EXT-X-STREAM-INF:AUDIO="audio-alac-stereo-48000-24"`, "48.m3u8"), nil
+			}
+			return makeMasterPlaylist(`#EXT-X-STREAM-INF:AUDIO="audio-alac-stereo-96000-24"`, "96.m3u8"), nil
+		},
+	}
+	if _, err := ResolveEnhancedVariants(t.Context(), opts); err != nil || masters != 1 {
+		t.Fatalf("inventory should reuse a fresh fetch in the same selection: masters=%d err=%v", masters, err)
+	}
+	opts.Codec = "alac"
+	sel, err := SelectEnhancedStream(t.Context(), opts)
+	if err != nil || sel.Variant.SampleRate != 96000 || dispatches != 2 || masters != 2 {
+		t.Fatalf("selection=%+v masters=%d dispatches=%d err=%v", sel, masters, dispatches, err)
+	}
+}
+
+func TestCatalogCacheEvictsRefreshPointingAtFailedMedia(t *testing.T) {
+	t.Parallel()
+	const base = "https://example.test/"
+	var masters, stale int
+	opts := EnhancedSelectOptions{
+		CatalogCache: NewCatalogMasterCache(), Storefront: "jp", SongID: "42", EnhancedHLS: base + "catalog", Codec: "alac",
+		FetchText: func(_ context.Context, uri string) (string, error) {
+			switch uri {
+			case base + "catalog":
+				masters++
+				path := "old"
+				if masters >= 3 {
+					path = "new"
+				}
+				return makeMasterPlaylist(`#EXT-X-STREAM-INF:AUDIO="audio-alac-stereo-48000-24"`, path), nil
+			case base + "old":
+				stale++
+				return "", ampapi.RequestError{StatusCode: http.StatusGone}
+			default:
+				return makeMediaPlaylist("test.mp4"), nil
+			}
+		},
+	}
+	if _, err := ResolveEnhancedVariants(t.Context(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SelectEnhancedStream(t.Context(), opts); err == nil || stale != 1 || masters != 2 {
+		t.Fatalf("stale URL fetched twice or refresh skipped: masters=%d stale=%d err=%v", masters, stale, err)
+	}
+	if _, err := SelectEnhancedStream(schedule.WithMaxRetries(t.Context(), 0), opts); err != nil || stale != 1 || masters != 3 {
+		t.Fatalf("known failure survived refresh: masters=%d stale=%d err=%v", masters, stale, err)
+	}
+}

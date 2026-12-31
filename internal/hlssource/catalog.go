@@ -40,8 +40,8 @@ func (r *resolver) catalogMaster(ctx context.Context, uri string) (Set, error) {
 	key := catalogKey{r.Storefront, r.SongID, uri}
 	cache := r.CatalogCache.entries
 	set, ok := cache.Get(key)
+	r.catalogHit = ok
 	if ok {
-		r.catalogHit = true
 		if r.Timings != nil {
 			r.Timings.CatalogHits++
 		}

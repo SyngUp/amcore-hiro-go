@@ -1318,12 +1318,12 @@ func (t *rangeTransfer) readSegmented(
 
 	// These are cumulative worker waits. They can overlap one another and
 	// the primary stream, so keep them separate from transfer wall time.
-	waitBudget := func(n int64) (int64, error) {
+	waitBudget := func(ctx context.Context, n int64) (int64, error) {
 		if !trace {
-			return memBudget.Acquire(segCtx, n)
+			return memBudget.Acquire(ctx, n)
 		}
 		start := time.Now()
-		held, err := memBudget.Acquire(segCtx, n)
+		held, err := memBudget.Acquire(ctx, n)
 		budgetWait.Add(int64(time.Since(start)))
 		return held, err
 	}
@@ -1433,7 +1433,7 @@ func (t *rangeTransfer) readSegmented(
 							if releaseConn != nil {
 								releaseConn()
 							}
-							waitHeld, acqErr := waitBudget(probeLen)
+							waitHeld, acqErr := waitBudget(segCtx, probeLen)
 							if acqErr != nil {
 								return
 							}
@@ -1454,7 +1454,7 @@ func (t *rangeTransfer) readSegmented(
 								releaseConn()
 							}
 							releaseCarried()
-							waitHeld, acqErr := waitBudget(probeLen)
+							waitHeld, acqErr := waitBudget(segCtx, probeLen)
 							if acqErr != nil {
 								return
 							}
@@ -1488,7 +1488,7 @@ func (t *rangeTransfer) readSegmented(
 				}
 				mu.Unlock()
 				if !isHead {
-					held, acqErr := memBudget.Acquire(waitCtx, expectedLen)
+					held, acqErr := waitBudget(waitCtx, expectedLen)
 					mu.Lock()
 					delete(budgetCancels, idx)
 					promoted := idx == nextWrite

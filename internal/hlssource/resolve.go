@@ -135,10 +135,13 @@ func (r *resolver) accept(ctx context.Context, set Set) error {
 	if r.Consume == nil {
 		return nil
 	}
-	if err := r.failedMedia[best.URI]; err != nil {
-		return err
+	// A refreshed catalog can point at a media URL already rejected by
+	// this selection. Evict it too, without issuing another media request.
+	err = r.failedMedia[best.URI]
+	if err == nil {
+		err = r.consume(ctx, set, best)
 	}
-	if err := r.consume(ctx, set, best); err != nil {
+	if err != nil {
 		if set.MasterURL == strings.TrimSpace(r.Catalog) && ctx.Err() == nil {
 			r.CatalogCache.Forget(r.Storefront, r.SongID, set.MasterURL)
 		}
@@ -282,10 +285,17 @@ func (r *resolver) resolve(ctx context.Context) (Set, error) {
 			return Set{}, lastErr
 		}
 		var set Set
-		if uri == catalogURL {
+		if uri == catalogURL && !r.catalogHit {
 			set, err = catalog, catalogErr
 			set.Source = "device"
 		} else {
+			if uri == catalogURL {
+				// Dispatch can return the same URL with updated renditions.
+				// Only a master read during this selection can serve both
+				// sources. Never fall back to the older cached copy.
+				r.CatalogCache.Forget(r.Storefront, r.SongID, uri)
+				deferred = false
+			}
 			start = time.Now()
 			set, err = r.master(ctx, "device", uri)
 			if r.Timings != nil {
