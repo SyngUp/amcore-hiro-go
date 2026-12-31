@@ -262,6 +262,7 @@ func (et *EdgeTransport) coverTransport(key coverPoolKey, fresh bool) (*http.Tra
 	tr := et.transport.Clone()
 	tr.Proxy = nil
 	tr.DisableKeepAlives = false
+	et.attachSessionCacheLocked(tr)
 	target := net.JoinHostPort(key.ip, key.port)
 	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
 		if a := coverAttemptFrom(ctx); a != nil {
