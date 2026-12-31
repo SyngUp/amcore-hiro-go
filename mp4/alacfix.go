@@ -18,6 +18,12 @@ import (
 // once so full-track ALAC scans never load an entire track into RAM.
 const quickReadWindow = 1 << 20
 
+// maxStreamingALACPacketBytes caps a single ALAC sample buffered by streaming
+// scan, lookahead, and layout verification paths so malformed sample tables
+// cannot cause unbounded heap growth or 32-bit len(packet)*8 overflows. Even
+// uncompressed 8-channel 32-bit 65536-sample ALAC escape frames are under 3 MiB.
+const maxStreamingALACPacketBytes = 16 << 20
+
 // ALACParams holds the ALAC Magic Cookie parameters required to parse ALAC
 // bitstreams and locate each packet's body end bit.
 type ALACParams struct {
@@ -546,6 +552,9 @@ func (s *streamingALACRepairStore) mutablePacket(orig []byte) []byte {
 }
 
 func (s *streamingALACRepairStore) readNextPacket(loc SampleLocation) ([]byte, error) {
+	if loc.Size > maxStreamingALACPacketBytes || loc.Size > math.MaxInt/8 {
+		return nil, fmt.Errorf("mp4: ALAC packet size %d exceeds streaming limit %d", loc.Size, maxStreamingALACPacketBytes)
+	}
 	end := loc.Offset + int64(loc.Size)
 	var pkt []byte
 	if loc.Offset >= s.win.start && end <= s.win.start+int64(len(s.win.buf)) {
@@ -638,7 +647,7 @@ func repairALACTracks(
 				}
 			}
 			patched := false
-			if (damagedEscape && opts.ConcealEscapeSamples) || st.NeedsRepair() {
+			if st.NeedsRepair() {
 				work := store.mutablePacket(packet)
 				if damagedEscape && opts.ConcealEscapeSamples {
 					var nextPkt []byte
@@ -657,7 +666,7 @@ func repairALACTracks(
 						patched = true
 					}
 				}
-				if !patched && st.NeedsRepair() {
+				if !patched {
 					if patchALACTerminator(work, 0, len(work), st.BodyEndBit) {
 						report.PatchedPackets++
 						patched = true
@@ -701,6 +710,11 @@ func RepairALACWithOptions(song []byte, opts ALACRepairOptions) ([]byte, ALACRep
 	return repaired, report, nil
 }
 
+type alacReadAtCloser interface {
+	io.ReaderAt
+	io.Closer
+}
+
 type alacReadWriteAtCloser interface {
 	io.ReaderAt
 	io.WriterAt
@@ -708,6 +722,7 @@ type alacReadWriteAtCloser interface {
 }
 
 type alacFileRepairHooks struct {
+	openRO       func(path string) (alacReadAtCloser, os.FileInfo, error)
 	beforeOpenRW func()
 	openRW       func(path string) (alacReadWriteAtCloser, os.FileInfo, error)
 	verifyLayout func(ctx context.Context, r io.ReaderAt, size int64) error
@@ -727,7 +742,7 @@ func RepairALACFileInPlace(ctx context.Context, path string, opts ALACRepairOpti
 	return repairALACFileInPlace(ctx, path, opts, alacFileRepairHooks{})
 }
 
-func repairALACFileInPlace(ctx context.Context, path string, opts ALACRepairOptions, hooks alacFileRepairHooks) (ALACRepairReport, error) {
+func repairALACFileInPlace(ctx context.Context, path string, opts ALACRepairOptions, hooks alacFileRepairHooks) (report ALACRepairReport, retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -746,7 +761,24 @@ func repairALACFileInPlace(ctx context.Context, path string, opts ALACRepairOpti
 		return ALACRepairReport{}, fmt.Errorf("mp4: refusing to repair non-regular file %q (mode %s)", path, linfo.Mode())
 	}
 
-	rf, err := os.Open(path)
+	var (
+		rf     alacReadAtCloser
+		roStat os.FileInfo
+	)
+	if hooks.openRO != nil {
+		rf, roStat, err = hooks.openRO(path)
+	} else {
+		var f *os.File
+		f, err = os.Open(path)
+		if err == nil {
+			roStat, err = f.Stat()
+			if err != nil {
+				closeErr := f.Close()
+				return ALACRepairReport{}, errors.Join(err, closeErr)
+			}
+			rf = f
+		}
+	}
 	if err != nil {
 		return ALACRepairReport{}, err
 	}
@@ -758,13 +790,14 @@ func repairALACFileInPlace(ctx context.Context, path string, opts ALACRepairOpti
 		rfClosed = true
 		return rf.Close()
 	}
-	defer func() { _ = closeRead() }()
+	defer func() {
+		if closeErr := closeRead(); closeErr != nil {
+			report = ALACRepairReport{}
+			retErr = errors.Join(retErr, fmt.Errorf("mp4: close read handle: %w", closeErr))
+		}
+	}()
 
-	roStat, err := rf.Stat()
-	if err != nil {
-		return ALACRepairReport{}, err
-	}
-	if !roStat.Mode().IsRegular() || !os.SameFile(linfo, roStat) {
+	if roStat == nil || !roStat.Mode().IsRegular() || !os.SameFile(linfo, roStat) {
 		return ALACRepairReport{}, fmt.Errorf("mp4: file %q changed between stat and open", path)
 	}
 
@@ -788,7 +821,7 @@ func repairALACFileInPlace(ctx context.Context, path string, opts ALACRepairOpti
 		r:   rf,
 		win: sampleWindow{r: rf, size: fileSize},
 	}
-	report, err := repairALACTracks(ctx, tracks, fileSize, pkg, opts, &store)
+	report, err = repairALACTracks(ctx, tracks, fileSize, pkg, opts, &store)
 	if err != nil {
 		return ALACRepairReport{}, err
 	}
@@ -854,7 +887,13 @@ func repairALACFileInPlace(ctx context.Context, path string, opts ALACRepairOpti
 
 	// Keep rf open until os.SameFile succeeded so the original inode cannot be
 	// recycled before identity verification; release rf before writing.
-	_ = closeRead()
+	if err := closeRead(); err != nil {
+		closeWriteErr := closeWrite()
+		return ALACRepairReport{}, errors.Join(
+			fmt.Errorf("mp4: close read handle before write: %w", err),
+			closeWriteErr,
+		)
+	}
 
 	failWithRollback := func(applied []alacBytePatch, primaryErr error) (ALACRepairReport, error) {
 		errs := []error{primaryErr}
@@ -874,9 +913,24 @@ func repairALACFileInPlace(ctx context.Context, path string, opts ALACRepairOpti
 		return ALACRepairReport{}, errors.Join(errs...)
 	}
 
+	var checkBuf []byte
 	for i, p := range store.patches {
 		if err := ctx.Err(); err != nil {
 			return failWithRollback(store.patches[:i], fmt.Errorf("mp4: canceled before ALAC patch %d of %d: %w", i+1, len(store.patches), err))
+		}
+		if cap(checkBuf) < len(p.orig) {
+			checkBuf = make([]byte, len(p.orig))
+		}
+		checkBuf = checkBuf[:len(p.orig)]
+		n, rErr := wf.ReadAt(checkBuf, p.offset)
+		if rErr != nil || n != len(p.orig) {
+			if rErr == nil {
+				rErr = io.ErrUnexpectedEOF
+			}
+			return failWithRollback(store.patches[:i], fmt.Errorf("mp4: verify original bytes before ALAC patch %d of %d at offset %d: %w", i+1, len(store.patches), p.offset, rErr))
+		}
+		if !bytes.Equal(checkBuf, p.orig) {
+			return failWithRollback(store.patches[:i], fmt.Errorf("mp4: file %q modified concurrently before ALAC patch %d of %d at offset %d", path, i+1, len(store.patches), p.offset))
 		}
 		n, wErr := wf.WriteAt(p.patched, p.offset)
 		if wErr == nil && n != len(p.patched) {
@@ -1060,7 +1114,7 @@ func inspectALACPacket(packet []byte, params *ALACParams) ALACPacketInspection {
 }
 
 func inspectALACTail(packet []byte, bodyEnd int, isEscape bool) ALACPacketInspection {
-	if bodyEnd < 0 {
+	if bodyEnd < 0 || len(packet) > math.MaxInt/8 {
 		return ALACPacketInspection{BodyEndBit: -1, TrailingPadBits: -1}
 	}
 	totalBits := len(packet) * 8
@@ -1084,6 +1138,9 @@ func inspectALACTail(packet []byte, bodyEnd int, isEscape bool) ALACPacketInspec
 }
 
 func alacPaddingZero(packet []byte, padStart int) bool {
+	if len(packet) > math.MaxInt/8 {
+		return false
+	}
 	totalBits := len(packet) * 8
 	if padStart < 0 || padStart > totalBits {
 		return false
@@ -1105,6 +1162,9 @@ func alacPaddingZero(packet []byte, padStart int) bool {
 }
 
 func alacEndTagAt(packet []byte, bodyEnd int) bool {
+	if len(packet) > math.MaxInt/8 {
+		return false
+	}
 	totalBits := len(packet) * 8
 	if bodyEnd < 0 || bodyEnd+3 > totalBits {
 		return false
@@ -1127,7 +1187,7 @@ func findALACBodyEnd(packet []byte, params *ALACParams) (int, bool) {
 }
 
 func scanALACPacket(packet []byte, params *ALACParams, mode alacRiceMode, slow bool) (int, bool) {
-	if params.validate() != nil {
+	if params.validate() != nil || len(packet) > math.MaxInt/8 {
 		return -1, false
 	}
 	br := fastALACBitReader{buf: packet, totalBits: len(packet) * 8, rice: mode}
@@ -1531,6 +1591,9 @@ func decodeALACScalar(reader *alacBitReader, k int, bps int) (uint32, error) {
 }
 
 func patchALACTerminator(data []byte, offset int64, size int, bodyEndBit int) bool {
+	if size < 0 || size > math.MaxInt/8 || offset < 0 || offset > int64(len(data)) || int64(size) > int64(len(data))-offset {
+		return false
+	}
 	totalBits := size * 8
 	if bodyEndBit < 0 || bodyEndBit+3 > totalBits {
 		return false
@@ -1953,6 +2016,9 @@ type sampleWindow struct {
 func (w *sampleWindow) read(loc SampleLocation) ([]byte, error) {
 	if loc.Offset < 0 || loc.Size < 0 || loc.Offset > w.size || int64(loc.Size) > w.size-loc.Offset {
 		return nil, io.ErrUnexpectedEOF
+	}
+	if loc.Size > maxStreamingALACPacketBytes || loc.Size > math.MaxInt/8 {
+		return nil, fmt.Errorf("mp4: ALAC packet size %d exceeds streaming limit %d", loc.Size, maxStreamingALACPacketBytes)
 	}
 	end := loc.Offset + int64(loc.Size)
 	if loc.Offset >= w.start && end <= w.start+int64(len(w.buf)) {

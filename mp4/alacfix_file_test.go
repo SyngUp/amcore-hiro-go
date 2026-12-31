@@ -140,6 +140,20 @@ func makeEscapePacketTB(tb testing.TB, sampleBits, channels int, left, right []i
 	return pkt
 }
 
+func writeReadOnlyBackdatedFile(t *testing.T, path string, data []byte, mtime time.Time) {
+	t.Helper()
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+}
+
 func TestRepairALACFileInPlaceCleanNonALACAndEmpty(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -169,12 +183,7 @@ func TestRepairALACFileInPlaceCleanNonALACAndEmpty(t *testing.T) {
 		}
 
 		path := filepath.Join(t.TempDir(), "clean.m4a")
-		if err := os.WriteFile(path, raw, 0o444); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(path, past, past); err != nil {
-			t.Fatal(err)
-		}
+		writeReadOnlyBackdatedFile(t, path, raw, past)
 		beforeStat, err := os.Stat(path)
 		if err != nil {
 			t.Fatal(err)
@@ -208,12 +217,7 @@ func TestRepairALACFileInPlaceCleanNonALACAndEmpty(t *testing.T) {
 		t.Parallel()
 		raw := minimalAudioMP4("mp4a", minimalUncompressedALACPacket(false))
 		path := filepath.Join(t.TempDir(), "aac.m4a")
-		if err := os.WriteFile(path, raw, 0o444); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(path, past, past); err != nil {
-			t.Fatal(err)
-		}
+		writeReadOnlyBackdatedFile(t, path, raw, past)
 		beforeStat, err := os.Stat(path)
 		if err != nil {
 			t.Fatal(err)
@@ -238,12 +242,7 @@ func TestRepairALACFileInPlaceCleanNonALACAndEmpty(t *testing.T) {
 	t.Run("empty-file-safe-error-and-untouched", func(t *testing.T) {
 		t.Parallel()
 		path := filepath.Join(t.TempDir(), "empty.m4a")
-		if err := os.WriteFile(path, nil, 0o444); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(path, past, past); err != nil {
-			t.Fatal(err)
-		}
+		writeReadOnlyBackdatedFile(t, path, nil, past)
 		beforeStat, err := os.Stat(path)
 		if err != nil {
 			t.Fatal(err)
@@ -467,11 +466,33 @@ func TestRepairALACFileInPlaceIdentityCheckBeforeWrite(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		var swapErr error
 		_, err := repairALACFileInPlace(ctx, path, ALACRepairOptions{}, alacFileRepairHooks{
 			beforeOpenRW: func() {
-				_ = os.Rename(other, path)
+				swapErr = os.Rename(other, path)
 			},
 		})
+		if runtime.GOOS == "windows" {
+			// Go's os.Open on Windows omits FILE_SHARE_DELETE, so keeping rf open
+			// prevents concurrent Rename over path at the OS layer.
+			if swapErr == nil {
+				t.Fatal("expected Windows sharing violation when renaming over open rf")
+			}
+			if err != nil {
+				t.Fatalf("expected repair to succeed on unreplaced original file, got: %v", err)
+			}
+			gotOther, readErr := os.ReadFile(other)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if !bytes.Equal(gotOther, otherContent) {
+				t.Fatal("other file was unexpectedly modified")
+			}
+			return
+		}
+		if swapErr != nil {
+			t.Fatalf("os.Rename(%q, %q): %v", other, path, swapErr)
+		}
 		if err == nil {
 			t.Fatal("expected error when path swapped before write open")
 		}
@@ -496,15 +517,36 @@ func TestRepairALACFileInPlaceIdentityCheckBeforeWrite(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		var symlinkErr error
+		var removeErr, symlinkErr error
 		_, err := repairALACFileInPlace(ctx, path, ALACRepairOptions{}, alacFileRepairHooks{
 			beforeOpenRW: func() {
-				_ = os.Remove(path)
-				symlinkErr = os.Symlink(decoy, path)
+				removeErr = os.Remove(path)
+				if removeErr == nil {
+					symlinkErr = os.Symlink(decoy, path)
+				}
 			},
 		})
-		if symlinkErr != nil && runtime.GOOS == "windows" {
-			t.Skipf("symlink creation unavailable on Windows: %v", symlinkErr)
+		if runtime.GOOS == "windows" {
+			if removeErr == nil {
+				t.Fatal("expected Windows sharing violation when removing open rf")
+			}
+			if err != nil {
+				t.Fatalf("expected repair to succeed on unremoved original file, got: %v", err)
+			}
+			gotDecoy, readErr := os.ReadFile(decoy)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if !bytes.Equal(gotDecoy, raw) {
+				t.Fatal("decoy file was unexpectedly modified")
+			}
+			return
+		}
+		if removeErr != nil {
+			t.Fatalf("os.Remove(%q): %v", path, removeErr)
+		}
+		if symlinkErr != nil {
+			t.Fatalf("os.Symlink(%q, %q): %v", decoy, path, symlinkErr)
 		}
 		if err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Fatalf("err = %v, want symlink rejection", err)
@@ -697,9 +739,7 @@ func TestRepairALACFileInPlaceRollbackAndErrorJoining(t *testing.T) {
 
 		// 1. Pre-canceled context: never opens for writing, mtime preserved.
 		prePath := filepath.Join(t.TempDir(), "pre-cancel.m4a")
-		if err := os.WriteFile(prePath, raw, 0o444); err != nil {
-			t.Fatal(err)
-		}
+		writeReadOnlyBackdatedFile(t, prePath, raw, time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC))
 		cctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		if _, err := RepairALACFileInPlace(cctx, prePath, ALACRepairOptions{}); !errors.Is(err, context.Canceled) {
@@ -838,6 +878,543 @@ func TestRepairALACFileInPlaceRollbackAndErrorJoining(t *testing.T) {
 		}
 		if !bytes.Equal(after[loc1.Offset:loc1.Offset+int64(loc1.Size)], raw[loc1.Offset:loc1.Offset+int64(loc1.Size)]) {
 			t.Fatal("middle patch was not restored during best-effort reverse rollback")
+		}
+	})
+}
+
+type faultROFile struct {
+	r       io.ReaderAt
+	closeFn func() error
+}
+
+func (f *faultROFile) ReadAt(p []byte, off int64) (int, error) {
+	return f.r.ReadAt(p, off)
+}
+
+func (f *faultROFile) Close() error {
+	if f.closeFn != nil {
+		return f.closeFn()
+	}
+	return nil
+}
+
+type syntheticGiantMP4Reader struct {
+	ftyp       []byte
+	mdatHdr    []byte
+	mdatOffset int64
+	sampleHead []byte
+	sampleSize int64
+	moov       []byte
+	moovOffset int64
+	totalSize  int64
+}
+
+func newSyntheticGiantALACMP4(t *testing.T, sampleSize int64) *syntheticGiantMP4Reader {
+	t.Helper()
+	box := func(typ string, body []byte) []byte {
+		out := make([]byte, 8+len(body))
+		binary.BigEndian.PutUint32(out[0:4], uint32(len(out)))
+		copy(out[4:8], typ)
+		copy(out[8:], body)
+		return out
+	}
+
+	ftyp := box("ftyp", []byte("M4A \x00\x00\x00\x00M4A isom"))
+	mdatOffset := int64(len(ftyp))
+	mdatBoxSize := uint64(16) + uint64(sampleSize)
+	mdatHdr := make([]byte, 16)
+	binary.BigEndian.PutUint32(mdatHdr[0:4], 1) // 64-bit largesize box
+	copy(mdatHdr[4:8], "mdat")
+	binary.BigEndian.PutUint64(mdatHdr[8:16], mdatBoxSize)
+
+	sampleOffset := mdatOffset + 16
+	moovOffset := sampleOffset + sampleSize
+
+	params := ALACParams{
+		MaxSamplesPerFrame: 1,
+		SampleSize:         8,
+		RiceHistoryMult:    40,
+		RiceInitialHistory: 10,
+		RiceLimit:          14,
+		Channels:           1,
+		SampleRate:         44100,
+	}
+	cookie := make([]byte, 28)
+	binary.BigEndian.PutUint32(cookie[4:8], params.MaxSamplesPerFrame)
+	cookie[9] = params.SampleSize
+	cookie[10] = params.RiceHistoryMult
+	cookie[11] = params.RiceInitialHistory
+	cookie[12] = params.RiceLimit
+	cookie[13] = params.Channels
+	binary.BigEndian.PutUint32(cookie[24:28], params.SampleRate)
+	alacAtom := box("alac", cookie)
+	entryBody := make([]byte, 28+len(alacAtom))
+	copy(entryBody[28:], alacAtom)
+	alacEntry := box("alac", entryBody)
+
+	stsdBody := make([]byte, 8+len(alacEntry))
+	binary.BigEndian.PutUint32(stsdBody[4:8], 1)
+	copy(stsdBody[8:], alacEntry)
+	stsd := box("stsd", stsdBody)
+
+	stszBody := make([]byte, 16)
+	binary.BigEndian.PutUint32(stszBody[8:12], 1)
+	binary.BigEndian.PutUint32(stszBody[12:16], uint32(sampleSize))
+	stsz := box("stsz", stszBody)
+
+	stscBody := make([]byte, 20)
+	binary.BigEndian.PutUint32(stscBody[4:8], 1)
+	binary.BigEndian.PutUint32(stscBody[8:12], 1)
+	binary.BigEndian.PutUint32(stscBody[12:16], 1)
+	binary.BigEndian.PutUint32(stscBody[16:20], 1)
+	stsc := box("stsc", stscBody)
+
+	co64Body := make([]byte, 16)
+	binary.BigEndian.PutUint32(co64Body[4:8], 1)
+	binary.BigEndian.PutUint64(co64Body[8:16], uint64(sampleOffset))
+	co64 := box("co64", co64Body)
+
+	hdlrBody := make([]byte, 24)
+	copy(hdlrBody[8:12], "soun")
+	hdlr := box("hdlr", hdlrBody)
+
+	stbl := box("stbl", append(append(append(stsd, stsz...), stsc...), co64...))
+	minf := box("minf", stbl)
+	mdia := box("mdia", append(hdlr, minf...))
+	trak := box("trak", mdia)
+	moov := box("moov", trak)
+
+	return &syntheticGiantMP4Reader{
+		ftyp:       ftyp,
+		mdatHdr:    mdatHdr,
+		mdatOffset: mdatOffset,
+		sampleHead: minimalUncompressedALACPacket(false),
+		sampleSize: sampleSize,
+		moov:       moov,
+		moovOffset: moovOffset,
+		totalSize:  moovOffset + int64(len(moov)),
+	}
+}
+
+func (s *syntheticGiantMP4Reader) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 || off > s.totalSize {
+		return 0, io.EOF
+	}
+	avail := s.totalSize - off
+	n := len(p)
+	var retErr error
+	if int64(n) > avail {
+		n = int(avail)
+		retErr = io.EOF
+	}
+	clear(p[:n])
+	copySpan := func(spanStart int64, src []byte) {
+		spanEnd := spanStart + int64(len(src))
+		reqEnd := off + int64(n)
+		ovStart := max(off, spanStart)
+		ovEnd := min(reqEnd, spanEnd)
+		if ovStart < ovEnd {
+			copy(p[ovStart-off:ovEnd-off], src[ovStart-spanStart:ovEnd-spanStart])
+		}
+	}
+	copySpan(0, s.ftyp)
+	copySpan(s.mdatOffset, s.mdatHdr)
+	copySpan(s.mdatOffset+16, s.sampleHead)
+	copySpan(s.moovOffset, s.moov)
+	return n, retErr
+}
+
+func TestRepairALACFileInPlaceOversizedPacketAnd32BitSafety(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Test both just above the 16 MiB streaming cap and the exact 32-bit
+	// len(packet)*8 wraparound size (536870917 * 8 == 40 mod 2^32).
+	for _, tc := range []struct {
+		name       string
+		sampleSize int64
+	}{
+		{name: "above-16MiB-streaming-cap", sampleSize: maxStreamingALACPacketBytes + 1},
+		{name: "32bit-bitlen-overflow-536870917", sampleSize: 536870917},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			giant := newSyntheticGiantALACMP4(t, tc.sampleSize)
+			sampleOff := giant.mdatOffset + 16
+			params := ALACParams{
+				MaxSamplesPerFrame: 1,
+				SampleSize:         8,
+				RiceHistoryMult:    40,
+				RiceInitialHistory: 10,
+				RiceLimit:          14,
+				Channels:           1,
+				SampleRate:         44100,
+			}
+
+			// 1. ScanALACPackets must reject before allocating giant buffers.
+			if err := ScanALACPackets(ctx, giant, giant.totalSize, params, []SampleLocation{{Offset: sampleOff, Size: int(tc.sampleSize)}}); err == nil || !strings.Contains(err.Error(), "exceeds streaming limit") {
+				t.Fatalf("ScanALACPackets err = %v, want streaming limit rejection", err)
+			}
+
+			// 2. VerifyMP4Layout must reject before allocating giant buffers.
+			if err := VerifyMP4Layout(ctx, giant, giant.totalSize); err == nil || !strings.Contains(err.Error(), "exceeds streaming limit") {
+				t.Fatalf("VerifyMP4Layout err = %v, want streaming limit rejection", err)
+			}
+
+			// 3. streamingALACRepairStore.readNextPacket must also enforce the cap.
+			store := streamingALACRepairStore{r: giant, win: sampleWindow{r: giant, size: giant.totalSize}}
+			if _, err := store.readNextPacket(SampleLocation{Offset: sampleOff, Size: int(tc.sampleSize)}); err == nil || !strings.Contains(err.Error(), "exceeds streaming limit") {
+				t.Fatalf("readNextPacket err = %v, want streaming limit rejection", err)
+			}
+
+			// 4. RepairALACFileInPlace must reject cleanly without opening for writing.
+			if tc.sampleSize <= maxStreamingALACPacketBytes+1 || runtime.GOOS != "windows" {
+				stubPath := filepath.Join(t.TempDir(), "stub.m4a")
+				f, createErr := os.Create(stubPath)
+				if createErr != nil {
+					t.Fatal(createErr)
+				}
+				if truncErr := f.Truncate(giant.totalSize); truncErr != nil {
+					_ = f.Close()
+					t.Fatal(truncErr)
+				}
+				realStat, statErr := f.Stat()
+				_ = f.Close()
+				if statErr != nil {
+					t.Fatal(statErr)
+				}
+				_, err := repairALACFileInPlace(ctx, stubPath, ALACRepairOptions{ConcealEscapeSamples: true}, alacFileRepairHooks{
+					openRO: func(string) (alacReadAtCloser, os.FileInfo, error) {
+						return &faultROFile{r: giant}, realStat, nil
+					},
+				})
+				if err == nil || !strings.Contains(err.Error(), "exceeds streaming limit") {
+					t.Fatalf("RepairALACFileInPlace err = %v, want streaming limit rejection", err)
+				}
+			}
+		})
+	}
+
+	t.Run("unrepairable-long-tail-escape-skips-copy-and-write", func(t *testing.T) {
+		t.Parallel()
+		const fl = 4096
+		params := ALACParams{
+			MaxSamplesPerFrame: fl,
+			SampleSize:         16,
+			RiceHistoryMult:    40,
+			RiceInitialHistory: 10,
+			RiceLimit:          14,
+			Channels:           2,
+			SampleRate:         44100,
+		}
+		l0, r0 := makeSmoothWave(fl, 16, 1)
+		l1, r1 := makeSmoothWave(fl, 16, 1+fl)
+		// Append 64 trailing garbage bytes after a valid TYPE_END so the packet parses
+		// as a valid escape frame with TrailingPadBits > 8 => DamagedEscape() == true, NeedsRepair() == false.
+		unrepairable := append(buildTestEscapePacket(t, 16, 2, l0, r0, nil), bytes.Repeat([]byte{0xEE}, 64)...)
+		clean := buildTestEscapePacket(t, 16, 2, l1, r1, nil)
+		raw := buildMinimalALACMP4(t, params, 44100, [][]byte{unrepairable, clean})
+
+		_, wantReport, err := RepairALACWithOptions(raw, ALACRepairOptions{ConcealEscapeSamples: true})
+		if err != nil {
+			t.Fatalf("RepairALACWithOptions: %v", err)
+		}
+		if wantReport.DamagedEscapeFrames != 1 || wantReport.PatchedPackets != 0 {
+			t.Fatalf("unexpected wantReport: %+v", wantReport)
+		}
+
+		// Verify streaming store never allocates pktCopy or nextBuf for unrepairable escape frames.
+		layout, pkg, err := inspectMP4LayoutWithPackageInfo(bytes.NewReader(raw), int64(len(raw)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := streamingALACRepairStore{
+			r:   bytes.NewReader(raw),
+			win: sampleWindow{r: bytes.NewReader(raw), size: int64(len(raw))},
+		}
+		tracks := []alacTrackData{{params: *layout.Tracks[0].ALAC, locs: layout.Tracks[0].Samples}}
+		gotReport, err := repairALACTracks(ctx, tracks, int64(len(raw)), pkg, ALACRepairOptions{ConcealEscapeSamples: true}, &store)
+		if err != nil {
+			t.Fatalf("repairALACTracks: %v", err)
+		}
+		if !reflect.DeepEqual(gotReport, wantReport) {
+			t.Fatalf("report mismatch:\n got: %+v\nwant: %+v", gotReport, wantReport)
+		}
+		if store.pktCopy != nil || store.nextBuf != nil || len(store.patches) != 0 {
+			t.Fatalf("unrepairable escape frame triggered unnecessary buffer copy/lookahead: pktCopy=%d nextBuf=%d patches=%d",
+				len(store.pktCopy), len(store.nextBuf), len(store.patches))
+		}
+
+		// End-to-end on a read-only file: never opened for writing, mtime preserved.
+		path := filepath.Join(t.TempDir(), "unrepairable.m4a")
+		past := time.Date(2024, 8, 1, 0, 0, 0, 0, time.UTC)
+		writeReadOnlyBackdatedFile(t, path, raw, past)
+		beforeStat, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fileReport, err := RepairALACFileInPlace(ctx, path, ALACRepairOptions{ConcealEscapeSamples: true})
+		if err != nil {
+			t.Fatalf("RepairALACFileInPlace: %v", err)
+		}
+		if !reflect.DeepEqual(fileReport, wantReport) {
+			t.Fatalf("file report mismatch:\n got: %+v\nwant: %+v", fileReport, wantReport)
+		}
+		afterStat, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !afterStat.ModTime().Equal(beforeStat.ModTime()) {
+			t.Fatalf("mtime changed on unrepairable file: %v -> %v", beforeStat.ModTime(), afterStat.ModTime())
+		}
+	})
+}
+
+func TestRepairALACFileInPlaceConcurrentSameInodeModification(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	const fl = 4096
+	params := ALACParams{
+		MaxSamplesPerFrame: fl,
+		SampleSize:         16,
+		RiceHistoryMult:    40,
+		RiceInitialHistory: 10,
+		RiceLimit:          14,
+		Channels:           2,
+		SampleRate:         44100,
+	}
+
+	makeDamagedMP4 := func(t *testing.T) []byte {
+		t.Helper()
+		l0, r0 := makeSmoothWave(fl, 16, 10)
+		l1, r1 := makeSmoothWave(fl, 16, 10+fl)
+		l2, r2 := makeSmoothWave(fl, 16, 10+2*fl)
+		p0 := buildTestEscapePacket(t, 16, 2, l0, r0, []byte{0x10, 0x40, 0x00, 0x00})
+		p1 := buildTestEscapePacket(t, 16, 2, l1, r1, []byte{0x20, 0x50, 0x00, 0x00})
+		p2 := buildTestEscapePacket(t, 16, 2, l2, r2, nil)
+		return buildMinimalALACMP4(t, params, 44100, [][]byte{p0, p1, p2})
+	}
+
+	t.Run("interleaved-dual-repair-does-not-clobber-inner-writer", func(t *testing.T) {
+		t.Parallel()
+		raw := makeDamagedMP4(t)
+		path := filepath.Join(t.TempDir(), "dual.m4a")
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		wantInnerBytes, _, err := RepairALACWithOptions(raw, ALACRepairOptions{ConcealEscapeSamples: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var innerErr error
+		_, err = repairALACFileInPlace(ctx, path, ALACRepairOptions{ConcealEscapeSamples: false}, alacFileRepairHooks{
+			beforeOpenRW: func() {
+				// Inner call repairs the exact same inode/size with concealment before outer opens O_RDWR.
+				_, innerErr = RepairALACFileInPlace(ctx, path, ALACRepairOptions{ConcealEscapeSamples: true})
+			},
+		})
+		if innerErr != nil {
+			t.Fatalf("inner RepairALACFileInPlace: %v", innerErr)
+		}
+		if err == nil || !strings.Contains(err.Error(), "modified concurrently") {
+			t.Fatalf("outer err = %v, want concurrent modification error", err)
+		}
+		got, readErr := os.ReadFile(path)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if !bytes.Equal(got, wantInnerBytes) {
+			t.Fatal("outer stale patch clobbered concurrent inner repair")
+		}
+	})
+
+	t.Run("concurrent-update-between-patches-rolls-back-prior-only", func(t *testing.T) {
+		t.Parallel()
+		raw := makeDamagedMP4(t)
+		path := filepath.Join(t.TempDir(), "mid-race.m4a")
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		layout, err := InspectMP4Layout(bytes.NewReader(raw), int64(len(raw)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		loc0 := layout.Tracks[0].Samples[0]
+		loc1 := layout.Tracks[0].Samples[1]
+		concurrentTail := []byte{0xDE, 0xAD, 0xBE, 0xEF}
+		tail1Off := loc1.Offset + int64(loc1.Size) - 4
+
+		_, err = repairALACFileInPlace(ctx, path, ALACRepairOptions{ConcealEscapeSamples: true}, alacFileRepairHooks{
+			openRW: func(p string) (alacReadWriteAtCloser, os.FileInfo, error) {
+				f, openErr := os.OpenFile(p, os.O_RDWR, 0)
+				if openErr != nil {
+					return nil, nil, openErr
+				}
+				st, _ := f.Stat()
+				return &faultRWFile{
+					f: f,
+					onWriteAt: func(call int, data []byte, off int64) (int, error, bool) {
+						if call == 1 {
+							n, wErr := f.WriteAt(data, off)
+							// Simulate a concurrent same-inode writer modifying packet 1's tail.
+							_, _ = f.WriteAt(concurrentTail, tail1Off)
+							return n, wErr, true
+						}
+						return 0, nil, false
+					},
+				}, st, nil
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "modified concurrently") {
+			t.Fatalf("err = %v, want concurrent modification error", err)
+		}
+
+		after, readErr := os.ReadFile(path)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		// Packet 0 must have been rolled back to its original bytes.
+		if !bytes.Equal(after[loc0.Offset:loc0.Offset+int64(loc0.Size)], raw[loc0.Offset:loc0.Offset+int64(loc0.Size)]) {
+			t.Fatal("packet 0 was not rolled back after concurrent modification on packet 1")
+		}
+		// Packet 1's concurrently written bytes must NOT have been overwritten.
+		if !bytes.Equal(after[tail1Off:tail1Off+4], concurrentTail) {
+			t.Fatalf("concurrent write at packet 1 was overwritten: got %x, want %x", after[tail1Off:tail1Off+4], concurrentTail)
+		}
+	})
+}
+
+func TestRepairALACFileInPlaceReadHandleCloseErrorJoined(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	const fl = 4096
+	params := ALACParams{
+		MaxSamplesPerFrame: fl,
+		SampleSize:         16,
+		RiceHistoryMult:    40,
+		RiceInitialHistory: 10,
+		RiceLimit:          14,
+		Channels:           2,
+		SampleRate:         44100,
+	}
+	l0, r0 := makeSmoothWave(fl, 16, 1)
+	l1, r1 := makeSmoothWave(fl, 16, 1+fl)
+	cleanPkt := buildTestEscapePacket(t, 16, 2, l0, r0, nil)
+	cleanPkt2 := buildTestEscapePacket(t, 16, 2, l1, r1, nil)
+	damagedPkt := buildTestEscapePacket(t, 16, 2, l0, r0, []byte{0x10, 0x40, 0x00, 0x00})
+
+	t.Run("clean-file-surfaces-read-close-error", func(t *testing.T) {
+		t.Parallel()
+		raw := buildMinimalALACMP4(t, params, 44100, [][]byte{cleanPkt, cleanPkt2})
+		path := filepath.Join(t.TempDir(), "clean.m4a")
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		errReadClose := errors.New("injected read handle close error")
+		rep, err := repairALACFileInPlace(ctx, path, ALACRepairOptions{}, alacFileRepairHooks{
+			openRO: func(p string) (alacReadAtCloser, os.FileInfo, error) {
+				f, openErr := os.Open(p)
+				if openErr != nil {
+					return nil, nil, openErr
+				}
+				st, _ := f.Stat()
+				return &faultROFile{
+					r: f,
+					closeFn: func() error {
+						return errors.Join(f.Close(), errReadClose)
+					},
+				}, st, nil
+			},
+		})
+		if !errors.Is(err, errReadClose) {
+			t.Fatalf("err = %v, want errors.Is(errReadClose)", err)
+		}
+		if !reflect.DeepEqual(rep, ALACRepairReport{}) {
+			t.Fatalf("report = %+v, want zero on close error", rep)
+		}
+	})
+
+	t.Run("inspect-error-joined-with-read-close-error", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), "empty.m4a")
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		errReadClose := errors.New("injected read close on empty")
+		_, err := repairALACFileInPlace(ctx, path, ALACRepairOptions{}, alacFileRepairHooks{
+			openRO: func(p string) (alacReadAtCloser, os.FileInfo, error) {
+				f, openErr := os.Open(p)
+				if openErr != nil {
+					return nil, nil, openErr
+				}
+				st, _ := f.Stat()
+				return &faultROFile{
+					r: f,
+					closeFn: func() error {
+						return errors.Join(f.Close(), errReadClose)
+					},
+				}, st, nil
+			},
+		})
+		if err == nil || !errors.Is(err, errReadClose) || !strings.Contains(err.Error(), "no moov") {
+			t.Fatalf("err = %v, want both primary moov error and errReadClose", err)
+		}
+	})
+
+	t.Run("pre-write-read-close-error-aborts-and-joins-write-close-error", func(t *testing.T) {
+		t.Parallel()
+		raw := buildMinimalALACMP4(t, params, 44100, [][]byte{damagedPkt, cleanPkt2})
+		path := filepath.Join(t.TempDir(), "damaged.m4a")
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		errReadClose := errors.New("injected pre-write rf.Close error")
+		errWriteClose := errors.New("injected wf.Close error")
+		var rw *faultRWFile
+		_, err := repairALACFileInPlace(ctx, path, ALACRepairOptions{}, alacFileRepairHooks{
+			openRO: func(p string) (alacReadAtCloser, os.FileInfo, error) {
+				f, openErr := os.Open(p)
+				if openErr != nil {
+					return nil, nil, openErr
+				}
+				st, _ := f.Stat()
+				return &faultROFile{
+					r: f,
+					closeFn: func() error {
+						return errors.Join(f.Close(), errReadClose)
+					},
+				}, st, nil
+			},
+			openRW: func(p string) (alacReadWriteAtCloser, os.FileInfo, error) {
+				f, openErr := os.OpenFile(p, os.O_RDWR, 0)
+				if openErr != nil {
+					return nil, nil, openErr
+				}
+				st, _ := f.Stat()
+				rw = &faultRWFile{
+					f: f,
+					onClose: func() error {
+						return errWriteClose
+					},
+				}
+				return rw, st, nil
+			},
+		})
+		if !errors.Is(err, errReadClose) || !errors.Is(err, errWriteClose) {
+			t.Fatalf("err = %v, want both errReadClose and errWriteClose", err)
+		}
+		if rw == nil || rw.writeCalls != 0 {
+			t.Fatalf("expected 0 WriteAt calls after pre-write rf.Close error, got %v", rw)
+		}
+		after, readErr := os.ReadFile(path)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if !bytes.Equal(after, raw) {
+			t.Fatal("file was modified despite pre-write rf.Close error")
 		}
 	})
 }
