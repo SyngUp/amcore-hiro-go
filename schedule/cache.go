@@ -166,6 +166,7 @@ func (c *Cache[K, V]) DoBatch(
 
 // DoBatchChunks registers the same flights as DoBatch, then fetches new
 // misses serially in groups of at most size (all at once for size <= 0).
+// Later groups skip keys that lost all waiters while earlier requests ran.
 // A fetch error stops subsequent groups. Successful groups become visible to
 // other callers immediately. The optional ready callback runs on the caller,
 // outside cache locks, for cache hits first and then flights in input order.
@@ -234,8 +235,23 @@ func (c *Cache[K, V]) DoBatchChunks(
 			for rest := missing; len(rest) != 0; {
 				n := min(size, len(rest))
 				group := rest[:n]
+				request := slices.Clone(group)
+				if len(rest) < len(missing) {
+					// Another caller may still need a later key even after
+					// the original batch owner has detached. An abandoned
+					// group must not fail that caller's request.
+					g.mu.Lock()
+					request = slices.DeleteFunc(request, func(k K) bool {
+						return waiting[k].waiters == 0
+					})
+					g.mu.Unlock()
+				}
 				rest = rest[n:]
-				fetched, err := fetch(batchCtx, slices.Clone(group))
+				var fetched map[K]V
+				var err error
+				if len(request) > 0 {
+					fetched, err = fetch(batchCtx, request)
+				}
 				if err != nil {
 					fetchErr = err
 				}

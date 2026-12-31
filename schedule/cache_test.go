@@ -550,3 +550,53 @@ func TestCacheDoBatchChunksReleasesCompletedKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestCacheDoBatchChunksSkipsAbandonedGroups(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		cache := NewCache[int, int](4096)
+		owner, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ownerDone := make(chan struct{})
+		release := make(chan struct{})
+		var groups [][]int
+		go func() {
+			defer close(ownerDone)
+			_, err := cache.DoBatchChunks(owner, []int{1, 2, 3, 4, 5, 6}, time.Minute, nil, 2, func(ctx context.Context, ids []int) (map[int]int, error) {
+				groups = append(groups, ids)
+				switch ids[0] {
+				case 1:
+					<-release
+					return batchValues(ids...), nil
+				case 5:
+					if len(ids) == 1 {
+						return batchValues(5), nil
+					}
+				}
+				return nil, errors.New("unexpected group")
+			}, nil)
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("owner: %v", err)
+			}
+		}()
+		synctest.Wait()
+		go func() {
+			got, err := cache.Do(t.Context(), 5, time.Minute, nil, nil)
+			if err != nil || got != 50 {
+				t.Errorf("joined tail = %d, %v", got, err)
+			}
+		}()
+		synctest.Wait()
+		cancel()
+		<-ownerDone
+		cache.Put(3, 333, 1, time.Minute)
+		close(release)
+		synctest.Wait()
+		if len(groups) != 2 || !slices.Equal(groups[1], []int{5}) {
+			t.Fatalf("fetched groups %v", groups)
+		}
+		if got, ok := cache.Get(3); !ok || got != 333 {
+			t.Fatalf("overwrote replacement: %v, %v", got, ok)
+		}
+	})
+}
