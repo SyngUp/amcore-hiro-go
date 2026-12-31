@@ -3,8 +3,6 @@ package classic
 import (
 	"container/list"
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -568,17 +566,7 @@ func (r *RandomAccessReader) loadDecryptedWindow(ctx context.Context, winStart, 
 }
 
 func decryptStreamSampleInPlace(sampleBuf []byte, sc *streamSampleCipher, ctBuf *[]byte) {
-	if sc == nil {
-		return
-	}
-	if sc.isVideo {
-		decryptOneVideoSample(sampleBuf, sc.blk, sc.iv, ctBuf)
-		return
-	}
-	nblk := (int64(len(sampleBuf)) / aes.BlockSize) * aes.BlockSize
-	if nblk > 0 {
-		cipher.NewCBCDecrypter(sc.blk, sc.iv).CryptBlocks(sampleBuf[:nblk], sampleBuf[:nblk])
-	}
+	sc.decryptSample(sampleBuf, ctBuf)
 }
 
 // NewReadSeeker returns a context-bound [io.ReadSeeker] over r suitable for

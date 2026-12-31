@@ -3,7 +3,6 @@ package classic
 import (
 	"bytes"
 	"context"
-	"crypto/aes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -297,20 +296,12 @@ func buildTrackCipher(moovBuf []byte, tr classicTrack, trackName string, keysByT
 	if !ok {
 		return nil, fmt.Errorf("classic: missing decryption key for encrypted %s track", trackName)
 	}
-	blk, err := aes.NewCipher(tk.Key)
+	sc, err := newStreamSampleCipher(trackName, trackName == "video", tk.Key, tk.IV)
 	if err != nil {
-		return nil, fmt.Errorf("classic: %s key: %w", trackName, err)
-	}
-	if len(tk.IV) != aes.BlockSize {
-		return nil, fmt.Errorf("classic: %s IV must be 16 bytes, got %d", trackName, len(tk.IV))
+		return nil, err
 	}
 	decryptedStarts[tr.trakStart] = true
-	return &streamSampleCipher{
-		name:    trackName,
-		isVideo: trackName == "video",
-		blk:     blk,
-		iv:      append([]byte(nil), tk.IV...),
-	}, nil
+	return sc, nil
 }
 
 func parseTrackEditTiming(trak *mp4ff.TrakBox, trackTimescale, mvhdTimescale uint32) (fmp4EditTiming, *mp4ff.ElstBox, error) {
