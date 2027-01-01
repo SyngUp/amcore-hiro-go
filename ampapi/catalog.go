@@ -67,6 +67,8 @@ type Song struct {
 	Unavailable               bool
 	AlbumArtworkURL           string
 	ArtistArtworkURL          string
+	ArtistArtworkWidth        int
+	ArtistArtworkHeight       int
 	ArtworkColors             ArtworkColors
 	AlbumArtworkColors        ArtworkColors
 	EnhancedHLS               string
@@ -77,6 +79,8 @@ type Song struct {
 	AlbumArtists              []string
 	AlbumArtistID             string
 	AlbumArtistArtworkURL     string
+	AlbumArtistArtworkWidth   int
+	AlbumArtistArtworkHeight  int
 	AlbumRelease              string
 	IsCompilation             bool
 	Copyright                 string
@@ -114,28 +118,30 @@ func (s Song) DisplayArtwork() (string, ArtworkColors) {
 
 // Collection represents a catalog album, playlist, or station track listing.
 type Collection struct {
-	ID                 string
-	Type               URLType
-	Name               string
-	Artist             string
-	Artists            []string
-	ArtistCredits      []ArtistCredit
-	ArtworkURL         string
-	ArtworkColors      ArtworkColors
-	ArtistID           string
-	ArtistArtworkURL   string
-	ArtistURL          string
-	ReleaseDate        string
-	GenreNames         []string
-	PrimaryGenre       string
-	ContentRating      string
-	AppleDigitalMaster bool
-	URL                string
-	TrackCount         int
-	AudioTraits        []string
-	IsSingle           bool
-	ReleaseKind        string
-	Tracks             []Song
+	ID                  string
+	Type                URLType
+	Name                string
+	Artist              string
+	Artists             []string
+	ArtistCredits       []ArtistCredit
+	ArtworkURL          string
+	ArtworkColors       ArtworkColors
+	ArtistID            string
+	ArtistArtworkURL    string
+	ArtistArtworkWidth  int
+	ArtistArtworkHeight int
+	ArtistURL           string
+	ReleaseDate         string
+	GenreNames          []string
+	PrimaryGenre        string
+	ContentRating       string
+	AppleDigitalMaster  bool
+	URL                 string
+	TrackCount          int
+	AudioTraits         []string
+	IsSingle            bool
+	ReleaseKind         string
+	Tracks              []Song
 }
 
 // Artist holds catalog artist metadata.
@@ -145,6 +151,8 @@ type Artist struct {
 	URL           string
 	GenreNames    []string
 	ArtworkURL    string
+	ArtworkWidth  int
+	ArtworkHeight int
 	ArtworkColors ArtworkColors
 }
 
@@ -273,6 +281,8 @@ func PrimaryGenre(names []string) string {
 
 type rawArtwork struct {
 	URL        string `json:"url"`
+	Width      int    `json:"width"`
+	Height     int    `json:"height"`
 	BgColor    string `json:"bgColor"`
 	TextColor1 string `json:"textColor1"`
 	TextColor2 string `json:"textColor2"`
@@ -463,16 +473,21 @@ func mapArtist(raw rawArtist) Artist {
 		URL:           raw.Attributes.URL,
 		GenreNames:    raw.Attributes.GenreNames,
 		ArtworkURL:    raw.Attributes.Artwork.URL,
+		ArtworkWidth:  raw.Attributes.Artwork.Width,
+		ArtworkHeight: raw.Attributes.Artwork.Height,
 		ArtworkColors: raw.Attributes.Artwork.colors(),
 	}
 }
 
 func mapAlbumSummary(raw rawAlbum) Collection {
 	var artistID, artistArt, artistURL string
+	var artistArtW, artistArtH int
 	if len(raw.Relationships.Artists.Data) > 0 {
 		ar := raw.Relationships.Artists.Data[0]
 		artistID = ar.ID
 		artistArt = ar.Attributes.Artwork.URL
+		artistArtW = ar.Attributes.Artwork.Width
+		artistArtH = ar.Attributes.Artwork.Height
 		artistURL = ar.Attributes.URL
 	}
 	artistURL = firstNonEmpty(artistURL, raw.Attributes.ArtistURL)
@@ -482,26 +497,28 @@ func mapAlbumSummary(raw rawAlbum) Collection {
 		artists = rawArtistNames(raw.Relationships.Artists.Data)
 	}
 	return Collection{
-		ID:                 raw.ID,
-		Type:               TypeAlbum,
-		Name:               raw.Attributes.Name,
-		Artist:             raw.Attributes.ArtistName,
-		Artists:            artists,
-		ArtistCredits:      rawArtistCredits(raw.Relationships.Artists.Data),
-		ArtworkURL:         raw.Attributes.Artwork.URL,
-		ArtworkColors:      raw.Attributes.Artwork.colors(),
-		ArtistID:           artistID,
-		ArtistArtworkURL:   artistArt,
-		ArtistURL:          artistURL,
-		ReleaseDate:        raw.Attributes.ReleaseDate,
-		GenreNames:         raw.Attributes.GenreNames,
-		PrimaryGenre:       PrimaryGenre(raw.Attributes.GenreNames),
-		ContentRating:      raw.Attributes.ContentRating,
-		AppleDigitalMaster: raw.Attributes.IsMasteredForItunes,
-		URL:                raw.Attributes.URL,
-		TrackCount:         raw.Attributes.TrackCount,
-		AudioTraits:        raw.Attributes.AudioTraits,
-		IsSingle:           raw.Attributes.IsSingle,
+		ID:                  raw.ID,
+		Type:                TypeAlbum,
+		Name:                raw.Attributes.Name,
+		Artist:              raw.Attributes.ArtistName,
+		Artists:             artists,
+		ArtistCredits:       rawArtistCredits(raw.Relationships.Artists.Data),
+		ArtworkURL:          raw.Attributes.Artwork.URL,
+		ArtworkColors:       raw.Attributes.Artwork.colors(),
+		ArtistID:            artistID,
+		ArtistArtworkURL:    artistArt,
+		ArtistArtworkWidth:  artistArtW,
+		ArtistArtworkHeight: artistArtH,
+		ArtistURL:           artistURL,
+		ReleaseDate:         raw.Attributes.ReleaseDate,
+		GenreNames:          raw.Attributes.GenreNames,
+		PrimaryGenre:        PrimaryGenre(raw.Attributes.GenreNames),
+		ContentRating:       raw.Attributes.ContentRating,
+		AppleDigitalMaster:  raw.Attributes.IsMasteredForItunes,
+		URL:                 raw.Attributes.URL,
+		TrackCount:          raw.Attributes.TrackCount,
+		AudioTraits:         raw.Attributes.AudioTraits,
+		IsSingle:            raw.Attributes.IsSingle,
 	}
 }
 
@@ -593,6 +610,8 @@ func mapSong(raw rawSong) Song {
 		ar := raw.Relationships.Artists.Data[0]
 		s.ArtistID = ar.ID
 		s.ArtistArtworkURL = ar.Attributes.Artwork.URL
+		s.ArtistArtworkWidth = ar.Attributes.Artwork.Width
+		s.ArtistArtworkHeight = ar.Attributes.Artwork.Height
 		s.ArtistURL = ar.Attributes.URL
 	}
 	return s
@@ -646,6 +665,8 @@ func EnrichWithAlbum(song Song, album Collection) Song {
 	out.AlbumArtworkColors = album.ArtworkColors
 	out.AlbumArtistID = album.ArtistID
 	out.AlbumArtistArtworkURL = album.ArtistArtworkURL
+	out.AlbumArtistArtworkWidth = album.ArtistArtworkWidth
+	out.AlbumArtistArtworkHeight = album.ArtistArtworkHeight
 	out.AlbumArtist = album.Artist
 	out.AlbumArtists = slices.Clone(album.Artists)
 	if out.ArtistURL == "" {
@@ -905,10 +926,13 @@ func (c *Client) buildAlbumCollection(ctx context.Context, album rawAlbum) (Coll
 		albumArtists = rawArtistNames(album.Relationships.Artists.Data)
 	}
 	var artistID, artistArt, artistURL string
+	var artistArtW, artistArtH int
 	if len(album.Relationships.Artists.Data) > 0 {
 		ar := album.Relationships.Artists.Data[0]
 		artistID = ar.ID
 		artistArt = ar.Attributes.Artwork.URL
+		artistArtW = ar.Attributes.Artwork.Width
+		artistArtH = ar.Attributes.Artwork.Height
 		artistURL = ar.Attributes.URL
 	}
 	artistURL = firstNonEmpty(artistURL, album.Attributes.ArtistURL)
@@ -931,6 +955,8 @@ func (c *Client) buildAlbumCollection(ctx context.Context, album rawAlbum) (Coll
 		s.AlbumArtists = albumArtists
 		s.AlbumArtistID = artistID
 		s.AlbumArtistArtworkURL = artistArt
+		s.AlbumArtistArtworkWidth = artistArtW
+		s.AlbumArtistArtworkHeight = artistArtH
 		s.AlbumArtworkURL = album.Attributes.Artwork.URL
 		s.AlbumArtworkColors = album.Attributes.Artwork.colors()
 		if s.ArtistURL == "" {
@@ -964,6 +990,8 @@ func (c *Client) buildAlbumCollection(ctx context.Context, album rawAlbum) (Coll
 	col.Artists = albumArtists
 	col.ArtistID = artistID
 	col.ArtistArtworkURL = artistArt
+	col.ArtistArtworkWidth = artistArtW
+	col.ArtistArtworkHeight = artistArtH
 	col.ArtistURL = artistURL
 	col.Tracks = tracks
 	return col, nil
@@ -1697,18 +1725,62 @@ func (c *Client) resolveNextURL(next string) (string, error) {
 // resizing or cropping.
 const ArtworkSizeOriginal = "original"
 
+// maxArtistCompositeDim is the maximum output dimension Apple's server-side
+// "ac" (artist composite) renderer draws cleanly without clipping the inner
+// jacket layer at pixel 2000 or failing to upscale standard 1400px+ sources
+// (1250px inner jacket at 62.5% width).
+const maxArtistCompositeDim = 2000
+
+// ClampArtworkSize constrains size when artworkURL is an Apple Music
+// artist-composite template ({w}x{h}ac.*). Apple's server-side "ac" compositor
+// clips its inner jacket layer at pixel 2000 and never upscales the 62.5%-wide
+// inner jacket beyond its native source dimensions (srcW, srcH), pinning an
+// undersized jacket to the top-left of the rounded frame. For all other
+// artwork templates, size is returned unchanged.
+func ClampArtworkSize(artworkURL, size string, srcW, srcH int) string {
+	crop, _, _ := artworkTemplateCrop(artworkURL)
+	if crop != "ac" {
+		return size
+	}
+	maxDim := maxArtistCompositeDim
+	if srcW > 0 && srcH > 0 {
+		if srcMax := min(srcW, srcH) * 8 / 5; srcMax > 0 && srcMax < maxDim {
+			maxDim = srcMax
+		}
+	}
+	return clampArtworkDimensions(size, maxDim)
+}
+
 // FormatArtworkURL expands Apple Music artwork URL templates ({w}x{h}, {w}, {h},
-// {f}, {c}, {q}) and rewrites bb.jpg for the requested format, optional JPEG
-// quality suffix (e.g. "jpg-100"), and size (including "original"/"0x0"/"0x0ss"
-// for Apple's source-size 0x0ss rendition).
+// {f}, {c}, {q}) and rewrites two-letter crop suffixes (such as bb.jpg, cc.jpg,
+// ac.jpg) for the requested format, optional JPEG quality suffix (e.g.
+// "jpg-100"), and size (including "original"/"0x0"/"0x0ss" for Apple's
+// source-size 0x0ss rendition). Artist-composite ("ac") templates preserve the
+// "ac" crop and are clamped to maxArtistCompositeDim so Apple's CDN never
+// clips the inner jacket.
 func FormatArtworkURL(artworkURL, format, size string) string {
 	if artworkURL == "" {
 		return ""
 	}
 	ext, quality := parseArtworkFormat(format)
+	path, tail := splitURLQueryFragment(artworkURL)
+	tplCrop, cropOffset, hasLiteralExt := artworkTemplateCrop(path)
+	isArtistComposite := tplCrop == "ac"
+
 	crop := "bb"
+	if tplCrop != "" {
+		crop = tplCrop
+	}
 	var dims, w, h string
-	if isOriginalArtworkSize(size) {
+	if isArtistComposite {
+		s := strings.TrimSpace(size)
+		if s == "" {
+			s = "600x600"
+		}
+		clamped := clampArtworkDimensions(s, maxArtistCompositeDim)
+		w, h = splitArtworkDims(clamped)
+		dims = w + "x" + h
+	} else if isOriginalArtworkSize(size) {
 		crop = "ss"
 		dims, w, h = "0x0", "0", "0"
 	} else {
@@ -1716,22 +1788,20 @@ func FormatArtworkURL(artworkURL, format, size string) string {
 		if s == "" {
 			s = "600x600"
 		}
-		var ok bool
-		w, h, ok = strings.Cut(s, "x")
-		if !ok {
-			w, h = s, s
-		}
+		w, h = splitArtworkDims(s)
 		dims = w + "x" + h
 	}
 
-	u := artworkURL
-	if idx := strings.LastIndex(u, "bb.jpg"); idx >= 0 {
+	u := path
+	if hasLiteralExt {
 		suffix := crop
 		if quality != "" {
 			suffix += "-" + quality
 		}
 		suffix += "." + ext
-		u = u[:idx] + suffix + u[idx+len("bb.jpg"):]
+		u = u[:cropOffset] + suffix
+	} else if tplCrop != "" && crop != tplCrop {
+		u = u[:cropOffset] + crop + u[cropOffset+len(tplCrop):]
 	}
 	u = strings.ReplaceAll(u, "{w}x{h}", dims)
 	u = strings.ReplaceAll(u, "{w}", w)
@@ -1748,7 +1818,92 @@ func FormatArtworkURL(artworkURL, format, size string) string {
 		u = strings.ReplaceAll(u, "{q}", "80")
 	}
 	u = strings.ReplaceAll(u, "{f}", ext)
-	return u
+	return u + tail
+}
+
+func splitURLQueryFragment(u string) (path, tail string) {
+	if idx := strings.IndexAny(u, "?#"); idx >= 0 {
+		return u[:idx], u[idx:]
+	}
+	return u, ""
+}
+
+// artworkTemplateCrop recognizes a standard Apple Music two-letter lowercase
+// crop code immediately following "{w}x{h}" in the last path segment (e.g.
+// "{w}x{h}bb.jpg", "{w}x{h}ac.jpg", "{w}x{h}cc.jpg", "{w}x{h}ac.{f}").
+func artworkTemplateCrop(rawURL string) (crop string, cropOffset int, hasLiteralExt bool) {
+	path, _ := splitURLQueryFragment(rawURL)
+	slash := strings.LastIndexByte(path, '/')
+	baseStart := slash + 1
+	base := path[baseStart:]
+	const dimToken = "{w}x{h}"
+	if !strings.HasPrefix(base, dimToken) {
+		return "", 0, false
+	}
+	afterDims := base[len(dimToken):]
+	if len(afterDims) < 3 {
+		return "", 0, false
+	}
+	c0, c1 := afterDims[0], afterDims[1]
+	if c0 < 'a' || c0 > 'z' || c1 < 'a' || c1 > 'z' {
+		return "", 0, false
+	}
+	crop = afterDims[:2]
+	rest := afterDims[2:]
+	cropOffset = baseStart + len(dimToken)
+	switch strings.ToLower(rest) {
+	case ".jpg", ".jpeg", ".png", ".webp":
+		return crop, cropOffset, true
+	case ".{f}", "-{q}.{f}":
+		return crop, cropOffset, false
+	default:
+		return "", 0, false
+	}
+}
+
+func splitArtworkDims(size string) (w, h string) {
+	s := strings.TrimSpace(size)
+	for _, sep := range []string{"x", "X", "×", "*"} {
+		if wStr, hStr, ok := strings.Cut(s, sep); ok {
+			return strings.TrimSpace(wStr), strings.TrimSpace(hStr)
+		}
+	}
+	return s, s
+}
+
+func parseArtworkDims(size string) (int, int, bool) {
+	s := strings.TrimSpace(size)
+	if s == "" || isOriginalArtworkSize(s) {
+		return 0, 0, false
+	}
+	wStr, hStr := splitArtworkDims(s)
+	w, errW := strconv.Atoi(wStr)
+	h, errH := strconv.Atoi(hStr)
+	if errW != nil || errH != nil || w <= 0 || h <= 0 {
+		return 0, 0, false
+	}
+	return w, h, true
+}
+
+func clampArtworkDimensions(size string, maxDim int) string {
+	if maxDim <= 0 {
+		return size
+	}
+	s := strings.TrimSpace(size)
+	if s == "" || isOriginalArtworkSize(s) {
+		return fmt.Sprintf("%dx%d", maxDim, maxDim)
+	}
+	w, h, ok := parseArtworkDims(s)
+	if !ok {
+		return size
+	}
+	if w <= maxDim && h <= maxDim {
+		return fmt.Sprintf("%dx%d", w, h)
+	}
+	if w >= h {
+		return fmt.Sprintf("%dx%d", maxDim, max(1, h*maxDim/w))
+	}
+	return fmt.Sprintf("%dx%d", max(1, w*maxDim/h), maxDim)
 }
 
 func parseArtworkFormat(format string) (ext, quality string) {
@@ -1799,8 +1954,13 @@ func (c *Client) FetchCover(ctx context.Context, artworkURLs []string, format, s
 		if artworkURL == "" {
 			continue
 		}
+		seen := make(map[string]struct{}, 6)
 		for _, coverSize := range coverSizeFallbacks(size) {
 			u := FormatArtworkURL(artworkURL, format, coverSize)
+			if _, dup := seen[u]; dup {
+				continue
+			}
+			seen[u] = struct{}{}
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 			if err != nil {
 				lastErr = err
@@ -1834,14 +1994,22 @@ func (c *Client) FetchCover(ctx context.Context, artworkURLs []string, format, s
 
 func coverSizeFallbacks(preferred string) []string {
 	defaults := []string{"5000x5000", "3000x3000", "1400x1400", "600x600", "300x300"}
-	if preferred == "" {
+	p := strings.TrimSpace(preferred)
+	if p == "" {
 		return defaults
 	}
-	out := []string{preferred}
+	out := []string{p}
+	pw, ph, hasPreferred := parseArtworkDims(p)
 	for _, s := range defaults {
-		if s != preferred {
-			out = append(out, s)
+		if s == p {
+			continue
 		}
+		if hasPreferred {
+			if dw, dh, ok := parseArtworkDims(s); ok && (dw > pw || dh > ph) {
+				continue
+			}
+		}
+		out = append(out, s)
 	}
 	return out
 }

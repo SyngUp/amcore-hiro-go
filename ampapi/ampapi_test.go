@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -539,6 +540,10 @@ func TestFormatArtworkURLSourceSizeAndQuality(t *testing.T) {
 	t.Parallel()
 	const (
 		bbTpl  = "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/source/{w}x{h}bb.jpg"
+		acTpl  = "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/jacket.jpg/{w}x{h}ac.jpg"
+		acTok  = "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/jacket.jpg/{w}x{h}ac.{f}"
+		ccTpl  = "https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages221/v4/aa/bb/cc/id/portrait.png/{w}x{h}cc.jpg"
+		scTpl  = "https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages221/v4/aa/bb/cc/id/file.png/{w}x{h}SC.FPSL03.{f}?l=zh-Hans"
 		tokTpl = "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/source/{w}x{h}{c}.{f}"
 		qTpl   = "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/source/{w}x{h}{c}-{q}.{f}"
 	)
@@ -557,6 +562,24 @@ func TestFormatArtworkURLSourceSizeAndQuality(t *testing.T) {
 		{"bb 0x0ss alias", bbTpl, "png", "0x0ss", "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/source/0x0ss.png"},
 		{"bb 0x0 alias", bbTpl, "jpg-100", "0x0", "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/source/0x0ss-100.jpg"},
 		{"bb png ignores quality", bbTpl, "png-100", ArtworkSizeOriginal, "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/source/0x0ss.png"},
+		{"ac clamps 5000 to 2000", acTpl, "jpg", "5000x5000", "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/jacket.jpg/2000x2000ac.jpg"},
+		{"ac clamps 3000 to 2000", acTpl, "jpg", "3000x3000", "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/jacket.jpg/2000x2000ac.jpg"},
+		{"ac preserves smaller size", acTpl, "jpg", "1400x1400", "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/jacket.jpg/1400x1400ac.jpg"},
+		{"ac default empty size", acTpl, "jpg", "", "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/jacket.jpg/600x600ac.jpg"},
+		{"ac png rewrites ext", acTpl, "png", "5000x5000", "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/jacket.jpg/2000x2000ac.png"},
+		{"ac jpg-100 quality", acTpl, "jpg-100", "5000x5000", "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/jacket.jpg/2000x2000ac-100.jpg"},
+		{"ac original stays ac at 2000", acTpl, "jpg", ArtworkSizeOriginal, "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/jacket.jpg/2000x2000ac.jpg"},
+		{"ac original png", acTpl, "png", ArtworkSizeOriginal, "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/jacket.jpg/2000x2000ac.png"},
+		{"ac non-square scales proportionally", acTpl, "jpg", "3000x1500", "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/jacket.jpg/2000x1000ac.jpg"},
+		{"ac tokenized ext", acTok, "jpg-100", "5000x5000", "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/jacket.jpg/2000x2000ac-100.jpg"},
+		{"cc png rewrites ext", ccTpl, "png", "1400x1400", "https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages221/v4/aa/bb/cc/id/portrait.png/1400x1400cc.png"},
+		{"cc jpg-100 quality", ccTpl, "jpg-100", "3000x3000", "https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages221/v4/aa/bb/cc/id/portrait.png/3000x3000cc-100.jpg"},
+		{"cc original uses 0x0ss", ccTpl, "png", ArtworkSizeOriginal, "https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages221/v4/aa/bb/cc/id/portrait.png/0x0ss.png"},
+		{"cc tokenized original uses 0x0ss", "https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages221/v4/aa/bb/cc/id/portrait.png/{w}x{h}cc.{f}", "png", ArtworkSizeOriginal, "https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages221/v4/aa/bb/cc/id/portrait.png/0x0ss.png"},
+		{"bf tokenized quality original uses 0x0ss", "https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages221/v4/aa/bb/cc/id/portrait.png/{w}x{h}bf-{q}.{f}", "jpg-100", ArtworkSizeOriginal, "https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages221/v4/aa/bb/cc/id/portrait.png/0x0ss-100.jpg"},
+		{"ac unicode multiplication separator", acTpl, "jpg", "1400 × 1400", "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/jacket.jpg/1400x1400ac.jpg"},
+		{"ac asterisk separator clamped", acTpl, "jpg", "3000 * 3000", "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/jacket.jpg/2000x2000ac.jpg"},
+		{"SC playlist keeps query and crop", scTpl, "png", "1400x1400", "https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages221/v4/aa/bb/cc/id/file.png/1400x1400SC.FPSL03.png?l=zh-Hans"},
 		{"tok original jpg-100", tokTpl, "jpg-100", ArtworkSizeOriginal, "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/source/0x0ss-100.jpg"},
 		{"tok original png", tokTpl, "png", ArtworkSizeOriginal, "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/source/0x0ss.png"},
 		{"qTpl original jpg-100", qTpl, "jpg-100", ArtworkSizeOriginal, "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/source/0x0ss-100.jpg"},
@@ -569,6 +592,147 @@ func TestFormatArtworkURLSourceSizeAndQuality(t *testing.T) {
 				t.Fatalf("FormatArtworkURL(%q, %q, %q) = %q, want %q", tc.raw, tc.format, tc.size, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestClampArtworkSize(t *testing.T) {
+	t.Parallel()
+	const (
+		acTpl = "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/aa/bb/cc/id/jacket.jpg/{w}x{h}ac.jpg"
+		bbTpl = "https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages221/v4/aa/bb/cc/id/portrait.png/{w}x{h}bb.jpg"
+	)
+	cases := []struct {
+		name       string
+		url        string
+		size       string
+		srcW, srcH int
+		want       string
+	}{
+		{"ac 3000px source caps at 2000", acTpl, "5000x5000", 3000, 3000, "2000x2000"},
+		{"ac 1400px source caps at 2000", acTpl, "5000x5000", 1400, 1400, "2000x2000"},
+		{"ac 1000px source caps at 1600", acTpl, "5000x5000", 1000, 1000, "1600x1600"},
+		{"ac 600px source caps at 960", acTpl, "5000x5000", 600, 600, "960x960"},
+		{"ac 600px unicode separator caps at 960", acTpl, "1400 × 1400", 600, 600, "960x960"},
+		{"ac 600px empty size caps at 960", acTpl, "", 600, 600, "960x960"},
+		{"ac 600px original caps at 960", acTpl, ArtworkSizeOriginal, 600, 600, "960x960"},
+		{"ac preserves smaller requested size", acTpl, "600x600", 600, 600, "600x600"},
+		{"ac unknown source caps at 2000", acTpl, "5000x5000", 0, 0, "2000x2000"},
+		{"bb passthrough", bbTpl, "5000x5000", 600, 600, "5000x5000"},
+		{"bb original passthrough", bbTpl, ArtworkSizeOriginal, 600, 600, ArtworkSizeOriginal},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClampArtworkSize(tc.url, tc.size, tc.srcW, tc.srcH); got != tc.want {
+				t.Fatalf("ClampArtworkSize(%q, %q, %d, %d) = %q, want %q", tc.url, tc.size, tc.srcW, tc.srcH, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFetchCoverDeduplicatesClampedArtistCompositeCandidates(t *testing.T) {
+	t.Parallel()
+	var asked []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.URL.Path)
+		if strings.Contains(r.URL.Path, "1400x1400ac.jpg") {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok-ac"))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+	c := NewClient(Config{
+		AllowInsecureHTTP: true,
+		HTTPClient:        srv.Client(),
+	})
+	data, err := c.FetchCover(context.Background(), []string{
+		srv.URL + "/image/thumb/Music221/v4/aa/bb/cc/id/jacket.jpg/{w}x{h}ac.jpg",
+	}, "jpg", "5000x5000")
+	if err != nil {
+		t.Fatalf("FetchCover: %v", err)
+	}
+	if string(data) != "ok-ac" {
+		t.Fatalf("FetchCover data = %q, want ok-ac", data)
+	}
+	want := []string{
+		"/image/thumb/Music221/v4/aa/bb/cc/id/jacket.jpg/2000x2000ac.jpg",
+		"/image/thumb/Music221/v4/aa/bb/cc/id/jacket.jpg/1400x1400ac.jpg",
+	}
+	if !slices.Equal(asked, want) {
+		t.Fatalf("asked = %v, want %v", asked, want)
+	}
+
+	// Clamped source cap (e.g. 960x960 for a 600px ac source) must never
+	// fall back UP to 2000x2000/1400x1400 on 404.
+	asked = nil
+	srvSmall := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.URL.Path)
+		if strings.HasSuffix(r.URL.Path, "/600x600ac.jpg") {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok-600"))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srvSmall.Close()
+	cSmall := NewClient(Config{AllowInsecureHTTP: true, HTTPClient: srvSmall.Client()})
+	data, err = cSmall.FetchCover(context.Background(), []string{
+		srvSmall.URL + "/image/thumb/Music/jacket.jpg/{w}x{h}ac.jpg",
+	}, "jpg", "960x960")
+	if err != nil || string(data) != "ok-600" {
+		t.Fatalf("FetchCover(960x960) = (%q, %v), want ok-600", data, err)
+	}
+	wantSmall := []string{
+		"/image/thumb/Music/jacket.jpg/960x960ac.jpg",
+		"/image/thumb/Music/jacket.jpg/600x600ac.jpg",
+	}
+	if !slices.Equal(asked, wantSmall) {
+		t.Fatalf("small fallback asked = %v, want %v", asked, wantSmall)
+	}
+}
+
+func TestAlbumAndArtistPreserveArtworkDimensions(t *testing.T) {
+	t.Parallel()
+	staticToken := func(context.Context, bool) (string, time.Time, error) {
+		return makeTestJWT("WebPlayKid", time.Now().Add(time.Hour)), time.Now().Add(time.Hour), nil
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/catalog/cn/albums/6826052955":
+			_, _ = w.Write([]byte(`{"data":[{"id":"6826052955","type":"albums","attributes":{"name":"ACE COMBAT 8","artistName":"PROJECT ACES","artwork":{"url":"https://is1-ssl.mzstatic.com/album/{w}x{h}bb.jpg","width":3000,"height":3000},"trackCount":1},"relationships":{"artists":{"data":[{"id":"1706238853","type":"artists","attributes":{"name":"PROJECT ACES","artwork":{"url":"https://is1-ssl.mzstatic.com/artist/{w}x{h}ac.jpg","width":600,"height":600}}}]},"tracks":{"data":[{"id":"6826052961","type":"songs","attributes":{"name":"Shadows","artistName":"PROJECT ACES","trackNumber":1,"discNumber":1},"relationships":{"artists":{"data":[{"id":"1706238853","type":"artists","attributes":{"name":"PROJECT ACES","artwork":{"url":"https://is1-ssl.mzstatic.com/artist/{w}x{h}ac.jpg","width":600,"height":600}}}]}}}]}}}]}`))
+		case "/v1/catalog/cn/artists/1706238853":
+			_, _ = w.Write([]byte(`{"data":[{"id":"1706238853","type":"artists","attributes":{"name":"PROJECT ACES","artwork":{"url":"https://is1-ssl.mzstatic.com/artist/{w}x{h}ac.jpg","width":1400,"height":1400}}}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+	c := NewClient(Config{
+		APIBase:                srv.URL,
+		AllowInsecureHTTP:      true,
+		DeveloperTokenProvider: staticToken,
+		HTTPClient:             srv.Client(),
+	})
+	alb, err := c.Album(context.Background(), "cn", "6826052955")
+	if err != nil {
+		t.Fatalf("Album: %v", err)
+	}
+	if alb.ArtistArtworkWidth != 600 || alb.ArtistArtworkHeight != 600 {
+		t.Fatalf("album artist artwork dims = %dx%d, want 600x600", alb.ArtistArtworkWidth, alb.ArtistArtworkHeight)
+	}
+	if len(alb.Tracks) != 1 || alb.Tracks[0].AlbumArtistArtworkWidth != 600 || alb.Tracks[0].AlbumArtistArtworkHeight != 600 ||
+		alb.Tracks[0].ArtistArtworkWidth != 600 || alb.Tracks[0].ArtistArtworkHeight != 600 {
+		t.Fatalf("track artist artwork dims = %+v, want 600x600", alb.Tracks)
+	}
+	ar, err := c.Artist(context.Background(), "cn", "1706238853")
+	if err != nil {
+		t.Fatalf("Artist: %v", err)
+	}
+	if ar.ArtworkWidth != 1400 || ar.ArtworkHeight != 1400 {
+		t.Fatalf("artist artwork dims = %dx%d, want 1400x1400", ar.ArtworkWidth, ar.ArtworkHeight)
 	}
 }
 
