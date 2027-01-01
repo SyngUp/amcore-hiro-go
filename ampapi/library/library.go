@@ -491,6 +491,8 @@ func mapResourceToSong(doc *ampapi.Document, raw *ampapi.Resource) ampapi.Song {
 			s.ArtistURL = ar.Attrs().URL
 			if ar.Attrs().Artwork != nil {
 				s.ArtistArtworkURL = ar.Attrs().Artwork.URL
+				s.ArtistArtworkWidth = ar.Attrs().Artwork.Width
+				s.ArtistArtworkHeight = ar.Attrs().Artwork.Height
 			}
 		}
 	}
